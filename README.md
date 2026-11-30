@@ -1,56 +1,33 @@
-# MC-001
+# MC-001 中文开服控制台
 
-MC-001 是面向 Minecraft Java 版服务器的中文管理工具。macOS 桌面应用和浏览器使用同一后端，可管理多个实例、Java 运行时、服务端核心、组件、控制台和存档。实例首次启动需要用户确认 Minecraft EULA 和核心来源。
+MC-001 帮你在 Mac 上开设和管理 Minecraft Java 版服务器。你可以在窗口里下载安装 Java 和服务端、查看在线玩家、调整游戏规则，还可以定时备份世界。每台服务器在应用里叫作一个「实例」，有自己的世界、端口和设置。
 
-## 从源码构建
+## 下载与安装
 
-使用 Node.js 22.23.4、npm 10.9.9。构建桌面应用另需 macOS 和 Xcode Command Line Tools。两个 lockfile 固定了安装依赖。
+1. 从苹果菜单打开「关于本机」。看到 Apple M 系列芯片，请选 **arm64**；看到 Intel 处理器，请选 **x86_64**。
+2. 登录有仓库访问权限的 GitHub 账号，打开[安装包构建记录](https://github.com/JuuWaii/mc_servers_tools/actions)。选择已成功的安装包构建，在页面底部的 **Artifacts（构建产物）** 下载对应架构的文件。
+3. 解压 GitHub 下载的 ZIP，打开里面的安装镜像，把应用拖到「应用程序」，再从那里启动。
 
-```sh
-npm ci --prefix backend
-npm ci --prefix frontend
-npm run build --prefix frontend
-```
+当前构建尚未取得 Apple Developer ID 签名或公证，首次打开时 macOS 可能提示无法验证开发者。原生 Intel Mac 和 macOS 13 真机仍待验证。
 
-可在本机临时数据目录启动浏览器面板。第二条命令会占用该终端，按 Ctrl-C 停止。后端默认仅监听本机，从 `daemon.json` 读取端口，用 `runtime/session-token` 的内容在浏览器完成本机认证。请在结束后移除测试数据目录。
+## 第一次开服
 
-```sh
-test_data="$(mktemp -d)"
-MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
-```
+1. 在「实例」中选「新建实例」，填写名称、游戏版本和服务端核心。想开原版服可以选 Vanilla。端口留空，应用会自动选择可用端口。
+2. 打开新实例，安装服务端核心，并按提示下载或绑定适合该游戏版本的 Java。在同一台 Mac 上，已下载的 Java 可以供多个实例使用。
+3. 阅读 [Minecraft 最终用户许可协议](https://www.minecraft.net/en-us/eula)，同意后在应用内确认，再点击「启动」。首次启动可能需要下载文件，可以在「任务」和「玩家与终端」查看进度与日志。
+4. 等待服务端就绪。在同一台 Mac 的 Minecraft Java 版客户端里打开「多人游戏」，输入服务器地址。例如实例显示端口为 25565，就输入 `127.0.0.1:25565`。如果应用分配了其他端口，请用实际显示的数字。
 
-访问 `http://127.0.0.1:<端口>/app/`。公网或局域网使用需另行配置受信任的 HTTPS 监听和配对策略。第三方核心与组件以当前 macOS 用户权限运行。
+## 常用操作在哪里？
 
-## 验证
+- **改端口或游戏规则**：打开实例的「服务器属性」。修改端口前先停服，保存后重新启动，并把新端口告诉玩家。[端口修改说明](docs/INSTANCE_PORT_CHANGE.md)
+- **看在线玩家或输入命令**：打开「玩家与终端」。这里可以查看控制台、管理玩家权限，也可以输入自定义命令。
+- **备份和恢复世界**：打开「存档」手动备份、导入、导出或设置自动备份。删除按钮旁会说明哪些备份受保护。恢复前请核对实例名和备份时间。
+- **装模组或插件**：在实例的「组件」中查找与当前核心和游戏版本兼容的资源。部分插件可在可视化设置中查看中文说明和原始字段名。[插件设置说明](docs/PLUGIN_SETTINGS.md)
+- **用 AI 翻译插件设置**：在「设置」的 AI 选项中选择服务、填写自己的密钥并启用。全新配置默认选中 DeepSeek Flash 低推理。首次向服务发送插件字段前，应用会请你确认。
+- **调整内存**：实例概览提供自动分配和手动设置。修改后，下次启动才会采用新的 Java 堆大小。
 
-```sh
-npm test --prefix frontend
-sh tests/run-portable.sh
-```
+## 从源码运行
 
-后端的 Java 进程、安装和迁移用例使用本机测试 JDK。将 Temurin 17、21 的 macOS JDK 解压目录分别放到 `.local/managed-jdks/temurin-17` 和 `.local/managed-jdks/temurin-21`，每个目录包含 `Contents/Home/bin/java`。将官方的 arm64 `17.0.21+9`、`21.0.13+9` JDK 原始归档放到 `.local/managed-jdks/downloads/`。归档文件名和 SHA-256 由 [installer 测试](backend/tests/installer.test.js)固定。
+开发、测试和打包命令见[开发与 AI 协作指南](README-AI.md)。需要连接后端的工具可以查阅 [HTTP API](docs/API.md)。
 
-```sh
-npm test --prefix backend
-```
-
-附加验收位于 `tests/acceptance/`。其中停服导入和核心迁移准备可使用来源校验一致的 Vanilla 1.20.4、Paper 1.20.4 build 499 工件，路径由相应用例指定。构建本地桌面包后，可令 `MC001_PACKAGE_APP` 指向该应用，再运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动门禁。浏览器验收脚本单独运行，真实游戏用例要求为隔离测试实例确认 EULA。
-
-## 桌面应用与第三方许可
-
-使用从 Node.js 官方归档解压的 arm64 运行时执行下列命令。归档校验值在 [node-versions.json](desktop/shell/node-versions.json)。Smoke 测试使用临时目录和本机监听端口。
-
-```sh
-canonical_file="$(mktemp)"
-git ls-files -z -- backend | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$canonical_file"
-MC001_RELEASE=1 MC001_CANONICAL_FILE="$canonical_file" bash desktop/shell/build_and_smoke.sh
-rm -f "$canonical_file"
-```
-
-输出位于 `desktop/shell/.build/MC-001.app`。应用包含 Node.js 官方许可、前端和后端依赖许可证及 NOTICE。界面可读的许可汇编也可从本机面板的 `/app/LICENSES.txt` 查看。MC-001 源码的授权条款尚未指定。Minecraft 服务端、第三方核心、模组、插件及 JDK 由用户从各自来源获取，适用各自条款。[Minecraft EULA](https://www.minecraft.net/en-us/eula)
-
-## 技术参考
-
-- [HTTP API](docs/API.md)
-- [插件设置与汉化](docs/PLUGIN_SETTINGS.md)
-- [修改实例端口](docs/INSTANCE_PORT_CHANGE.md)
+应用按需从各自来源获取 Minecraft 服务端、第三方插件和 JDK。这些内容适用各自的许可条款。应用随附的依赖许可可在面板内查看。
