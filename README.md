@@ -5,7 +5,7 @@ MC-001 帮你在 Mac 上开设和管理 Minecraft Java 版服务器。你可以�
 ## 下载与安装
 
 1. 从苹果菜单打开「关于本机」。看到 Apple M 系列芯片，请选 **arm64**；看到 Intel 处理器，请选 **x86_64**。
-2. 登录有仓库访问权限的 GitHub 账号，打开[安装包构建记录](https://github.com/JuuWaii/mc_servers_tools/actions)。选择已成功的安装包构建，在页面底部的 **Artifacts（构建产物）** 下载对应架构的文件。
+2. 登录有仓库访问权限的 GitHub 账号，打开[安装包构建记录](https://github.com/JuuWaii/mc_servers_tools/actions/workflows/macos-installers.yml)。选择已成功的安装包构建，在页面底部的 **Artifacts（构建产物）** 下载 `MC-001-macos-arm64` 或 `MC-001-macos-x86_64`。
 3. 解压 GitHub 下载的 ZIP，打开里面的安装镜像，把应用拖到「应用程序」，再从那里启动。
 
 当前构建尚未取得 Apple Developer ID 签名或公证，首次打开时 macOS 可能提示无法验证开发者。原生 Intel Mac 和 macOS 13 真机仍待验证。

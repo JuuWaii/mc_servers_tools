@@ -46,6 +46,8 @@ sh tests/run-portable.sh
 
 ## 打包与许可
 
+[GitHub Actions 工作流](.github/workflows/macos-installers.yml) 在推送到 main 或手动运行时调用[安装镜像脚本](desktop/shell/build_dmg.sh)。每个架构的产物包含 DMG 和 `SHA256SUMS`。
+
 在独立检出中构建。先安装依赖并完成前端生产构建，再用与[版本清单](desktop/shell/node-versions.json)一致的官方 arm64 Node 运行：
 
 ```sh
