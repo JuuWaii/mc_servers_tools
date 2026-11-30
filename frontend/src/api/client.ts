@@ -1,0 +1,826 @@
+// 类型化 API 客户端（M1 已实现范围 + 未实现范围如实报错）。
+// 设计约束：
+//  - 不在 JS 里保存/读取 token（令牌由桌面壳 WKUserScript 或 Vite 联调代理在请求层注入）；
+//  - 不使用 localStorage/sessionStorage 存凭证；
+//  - 所有实例相关请求路径都带显式 instanceId（R11），不依赖「当前选中实例」；
+//  - 只有 GET 自动重试（幂等），写操作不自动重试，避免重复创建/重复执行。
+import { apiErrorFromResponse, NetworkError } from "./errors";
+import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
+import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
+import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
+import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
+import type { JavaProvisionPlan } from "./java-provision";
+import type { InstanceTask, InstanceTaskPage, InstanceTaskState } from "./instance-tasks";
+import { pluginTranslationPath, type PluginTranslationRequest, type PluginTranslationSnapshot, type PluginTranslationTarget } from "./plugin-settings-translation";
+import { downloadResourcePath, type DownloadResource, type DownloadResourceRef, type ResourceAnnotation } from "./download-resources";
+import type {
+  CustomSource, CustomSourceConfiguration, CustomSourceEntry, CustomSourceInstall, CustomSourcePlan,
+  CustomSourceSearch, CustomSourceSelection, CustomSources, CustomSourceTarget,
+} from "./custom-sources";
+import type {
+  CreateInstanceInput,
+  HealthResponse,
+  InstanceDetail,
+  InstanceListResponse,
+  InstanceResponse,
+  Meta,
+  RuntimeListResponse,
+  RuntimeRecord,
+  RuntimeDeletePreview,
+  RuntimeInstallInput,
+  JavaBindingResponse,
+  PreflightResponse,
+  ComponentsResponse,
+  ImportedComponentInventory,
+  ImportInboxResponse,
+  ImportInspectResponse,
+  ImportCommitRequest,
+  ImportCommitResponse,
+  ComponentRecord,
+  ComponentRemovalResponse,
+  FileListResponse,
+  ConfigDocument,
+  ServerPropertiesDocument,
+  ServerPropertiesPatch,
+  AiOverlayResponse,
+  AiOverlayItem,
+  AiPlanRequest,
+  AiPlanResponse,
+  AiApplyResponse,
+  AiTextApplyResponse,
+  AiRollbackResponse,
+  AiConfirmResponse,
+  SourceSearchResponse,
+  DownloadSourceList,
+  InstanceDownloads,
+  ComponentPlan,
+  ComponentInstallOperation,
+  OperationRecord,
+  MigrationRecord,
+  MigrationPublicationStatus,
+  CorePlan,
+  CoreLibrarySelection,
+  CoreLibraryPlan,
+  CoreLibraryEntry,
+  JavaLibraryOptions,
+  JavaLibraryPlan,
+  LibraryJavaArchitecture,
+  CoreInfo,
+  CoreSource,
+  StartupEligibility,
+  InstanceMetrics,
+  InstanceMemory,
+  InstanceMemorySetting,
+  DeleteInstanceResult,
+  ScheduleRecord,
+  WorldRecord,
+  BackupRecord,
+  BackupVerifyResult,
+  LogsPage,
+  ActionRequest,
+  ActionResponse,
+  OperationLike,
+  PairSession,
+} from "./types";
+
+export interface ApiClientOptions {
+  /** 默认相对路径（同源 /api/v1）；联调时由 Vite 代理转发到本机后端。 */
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  /** GET 失败重试次数（不含首次）。 */
+  retries?: number;
+  /** 便于测试注入延迟。 */
+  retryDelayMs?: number;
+  /**
+   * 本机会话令牌提供者（仅在内存中，绝不写 localStorage/sessionStorage/URL/日志）。
+   * 桌面壳走 WKUserScript 注入、联调走 Vite 代理时不需要；独立浏览器访问 /app 时
+   * 由用户在「会话令牌」页输入后以 Authorization 头随请求发送。
+   */
+  tokenProvider?: () => string | null;
+}
+
+const JSON_HEADERS = { "Content-Type": "application/json", Accept: "application/json" };
+
+export class ApiClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly retries: number;
+  private readonly retryDelayMs: number;
+  private readonly tokenProvider: () => string | null;
+
+  constructor(options: ApiClientOptions = {}) {
+    this.baseUrl = options.baseUrl ?? "/api/v1";
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.retries = options.retries ?? 1;
+    this.retryDelayMs = options.retryDelayMs ?? 250;
+    this.tokenProvider = options.tokenProvider ?? (() => null);
+  }
+
+  /** 不打印 token；只判断是否已提供。 */
+  get hasToken(): boolean {
+    return Boolean(this.tokenProvider());
+  }
+
+  private authHeadersInternal(): Record<string, string> {
+    const token = this.tokenProvider();
+    if (!token) return {};
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}, retryable = false): Promise<T> {
+    let lastError: unknown = null;
+    const attempts = retryable ? this.retries + 1 : 1;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          ...init,
+          headers: { ...JSON_HEADERS, ...this.authHeadersInternal(), ...(init.headers ?? {}) },
+        });
+        if (!response.ok) throw await apiErrorFromResponse(response);
+        if (response.status === 204) return undefined as T;
+        return (await response.json()) as T;
+      } catch (error) {
+        lastError = error;
+        const retriable = retryable && !(error instanceof Response);
+        // 网络错误/5xx 才重试；4xx 业务错误重试没有意义。
+        const status = extractStatus(error);
+        const shouldRetry = retriable && (status === null || status >= 500);
+        if (!shouldRetry || attempt === attempts - 1) break;
+        await delay(this.retryDelayMs * (attempt + 1));
+      }
+    }
+    if (lastError instanceof TypeError) {
+      throw new NetworkError(`请求 ${path} 时网络失败`, lastError);
+    }
+    throw lastError;
+  }
+
+  /**
+   * R6 一次性配对码兑换。**故意不带 Authorization**，也不修改本 client 的 token；
+   * 调用方 success 后才把 session.token 交给现有 TokenGate/App 内存。
+   */
+  async pairSession(code: string, clientName: string): Promise<PairSession> {
+    // Security: fixed relative exact path (same-origin); no redirects (307 must not
+    // forward the one-time code), no credentials/cookies, no cache, browser same-origin mode.
+    const response = await this.fetchImpl("/api/v1/auth/pair", {
+      method: "POST",
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      mode: "same-origin",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ code, clientName }),
+    });
+    if (!response.ok) throw await apiErrorFromResponse(response);
+    const data = (await response.json()) as { session?: PairSession };
+    if (!data?.session || typeof data.session.token !== "string") throw new NetworkError("配对响应缺少会话令牌");
+    return data.session;
+  }
+
+  /** 公开健康检查：用于确认「连的是不是本项目的后端」（runtime 约定 /health.app）。 */
+  async getHealth(): Promise<HealthResponse> {
+    const response = await this.fetchImpl("/health", { method: "GET", headers: { Accept: "application/json" } });
+    if (!response.ok) throw await apiErrorFromResponse(response);
+    return (await response.json()) as HealthResponse;
+  }
+
+  getMeta(): Promise<Meta> {
+    return this.request<Meta>("/meta", { method: "GET" }, true);
+  }
+
+  listInstances(params: { limit?: number; state?: string; cursor?: string } = {}): Promise<InstanceListResponse> {
+    const search = new URLSearchParams();
+    if (params.limit !== undefined) search.set("limit", String(params.limit));
+    if (params.state) search.set("state", params.state);
+    if (params.cursor) search.set("cursor", params.cursor);
+    const qs = search.toString();
+    return this.request<InstanceListResponse>(`/instances${qs ? `?${qs}` : ""}`, { method: "GET" }, true);
+  }
+
+  /** R11：路径显式携带 instanceId。 */
+  getInstance(instanceId: string): Promise<InstanceResponse> {
+    return this.request<InstanceResponse>(`/instances/${encodeURIComponent(instanceId)}`, { method: "GET" }, true);
+  }
+
+  /** 供 SSE 日志流等需要自定义头的请求使用；浏览器不会得到 token 以外的信息。 */
+  authHeaders(): Record<string, string> {
+    return this.authHeadersInternal();
+  }
+
+  /** 日志历史（可空；后端未实现时会按真实错误返回）。 */
+  listLogs(instanceId: string, params: { limit?: number; level?: string; cursor?: string } = {}): Promise<LogsPage> {
+    const search = new URLSearchParams();
+    if (params.limit !== undefined) search.set("limit", String(params.limit));
+    if (params.level) search.set("level", params.level);
+    if (params.cursor) search.set("cursor", params.cursor);
+    const qs = search.toString();
+    return this.request<LogsPage>(`/instances/${encodeURIComponent(instanceId)}/logs${qs ? `?${qs}` : ""}`, { method: "GET" }, true);
+  }
+
+  getAiSettings(): Promise<AiProviderStatus> {
+    return this.request("/ai/settings", { method: "GET", cache: "no-store", redirect: "error" });
+  }
+
+  saveAiSettings(change: AiProviderChange, etag: string, signal: AbortSignal): Promise<AiProviderStatus> {
+    return this.request("/ai/settings", { method: "PUT", headers: { "If-Match": etag },
+      body: JSON.stringify(change), cache: "no-store", redirect: "error", signal });
+  }
+
+  testAiConnection(etag: string, signal: AbortSignal): Promise<{ ok: true }> {
+    return this.request("/ai/settings/test", { method: "POST", headers: { "If-Match": etag },
+      body: JSON.stringify({ confirmOutbound: true }), cache: "no-store", redirect: "error", signal });
+  }
+
+  /** R7：当前文件 hash 仍一致的 UI 翻译覆盖层条目（空列表=暂无/已失效）。 */
+  getAiOverlay(instanceId: string, relPath: string): Promise<AiOverlayResponse> {
+    const qs = new URLSearchParams({ instanceId, relPath }).toString();
+    return this.request<AiOverlayResponse>(`/ai/overlay?${qs}`, { method: "GET" }, true);
+  }
+
+  /** R7：保存单条覆盖层译文；不传 original/fileHash（服务端读真实文件校验）。 */
+  putAiOverlay(input: { instanceId: string; relPath: string; keyPath: string; translated: string }): Promise<AiOverlayItem> {
+    return this.request<AiOverlayItem>("/ai/overlay", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  /** R7：生成文件汉化计划（生成即表示会外发；stub/fixture 无真实外发；paid 由后端 501）。 */
+  planAiFile(input: AiPlanRequest): Promise<AiPlanResponse> {
+    return this.request<AiPlanResponse>("/ai/plan-file", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  /** R7：同一 successful apply 的 runId 单次撤销；TTL 由后端控制，过期/重复由后端 fail closed。 */
+  rollbackAiFile(runId: string): Promise<AiRollbackResponse> {
+    return this.request<AiRollbackResponse>("/ai/rollback-file", { method: "POST", body: JSON.stringify({ runId }) });
+  }
+
+  /** R7：文件计划确认写入（confirm:true + 一次性 consentChallenge）；challenge 缺/错 403，重放 404/403。 */
+  applyAiPlan(planId: string, consentChallenge: string): Promise<AiApplyResponse> {
+    return this.request<AiApplyResponse>("/ai/apply-file", { method: "POST", body: JSON.stringify({ planId, confirm: true, challenge: consentChallenge }) });
+  }
+
+  /** R7：文本计划确认阶段（body {planId, challenge}；challenge 单次消费）。 */
+  confirmAiPlan(planId: string, consentChallenge: string): Promise<AiConfirmResponse> {
+    return this.request<AiConfirmResponse>("/ai/confirm", { method: "POST", body: JSON.stringify({ planId, challenge: consentChallenge }) });
+  }
+
+  /** R7：文本 apply（无 confirm 参数；confirm 阶段已消费 challenge）。 */
+  applyAiText(planId: string, consentChallenge: string): Promise<AiTextApplyResponse> {
+    return this.request<AiTextApplyResponse>("/ai/apply", { method: "POST", body: JSON.stringify({ planId, challenge: consentChallenge }) });
+  }
+
+  /** sources：搜索来源（不下载/不安装；license 按项目展示）。 */
+  listDownloadSources(cursor?: string): Promise<DownloadSourceList> {
+    const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+    return this.request(`/sources/downloads${query}`, { method: "GET" }, true);
+  }
+
+  getInstanceDownloads(instanceId: string): Promise<InstanceDownloads> {
+    return this.request(`/sources/downloads/${encodeURIComponent(instanceId)}`, { method: "GET" }, true);
+  }
+
+  getDownloadResource(ref: DownloadResourceRef): Promise<DownloadResource> {
+    return this.request(downloadResourcePath(ref), { method: "GET" }, true);
+  }
+
+  annotateDownloadResource(ref: DownloadResourceRef, annotation: Pick<ResourceAnnotation, "title" | "note">, expectedRevision: string | null): Promise<DownloadResource> {
+    return this.request(downloadResourcePath(ref), { method: "PATCH", body: JSON.stringify({ annotation, expectedRevision }) });
+  }
+
+  removeDownloadCache(ref: DownloadResourceRef, expectedRevision: string): Promise<{ removed: true; cleanupPending: boolean }> {
+    return this.request(downloadResourcePath(ref), { method: "DELETE", body: JSON.stringify({ expectedRevision, confirm: true }) });
+  }
+
+  searchSources(params: { q: string; projectType?: string; gameVersion?: string; loader?: string; limit?: number; offset?: number }): Promise<SourceSearchResponse> {
+    const search = new URLSearchParams();
+    search.set("q", params.q);
+    if (params.projectType) search.set("projectType", params.projectType);
+    if (params.gameVersion) search.set("gameVersion", params.gameVersion);
+    if (params.loader) search.set("loader", params.loader);
+    if (params.limit) search.set("limit", String(params.limit));
+    if (params.offset) search.set("offset", String(params.offset));
+    return this.request<SourceSearchResponse>(`/sources/search?${search.toString()}`, { method: "GET" }, true);
+  }
+
+  searchMarketplace(input: MarketplaceSearch): Promise<MarketplaceSearchResponse> {
+    const params = new URLSearchParams({ kind: input.kind, q: input.q });
+    if (input.instanceId) params.set("instanceId", input.instanceId);
+    if (input.gameVersion) params.set("gameVersion", input.gameVersion);
+    if (input.loader) params.set("loader", input.loader);
+    if (input.offset) params.set("offset", String(input.offset));
+    if (input.verifyRelease) params.set("verifyRelease", "1");
+    return this.request(`/sources/marketplace?${params}`, { method: "GET" }, true);
+  }
+
+  planMarketplacePack(projectId: string, instanceId?: string, gameVersion?: string, loader?: MarketplacePackLoader): Promise<{ plan: MarketplacePackPlan }> {
+    return this.request("/sources/marketplace/pack-plan", { method: "POST", body: JSON.stringify({ projectId, instanceId, gameVersion, loader }) });
+  }
+
+  importMarketplacePack(input: MarketplacePackImportRequest, attemptKey?: string): Promise<{ operation: OperationRecord; retryable?: boolean; settling?: boolean }> {
+    return this.request("/sources/marketplace/pack-import", {
+      method: "POST", body: JSON.stringify(input),
+      headers: attemptKey ? { "Idempotency-Key": attemptKey } : undefined,
+    });
+  }
+
+  getMarketplaceInstallAttempt(attemptKey: string): Promise<MarketplaceInstallLookup> {
+    return this.request(`/sources/marketplace/install-attempts/${encodeURIComponent(attemptKey)}`, { method: "GET" }, true);
+  }
+
+  listCustomSources(): Promise<CustomSources> {
+    return this.request("/sources/custom", { method: "GET" }, true);
+  }
+
+  addCustomSource(input: CustomSourceConfiguration): Promise<{ source: CustomSource }> {
+    return this.request("/sources/custom", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  updateCustomSource(id: string, input: CustomSourceConfiguration): Promise<{ source: CustomSource }> {
+    return this.request(`/sources/custom/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) });
+  }
+
+  setCustomSourceEnabled(id: string, enabled: boolean): Promise<{ source: CustomSource }> {
+    return this.request(`/sources/custom/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+  }
+
+  deleteCustomSource(id: string): Promise<{ deleted: true }> {
+    return this.request(`/sources/custom/${encodeURIComponent(id)}`, { method: "DELETE" });
+  }
+
+  searchCustomSource(id: string, input: CustomSourceSearch): Promise<{ source: CustomSource; target: CustomSourceTarget | null; results: CustomSourceEntry[] }> {
+    const params = new URLSearchParams({ kind: input.kind });
+    if (input.q) params.set("q", input.q);
+    if (input.instanceId) params.set("instanceId", input.instanceId);
+    if (input.gameVersion) params.set("gameVersion", input.gameVersion);
+    if (input.loader) params.set("loader", input.loader);
+    return this.request(`/sources/custom/${encodeURIComponent(id)}/search?${params}`, { method: "GET" }, true);
+  }
+
+  planCustomSourceInstall(id: string, input: CustomSourceSelection): Promise<{ plan: CustomSourcePlan }> {
+    return this.request(`/sources/custom/${encodeURIComponent(id)}/plan`, { method: "POST", body: JSON.stringify(input) });
+  }
+
+  installFromCustomSource(id: string, input: CustomSourceInstall, attemptKey: string = crypto.randomUUID()): Promise<MarketplaceInstallLookup> {
+    return this.request(`/sources/custom/${encodeURIComponent(id)}/install`, {
+      method: "POST", body: JSON.stringify(input), headers: { "Idempotency-Key": attemptKey },
+    });
+  }
+
+  /** 组件安装计划（operate；不自动装依赖）。 */
+  planComponent(instanceId: string, body: Record<string, unknown>): Promise<{ plan: ComponentPlan }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/plan`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** 安装组件 → 202 operation（实例必须 stopped）。 */
+  installComponent(instanceId: string, body: Record<string, unknown>, attemptKey?: string): Promise<ComponentInstallOperation & { retryable?: boolean; settling?: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components`, {
+      method: "POST", body: JSON.stringify(body),
+      headers: attemptKey ? { "Idempotency-Key": attemptKey } : undefined,
+    });
+  }
+
+  /** 升级组件 → 202 operation。 */
+  upgradeComponent(instanceId: string, componentId: string, body: Record<string, unknown> = {}): Promise<ComponentInstallOperation> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${componentId}/upgrade`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** Operation 轮询（按 instance ACL）。 */
+  getOperation(operationId: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/operations/${encodeURIComponent(operationId)}`, { method: "GET" }, true);
+  }
+
+  listInstanceTasks(instanceId: string, query: { limit?: number; state?: InstanceTaskState; cursor?: string } = {}): Promise<InstanceTaskPage> {
+    const search = new URLSearchParams();
+    if (query.limit !== undefined) search.set("limit", String(query.limit));
+    if (query.state) search.set("state", query.state);
+    if (query.cursor) search.set("cursor", query.cursor);
+    const qs = search.toString();
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations${qs ? `?${qs}` : ""}`, { method: "GET" }, true);
+  }
+
+  getInstanceTask(instanceId: string, operationId: string): Promise<{ operation: InstanceTask }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations/${encodeURIComponent(operationId)}`, { method: "GET" }, true);
+  }
+
+  /** 存取调度列表（R4；rrule 支持子集，见后端错误信息）。 */
+  listSchedules(instanceId: string): Promise<{ items: ScheduleRecord[] }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules`, { method: "GET" }, true);
+  }
+
+  createSchedule(instanceId: string, body: { kind: "save" | "snapshot"; rrule: string; timezone: string; enabled?: boolean; snapshotOptions?: Record<string, unknown> }): Promise<{ schedule: ScheduleRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  updateSchedule(instanceId: string, scheduleId: string, body: { enabled?: boolean; rrule?: string; timezone?: string; snapshotOptions?: ScheduleRecord["snapshotOptions"] }): Promise<{ schedule: ScheduleRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules/${scheduleId}`, { method: "PATCH", body: JSON.stringify(body) });
+  }
+
+  deleteSchedule(instanceId: string, scheduleId: string): Promise<{ deleted: boolean; scheduleId: string }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules/${scheduleId}`, { method: "DELETE" });
+  }
+
+  /** 删除实例（admin、仅 stopped）；默认 trash 保留，purgeData=true 才永久删除。 */
+  deleteInstance(instanceId: string, opts: { confirmName: string; purgeData?: boolean }): Promise<DeleteInstanceResult> {
+    const qs = new URLSearchParams({ confirm: opts.confirmName });
+    if (opts.purgeData) qs.set("purgeData", "true");
+    return this.request(`/instances/${encodeURIComponent(instanceId)}?${qs.toString()}`, { method: "DELETE" });
+  }
+
+  /** 运行指标（process 停服 null；tps/mspt 无来源 null+reason）。 */
+  getInstanceMemory(instanceId: string): Promise<InstanceMemory> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/memory`, { method: "GET" }, true);
+  }
+
+  updateInstanceMemory(instanceId: string, setting: InstanceMemorySetting): Promise<InstanceMemory> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/memory`, {
+      method: "PUT", body: JSON.stringify(setting),
+    }, true);
+  }
+
+  getInstanceMetrics(instanceId: string): Promise<{ metrics: InstanceMetrics }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/metrics`, { method: "GET" }, true);
+  }
+
+  listCoreVersions(source: CoreSource): Promise<{ source: CoreSource; versions: string[] }> {
+    return this.request(`/core-versions?${new URLSearchParams({ source })}`, { method: "GET" }, true);
+  }
+
+  coreLibraryBuilds(source: CoreSource, gameVersion: string): Promise<{ source: CoreSource; gameVersion: string; builds: string[] }> {
+    return this.request(`/sources/core-library/builds?${new URLSearchParams({ source, gameVersion })}`, { method: "GET" }, true);
+  }
+
+  planCoreLibrary(input: CoreLibrarySelection): Promise<{ plan: CoreLibraryPlan }> {
+    return this.request("/sources/core-library/plan", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  downloadCoreLibrary(input: CoreLibrarySelection, expectedKey: string): Promise<{ operation: OperationRecord }> {
+    return this.request("/sources/core-library", { method: "POST", body: JSON.stringify({ ...input, expectedKey, confirm: true }) });
+  }
+
+  listCoreLibrary(): Promise<{ items: CoreLibraryEntry[]; operationId: string | null }> {
+    return this.request("/sources/core-library", { method: "GET" }, true);
+  }
+
+  verifyCoreLibrary(key: string): Promise<{ sha256: string; verified: boolean }> {
+    return this.request(`/sources/core-library/${encodeURIComponent(key)}/verify`, { method: "POST" });
+  }
+
+  /** R5 当前核心/安装结果（不含 running/ready 语义）。 */
+  getInstanceCore(instanceId: string): Promise<{ core: CoreInfo | null }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/core`, { method: "GET" }, true);
+  }
+
+  /** R5 核心安装计划：展示来源/许可/hash/大小后再由用户确认；不自动下载。 */
+  planCore(instanceId: string, body: { source: string; gameVersion: string; build?: string }): Promise<{ plan: CorePlan }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/core/plan`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** R5 核心安装或官方安装器准备（停止实例）→ 202 operation。 */
+  installCore(instanceId: string, body: {
+    source: string;
+    gameVersion: string;
+    build?: string;
+    loaderVersion?: string;
+    installerVersion?: string;
+    confirm?: boolean;
+    installerTrusted?: boolean;
+    downloadOnly?: boolean;
+    expectedSha1?: string;
+  }): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/core`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** R4 世界列表（reindex 后真实数据）。 */
+  listWorlds(instanceId: string): Promise<{ items: WorldRecord[]; warnings?: unknown[] }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/worlds`, { method: "GET" }, true);
+  }
+
+  /** R4 备份列表。 */
+  listBackups(instanceId: string, cursor?: string): Promise<{ items: BackupRecord[]; nextCursor?: string | null }> {
+    const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups${query}`, { method: "GET" }, true);
+  }
+
+  getBackup(instanceId: string, backupId: string): Promise<{ snapshot: BackupRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}`, { method: "GET" }, true);
+  }
+
+  getInstanceStorageCapabilities(instanceId: string): Promise<{ hotBackup: boolean }> {
+    return this.request(`/storage/instances/${encodeURIComponent(instanceId)}/capabilities`, { method: "GET" }, true);
+  }
+
+  /** R4 创建备份并返回可查询的操作。 */
+  createBackup(instanceId: string, body: { worldId: string; worldRelPath?: string; kind?: string; mode?: "auto" | "hot"; stopIfRunning?: boolean }): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** R4 恢复 → 202 operation（需实例 stopped，后端校验）。 */
+  restoreBackup(instanceId: string, backupId: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", body: JSON.stringify({ preRestoreSnapshot: true }) });
+  }
+
+  deleteBackup(instanceId: string, backupId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}`, { method: "DELETE" });
+  }
+
+  async downloadBackup(instanceId: string, backupId: string): Promise<Blob> {
+    const response = await this.fetchImpl(`${this.baseUrl}/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/download`, {
+      method: "GET", headers: { Accept: "application/gzip", ...this.authHeadersInternal() }, cache: "no-store", redirect: "error",
+    });
+    if (!response.ok) throw await apiErrorFromResponse(response);
+    if (response.headers.get("content-type") !== "application/gzip") throw new NetworkError("收到的内容不是备份文件");
+    return response.blob();
+  }
+
+  importBackup(instanceId: string, worldId: string, file: File): Promise<{ snapshot: BackupRecord }> {
+    const query = new URLSearchParams({ worldId });
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/import?${query}`, {
+      method: "POST", headers: { "Content-Type": "application/gzip" }, body: file, redirect: "error",
+    });
+  }
+
+  saveWorld(instanceId: string): Promise<{ result: { saved: boolean } }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/actions`, { method: "POST", body: JSON.stringify({ action: "save" }) });
+  }
+
+  /**
+   * 显式校验备份快照：POST（设计如此，需要 operate 权限），同步 200，无 Operation。
+   * sample=null 表示完整校验；有限 sample 为抽样检查（后端按 sample 近似取样）。
+   * 后端可能确保实例存储目录存在；不会修改快照/世界内容。响应缺 ok 时调用方不得当成功。
+   */
+  verifyBackup(instanceId: string, backupId: string, options: { sample?: number | null } = {}): Promise<BackupVerifyResult> {
+    const sample = options.sample === undefined ? null : options.sample;
+    return this.request<BackupVerifyResult>(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ sample }),
+    });
+  }
+
+  /** 文件列表（沙箱；二进制不可编辑）。 */
+  listMigrations(instanceId: string): Promise<{ items: MigrationRecord[] }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/migrations`, { method: "GET" }, true);
+  }
+
+  publishManagedMigration(instanceId: string, body: {
+    targetCore: "purpur";
+    targetMcVersion: string;
+    build: string;
+    expectedMd5: string;
+    trustJar: true;
+  }): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/migrations/publish`, {
+      method: "POST", body: JSON.stringify(body),
+    });
+  }
+
+  abandonManagedCandidate(instanceId: string, migrationId: string): Promise<{ migration: MigrationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/migrations/${encodeURIComponent(migrationId)}/rollback`, {
+      method: "POST",
+    });
+  }
+
+  rollbackPublishedMigration(instanceId: string, migrationId: string, expectedReceiptId: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/migrations/${encodeURIComponent(migrationId)}/rollback-published`, {
+      method: "POST",
+      body: JSON.stringify({ confirm: "rollback-published-generation", expectedReceiptId }),
+    });
+  }
+
+  /** Round24：迁移发布状态只读投影（旧后端 404 时 UI 回退）。 */
+  getMigrationPublicationStatus(instanceId: string, migrationId: string): Promise<MigrationPublicationStatus> {
+    return this.request<MigrationPublicationStatus>(
+      `/instances/${encodeURIComponent(instanceId)}/migrations/${encodeURIComponent(migrationId)}/publication-status`,
+      { method: "GET" },
+      true,
+    );
+  }
+
+  /** 文件列表（沙箱；二进制不可编辑）。 */
+  listFiles(instanceId: string, path = ""): Promise<FileListResponse> {
+    return this.request<FileListResponse>(`/instances/${encodeURIComponent(instanceId)}/files?path=${encodeURIComponent(path)}`, { method: "GET" }, true);
+  }
+
+  /** 读取配置（敏感键返回 ***REDACTED***；带 ETag）。 */
+  readConfig(instanceId: string, path: string): Promise<ConfigDocument> {
+    return this.request<ConfigDocument>(`/instances/${encodeURIComponent(instanceId)}/config?path=${encodeURIComponent(path)}`, { method: "GET" }, true);
+  }
+
+  /** 原子保存；必须带 If-Match ETag，冲突 412。 */
+  writeConfig(instanceId: string, path: string, content: string, etag: string): Promise<{ path: string; etag: string; bytes: number; restartRequired: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/config?path=${encodeURIComponent(path)}`, {
+      method: "PUT",
+      headers: { "If-Match": etag },
+      body: JSON.stringify({ content }),
+    });
+  }
+
+  getPluginSettingsTranslation(target: PluginTranslationTarget, signal: AbortSignal): Promise<PluginTranslationSnapshot> {
+    return this.request(pluginTranslationPath(target), {
+      method: "GET", headers: { "If-Match": target.etag }, signal,
+      cache: "no-store", redirect: "error",
+    });
+  }
+
+  updatePluginSettingsTranslation(target: PluginTranslationTarget, request: PluginTranslationRequest, signal: AbortSignal): Promise<PluginTranslationSnapshot> {
+    return this.request(pluginTranslationPath(target), {
+      method: "POST", headers: { "If-Match": target.etag }, signal,
+      body: JSON.stringify(request), cache: "no-store", redirect: "error",
+    });
+  }
+
+  readServerProperties(instanceId: string): Promise<ServerPropertiesDocument> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/server-properties`, { method: "GET" }, true);
+  }
+
+  writeServerProperties(instanceId: string, patch: ServerPropertiesPatch, etag: string): Promise<{ restartRequired: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/server-properties`, {
+      method: "PATCH", headers: { "If-Match": etag }, body: JSON.stringify(patch),
+    });
+  }
+
+  /** 组件列表（R2）；变更要求实例 stopped，由后端真实校验。 */
+  readPluginSettings(instanceId: string, componentId: string, file?: string): Promise<PluginSettingsView> {
+    const query = file ? `?file=${encodeURIComponent(file)}` : "";
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${encodeURIComponent(componentId)}/settings${query}`, { method: "GET" }, true);
+  }
+
+  writePluginSettings(instanceId: string, componentId: string, file: string, etag: string, changes: PluginSettingChange[]): Promise<{ etag: string; restartRequired: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${encodeURIComponent(componentId)}/settings?file=${encodeURIComponent(file)}`, {
+      method: "PATCH",
+      headers: { "If-Match": etag },
+      body: JSON.stringify({ changes }),
+    });
+  }
+
+  listComponents(instanceId: string): Promise<ComponentsResponse> {
+    return this.request<ComponentsResponse>(`/instances/${encodeURIComponent(instanceId)}/components`, { method: "GET" }, true);
+  }
+
+  /** 显式读取导入收件箱的短名单（literal names；无路径）；旧后端可能 404。 */
+  listImportInbox(): Promise<ImportInboxResponse> {
+    return this.request<ImportInboxResponse>("/imports/inbox", { method: "GET" }, true);
+  }
+
+  /** 提交预检计划为新实例（operator；不传 instanceId，不安装 core/Java，不复制 EULA）。 */
+  commitImport(body: ImportCommitRequest): Promise<ImportCommitResponse> {
+    return this.request<ImportCommitResponse>("/imports", { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** 预检收件箱内单个名称，不传任意本机路径。 */
+  inspectImport(inboxName: string): Promise<ImportInspectResponse> {
+    return this.request<ImportInspectResponse>("/imports/inspect", { method: "POST", body: JSON.stringify({ inboxName }) });
+  }
+
+  /** 导入的 mod 只读历史清单（无 id/动作；不影响 managed components）。 */
+  getImportedComponentInventory(instanceId: string): Promise<{ imported: ImportedComponentInventory }> {
+    return this.request<{ imported: ImportedComponentInventory }>(
+      `/instances/${encodeURIComponent(instanceId)}/components/imports/inventory`,
+      { method: "GET" },
+      true,
+    );
+  }
+
+  /** 启用/禁用/回滚组件（仅停止实例；后端返回真实错误码）。 */
+  componentAction(instanceId: string, componentId: string, action: "enable" | "disable" | "rollback"): Promise<{ component: ComponentRecord; restartRequired: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${componentId}/${action}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  removeComponent(instanceId: string, componentId: string, confirmRevision: string): Promise<ComponentRemovalResponse> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${encodeURIComponent(componentId)}/remove`, {
+      method: "POST",
+      body: JSON.stringify({ confirm: true, confirmRevision }),
+    });
+  }
+
+  /** task43：启动资格只读投影；不返回路径/EULA/token；ready 不是启动保证。 */
+  getStartupEligibility(instanceId: string): Promise<StartupEligibility> {
+    return this.request<StartupEligibility>(`/instances/${encodeURIComponent(instanceId)}/startup-eligibility`, { method: "GET" }, true);
+  }
+
+  /** 启停/重启/强制结束；start 只传 coreReceiptId（+ trustJar），不再发送 EULA 布尔。 */
+  performAction(instanceId: string, body: ActionRequest): Promise<ActionResponse> {
+    return this.request<ActionResponse>(`/instances/${encodeURIComponent(instanceId)}/actions`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  getPlayerRoster(instanceId: string, signal?: AbortSignal): Promise<PlayerRoster> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/players`, { method: "GET", signal });
+  }
+
+  performPlayerAction(instanceId: string, input: PlayerActionInput): Promise<{ accepted: boolean }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/players`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  /** 控制台 stdin（需 operate 权限；回显走日志流）。 */
+  sendConsole(instanceId: string, command: string): Promise<{ accepted?: boolean; operation?: OperationLike }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/console`, {
+      method: "POST",
+      body: JSON.stringify({ command }),
+    });
+  }
+
+  /** R10：实例 Java 绑定（只读；含兼容运行时列表）。 */
+  getJavaBinding(instanceId: string): Promise<JavaBindingResponse> {
+    return this.request<JavaBindingResponse>(`/instances/${encodeURIComponent(instanceId)}/java-binding`, { method: "GET" }, true);
+  }
+
+  getJavaProvisionPlan(instanceId: string): Promise<JavaProvisionPlan> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/java-binding/provision`, { method: "GET" }, true);
+  }
+
+  provisionJava(instanceId: string, revision: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/java-binding/provision`, {
+      method: "POST", body: JSON.stringify({ confirm: true, revision }),
+    });
+  }
+
+  /** R10：切换绑定只影响下一次启动；需要显式 confirm。 */
+  putJavaBinding(instanceId: string, runtimeId: string): Promise<JavaBindingResponse> {
+    return this.request<JavaBindingResponse>(`/instances/${encodeURIComponent(instanceId)}/java-binding`, {
+      method: "PUT",
+      body: JSON.stringify({ runtimeId, confirm: true }),
+    });
+  }
+
+  /** 启动前预检（路径边界/世界根/端口/锁/Java 绑定）。 */
+  preflight(instanceId: string): Promise<PreflightResponse> {
+    return this.request<PreflightResponse>(`/instances/${encodeURIComponent(instanceId)}/preflight`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  /** R10：运行时列表；后端未实现时按真实错误显示，不伪造列表。 */
+  javaLibraryOptions(): Promise<JavaLibraryOptions> {
+    return this.request("/runtimes/library", { method: "GET" }, true);
+  }
+
+  planJavaLibrary(major: number, architecture: LibraryJavaArchitecture): Promise<{ plan: JavaLibraryPlan }> {
+    return this.request("/runtimes/library/plan", { method: "POST", body: JSON.stringify({ major, architecture }) });
+  }
+
+  installJavaLibrary(plan: JavaLibraryPlan): Promise<{ operation: OperationRecord }> {
+    return this.request("/runtimes/library", { method: "POST", body: JSON.stringify({
+      major: plan.major, architecture: plan.architecture, expectedSha256: plan.sha256, confirm: true,
+    }) });
+  }
+
+  listRuntimes(): Promise<RuntimeListResponse> {
+    return this.request<RuntimeListResponse>("/runtimes", { method: "GET" }, true);
+  }
+
+  importRuntime(absPath: string): Promise<{ runtime: RuntimeRecord; existing: boolean }> {
+    return this.request("/runtimes/import", { method: "POST", body: JSON.stringify({ absPath, consentToProbeJava: true }) });
+  }
+
+  installRuntime(input: RuntimeInstallInput): Promise<{ operation: OperationRecord }> {
+    return this.request("/runtimes/install", { method: "POST", body: JSON.stringify(input) });
+  }
+
+  cancelRuntimeInstall(operationId: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/operations/${encodeURIComponent(operationId)}/cancel`, { method: "POST" });
+  }
+
+  previewRuntimeDelete(runtimeId: string): Promise<RuntimeDeletePreview> {
+    return this.request(`/runtimes/${encodeURIComponent(runtimeId)}/delete-preflight`, { method: "GET" }, true);
+  }
+
+  deleteRuntime(runtimeId: string): Promise<{ deleted: boolean; runtimeId: string; recoverable: boolean }> {
+    return this.request(`/runtimes/${encodeURIComponent(runtimeId)}`, { method: "DELETE" });
+  }
+
+  restoreRuntime(runtimeId: string): Promise<{ restored: boolean; runtimeId: string }> {
+    return this.request(`/runtimes/${encodeURIComponent(runtimeId)}/restore`, { method: "POST" });
+  }
+
+  createInstance(input: CreateInstanceInput): Promise<InstanceResponse> {
+    return this.request<InstanceResponse>("/instances", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+}
+
+function extractStatus(error: unknown): number | null {
+  const status = (error as { status?: unknown })?.status;
+  return typeof status === "number" ? status : null;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 供组件层使用：实例详情/摘要统一按「真实字段」渲染，缺失不补值。 */
+export function coreLabel(instance: { core: InstanceDetail["core"] | string; coreVersion?: string | null }): string {
+  const core = instance.core;
+  if (typeof core === "string") {
+    return instance.coreVersion ? `${core} ${instance.coreVersion}` : core;
+  }
+  return core.version ? `${core.type} ${core.version}` : core.type;
+}

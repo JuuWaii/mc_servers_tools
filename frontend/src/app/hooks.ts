@@ -1,0 +1,107 @@
+// 数据 hooks：useAsync 负责加载/错误/重试；useLiveEvents 负责 fetch-SSE 连接与重连。
+// 不用任何全局 store，避免为演示引入状态库；服务端数据永远以请求/事件为准。
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DependencyList } from "react";
+import { SseClient } from "../api/sse";
+import type { SseStatus } from "../api/sse";
+import type { SseEventPayload } from "../api/types";
+
+export interface AsyncState<T> {
+  status: "loading" | "success" | "error";
+  data: T | null;
+  error: unknown;
+  /** 最近一次成功加载时间（用于「数据已过期」判断） */
+  loadedAtMs: number | null;
+}
+
+export function useAsync<T>(loader: () => Promise<T>, deps: DependencyList): [AsyncState<T>, () => void] {
+  const [state, setState] = useState<AsyncState<T>>({ status: "loading", data: null, error: null, loadedAtMs: null });
+  const [tick, setTick] = useState(0);
+  const loaderRef = useRef(loader);
+  loaderRef.current = loader;
+
+  useEffect(() => {
+    let cancelled = false;
+    setState((current) => ({ ...current, status: "loading", error: null }));
+    loaderRef
+      .current()
+      .then((data) => {
+        if (!cancelled) setState({ status: "success", data, error: null, loadedAtMs: Date.now() });
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setState({ status: "error", data: null, error, loadedAtMs: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps, tick]);
+
+  const reload = useCallback(() => setTick((value) => value + 1), []);
+  return [state, reload];
+}
+
+export interface LiveEventsState {
+  status: SseStatus;
+  attempt: number;
+  error: string | null;
+  lastSeq: number | null;
+}
+
+export function useLiveEvents(options: {
+  enabled: boolean;
+  url?: string;
+  token?: string | null;
+  onEvent: (event: SseEventPayload) => void;
+  onStreamReset: (firstSeq: number | null) => void;
+  baseDelayMs?: number;
+}): LiveEventsState {
+  const { enabled, url = "/api/v1/events", baseDelayMs = 1000, token = null } = options;
+  const [state, setState] = useState<LiveEventsState>({ status: "idle", attempt: 0, error: null, lastSeq: null });
+  const onEventRef = useRef(options.onEvent);
+  onEventRef.current = options.onEvent;
+  const onResetRef = useRef(options.onStreamReset);
+  onResetRef.current = options.onStreamReset;
+
+  useEffect(() => {
+    if (!enabled) {
+      setState({ status: "idle", attempt: 0, error: null, lastSeq: null });
+      return;
+    }
+    const client = new SseClient({
+      url,
+      baseDelayMs,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      onMessage: (message) => {
+        if (message.id) {
+          const seq = Number(message.id);
+          if (Number.isInteger(seq)) setState((current) => ({ ...current, lastSeq: seq }));
+        }
+        try {
+          const payload = JSON.parse(message.data) as SseEventPayload;
+          if (typeof payload === "object" && payload !== null) {
+            if (typeof payload.seq === "number") setState((current) => ({ ...current, lastSeq: payload.seq }));
+            onEventRef.current(payload);
+          }
+        } catch {
+          // 事件载荷不是 JSON 时不崩溃；连接状态照常显示
+        }
+      },
+      onStatus: (status, detail) => {
+        setState((current) => ({
+          ...current,
+          status,
+          attempt: detail?.attempt ?? current.attempt,
+          error: detail?.error ?? (status === "connected" ? null : current.error),
+        }));
+      },
+      onStreamReset: (firstSeq) => {
+        onResetRef.current(firstSeq);
+      },
+    });
+    client.start();
+    return () => client.stop();
+  }, [enabled, url, baseDelayMs, token]);
+
+  return state;
+}

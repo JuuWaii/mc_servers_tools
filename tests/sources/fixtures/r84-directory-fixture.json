@@ -1,0 +1,22 @@
+{
+  "schema": "mc001.r84-directory-fixture/1",
+  "description": "Synthetic ordinary server-directory fixtures for R84 preflight/browser testing; no Minecraft/Mojang artifacts.",
+  "officialArtifacts": false,
+  "variants": {
+    "plain": {
+      "root": "tests/sources/fixtures/r84-directory-plain",
+      "files": [
+        { "path": "config/r84.properties", "size": 57, "sha256": "d25ad7d93dd17e594c484ee7df5d1965cdc28ccee19e25707b353459781ffd1d" },
+        { "path": "server.properties", "size": 155, "sha256": "0fec8eae18754bebd1111e89e4c22f9f0744bdfcd4e92954fdc02b9f7105e4ed" }
+      ]
+    },
+    "versioned": {
+      "root": "tests/sources/fixtures/r84-directory-versioned",
+      "files": [
+        { "path": "config/r84.properties", "size": 57, "sha256": "d25ad7d93dd17e594c484ee7df5d1965cdc28ccee19e25707b353459781ffd1d" },
+        { "path": "server.properties", "size": 156, "sha256": "6020e383fa6d10dd5b6ca65cab812a23cdce4525977ec47df5e1d36cd018f63c" },
+        { "path": "version.json", "size": 16, "sha256": "9e4b7a7cde43bb6a252ae4bdcbab2c5bd6bd6960995ccee0d041042b1d2f6fa0" }
+      ]
+    }
+  }
+}

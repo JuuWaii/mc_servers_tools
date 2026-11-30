@@ -1,0 +1,5 @@
+- insert:
+    - id: mc-tools-panel
+      name: '@mc/dsh-panel'
+      config:
+        backendURL: 'http://127.0.0.1:31000'

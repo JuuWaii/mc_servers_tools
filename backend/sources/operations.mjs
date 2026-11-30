@@ -1,0 +1,94 @@
+/**
+ * Bounded async operation helper on top of runtime OperationService.
+ *
+ * OperationService persists status/events and exposes cancel via
+ * /api/v1/operations/{id}/cancel. This helper adds a bounded worker pool so a
+ * burst of imports/component installs cannot exhaust memory/network: at most
+ * MAX_ACTIVE bodies run; at most MAX_QUEUE wait; beyond that the submit is
+ * rejected with OPERATION_QUEUE_FULL before creating an operation.
+ */
+
+const MAX_ACTIVE = 2;
+const MAX_QUEUE = 16;
+let active = 0;
+let pending = 0; // submitted but not yet entered acquire()
+const queue = [];
+
+export class OperationQueueError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "OperationQueueError";
+    this.code = code;
+  }
+}
+
+function acquire(signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new OperationQueueError("CANCELLED", "操作已取消"));
+  }
+  if (active < MAX_ACTIVE) {
+    active += 1;
+    return Promise.resolve();
+  }
+  if (queue.length >= MAX_QUEUE) {
+    return Promise.reject(new OperationQueueError("OPERATION_QUEUE_FULL", "操作队列已满，请稍后重试"));
+  }
+  return new Promise((resolve, reject) => {
+    const entry = { resolve, reject, signal };
+    const onAbort = () => {
+      const idx = queue.indexOf(entry);
+      if (idx >= 0) queue.splice(idx, 1);
+      reject(new OperationQueueError("CANCELLED", "操作已取消"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    entry.cleanup = () => signal?.removeEventListener("abort", onAbort);
+    queue.push(entry);
+  });
+}
+
+function release() {
+  active = Math.max(0, active - 1);
+  const next = queue.shift();
+  if (next) {
+    next.cleanup?.();
+    active += 1;
+    next.resolve();
+  }
+}
+
+export function capacity() {
+  return { active, queued: queue.length, pending, maxActive: MAX_ACTIVE, maxQueue: MAX_QUEUE };
+}
+
+/**
+ * Create + start an operation. Returns immediately.
+ * @param {object} opts {services, kind, instanceId, run({signal,progress})}
+ */
+export function runOperation({ services, kind, instanceId = null, run, writeCompanion = null }) {
+  if (!services?.operations) {
+    throw new OperationQueueError("OPERATIONS_UNAVAILABLE", "runtime operations service is unavailable");
+  }
+  const { active: a, queued, pending: p } = capacity();
+  if (a + queued + p >= MAX_ACTIVE + MAX_QUEUE) {
+    throw new OperationQueueError("OPERATION_QUEUE_FULL", "操作队列已满，请稍后重试");
+  }
+  let op;
+  try {
+    op = services.operations.create({ kind, instanceId, ...(writeCompanion ? { writeCompanion } : {}) });
+  } catch (e) {
+    throw e;
+  }
+  pending += 1;
+  services.operations.start(op, async ({ signal, progress, beginCommit, commitWarning }) => {
+    pending = Math.max(0, pending - 1);
+    await acquire(signal);
+    try {
+      return await run({
+        signal, progress, operationId: op.id, beginCommit, commitWarning,
+      });
+    } finally {
+      release();
+    }
+  });
+  return op;
+}

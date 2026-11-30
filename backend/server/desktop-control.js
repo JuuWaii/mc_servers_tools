@@ -1,0 +1,112 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+
+const LIMIT = 1024;
+const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
+
+// This channel has no HTTP equivalent. The endpoint and credential are made
+// available to the native shell through a same-user private file only.
+export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest, directoryRequest, revealDownload, exit }) {
+  const runtime = fs.realpathSync(path.join(dataDir, 'runtime'));
+  const record = path.join(runtime, 'desktop-control.json');
+  const root = fs.mkdtempSync(path.join('/private/tmp', 'mc01-ipc-'));
+  fs.chmodSync(root, 0o700);
+  const endpoint = path.join(root, 'control');
+  const key = randomBytes(32);
+  const server = net.createServer({ allowHalfOpen: true }, socket => {
+    socket.on('error', () => {});
+    socket.setTimeout(3000, () => socket.destroy());
+    let data = Buffer.alloc(0);
+    const receive = async chunk => {
+      if (chunk.length > LIMIT - data.length) { socket.destroy(); return; }
+      data = Buffer.concat([data, chunk]);
+      const newline = data.indexOf(10);
+      if (newline < 0) return;
+      socket.off('data', receive);
+      socket.setTimeout(0);
+      let input;
+      try { input = JSON.parse(data.subarray(0, newline).toString('utf8')); }
+      catch { socket.end('{"ok":false,"reason":"invalid-request"}\n'); return; }
+      if (newline !== data.length - 1 || !input ||
+          typeof input.token !== 'string' || !/^[a-f0-9]{64}$/.test(input.token) ||
+          !timingSafeEqual(key, Buffer.from(input.token, 'hex'))) {
+        socket.end('{"ok":false,"reason":"unauthorized"}\n');
+        return;
+      }
+      if (input.action === 'imports.inspect-directory' && directoryRequest) {
+        const controller = new AbortController();
+        socket.once('close', () => controller.abort());
+        let result;
+        try { result = await directoryRequest(input, controller.signal); }
+        catch { result = { ok: false, reason: 'IMPORT_INSPECT_FAILED' }; }
+        socket.end(JSON.stringify({ ...result, daemonPid: process.pid }) + '\n');
+        return;
+      }
+      if (EULA_ACTIONS.has(input.action) && eulaRequest) {
+        let result;
+        try { result = await eulaRequest(input); }
+        catch (error) {
+          const reason = ['EULA_REQUIRED', 'INSTANCE_NOT_FOUND', 'INSTANCE_BUSY'].includes(error?.code) ? error.code
+            : error?.details?.code === 'EULA_INSTANCE_BUSY' ? 'EULA_INSTANCE_BUSY' : 'EULA_WRITE_FAILED';
+          result = { ok: false, reason };
+        }
+        socket.end(JSON.stringify({ ...result, daemonPid: process.pid }) + '\n');
+        return;
+      }
+      if (input.action === 'downloads.reveal' && revealDownload) {
+        let result;
+        try { result = { ok: true, ...(await revealDownload(input)) }; }
+        catch { result = { ok: false, reason: 'DOWNLOAD_LOCATION_UNAVAILABLE' }; }
+        socket.end(JSON.stringify({ ...result, daemonPid: process.pid }) + '\n');
+        return;
+      }
+      if (input.action !== 'shutdown') { socket.end('{"ok":false,"reason":"invalid-request"}\n'); return; }
+      let result;
+      try { result = await shutdown('desktop'); }
+      catch { result = { ok: false, reason: 'shutdown-failed' }; }
+      if (result.ok) {
+        // Run even if the shell disappeared while shutdown was in progress.
+        const timer = setTimeout(exit, 500);
+        socket.end(JSON.stringify(result) + '\n', () => { clearTimeout(timer); exit(); });
+      } else {
+        socket.end(JSON.stringify(result) + '\n');
+      }
+    };
+    socket.on('data', receive);
+  });
+  server.maxConnections = 8;
+  let recordWritten = false;
+  const cleanup = () => {
+    if (recordWritten) {
+      try {
+        const current = JSON.parse(fs.readFileSync(record, 'utf8'));
+        if (current.pid === process.pid && current.nonce === nonce && current.endpoint === endpoint) fs.unlinkSync(record);
+      } catch { /* Missing or replaced by another owner. */ }
+    }
+    try { fs.unlinkSync(endpoint); } catch { /* Already closed. */ }
+    try { fs.rmdirSync(root); } catch { /* Preserve unexpected files. */ }
+  };
+  let temp;
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(endpoint, resolve);
+    });
+    fs.chmodSync(endpoint, 0o600);
+    temp = path.join(runtime, `.desktop-control-${randomBytes(12).toString('hex')}`);
+    fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, nonce, endpoint, token: key.toString('hex') }), {
+      flag: 'wx', mode: 0o600,
+    });
+    fs.renameSync(temp, record);
+    recordWritten = true;
+    process.once('exit', cleanup);
+    return server;
+  } catch (error) {
+    server.close();
+    if (temp) try { fs.unlinkSync(temp); } catch { /* Not created. */ }
+    cleanup();
+    throw error;
+  }
+}

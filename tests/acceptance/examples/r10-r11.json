@@ -1,0 +1,28 @@
+{
+  "eula": { "accepted": false, "basis": "not-supplied" },
+  "listenHost": "127.0.0.1",
+  "dataDirRoot": "/tmp/mc001-acceptance-data",
+  "instances": [
+    {
+      "id": "A",
+      "core": "vanilla",
+      "coreVersion": "1.20.4",
+      "gameVersion": "1.20.4",
+      "jarPath": "/tmp/mc001-acceptance-artifacts/vanilla-1.20.4-server.jar",
+      "expectedSha1": "8dd1a28015f51b1803213892b50b7b4fc76e594d",
+      "expectedSha256": "c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363",
+      "java": { "id": "jdk17", "path": "/path/to/temurin-17/Contents/Home/bin/java", "runtimeId": "rt17", "requiredMajor": 17 },
+      "port": 41401
+    },
+    {
+      "id": "B",
+      "core": "paper",
+      "coreVersion": "1.21.4-232",
+      "gameVersion": "1.21.4",
+      "jarPath": "/tmp/mc001-acceptance-artifacts/paper-1.21.4-232.jar",
+      "expectedSha256": "5ee4f542f628a14c644410b08c94ea42e772ef4d29fe92973636b6813d4eaffc",
+      "java": { "id": "jdk21", "path": "/path/to/temurin-21/Contents/Home/bin/java", "runtimeId": "rt21", "requiredMajor": 21 },
+      "port": 41402
+    }
+  ]
+}

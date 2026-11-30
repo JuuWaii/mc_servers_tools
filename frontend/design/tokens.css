@@ -1,0 +1,185 @@
+/*
+ * MC-001 原创 UI 设计令牌 v0.1（frontend，M0）
+ * 说明：
+ *  - 与具体前端框架无关，直接映射 CSS 自定义属性；React 组件只消费这些变量。
+ *  - 亮/暗双主题由 :root,[data-theme="light"] 与 [data-theme="dark"] 覆盖实现。
+ *  - 文本/边框/状态色均需通过 tests/ui/check-contrast.mjs 的 WCAG 检查（证据见 tests/ui/evidence/）。
+ *  - 颜色命名按语义（surface/text/status），不按明暗数值命名，便于主题切换与高对比模式扩展。
+ */
+
+:root {
+  /* ---- 字体族（macOS 原生优先，中文用苹方） ---- */
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, "Cascadia Mono",
+    "Noto Sans Mono CJK SC", monospace;
+
+  /* ---- 字号与行高（控制台密度，非营销页） ---- */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-display: 24px;
+  --leading-tight: 1.25;
+  --leading-base: 1.5;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  /* ---- 间距：4pt 网格 ---- */
+  --space-0: 0px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* ---- 圆角 ---- */
+  --radius-xs: 3px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* ---- 布局尺寸 ---- */
+  --sidebar-width: 248px;
+  --sidebar-width-collapsed: 56px;
+  --toolbar-height: 44px;
+  --statusbar-height: 24px;
+  --row-height: 32px;
+  --row-height-compact: 26px;
+  --content-max-width: 1120px;
+
+  /* ---- 动效（尊重「减少动态效果」） ---- */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 240ms;
+
+  /* ---- 层级 ---- */
+  --z-sticky: 10;
+  --z-popover: 50;
+  --z-dialog: 100;
+  --z-toast: 200;
+
+  /* ---- 非文本装饰（不参与对比度硬性检查） ---- */
+  --color-overlay: rgba(12, 17, 24, 0.42);
+  --color-terminal-bg: #0E1116;
+  --color-terminal-text: #D6DEE8;
+  --color-terminal-select: rgba(111, 168, 255, 0.28);
+}
+
+/* ================= 亮色主题 ================= */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --color-bg: #F4F6F9;
+  --color-surface: #FFFFFF;
+  --color-surface-raised: #FFFFFF;
+  --color-surface-subtle: #EEF1F5;
+  --color-surface-hover: #E7EBF2;
+
+  --color-border: #D7DDE6;
+  --color-border-strong: #7E8A9B;
+  --color-divider: #E6EAF0;
+
+  --color-text-primary: #18202B;
+  --color-text-secondary: #4A5666;
+  --color-text-muted: #5E6B7C;
+  --color-text-disabled: #8A94A3;
+
+  --color-accent: #1F63D6;
+  --color-accent-hover: #1A55B8;
+  --color-accent-subtle: #E7EFFC;
+  --color-on-accent: #FFFFFF;
+
+  --color-focus: #1F63D6;
+
+  --color-success: #1A6B45;
+  --color-success-subtle: #E3F4EA;
+  --color-warning: #7D4C00;
+  --color-warning-subtle: #FBEED2;
+  --color-danger: #A82A20;
+  --color-danger-subtle: #FCE7E5;
+  --color-info: #1F63D6;
+  --color-info-subtle: #E7EFFC;
+
+  --color-status-running: #1A6B45;
+  --color-status-starting: #7D4C00;
+  --color-status-stopped: #4A5666;
+  --color-status-crashed: #A82A20;
+  --color-status-unknown: #5E6B7C;
+}
+
+/* ================= 暗色主题 ================= */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-bg: #10141A;
+  --color-surface: #181E27;
+  --color-surface-raised: #1E2530;
+  --color-surface-subtle: #222A36;
+  --color-surface-hover: #28323F;
+
+  --color-border: #2E3846;
+  --color-border-strong: #64748A;
+  --color-divider: #242C38;
+
+  --color-text-primary: #E9EEF5;
+  --color-text-secondary: #B4BFCD;
+  --color-text-muted: #9AA6B5;
+  --color-text-disabled: #6C7889;
+
+  --color-accent: #7FB2FF;
+  --color-accent-hover: #A2C7FF;
+  --color-accent-subtle: #1C2A40;
+  --color-on-accent: #0A111C;
+
+  --color-focus: #7FB2FF;
+
+  --color-success: #57D197;
+  --color-success-subtle: #17311F;
+  --color-warning: #F0B64E;
+  --color-warning-subtle: #332613;
+  --color-danger: #FF9288;
+  --color-danger-subtle: #3A1D1A;
+  --color-info: #7FB2FF;
+  --color-info-subtle: #1C2A40;
+
+  --color-status-running: #57D197;
+  --color-status-starting: #F0B64E;
+  --color-status-stopped: #B4BFCD;
+  --color-status-crashed: #FF9288;
+  --color-status-unknown: #9AA6B5;
+
+  --color-terminal-bg: #0B0E13;
+  --color-terminal-text: #D6DEE8;
+}
+
+/* ================= 无障碍：减少动态效果 ================= */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+    --dur-slow: 0ms;
+  }
+}
+
+/* ================= 键盘焦点（始终可见、不依赖颜色单独表意） ================= */
+:root {
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring: var(--focus-ring-width) solid var(--color-focus);
+}
+
+.mc-focusable:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}

@@ -1,0 +1,250 @@
+// Built frontend in a private Chrome profile against an isolated HTTP/SQLite fixture.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+import { SessionStore } from "../../backend/auth/sessions.js";
+import { openDatabase } from "../../backend/db/database.js";
+import { AuditRepository, InstanceRepository } from "../../backend/db/repositories.js";
+import { InstanceService } from "../../backend/runtime/instance-service.js";
+import { LogBuffer } from "../../backend/runtime/log-buffer.js";
+import { OperationService } from "../../backend/runtime/operations.js";
+import { createApp } from "../../backend/server/app.js";
+import { EventBus } from "../../backend/server/events.js";
+
+const chromeBinary = process.env.MC001_TEST_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const dist = fileURLToPath(new URL("../../frontend/dist/index.html", import.meta.url));
+assert.ok(existsSync(dist), "build frontend before running this check");
+assert.ok(existsSync(chromeBinary), "Chrome binary required");
+
+async function until(check, description, ms = 12000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(80);
+  }
+  throw new Error(`Timed out: ${description}`);
+}
+
+const temp = mkdtempSync(join(tmpdir(), "mc001-instance-navigation-"));
+const profile = join(temp, "chrome");
+const db = openDatabase(join(temp, "fixture.sqlite"), fileURLToPath(new URL("../../backend/db/migrations", import.meta.url)));
+const bus = new EventBus();
+const instances = new InstanceRepository(db);
+const audit = new AuditRepository(db);
+const instanceService = new InstanceService({ instances, audit, bus, dataDir: temp });
+const operations = new OperationService({ db, bus, audit });
+const a = instanceService.create({ name: "Navigation A", core: "vanilla", mcVersion: "1.21.4", port: 35601 });
+const b = instanceService.create({ name: "Navigation B", core: "paper", mcVersion: "1.21.4", port: 35602 });
+const firstTask = operations.create({ kind: "components.install", instanceId: a.id });
+const runningTask = operations.create({ kind: "runtime.provision", instanceId: a.id });
+db.prepare("UPDATE operation SET state='running', progress_json=? WHERE id=?").run(
+  JSON.stringify({ phase: "download", bytes: 1048576, total: 4194304 }), runningTask.id,
+);
+const peerTask = operations.create({ kind: "storage.restore", instanceId: b.id });
+db.prepare("UPDATE operation SET state='failed',error_json=? WHERE id=?").run(JSON.stringify({ code: "FIXTURE_CHECKSUM" }), firstTask.id);
+const logs = new Map([[a.id, new LogBuffer({ capacity: 300 })], [b.id, new LogBuffer()]]);
+for (let seq = 1; seq <= 380; seq++) logs.get(a.id).append("stdout", seq === 129 ? "A historical marker" : `A line ${seq}`);
+logs.get(b.id).append("stdout", "PEER_ONLY_LOG");
+
+const token = randomBytes(32).toString("hex");
+const processManager = {
+  logBuffer: id => logs.get(id),
+  playerRoster: id => ({ sampledAtMs: Date.now(), online: 1, max: 4, players: [id === a.id ? "Alice" : "Bob"], reason: null }),
+};
+const { server } = createApp({
+  bus, tokenStore: new SessionStore({ db, staticToken: token }),
+  config: { host: "127.0.0.1", port: 0, version: "fixture", limits: {
+    maxBodyBytes: 16384, eventBufferSize: 100, heartbeatMs: 60000, sseMaxPerSession: 5, sseMaxGlobal: 10, sseMaxPending: 30,
+  } },
+  services: { instances, instanceService, operations, processManager, migrationService: { list: () => [] } },
+  logger: { error() {} },
+});
+
+const stopped = child => !child || child.exitCode !== null || child.signalCode !== null;
+let chrome, socket;
+try {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  chrome = spawn(chromeBinary, [
+    "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--no-proxy-server", "--host-resolver-rules=MAP * 127.0.0.1, EXCLUDE localhost", "about:blank",
+  ], { stdio: "ignore" });
+  let chromeError;
+  chrome.on("error", error => { chromeError = error; });
+  let port;
+  await until(() => {
+    if (chromeError) throw chromeError;
+    if (stopped(chrome)) throw new Error("Chrome exited before its browser test");
+    try { port = Number(readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    return port;
+  }, "private Chrome DevTools");
+  const { Browser: browser } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  socket = new WebSocket(targets.find(target => target.type === "page").webSocketDebuggerUrl);
+  await once(socket, "open");
+  let nextId = 0;
+  const pending = new Map();
+  socket.addEventListener("message", event => {
+    const response = JSON.parse(event.data);
+    const resolve = pending.get(response.id);
+    if (resolve) { pending.delete(response.id); resolve(response); }
+  });
+  function send(method, params = {}) {
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 6000);
+      pending.set(id, response => {
+        clearTimeout(timer);
+        if (response.error) reject(new Error(response.error.message)); else resolve(response.result);
+      });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async function evaluate(expression) {
+    const response = await send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true });
+    if (response.exceptionDetails) throw new Error(response.exceptionDetails.text);
+    return response.result.value;
+  }
+  const q = JSON.stringify;
+  const text = label => evaluate(`document.body.innerText.includes(${q(label)})`);
+  const focused = id => evaluate(`document.activeElement?.id === ${q(id)}`);
+  const click = label => evaluate(`(() => {
+    const button = [...document.querySelectorAll("button")].find(el => el.textContent.trim() === ${q(label)} && !el.disabled);
+    button?.click(); return !!button;
+  })()`);
+  const fill = (selector, value) => evaluate(`(() => {
+    const input = document.querySelector(${q(selector)});
+    if (!input) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${q(value)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  })()`);
+  async function key(key, windowsVirtualKeyCode) {
+    const event = { key, code: key, windowsVirtualKeyCode };
+    const text = key === "Enter" ? "\r" : undefined;
+    await send("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
+    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+  await send("Page.navigate", { url: `${base}/app/#/instance/${a.id}/overview` });
+  await until(async () => await fill('input[placeholder="粘贴 runtime/session-token 文件内容"]', token) ||
+    (await click("会话令牌"), false), "fixture login");
+  await until(() => click("使用此令牌"), "authenticate");
+  await until(() => text(a.name), "overview");
+  await until(() => click("查看玩家"), "open players from overview");
+  await until(() => focused("online-players-title"), "players heading focus");
+  await until(() => text("Alice"), "current roster");
+  assert.equal(await text("Bob"), false);
+
+  await until(() => click("查看任务"), "open tasks from players");
+  await until(() => evaluate(`(() => {
+    const rows = document.querySelectorAll(".instance-task-row");
+    return rows.length === 2 && [...rows].every(row => row.querySelector("time[datetime]") &&
+       row.querySelector(".instance-task-row__object").textContent === "Navigation A") &&
+       [...rows].some(row => row.textContent.includes("FIXTURE_CHECKSUM")) &&
+       [...rows].some(row => row.textContent.includes("1.0 MiB / 4.0 MiB"));
+  })()`), "message rows show instance, timestamp, error and byte progress");
+  if (process.env.MC001_TASKS_DESKTOP_SCREENSHOT) {
+    await send("Emulation.setDeviceMetricsOverride", { mobile: false, width: 1280, height: 800, deviceScaleFactor: 1 });
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_TASKS_DESKTOP_SCREENSHOT, Buffer.from(data, "base64"));
+  }
+  const filter = value => evaluate(`(() => {
+    const select = document.querySelector("#panel-tasks select");
+    select.value = ${q(value)};
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`);
+  await filter("failed");
+  await until(() => evaluate('document.querySelectorAll(".instance-task-row").length === 1'), "failed tasks filter");
+  await filter("");
+  await until(() => evaluate('document.querySelectorAll(".instance-task-row").length === 2'), "restored all tasks filter");
+  await until(() => click("安装组件"), "open first instance task");
+  await until(() => focused("instance-task-detail-title"), "task heading focus");
+  assert.ok(await text("FIXTURE_CHECKSUM"));
+  assert.equal(await text("恢复备份"), false);
+  assert.ok(await evaluate(`location.hash.endsWith(${q(firstTask.id)})`));
+  await evaluate(`location.hash = ${q(`#/instance/${a.id}/tasks/${peerTask.id}`)}`);
+  await until(() => evaluate('Boolean(document.querySelector("#panel-tasks [role=alert]"))'), "reject peer task deep link");
+  assert.equal(await text("恢复备份"), false);
+  await evaluate(`location.hash = ${q(`#/instance/${a.id}/tasks/${firstTask.id}`)}`);
+  await until(() => text("FIXTURE_CHECKSUM"), "return to exact task");
+
+  await until(() => click("查看本实例日志"), "open logs from task");
+  await until(() => focused("instance-logs-title"), "logs heading focus");
+  await until(() => fill('form[aria-label="定位日志行"] input', "129"), "enter older sequence");
+  assert.ok(await click("跳转到行"));
+  await until(() => evaluate('document.activeElement?.getAttribute("aria-current") === "location"'), "focus old server log line");
+  assert.ok(await text("A historical marker"));
+  assert.equal(await text("PEER_ONLY_LOG"), false);
+  await until(() => click("返回实时日志"), "return to live logs");
+  await until(() => focused("instance-logs-title"), "live console focus");
+  await until(() => click("返回任务详情"), "return to the same task");
+  await until(() => text("FIXTURE_CHECKSUM"), "original task restored");
+  await evaluate(`location.hash = ${q(`#/instance/${a.id}/console/logs/3`)}`);
+  await until(() => text("当前日志缓冲没有第 3 行。"), "expired line status");
+
+  await send("Emulation.setDeviceMetricsOverride", { mobile: true, width: 375, height: 720, deviceScaleFactor: 1 });
+  await until(() => evaluate("document.documentElement.clientWidth === 375"), "narrow viewport");
+  const tabLayout = await evaluate(`[...document.querySelectorAll("[role=tab]")].map(e => {
+    const { left, right, top } = e.getBoundingClientRect(); return { left, right, top };
+  })`);
+  assert.ok(tabLayout.every(({ left, right }) => left >= 0 && right <= 376), JSON.stringify(tabLayout));
+  assert.ok(new Set(tabLayout.map(tab => tab.top)).size > 1, JSON.stringify(tabLayout));
+  const headerFits = await evaluate('[...document.querySelectorAll(".instance-header button")].every(el => el.getBoundingClientRect().right <= 375)');
+  assert.equal(headerFits, true);
+  await evaluate('document.getElementById("tab-console").focus()');
+  await key("End", 35);
+  await until(() => evaluate('document.activeElement.id === "tab-tasks" && document.activeElement.getAttribute("aria-selected") === "true"'), "End selects last enabled tab");
+  await until(() => evaluate(`[...document.querySelectorAll(".instance-task-row")].length === 2 &&
+    [...document.querySelectorAll(".instance-task-row")].every(row =>
+    row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right <= 375)`), "compact task rows fit a narrow viewport");
+  if (process.env.MC001_TASKS_NARROW_SCREENSHOT) {
+    await evaluate('document.getElementById("instance-task-list-title").scrollIntoView({ block: "center" })');
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_TASKS_NARROW_SCREENSHOT, Buffer.from(data, "base64"));
+  }
+  await evaluate(`[...document.querySelectorAll(".instance-task-row button")]
+    .find(el => el.textContent.trim() === "安装组件").focus()`);
+  await key("Enter", 13);
+  await until(() => focused("instance-task-detail-title"), "open narrow detail by keyboard");
+  if (process.env.MC001_NAVIGATION_SCREENSHOT) {
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_NAVIGATION_SCREENSHOT, Buffer.from(data, "base64"));
+  }
+  await until(() => click("关闭详情"), "close detail");
+  await until(() => focused("instance-task-list-title"), "return to task list focus");
+  await evaluate('document.getElementById("tab-tasks").focus()');
+  await key("ArrowRight", 39);
+  await until(() => evaluate('document.activeElement.id === "tab-overview" && document.activeElement.getAttribute("aria-selected") === "true"'), "right arrow wraps to overview");
+  await until(() => click("核心安装"), "jump to core section");
+  await until(() => focused("instance-core-title"), "core heading focus");
+  await evaluate(`location.hash = ${q(`#/instance/${b.id}/tasks`)}`);
+  await until(() => text("恢复备份"), "switch to peer instance task history");
+  assert.equal(await text("FIXTURE_CHECKSUM"), false);
+  console.log(JSON.stringify({ browser, viewport: 375, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
+} finally {
+  socket?.close();
+  try {
+    if (!stopped(chrome)) {
+      chrome.kill("SIGTERM");
+      try { await until(() => stopped(chrome), "owned Chrome exit", 5000); }
+      catch {
+        if (!stopped(chrome)) chrome.kill("SIGKILL");
+        await until(() => stopped(chrome), "forced owned Chrome exit", 3000);
+      }
+    }
+  } finally {
+    if (server.listening) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    db.close();
+    rmSync(temp, { recursive: true, force: true });
+  }
+}

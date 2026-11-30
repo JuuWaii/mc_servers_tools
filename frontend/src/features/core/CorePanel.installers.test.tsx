@@ -1,0 +1,151 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { ApiClient } from "../../api/client";
+import { ApiError } from "../../api/errors";
+import type { CorePlan, InstanceDetail, Meta, OperationRecord } from "../../api/types";
+import { CorePanel } from "./CorePanel";
+
+const sha1 = "ab".repeat(20);
+const installKind = "core.installer.install";
+const meta = { capabilities: { core: { plan: true, install: true } } } as Meta;
+const builds = { forge: "66.1.8", neoforge: "26.3.0.109" };
+type InstallerSource = keyof typeof builds;
+
+function executablePlan(source: InstallerSource): CorePlan {
+  return {
+    source, gameVersion: "26.3", executable: true, requiresInstallerTrust: true,
+    requiresConfirmation: true, javaMajor: 25, java: { requiredMajor: 25, compatible: true },
+    artifact: {
+      fileName: `${source}-installer.jar`, hashes: { sha1 },
+      upstream: { [source]: builds[source] },
+    },
+    warnings: [],
+  };
+}
+
+function setup(plan: CorePlan, initialState: InstanceDetail["state"] = "stopped") {
+  const instance = { id: "fixture-a", name: "Fixture A", state: initialState, mcVersion: "26.3", core: { type: plan.source } } as InstanceDetail;
+  const operation: OperationRecord = { id: "op-1", kind: installKind, instanceId: instance.id, state: "queued" };
+  const planCore = vi.fn<ApiClient["planCore"]>(async () => ({ plan }));
+  const getInstanceCore = vi.fn<ApiClient["getInstanceCore"]>(async () => ({ core: null }));
+  const installCore = vi.fn<ApiClient["installCore"]>(async () => ({ operation }));
+  const getOperation = vi.fn<ApiClient["getOperation"]>(async () => ({ operation: { ...operation, state: "succeeded" } }));
+  const api = { planCore, getInstanceCore, installCore, getOperation } as unknown as ApiClient;
+  const onNotify = vi.fn();
+  const panel = (active: InstanceDetail) => <CorePanel api={api} meta={meta} instance={active} onNotify={onNotify} />;
+  const view = render(panel(instance));
+  return { instance, changeInstance: (active: InstanceDetail) => view.rerender(panel(active)),
+    planCore, installCore, getInstanceCore, getOperation, onNotify };
+}
+
+const planButton = () => screen.getByRole("button", { name: /生成安装计划/ });
+const runButton = () => screen.findByRole("button", { name: "执行官方安装器并准备核心" });
+const trust = () => screen.getByRole("checkbox", { name: /授权执行/ });
+
+describe("official Forge-family installer preparation", () => {
+  it.each(["forge", "neoforge"] as const)("reviews and executes the exact %s build through a successful Operation", async (source) => {
+    const user = userEvent.setup();
+    const { planCore, installCore, getOperation, getInstanceCore, onNotify } = setup(executablePlan(source));
+    await user.click(planButton());
+    expect(planCore).toHaveBeenCalledWith("fixture-a", { source, gameVersion: "26.3" });
+    const submit = await runButton();
+    expect(screen.getByText(builds[source])).toBeVisible();
+    expect(screen.getByText(sha1)).toBeVisible();
+    expect(submit).toBeDisabled();
+    await user.click(trust());
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    expect(installCore).toHaveBeenCalledTimes(1);
+    expect(installCore).toHaveBeenCalledWith("fixture-a", {
+      source, gameVersion: "26.3", build: builds[source],
+      installerTrusted: true, confirm: true, downloadOnly: false, expectedSha1: sha1,
+    });
+    expect(screen.getByText(/Operation op-1：queued/)).toBeVisible();
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(planButton()).toBeDisabled();
+    expect(await screen.findByText("核心已准备，可以进行启动检查。")).toBeVisible();
+    expect(getOperation).toHaveBeenCalledWith("op-1");
+    expect(onNotify).toHaveBeenCalledWith("官方安装器已完成核心准备，可进行启动检查");
+    await waitFor(() => expect(getInstanceCore).toHaveBeenCalledTimes(2));
+    expect(await runButton()).toBeDisabled();
+  });
+
+  it.each([
+    { label: "missing Java binding", override: { java: { compatible: null } }, state: "stopped", hint: /请为实例绑定 Java 25/ },
+    { label: "wrong Java binding", override: { java: { compatible: false } }, state: "stopped", hint: /请为实例绑定 Java 25/ },
+    { label: "missing trust declaration", override: { requiresInstallerTrust: false }, state: "stopped", hint: /计划缺少经过校验/ },
+    { label: "missing exact proof", override: { artifact: { upstream: { forge: "latest" }, hashes: { sha1: "bad" } } }, state: "stopped", hint: /计划缺少经过校验/ },
+    { label: "different instance release", override: { gameVersion: "26.2" }, state: "stopped", hint: /请在 forge 26.2 实例/ },
+    { label: "running instance", override: {}, state: "running", hint: /请先停服/ },
+  ] as const)("keeps execution disabled with $label", async ({ override, state, hint }) => {
+    const user = userEvent.setup();
+    const { installCore } = setup({ ...executablePlan("forge"), ...override }, state);
+    await user.click(planButton());
+    const submit = await runButton();
+    expect(screen.getByText(hint)).toBeVisible();
+    expect(trust()).toBeDisabled();
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(installCore).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /仅下载并校验/ })).toBeNull();
+  });
+
+  it("discards consent on replanning an exact build and when switching instances", async () => {
+    const user = userEvent.setup();
+    const { instance, changeInstance, planCore, installCore } = setup(executablePlan("neoforge"));
+    await user.click(planButton());
+    expect(await runButton()).toBeDisabled();
+    await user.click(trust());
+    expect(await runButton()).toBeEnabled();
+    await user.type(screen.getByRole("textbox", { name: "构建版本（选填）" }), builds.neoforge);
+    expect(screen.queryByRole("checkbox", { name: /授权执行/ })).toBeNull();
+    await user.click(planButton());
+    expect(planCore).toHaveBeenLastCalledWith(instance.id, { source: "neoforge", gameVersion: "26.3", build: builds.neoforge });
+    expect(await runButton()).toBeDisabled();
+    await user.click(trust());
+    changeInstance({ ...instance, id: "fixture-b", name: "Fixture B" });
+    expect(screen.queryByRole("checkbox", { name: /授权执行/ })).toBeNull();
+    await user.click(planButton());
+    expect(planCore).toHaveBeenLastCalledWith("fixture-b", { source: "neoforge", gameVersion: "26.3" });
+    expect(await runButton()).toBeDisabled();
+    expect(installCore).not.toHaveBeenCalled();
+  });
+
+  it("requires fresh review after the backend rejects a stale installer checksum", async () => {
+    const user = userEvent.setup();
+    const { installCore, onNotify } = setup(executablePlan("forge"));
+    installCore.mockRejectedValueOnce(new ApiError({ code: "INSTALLER_PLAN_STALE", status: 409, message: "官方校验值已变化" }));
+    await user.click(planButton());
+    await runButton();
+    await user.click(trust());
+    await user.click(await runButton());
+    expect(await screen.findByText(/重新生成计划并确认新的构建和官方 SHA-1/)).toBeVisible();
+    expect(await runButton()).toBeDisabled();
+    expect(installCore).toHaveBeenCalledTimes(1);
+    expect(onNotify).not.toHaveBeenCalled();
+
+    await user.click(planButton());
+    expect(await runButton()).toBeDisabled();
+    expect(trust()).not.toBeChecked();
+  });
+
+  it("does not report preparation from an unrelated succeeded Operation", async () => {
+    const user = userEvent.setup();
+    const { getOperation, onNotify } = setup(executablePlan("neoforge"));
+    getOperation.mockResolvedValueOnce({ operation: { id: "unrelated", kind: installKind, state: "succeeded" } });
+    await user.click(planButton());
+    await runButton();
+    await user.click(trust());
+    await user.click(await runButton());
+    await screen.findByText(/响应与当前实例的安装操作不一致/);
+    const refresh = screen.getByRole("button", { name: /查询操作状态/ });
+    expect(refresh).toBeEnabled();
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(planButton()).toBeDisabled();
+    await user.click(refresh);
+    expect(await screen.findByText("核心已准备，可以进行启动检查。")).toBeVisible();
+    expect(getOperation.mock.calls).toEqual([["op-1"], ["op-1"]]);
+  });
+});

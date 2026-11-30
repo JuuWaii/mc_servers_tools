@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "fetchedAt": "2026-11-19T14:27:30.669Z",
+  "target": "1.21.4",
+  "minecraft": {
+    "manifestUrl": "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
+    "manifestSha256": "ce1ef05314b872054c1d9b5abb7c9b9fabbfbe5893e0aa89fadcb3d676506e9e",
+    "versionJsonUrl": "https://piston-meta.mojang.com/v1/packages/c88775961e316f2be09859c54e13017660ee7770/1.21.4.json",
+    "versionJsonSha256": "767a39dd8282a858786d401df139c99110390373e3212e3d2be859634e89890d",
+    "javaMajor": 21,
+    "serverSha1": "4707d00eb834b446575d89a61a11b5d548d8c001",
+    "serverSize": 56880250
+  },
+  "fabric": {
+    "loaderVersion": "0.20.1",
+    "loaderJarSha1": "7c7f9831e9f27b303d5d08decb5f4258a9f03296",
+    "loaderJarSize": 1988880,
+    "installerVersion": "1.1.2",
+    "installerJarSha1": "74685b5a0178c4dabd4be741a276d35c59b5ec96",
+    "installerJarSize": 212123
+  },
+  "cachedMojangBytes": {
+    "label": "round7 test instance cache/mojang_1.21.4.jar",
+    "sha256": "1066970b09e9c671844572291c4a871cc1ac2b85838bf7004fa0e778e10f1358",
+    "sha1": "4707d00eb834b446575d89a61a11b5d548d8c001",
+    "size": 56880250,
+    "matchesOfficialServerSha1": true,
+    "matchesOfficialSize": true,
+    "checkedSha256Prefix": "106697"
+  },
+  "noExecutableDownload": true
+}

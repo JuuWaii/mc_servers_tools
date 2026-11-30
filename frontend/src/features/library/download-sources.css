@@ -1,0 +1,60 @@
+.download-sources,
+.download-sources__section {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.download-sources {
+  gap: var(--space-5);
+}
+
+.download-sources .field__input {
+  min-width: 0;
+}
+
+.download-sources__records,
+.download-sources__catalog {
+  list-style: none;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.download-sources__catalog {
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+}
+
+.download-sources__catalog li,
+.download-record {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: var(--space-3);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.download-sources__catalog li span,
+.download-record summary span {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.download-record summary {
+  cursor: pointer;
+}
+
+.download-record summary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.download-record .facts-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  margin-top: var(--space-2);
+}
+
+.download-record .fact {
+  min-width: 0;
+}

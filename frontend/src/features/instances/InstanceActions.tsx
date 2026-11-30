@@ -1,0 +1,406 @@
+// task43 本地启动面板：只读 startup eligibility + 当前 DB receipt 显式确认；
+// fail-closed：无 startupEligibility 能力时不回退到 EULA 布尔，也不允许本面板启动。
+// EULA 同意通过桌面原生确认提交，启动仍由原有门禁独立核验。
+import { useEffect, useState } from "react";
+import { ApiError } from "../../api/errors";
+import type { ApiClient } from "../../api/client";
+import type { InstanceDetail, JavaBinding, Meta, StartupEligibility } from "../../api/types";
+import { Dialog } from "../../components/dialog";
+import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
+import { IconPlay, IconRefresh, IconStop } from "../../components/icons";
+import { LocalEulaInstructions } from "./LocalEulaInstructions";
+
+const CHECK_LABEL: Record<string, string> = {
+  INSTANCE_STOPPED: "实例已停止",
+  JAVA_BINDING_READY: "Java 绑定就绪",
+  EULA_CONSENT_PRESENT: "本机 Minecraft EULA",
+  CORE_RECEIPT_PRESENT: "当前核心 receipt 可用",
+  MIGRATION_NOT_ACTIVE: "无进行中的迁移",
+  PORT_CONFIGURED: "端口配置有效",
+  COMPONENT_JOURNAL_CLEAR: "组件更新记录正常",
+  GENERATION_NOT_PENDING: "无未完成的生成事务",
+};
+
+function generationBlockReason(code: unknown): string {
+  switch (code) {
+    case "GENERATION_GATE_SOURCE_UNAVAILABLE":
+      return "无法读取生成事务日志来源；启动已保守阻止。";
+    case "GENERATION_GATE_UNAVAILABLE":
+      return "生成事务日志读取失败；启动已保守阻止。";
+    case "JOURNAL_ROOT_UNSAFE":
+    case "JOURNAL_UNSAFE":
+      return "生成事务日志状态不安全，无法确认；启动已阻止。";
+    case "JOURNAL_MISSING_UNPROVEN":
+      return "存在未证明完成的迁移，但缺少可确认的生成日志；启动已阻止。";
+    case "EVIDENCE_WITHOUT_INTENT":
+    case "EVIDENCE_INTENT_MISMATCH":
+      return "迁移证据缺少匹配的事务意图；启动已阻止，请不要手工删除证据。";
+    case "PENDING_NO_DB_MIGRATION":
+      return "检测到未完成的生成事务意图，但没有可确认的数据库迁移记录；启动已阻止。";
+    case "AMBIGUOUS_DB_MIGRATION":
+      return "生成事务关联到多条数据库迁移，无法唯一确认；启动已阻止。";
+    case "FINALIZED_UNPROVEN":
+      return "生成事务已写入数据库，但缺少完整的文件系统证明；启动已阻止。";
+    case "PENDING_GENERATION":
+      return "生成事务仍在进行或未完成；启动已阻止。";
+    case "JOURNAL_WITHOUT_INTENT":
+    case "JOURNAL_UNREADABLE":
+    case "DB_CANDIDATE_LOOKUP_FAILED":
+    case "GENERATION_NOT_PENDING":
+      return "无法确认生成事务状态；启动已保守阻止。";
+    default:
+      return "生成事务状态未完成或无法确认；启动已保守阻止。";
+  }
+}
+
+function componentBlockReason(code: unknown): string {
+  switch (code) {
+    case "COMPONENT_JOURNAL_INCOMPLETE":
+      return "上次组件更新未完成。已阻止启动，请联系本机管理员检查更新记录和备份；不要手动删除记录。";
+    case "COMPONENT_JOURNAL_UNSAFE":
+      return "组件更新记录异常，无法确认文件状态。已阻止启动，请让本机管理员检查。";
+    default:
+      return "无法读取或确认组件更新记录。已阻止启动，请刷新启动资格；如果仍失败，请联系本机管理员。";
+  }
+}
+
+function javaSummary(binding: JavaBinding | null | undefined): string {
+  if (!binding) return "未绑定";
+  return [binding.vendor, binding.version, binding.arch]
+    .filter((part) => typeof part === "string" && part.length > 0)
+    .join(" · ") || "版本信息不可用";
+}
+
+export function InstanceActions({
+  api,
+  instance,
+  meta,
+  onChanged,
+  onNotify,
+  onOpenBinding,
+  onOpenCore,
+  onOpenDelete,
+}: {
+  api: ApiClient;
+  instance: InstanceDetail;
+  meta: Meta | null;
+  onChanged: () => void;
+  onNotify: (message: string) => void;
+  onOpenBinding: () => void;
+  onOpenCore?: () => void;
+  onOpenDelete?: () => void;
+}) {
+  const [dialog, setDialog] = useState<"start" | "stop" | "restart" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [eligibility, setEligibility] = useState<StartupEligibility | null>(null);
+  const [eligibilityLoading, setEligibilityLoading] = useState(false);
+  const [eligibilityError, setEligibilityError] = useState<unknown>(null);
+  const [confirmedReceipt, setConfirmedReceipt] = useState<string | null>(null);
+  const receiptKey = eligibility?.receipt ? `${eligibility.receipt.id}:${eligibility.receipt.fingerprint}` : null;
+  const receiptConfirmed = receiptKey !== null && confirmedReceipt === receiptKey;
+
+  const capabilities = meta?.capabilities.actions;
+  const startupCapability = meta?.capabilities.startupEligibility === true;
+  const running = instance.state === "running";
+  const stopping = instance.state === "stopping";
+  const canStop = running || instance.state === "starting";
+  const canOpenStart = instance.state === "stopped" || instance.state === "crashed";
+  const restarting = dialog === "restart";
+  const restartEnabled = Boolean(capabilities?.restart) && startupCapability;
+  const startEnabled = Boolean(capabilities?.start);
+  const stopEnabled = Boolean(capabilities?.stop);
+
+  async function loadEligibility() {
+    if (!startupCapability) return null;
+    setEligibilityLoading(true);
+    setEligibilityError(null);
+    try {
+      const next = await api.getStartupEligibility(instance.id);
+      setEligibility(next);
+      return next;
+    } catch (caught) {
+      setEligibilityError(caught);
+      return null;
+    } finally {
+      setEligibilityLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (startupCapability) void loadEligibility();
+    else setEligibility(null);
+    // 只在实例/能力变化时自动刷新；对话框内另有显式刷新/提交前重校验。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startupCapability, instance.id, instance.state]);
+
+  function close() {
+    setDialog(null);
+    setError(null);
+    setBusy(false);
+    setConfirmedReceipt(null);
+  }
+
+  function dismiss() {
+    if (!busy) close();
+  }
+
+  function openLaunch(action: "start" | "restart") {
+    setConfirmedReceipt(null);
+    setError(null);
+    setDialog(action);
+    void loadEligibility();
+  }
+
+  function launchChecks(candidate: StartupEligibility, action: "start" | "restart") {
+    return candidate.checks.filter(check => !check.ok && (action !== "restart" || check.code !== "INSTANCE_STOPPED"));
+  }
+
+  async function start() {
+    if (!canStart || !eligibility?.receipt) return;
+    const action = restarting ? "restart" : "start";
+    setBusy(true);
+    setError(null);
+    try {
+      // 提交前以当前 receipt 为准重新校验：id 与 fingerprint 任一变化都拒绝。
+      const fresh = await api.getStartupEligibility(instance.id);
+      setEligibility(fresh);
+      if (fresh.instanceId !== instance.id || (!restarting && fresh.eligibility !== "ready") || !fresh.receipt
+        || launchChecks(fresh, action).length > 0) {
+        setConfirmedReceipt(null);
+        throw new Error("启动资格已变化：当前不是 ready，请按最新 checks 处理后重试。");
+      }
+      if (fresh.receipt.id !== eligibility.receipt.id || fresh.receipt.fingerprint !== eligibility.receipt.fingerprint) {
+        setConfirmedReceipt(null);
+        throw new Error("当前核心 receipt 已变化：请重新查看并确认新的 receipt，本次未提交启动。");
+      }
+      await api.performAction(instance.id, {
+        action,
+        trustJar: true,
+        coreReceiptId: fresh.receipt.id,
+      });
+      onNotify(restarting ? "已保存并重新启动实例进程。" : "已提交启动请求。");
+      close();
+      onChanged();
+    } catch (caught) {
+      setError(caught);
+      if (restarting) onChanged();
+      if (caught instanceof ApiError && caught.code === "EULA_REQUIRED") void loadEligibility();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function stop() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.performAction(instance.id, { action: "stop" });
+      if (result.result?.stopped === false) {
+        onChanged();
+        throw new Error("尚未确认实例进程退出，请查看实例状态。");
+      }
+      onNotify(result.result?.stopped ? "实例已停止。" : "已提交停止请求。");
+      close();
+      onChanged();
+    } catch (caught) {
+      setError(caught);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const code = error instanceof ApiError ? error.code : null;
+  const detailCode = error instanceof ApiError ? error.details?.code : null;
+  const componentError = [detailCode, code].find((value): value is string =>
+    typeof value === "string" && value.startsWith("COMPONENT_JOURNAL_"));
+  const errorHint =
+    code === "JAVA_BINDING_REQUIRED"
+      ? "该实例尚未绑定 Java 运行时。启动被后端拒绝（这是真实校验，不是界面假象）。"
+      : code === "EULA_REQUIRED" || code === "EULA_CONSENT_REQUIRED"
+        ? "启动需要本实例的 Minecraft EULA 同意。请在本机桌面应用确认，再刷新启动检查。"
+        : code === "CORE_RECEIPT_REQUIRED" || code === "CORE_RECEIPT_PAIR_INCONSISTENT"
+          ? "核心 receipt 不是当前 active receipt；请刷新启动资格并重新确认 receipt。"
+          : code === "FORBIDDEN"
+            ? "当前会话没有操作权限（需要 operate）。"
+            : null;
+
+  const blockedChecks = eligibility?.instanceId === instance.id ? launchChecks(eligibility, restarting ? "restart" : "start") : [];
+  const generationBlock = blockedChecks.find((check) => check.code === "GENERATION_NOT_PENDING") ?? null;
+  const canStart = eligibility?.instanceId === instance.id && (restarting ? running && restartEnabled : canOpenStart && eligibility.eligibility === "ready")
+    && blockedChecks.length === 0 && Boolean(eligibility.receipt) && receiptConfirmed && !busy
+    && !eligibilityLoading && !eligibilityError && !componentError;
+
+  return (
+    <>
+      <Button variant="primary"
+        onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
+        disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || Boolean(generationBlock))}
+        disabledReason={
+          stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)
+            : !canOpenStart ? "当前实例状态无法启动"
+              : generationBlock ? generationBlockReason(generationBlock.reasonCode)
+                : !startEnabled || !startupCapability ? "后端未提供启动能力" : undefined
+        }>
+        {canStop || stopping ? <IconStop size={14} /> : <IconPlay size={14} />}
+        {stopping ? "正在停止…" : canStop ? "停止" : "启动（本机）"}
+      </Button>
+      {onOpenDelete ? <Button variant="danger" onClick={onOpenDelete} disabled={instance.state !== "stopped" || busy}
+        disabledReason="停服后可删除实例">删除实例…</Button> : null}
+      {running ? <Button variant="secondary" onClick={() => openLaunch("restart")} disabled={!restartEnabled || busy}
+        disabledReason={!restartEnabled ? "后端未提供重启能力" : undefined}><IconRefresh size={14} /> 重启</Button> : null}
+
+      {generationBlock ? (
+        <Banner tone="warning" role="status">
+          {generationBlockReason(generationBlock.reasonCode)}
+          实例停止/运行控制不受影响。{" "}
+          <Button variant="ghost" disabled={eligibilityLoading} onClick={() => void loadEligibility()}>刷新启动资格</Button>
+        </Banner>
+      ) : null}
+
+      {!startupCapability ? (
+        <Banner tone="warning">
+          当前后端未提供启动资格接口（startupEligibility=false）。本面板 fail-closed：不启动、不回退到 EULA 布尔；
+          请使用支持该能力的本机 Web 控制台/CLI。DSH 客户端同样不启动。
+        </Banner>
+      ) : null}
+
+      <Dialog
+        open={dialog === "start" || restarting}
+        title={restarting ? "重启实例" : "启动实例（本机）"}
+        description={restarting ? "当前进程保存并正常退出后，再启动实例。重启会暂时中断连接。"
+          : "先配置 Java 和核心，在本机确认 Minecraft EULA，再审查本次启动使用的核心。"}
+        onClose={dismiss}
+        footer={
+          <>
+            <Button variant="secondary" onClick={close} disabled={busy}>
+              取消
+            </Button>
+            <Button variant="primary" onClick={() => void start()} disabled={!canStart}>
+              {busy ? "正在处理…" : restarting ? "保存并重启" : "按当前 receipt 启动"}
+            </Button>
+          </>
+        }
+      >
+        <div className="form">
+          {eligibilityLoading ? <Spinner label="读取启动资格" /> : null}
+          {eligibilityError ? <ErrorState error={eligibilityError} onRetry={() => void loadEligibility()} compact /> : null}
+
+          {eligibility ? (
+            <>
+              <Banner tone={blockedChecks.length === 0 ? "info" : "warning"}>
+                {blockedChecks.length === 0
+                  ? restarting ? "重启准备检查已通过。请确认本次使用的核心。" : "启动检查已通过。可以确认核心并提交启动，后台会重新校验文件。"
+                  : "请先完成下面列出的准备事项。"}
+              </Banner>
+
+              {blockedChecks.some((check) => check.code === "JAVA_BINDING_READY" || check.code === "JAVA_LOADER_COMPATIBLE") ? (
+                <Banner tone="warning">
+                  配置实例所需的 Java。
+                  <Button variant="ghost" onClick={() => { close(); onOpenBinding(); }}>打开 Java 绑定</Button>
+                </Banner>
+              ) : null}
+              {blockedChecks.some((check) => check.code === "CORE_RECEIPT_PRESENT") ? (
+                <Banner tone="warning">
+                  准备与 Minecraft 和加载器版本匹配的核心。
+                  {onOpenCore ? <Button variant="ghost" onClick={() => { close(); onOpenCore(); }}>打开核心安装</Button> : null}
+                </Banner>
+              ) : null}
+              {blockedChecks.some((check) => check.code === "EULA_CONSENT_PRESENT") ? (
+                <LocalEulaInstructions key={instance.id} instanceId={instance.id} busy={eligibilityLoading} onRefresh={loadEligibility} />
+              ) : null}
+
+              <dl className="facts-grid">
+                <div className="fact"><dt>Java（下次启动）</dt><dd>{javaSummary(instance.javaBinding)}</dd></div>
+                <div className="fact"><dt>Java（当前进程）</dt><dd>{running ? instance.javaBindingRunning ? javaSummary(instance.javaBindingRunning) : "版本信息不可用" : "实例未运行"}</dd></div>
+              </dl>
+              <p className="field-hint">下次启动的 Java 来自实例当前绑定，不会更改已运行的进程。</p>
+              <ul className="plan__warnings">
+                {eligibility.checks.filter(check => !restarting || check.code !== "INSTANCE_STOPPED").map((check) => (
+                  <li key={check.code}>
+                    {check.ok ? "✓" : "✗"}{" "}
+                    {check.code === "COMPONENT_JOURNAL_CLEAR" && !check.ok
+                      ? componentBlockReason(check.reasonCode)
+                      : check.code === "GENERATION_NOT_PENDING" && !check.ok
+                        ? generationBlockReason(check.reasonCode)
+                        : `${CHECK_LABEL[check.code] ?? check.code}${check.ok ? "" : `（${check.reasonCode ?? "blocked"}）`}`}
+                  </li>
+                ))}
+              </ul>
+
+              {eligibility.receipt ? (
+                <dl className="facts-grid">
+                  <div className="fact"><dt>DB receipt id</dt><dd className="mono">{eligibility.receipt.id}</dd></div>
+                  <div className="fact"><dt>provider</dt><dd>{eligibility.receipt.provider}</dd></div>
+                  <div className="fact"><dt>gameVersion</dt><dd>{eligibility.receipt.gameVersion}</dd></div>
+                  <div className="fact"><dt>artifact sha256</dt><dd className="mono">{eligibility.receipt.artifactSha256}</dd></div>
+                  <div className="fact"><dt>artifact size</dt><dd>{eligibility.receipt.artifactSize} bytes</dd></div>
+                  <div className="fact"><dt>fingerprint</dt><dd className="mono">{eligibility.receipt.fingerprint}</dd></div>
+                </dl>
+              ) : (
+                <p className="section-hint">没有当前 DB receipt：不能启动；请先安装/验证核心（`.mc-core.json` 仅显示元数据，不作为回执）。</p>
+              )}
+
+              {blockedChecks.length === 0 && eligibility.receipt ? (
+                <label className="checkline">
+                  <input
+                    type="checkbox"
+                    checked={receiptConfirmed}
+                    onChange={(event) => setConfirmedReceipt(event.target.checked ? receiptKey : null)}
+                  />
+                  <span>
+                    我确认信任当前 receipt（id {eligibility.receipt.id.slice(0, 12)}…，
+                    fingerprint {eligibility.receipt.fingerprint.slice(0, 24)}…）作为本次启动的核心；
+                    理解字节未验证、ready 不保证启动成功，且 receipt 变化后需重新确认。
+                  </span>
+                </label>
+              ) : null}
+
+              {error ? (
+                <div>
+                  {componentError ? (
+                    <Banner tone="warning">
+                      {componentBlockReason(componentError)}{" "}
+                      <Button variant="ghost" onClick={() => {
+                        setError(null); setConfirmedReceipt(null); void loadEligibility();
+                      }}>刷新启动资格</Button>
+                    </Banner>
+                  ) : <ErrorState error={error} compact />}
+                  {errorHint && !componentError ? <p className="inline-note">{errorHint}</p> : null}
+                </div>
+              ) : null}
+
+            </>
+          ) : null}
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={dialog === "stop"}
+        title="停止实例"
+        description="停止会中断玩家连接；后端会按实例 PID 与所有权执行，不影响其它实例。"
+        onClose={dismiss}
+        destructive
+        footer={
+          <>
+            <Button variant="secondary" onClick={close} disabled={busy} data-cancel="true">
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void stop()} disabled={busy}>
+              {busy ? "提交中…" : "停止实例"}
+            </Button>
+          </>
+        }
+      >
+        {error ? (
+          <div>
+            <ErrorState error={error} compact />
+            {errorHint ? <p className="inline-note">{errorHint}</p> : null}
+          </div>
+        ) : (
+          <p className="section-hint">实例会先处理正常停服；进程状态与日志可在本实例查看。</p>
+        )}
+      </Dialog>
+    </>
+  );
+}

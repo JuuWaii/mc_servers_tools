@@ -1,0 +1,1451 @@
+// MC-001 轻量 macOS 壳（M1）：AppKit + WKWebView。
+// 职责（ADR-0003）：启动/守护 Node 守护进程、选高位 loopback 端口、读取 0600 会话令牌、
+// 只对后端同源请求注入 Authorization、加载后端同源 /app；关闭窗口不停止 daemon/JVM。
+// 说明：这是 M1 最小壳，不含自动更新/签名/公证/菜单国际化；smoke 模式用于可复现验收。
+import AppKit
+import WebKit
+import Darwin
+import CryptoKit
+
+let env = ProcessInfo.processInfo.environment
+let isSmoke = env["MC001_SHELL_SMOKE"] == "1"
+let dataDir = env["MC001_DATA_DIR"] ?? (NSHomeDirectory() + "/Library/Application Support/MC001")
+let bundledBackendDir = Bundle.main.bundlePath + "/Contents/Resources/backend"
+let backendDir = env["MC001_BACKEND_DIR"] ?? bundledBackendDir
+let smokeHoldMs = Int(env["MC001_SHELL_SMOKE_HOLD_MS"] ?? "") ?? 0
+let smokeKeepDaemon = env["MC001_SHELL_KEEP_DAEMON"] == "1"
+let smokeReopen = isSmoke && env["MC001_SHELL_SMOKE_REOPEN"] == "1"
+let smokeStopAndQuit = isSmoke && env["MC001_SHELL_SMOKE_STOP_AND_QUIT"] == "1"
+// Smoke-only safety watchdog: normal app must never auto-exit. Budget includes
+// worst-case daemon identity/health waits + webview + hold; harness timeout is 90s.
+let smokeWatchdogMs = max(30_000, min(300_000, Int(env["MC001_SHELL_SMOKE_WATCHDOG_MS"] ?? "") ?? 75_000))
+let daemonJsonPath = dataDir + "/daemon.json"
+let daemonNonce = UUID().uuidString
+var daemonPort = 0
+let runtimeDir = dataDir + "/runtime"
+let statePath = runtimeDir + "/shell-state.json"
+let daemonLogPath = runtimeDir + "/shell-daemon.log"
+let bundledRuntimeDir = Bundle.main.bundlePath + "/Contents/Resources/runtime"
+let bundledNodePath = bundledRuntimeDir + "/node"
+let bundledNodeHashPath = bundledRuntimeDir + "/node.sha256"
+
+func emit(_ dict: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+       let line = String(data: data, encoding: .utf8) {
+        print(line)
+        fflush(stdout)
+    }
+}
+
+private struct DaemonIdentity {
+    let pid: pid_t
+    let nonce: String
+    let start: String
+}
+
+private enum InstanceMenuAction: String, CaseIterable {
+    case overview, players, logs, tasks, returnTask, core, java, properties
+
+    var title: String {
+        switch self {
+        case .overview: return "返回概览"
+        case .players: return "查看玩家"
+        case .logs: return "查看日志"
+        case .tasks: return "查看任务"
+        case .returnTask: return "返回任务详情"
+        case .core: return "核心安装"
+        case .java: return "Java 绑定"
+        case .properties: return "打开服务器属性"
+        }
+    }
+}
+
+private struct InstanceMenuContext {
+    let instanceId: String
+    let name: String
+    let actions: Set<InstanceMenuAction>
+}
+
+final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, NSMenuDelegate, NSMenuItemValidation {
+    private var daemon: Process?
+    private var daemonOwned = false
+    private var verifiedDaemon: DaemonIdentity?
+    private var stopInProgress = false
+    private var eulaInProgress = false
+    private var directoryPickerInProgress = false
+    private var directoryPickerSmokeChoice: URL?
+    private var lockFD: Int32 = -1
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var token: String = ""
+    private var finished = false
+    private var watchdogItem: DispatchWorkItem?
+    private var reopenSmokeStarted = false
+    private var instanceMenuContext: InstanceMenuContext?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        emit(["stage": "shell-start", "dataDir": dataDir, "smoke": isSmoke])
+        guard acquireSingleInstanceLock() else {
+            emit(["stage": "single-instance", "ok": false, "reason": "another shell owns this data dir"])
+            if !isSmoke {
+                let alert = NSAlert()
+                alert.messageText = "MC-001 已在运行"
+                alert.informativeText = "同一数据目录只允许一个控制台实例。请使用已打开的窗口；如需强制停止，请先在原窗口「停止服务并退出」。"
+                alert.runModal()
+            }
+            exit(7)
+        }
+        emit(["stage": "single-instance", "ok": true])
+        if isSmoke {
+            // Smoke-only watchdog; normal app has no auto-exit timer.
+            let item = DispatchWorkItem {
+                emit(["stage": "watchdog", "ok": false, "budgetMs": smokeWatchdogMs])
+                exit(6)
+            }
+            watchdogItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(smokeWatchdogMs) / 1000.0, execute: item)
+        }
+        if attachExistingDaemon() { return }
+        startDaemon()
+        guard let spawnedPid = daemon?.processIdentifier else {
+            emit(["stage": "daemon-spawn", "ok": false, "reason": "no process"])
+            finish(code: 2)
+            return
+        }
+        // Strictly match the PID/nonce/address of the daemon we just spawned via
+        // daemon.json (not append-only log; stale "listening" lines are ignored).
+        waitForSpawnedDaemonIdentity(pid: spawnedPid, expectedNonce: daemonNonce, budgetSeconds: 25) { found in
+            guard found else {
+                emit(["stage": "daemon-port", "ok": false, "reason": "spawned daemon identity timeout"])
+                self.finish(code: 2)
+                return
+            }
+            self.waitForHealth(port: daemonPort, expectedNonce: daemonNonce, budgetSeconds: 20) { ok, identity in
+                guard ok else {
+                    emit(["stage": "daemon-health", "ok": false, "port": daemonPort])
+                    self.finish(code: 2)
+                    return
+                }
+                if let saved = self.readDaemonIdentity(),
+                   saved["pid"] as? Int == Int(spawnedPid), saved["nonce"] as? String == daemonNonce,
+                   let start = saved["lstart"] as? String, !start.isEmpty {
+                    self.verifiedDaemon = DaemonIdentity(pid: spawnedPid, nonce: daemonNonce, start: start)
+                }
+                self.writeState(identity: identity)
+                self.readToken(budgetSeconds: 5) { tokenOk in
+                    guard tokenOk else {
+                        emit(["stage": "token-read", "ok": false])
+                        self.finish(code: 3)
+                        return
+                    }
+                    emit(["stage": "daemon-health", "ok": true, "tokenLoaded": true, "port": daemonPort, "identity": self.healthSummary(identity)])
+                    self.loadUI()
+                }
+            }
+        }
+    }
+
+    private func acquireSingleInstanceLock() -> Bool {
+        let runtimeDir = dataDir + "/runtime"
+        try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockPath = runtimeDir + "/shell.lock"
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        if fd < 0 { return false }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        lockFD = fd
+        return true
+    }
+
+    func requestStopAndQuit() {
+        guard !stopInProgress, !eulaInProgress else { return }
+        let alert = NSAlert()
+        alert.messageText = "停止服务并退出？"
+        alert.informativeText = "先收尾后台任务，再向此应用管理的服务器发送保存停服指令。确认后台退出后关闭界面。"
+        alert.addButton(withTitle: "停止并退出")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn { stopAndQuit() }
+    }
+
+    private func stopAndQuit() {
+        guard !stopInProgress else { return }
+        stopInProgress = true
+        let identity = verifiedDaemon
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result = self.sendDesktopRequest(["action": "shutdown"], identity: identity)
+            if result["ok"] as? Bool == true, let identity {
+                let deadline = DispatchTime.now() + .seconds(5)
+                while DispatchTime.now() < deadline && !self.daemonExited(identity) {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                let exited = self.daemonExited(identity)
+                result["daemonExited"] = exited
+                if !exited {
+                    result["ok"] = false
+                    result["reason"] = "daemon-exit-unconfirmed"
+                }
+            }
+            let report = result
+            DispatchQueue.main.async {
+                self.stopInProgress = false
+                let ok = report["ok"] as? Bool == true
+                emit(["stage": "stop-daemon", "channel": "desktop-ipc", "ok": ok, "report": report])
+                if smokeStopAndQuit {
+                    self.finish(code: ok ? 0 : 9)
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = ok ? "服务已停止" : "停止尚未完成"
+                alert.informativeText = self.shutdownSummary(report)
+                alert.runModal()
+                if ok { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    private func shutdownSummary(_ report: [String: Any]) -> String {
+        let reasons = [
+            "desktop-ownership-unverified": "无法确认此后台具备桌面控制权限。",
+            "desktop-ipc-unavailable": "无法连接此后台的桌面控制通道。",
+            "shutdown-in-progress": "后台正在处理另一个停止请求。",
+            "tasks-still-running": "后台任务仍在收尾，请等待任务结束后重试。",
+            "process-exit-unconfirmed": "仍有进程未退出或无法确认归属。界面保持打开。",
+            "daemon-exit-unconfirmed": "后台未在确认时间内退出。界面保持打开。",
+        ]
+        let success = report["ok"] as? Bool == true
+        let reason = report["reason"] as? String ?? ""
+        var lines = [success ? "后台进程已退出。" : (reasons[reason] ?? "无法确认停止结果。界面保持打开。")]
+        for server in report["servers"] as? [[String: Any]] ?? [] {
+            let name = server["name"] as? String ?? "服务器"
+            let pid = server["pid"] as? Int ?? 0
+            let ownership = server["ownership"] as? String == "owned" ? "由应用管理" : "归属未确认"
+            let exit = server["stopped"] as? Bool == true ? "已退出" : "未确认退出"
+            let saved = server["save"] as? String == "confirmed" ? "已确认保存" : "保存未确认"
+            lines.append("\(name)（PID \(pid)，\(ownership)）\(exit)，\(saved)")
+        }
+        for child in report["unverified"] as? [[String: Any]] ?? [] {
+            if let pid = child["pid"] as? Int { lines.append("PID \(pid) 的归属未确认，请检查实例状态。") }
+            else { lines.append("有启动记录无法核实，请检查实例状态。") }
+        }
+        for task in report["taskProcesses"] as? [[String: Any]] ?? [] {
+            let kind = task["kind"] as? String ?? "任务进程"
+            let pid = task["pid"] as? Int ?? 0
+            let exit = task["exited"] as? Bool == true ? "已退出" : "仍在运行"
+            lines.append("\(kind)（PID \(pid)，由应用管理）\(exit)")
+        }
+        let stateNames = ["cancelled": "已取消", "succeeded": "已完成", "failed": "失败", "running": "运行中", "queued": "等待中"]
+        for task in report["tasks"] as? [[String: Any]] ?? [] {
+            let kind = task["kind"] as? String ?? "后台任务"
+            let state = task["state"] as? String ?? ""
+            lines.append("\(kind) \(stateNames[state] ?? state)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func daemonExited(_ identity: DaemonIdentity) -> Bool {
+        if kill(identity.pid, 0) != 0 { return errno == ESRCH }
+        guard let start = try? runPS(["ps", "-p", String(identity.pid), "-o", "lstart="])
+            .trimmingCharacters(in: .whitespacesAndNewlines), !start.isEmpty else { return false }
+        return start != identity.start
+    }
+
+    private func sendDesktopRequest(_ payload: [String: Any], identity: DaemonIdentity?) -> [String: Any] {
+        let unverified: [String: Any] = ["ok": false, "reason": "desktop-ownership-unverified"]
+        let unavailable: [String: Any] = ["ok": false, "reason": "desktop-ipc-unavailable"]
+        guard let identity, let current = readDaemonIdentity(), current["pid"] as? Int == Int(identity.pid),
+              current["lstart"] as? String == identity.start, current["nonce"] as? String == identity.nonce,
+              kill(identity.pid, 0) == 0,
+              let start = try? runPS(["ps", "-p", String(identity.pid), "-o", "lstart="])
+                  .trimmingCharacters(in: .whitespacesAndNewlines), start == identity.start,
+              let record = readPrivateJSON(runtimeDir + "/desktop-control.json") as? [String: Any],
+              record["pid"] as? Int == Int(identity.pid), record["nonce"] as? String == identity.nonce,
+              let endpoint = record["endpoint"] as? String, endpoint.hasPrefix("/"),
+              let key = record["token"] as? String, key.count == 64 else { return unverified }
+
+        var node = stat()
+        let parent = URL(fileURLWithPath: endpoint).deletingLastPathComponent().path
+        guard lstat(parent, &node) == 0, (node.st_mode & S_IFMT) == S_IFDIR,
+              node.st_uid == geteuid(), (node.st_mode & 0o777) == 0o700,
+              lstat(endpoint, &node) == 0, (node.st_mode & S_IFMT) == S_IFSOCK,
+              node.st_uid == geteuid(), (node.st_mode & 0o777) == 0o600 else { return unverified }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return unavailable }
+        defer { close(fd) }
+        var enabled: Int32 = 1
+        var receiveTimeout = timeval(tv_sec: 65, tv_usec: 0)
+        var sendTimeout = timeval(tv_sec: 3, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout.size(ofValue: receiveTimeout))) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout.size(ofValue: sendTimeout))) == 0 else { return unavailable }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(endpoint.utf8CString).map { UInt8(bitPattern: $0) }
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return unavailable }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard connected else { return unavailable }
+        var peerUid: uid_t = 0
+        var peerGid: gid_t = 0
+        var peerPid: pid_t = 0
+        var peerSize = socklen_t(MemoryLayout.size(ofValue: peerPid))
+        guard getpeereid(fd, &peerUid, &peerGid) == 0, peerUid == geteuid(),
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerSize) == 0, peerPid == identity.pid else {
+            return unverified
+        }
+        var message = payload
+        message["token"] = key
+        guard var request = try? JSONSerialization.data(withJSONObject: message) else { return unavailable }
+        request.append(10)
+        let sent = request.withUnsafeBytes { bytes -> Bool in
+            guard let base = bytes.baseAddress else { return false }
+            var offset = 0
+            while offset < bytes.count {
+                let count = write(fd, base.advanced(by: offset), bytes.count - offset)
+                if count < 0 && errno == EINTR { continue }
+                if count <= 0 { return false }
+                offset += count
+            }
+            return true
+        }
+        guard sent else { return unavailable }
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while response.count < 1_048_576 {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            response.append(buffer, count: n)
+            if let newline = response.firstIndex(of: 10) {
+                guard let result = (try? JSONSerialization.jsonObject(with: response.prefix(upTo: newline))) as? [String: Any],
+                      result["ok"] as? Bool != true || result["daemonPid"] as? Int == Int(identity.pid) else { return unavailable }
+                return result
+            }
+        }
+        return unavailable
+    }
+
+    private func resolveNode() -> (String, String)? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: bundledNodePath) {
+            guard let expected = try? String(contentsOfFile: bundledNodeHashPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                  let actual = sha256File(bundledNodePath), actual == expected else {
+                emit(["stage": "node-verify", "ok": false, "reason": "bundled node hash mismatch"])
+                return nil
+            }
+            return (bundledNodePath, actual)
+        }
+        if let nodePath = env["MC001_NODE_BIN"], nodePath.hasPrefix("/"), let expected = env["MC001_NODE_SHA256"],
+           let actual = sha256File(nodePath), actual == expected {
+            emit(["stage": "node-verify", "ok": true, "source": "env"])
+            return (nodePath, actual)
+        }
+        emit(["stage": "node-verify", "ok": false, "reason": "no verified bundled node"])
+        return nil
+    }
+
+    private func startDaemon() {
+        guard let (nodePath, nodeHash) = resolveNode() else {
+            finish(code: 8)
+            return
+        }
+        try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true)
+        // 0600 滚动日志，避免 Pipe 不 drain 阻塞 daemon；daemon 不依赖本壳退出存活。
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: daemonLogPath),
+           let size = attrs[.size] as? Int, size > 5 * 1024 * 1024 {
+            try? FileManager.default.removeItem(atPath: daemonLogPath)
+        }
+        if !FileManager.default.fileExists(atPath: daemonLogPath) {
+            FileManager.default.createFile(atPath: daemonLogPath, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let logHandle = FileHandle(forWritingAtPath: daemonLogPath) else {
+            emit(["stage": "daemon-log", "ok": false])
+            finish(code: 9)
+            return
+        }
+        logHandle.seekToEndOfFile()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: nodePath)
+        process.arguments = [backendDir + "/server/main.js"]
+        var minimalEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": env["HOME"] ?? NSHomeDirectory(),
+            "TMPDIR": NSTemporaryDirectory(),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "MC001_DATA_DIR": dataDir,
+            "MC001_PORT": "0",
+            "MC001_SHELL_NONCE": daemonNonce,
+        ]
+        for name in ["MC001_BACKUPS_ENABLED", "MC001_ALLOW_HOT_BACKUPS", "MC001_JAVA_ROOTS", "MC001_JDK_ARCHIVE_ROOTS"] {
+            if let value = env[name], !value.isEmpty {
+                minimalEnv[name] = value
+            }
+        }
+        process.environment = minimalEnv
+        process.standardOutput = logHandle
+        process.standardError = logHandle
+        do {
+            try process.run()
+            daemon = process
+            daemonOwned = true
+            emit(["stage": "daemon-spawn", "ok": true, "pid": process.processIdentifier, "node": nodePath, "nodeSha256": nodeHash])
+        } catch {
+            emit(["stage": "daemon-spawn", "ok": false, "error": error.localizedDescription])
+            finish(code: 2)
+        }
+    }
+
+    /// Read a private bounded JSON file exactly: O_NOFOLLOW fd + fstat regular/owner/0600/single-link,
+    /// 1..65536 bytes, then JSON. Nil means missing/unsafe/corrupt (callers must fail closed if a lock owns it).
+    private func readPrivateJSON(_ path: String) -> Any? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(), (st.st_mode & 0o777) == 0o600, st.st_nlink == 1,
+              st.st_size > 0, st.st_size <= 65536 else { return nil }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while data.count < Int(st.st_size) {
+            let n = read(fd, &buffer, min(buffer.count, Int(st.st_size) - data.count))
+            if n <= 0 { return nil }
+            data.append(buffer, count: n)
+        }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private func readDaemonIdentity() -> [String: Any]? {
+        return readPrivateJSON(daemonJsonPath) as? [String: Any]
+    }
+
+    /// A corrupt/unreadable daemon.lock that exists is treated as owning the dataDir;
+    /// only a strictly readable lock with a dead PID permits spawning a new daemon.
+    private func daemonLockOwnsLiveProcess() -> Bool {
+        let lockPath = runtimeDir + "/daemon.lock"
+        var st = stat()
+        if lstat(lockPath, &st) != 0 { return errno != ENOENT }
+        guard let obj = readPrivateJSON(lockPath) as? [String: Any], let pid = obj["pid"] as? Int, pid > 0 else {
+            return true
+        }
+        let r = kill(pid_t(pid), 0)
+        return r == 0 || errno == EPERM
+    }
+
+    private func waitForSpawnedDaemonIdentity(pid: pid_t, expectedNonce: String, budgetSeconds: Int, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global().async {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let budget = UInt64(max(1, budgetSeconds)) * 1_000_000_000
+            while DispatchTime.now().uptimeNanoseconds - start < budget {
+                if let identity = self.readDaemonIdentity(),
+                   let savedPid = identity["pid"] as? Int, savedPid == Int(pid),
+                   let savedPort = identity["port"] as? Int, savedPort > 0, savedPort <= 65535,
+                   let savedNonce = identity["nonce"] as? String, savedNonce == expectedNonce {
+                    daemonPort = savedPort
+                    DispatchQueue.main.async { completion(true) }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            DispatchQueue.main.async { completion(false) }
+        }
+    }
+
+    private func waitForHealth(port: Int, expectedNonce: String?, budgetSeconds: Int, completion: @escaping (Bool, [String: Any]) -> Void) {
+        DispatchQueue.global().async {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let budget = UInt64(max(1, budgetSeconds)) * 1_000_000_000
+            while DispatchTime.now().uptimeNanoseconds - start < budget {
+                if let identity = self.healthIdentity(port: port, expectedNonce: expectedNonce) {
+                    DispatchQueue.main.async { completion(true, identity) }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            DispatchQueue.main.async { completion(false, [:]) }
+        }
+    }
+
+    /// 必须 200 + JSON app 身份；非 2xx/HTML 不当作健康（避免端口碰撞连错服务）。
+    private func healthIdentity(port: Int, expectedNonce: String? = nil) -> [String: Any]? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 2
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: [String: Any]? = nil
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            defer { semaphore.signal() }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["app"] as? String == "mc001-backend" else { return }
+            if let expectedNonce, json["nonce"] as? String != expectedNonce { return }
+            result = json
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 2.5)
+        return result
+    }
+
+    private func readToken(budgetSeconds: Int, completion: @escaping (Bool) -> Void) {
+        let tokenPath = runtimeDir + "/session-token"
+        DispatchQueue.global().async {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let budget = UInt64(max(1, budgetSeconds)) * 1_000_000_000
+            while DispatchTime.now().uptimeNanoseconds - start < budget {
+                if let text = self.readTokenStrict(path: tokenPath) {
+                    self.token = text
+                    DispatchQueue.main.async { completion(true) }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            DispatchQueue.main.async { completion(false) }
+        }
+    }
+
+    /// 令牌文件必须：普通文件、当前用户所有、mode 0600、非 symlink、单硬链接；用 O_NOFOLLOW 打开。
+    private func readTokenStrict(path: String) -> String? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == geteuid(),
+              (st.st_mode & 0o777) == 0o600, st.st_nlink == 1 else {
+            emit(["stage": "token-check", "ok": false, "reason": "lstat/owner/mode/link check failed"])
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var buffer = [UInt8](repeating: 0, count: 512)
+        let count = read(fd, &buffer, buffer.count)
+        guard count > 0 else { return nil }
+        let text = String(bytes: buffer[0..<count], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let text, text.count >= 32 else { return nil }
+        return text
+    }
+
+    private func sha256File(_ path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// stdout-safe health summary: never emit nonce or the full /health identity.
+    private func healthSummary(_ identity: [String: Any]) -> [String: Any] {
+        var summary: [String: Any] = ["verified": true]
+        if let app = identity["app"] as? String { summary["app"] = app }
+        if let version = identity["version"] as? String { summary["version"] = version }
+        return summary
+    }
+
+    private func writeState(identity: [String: Any]) {
+        let lstart = (try? runPS(["ps", "-p", String(daemon?.processIdentifier ?? 0), "-o", "lstart="]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // shell-state.json is 0600. No nonce/token/path is needed by any current
+        // reader; keep only local IPC identity fields (pid/port/lstart/timing).
+        let state: [String: Any] = [
+            "pid": daemon?.processIdentifier ?? 0,
+            "port": daemonPort,
+            "lstart": lstart,
+            "startedAtMs": Int(Date().timeIntervalSince1970 * 1000),
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: statePath), options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: statePath)
+        }
+    }
+
+    /// 若已存在受验证 daemon（同 dataDir），直接附着：daemon.json(0600) + pid/lstart + health nonce。
+    private func attachExistingDaemon() -> Bool {
+        guard let identity = readDaemonIdentity() else {
+            if daemonLockOwnsLiveProcess() {
+                emit(["stage": "attach", "ok": false, "reason": "daemon identity unreadable/corrupt while daemon.lock owns dataDir"])
+                finish(code: 8)
+                return true
+            }
+            return false
+        }
+        guard let pid = identity["pid"] as? Int, let savedPort = identity["port"] as? Int, pid > 0,
+              let savedNonce = identity["nonce"] as? String, !savedNonce.isEmpty,
+              let savedLstart = identity["lstart"] as? String, !savedLstart.isEmpty else {
+            emit(["stage": "attach", "ok": false, "reason": "malformed daemon identity"])
+            finish(code: 8)
+            return true
+        }
+        let alive = kill(pid_t(pid), 0)
+        if alive != 0 && errno == ESRCH {
+            if daemonLockOwnsLiveProcess() {
+                emit(["stage": "attach", "ok": false, "reason": "daemon.json pid dead but daemon.lock owns dataDir"])
+                finish(code: 8)
+                return true
+            }
+            return false
+        }
+        if alive != 0 && errno == EPERM {
+            emit(["stage": "attach", "ok": false, "reason": "live pid not inspectable (EPERM)"])
+            finish(code: 8)
+            return true
+        }
+        guard alive == 0 else {
+            emit(["stage": "attach", "ok": false, "reason": "live pid check failed"])
+            finish(code: 8)
+            return true
+        }
+        let currentLstart = (try? runPS(["ps", "-p", String(pid), "-o", "lstart="]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard currentLstart.count > 0 else {
+            emit(["stage": "attach", "ok": false, "reason": "unable to read live pid lstart"])
+            finish(code: 8)
+            return true
+        }
+        guard currentLstart == savedLstart else {
+            emit(["stage": "attach", "ok": false, "reason": "live pid lstart mismatch; refusing to spawn duplicate"])
+            finish(code: 8)
+            return true
+        }
+        // Identity is live (pid/lstart). Do not spawn a second daemon while health is
+        // temporarily unavailable: bounded total deadline, then fail closed.
+        waitForHealth(port: savedPort, expectedNonce: savedNonce, budgetSeconds: 10) { ok, health in
+            guard ok else {
+                emit(["stage": "attach", "ok": false, "reason": "existing daemon identity live but health/nonce unavailable", "pid": pid, "port": savedPort])
+                self.finish(code: 8)
+                return
+            }
+            daemonPort = savedPort
+            self.daemonOwned = false
+            self.verifiedDaemon = DaemonIdentity(pid: pid_t(pid), nonce: savedNonce, start: savedLstart)
+            emit(["stage": "attach", "ok": true, "pid": pid, "port": savedPort, "identity": self.healthSummary(health)])
+            self.readToken(budgetSeconds: 5) { tokenOk in
+                guard tokenOk else { self.finish(code: 3); return }
+                emit(["stage": "daemon-health", "ok": true, "attached": true, "port": savedPort, "identity": self.healthSummary(health)])
+                self.loadUI()
+            }
+        }
+        return true
+    }
+
+    private func runPS(_ args: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = Array(args.dropFirst())
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        func respond(_ state: String, reason: String? = nil) {
+            var reply = ["state": state]
+            if let reason { reply["reason"] = reason }
+            replyHandler(reply, nil)
+        }
+        let origin = message.frameInfo.securityOrigin
+        let page = message.frameInfo.request.url?.path ?? ""
+        guard message.webView === webView, message.frameInfo.isMainFrame,
+              origin.protocol == "http", origin.host == "127.0.0.1", origin.port == daemonPort,
+              page == "/app" || page.hasPrefix("/app/"), let identity = verifiedDaemon else {
+            respond("error", reason: "FORBIDDEN")
+            return
+        }
+        if message.name == "chooseImportDirectory" {
+            guard message.body is NSNull else { respond("error", reason: "FORBIDDEN"); return }
+            chooseImportDirectory(identity, replyHandler: replyHandler)
+            return
+        }
+        if message.name == "setInstanceMenuContext" {
+            updateInstanceMenuContext(message.body)
+            replyHandler(true, nil)
+            return
+        }
+        if message.name == "revealDownloadResource" {
+            guard let resource = message.body as? [String: String], let kind = resource["kind"], let id = resource["id"],
+                  ["runtime", "core-cache", "core", "component", "archive", "installer", "imported-mod", "inbox-file"].contains(kind),
+                  id.count <= 224, Set(resource.keys).isSubset(of: ["kind", "id", "instanceId"]),
+                  (resource["instanceId"]?.count ?? 0) <= 36, window?.isVisible == true, !stopInProgress else {
+                respond("error", reason: "FORBIDDEN")
+                return
+            }
+            let request: [String: Any] = ["action": "downloads.reveal", "resource": resource, "sessionToken": token]
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = self.sendDesktopRequest(request, identity: identity)
+                DispatchQueue.main.async {
+                    guard result["ok"] as? Bool == true, let file = result["file"] as? String,
+                          file.hasPrefix("/"), let dev = result["device"] as? NSNumber, let ino = result["inode"] as? NSNumber else {
+                        respond("error", reason: "DOWNLOAD_LOCATION_UNAVAILABLE")
+                        return
+                    }
+                    var info = stat()
+                    var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+                    guard file.withCString({ realpath($0, &resolved) != nil }), String(cString: resolved) == file,
+                          lstat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+                          info.st_dev == dev.int32Value, info.st_ino == ino.uint64Value,
+                          self.window?.isVisible == true else {
+                        respond("error", reason: "DOWNLOAD_LOCATION_UNAVAILABLE")
+                        return
+                    }
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+                    respond("revealed")
+                }
+            }
+            return
+        }
+        guard message.name == "confirmInstanceEula",
+              let instanceId = message.body as? String, UUID(uuidString: instanceId) != nil,
+              let hostWindow = window, hostWindow.isVisible else {
+            respond("error", reason: "FORBIDDEN")
+            return
+        }
+        guard !eulaInProgress, !stopInProgress else {
+            respond("error", reason: "INSTANCE_BUSY")
+            return
+        }
+        eulaInProgress = true
+        let session = token
+        DispatchQueue.global(qos: .userInitiated).async {
+            let request = ["instanceId": instanceId, "sessionToken": session]
+            let prepared = self.sendDesktopRequest(request.merging(["action": "eula.prepare"]) { _, new in new }, identity: identity)
+            DispatchQueue.main.async {
+                guard prepared["ok"] as? Bool == true, prepared["instanceId"] as? String == instanceId else {
+                    self.eulaInProgress = false
+                    respond("error", reason: prepared["reason"] as? String)
+                    return
+                }
+                if prepared["state"] as? String == "accepted" {
+                    self.eulaInProgress = false
+                    respond("accepted")
+                    return
+                }
+                guard let challenge = prepared["challenge"] as? String, let name = prepared["name"] as? String,
+                      hostWindow.isVisible else {
+                    self.eulaInProgress = false
+                    respond("error", reason: "EULA_CONFIRMATION_EXPIRED")
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = "同意 Minecraft EULA？"
+                alert.informativeText = "实例：\(name)\n\(instanceId)\n\n请阅读 Minecraft 官方协议。仅在你同意协议时，点击「我同意」。"
+                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "我同意")
+                alert.addButton(withTitle: "查看官方协议")
+                alert.beginSheetModal(for: hostWindow) { choice in
+                    let accepted = choice == .alertSecondButtonReturn
+                    if choice == .alertThirdButtonReturn,
+                       let official = URL(string: "https://www.minecraft.net/en-us/eula") {
+                        NSWorkspace.shared.open(official)
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let payload = request.merging(["action": accepted ? "eula.confirm" : "eula.cancel", "challenge": challenge]) { _, new in new }
+                        let result = self.sendDesktopRequest(payload, identity: identity)
+                        DispatchQueue.main.async {
+                            self.eulaInProgress = false
+                            if !accepted { respond("cancelled") }
+                            else if result["ok"] as? Bool == true, result["state"] as? String == "accepted",
+                                    result["instanceId"] as? String == instanceId { respond("accepted") }
+                            else { respond("error", reason: result["reason"] as? String) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func chooseImportDirectory(_ identity: DaemonIdentity, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let window, window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
+              !directoryPickerInProgress, !eulaInProgress, !stopInProgress else {
+            replyHandler(["state": "error", "reason": "DIRECTORY_PICKER_BUSY"], nil)
+            return
+        }
+        directoryPickerInProgress = true
+        let panel = NSOpenPanel()
+        panel.title = "选择整合包目录"
+        panel.prompt = "选择目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        let smokeChoice = isSmoke && env["MC001_SHELL_SMOKE_IMPORT_ROOT"] != nil ? directoryPickerSmokeChoice : nil
+        if let smokeChoice { panel.directoryURL = smokeChoice }
+
+        panel.beginSheetModal(for: window) { response in
+            let selected = response == .OK ? panel.url : smokeChoice
+            guard let url = selected else {
+                self.directoryPickerInProgress = false
+                replyHandler(["state": "cancelled"], nil)
+                return
+            }
+            let session = self.token
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result: [String: Any]
+                if let id = try? stageImportDirectory(url) {
+                    result = self.sendDesktopRequest(["action": "imports.inspect-directory", "stageId": id,
+                        "sessionToken": session], identity: identity)
+                    // Only a validated IPC response transfers ownership to the daemon.
+                    if result["ok"] as? Bool != true {
+                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: runtimeDir)
+                            .appendingPathComponent("desktop-imports").appendingPathComponent(id))
+                    }
+                } else {
+                    result = ["ok": false, "reason": "DIRECTORY_UNREADABLE_OR_UNSAFE"]
+                }
+                DispatchQueue.main.async {
+                    self.directoryPickerInProgress = false
+                    if result["ok"] as? Bool == true, let inspected = result["inspection"] {
+                        replyHandler(["state": "inspected", "inspection": inspected], nil)
+                    } else {
+                        replyHandler(["state": "error", "reason": result["reason"] as? String ?? "IMPORT_INSPECT_FAILED"], nil)
+                    }
+                }
+            }
+        }
+        if isSmoke && env["MC001_SHELL_SMOKE_IMPORT_ROOT"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                emit(["stage": "directory-picker-panel", "attached": window.attachedSheet === panel,
+                      "directoriesOnly": panel.canChooseDirectories && !panel.canChooseFiles,
+                      "scenario": smokeChoice == nil ? "cancel" : "fixture-selection"])
+                // AppKit's remote file panel does not implement programmatic ok:.
+                // For smoke only, close the real sheet then hand in the fixture URL.
+                panel.cancel(nil)
+            }
+        }
+    }
+
+    private func updateInstanceMenuContext(_ body: Any) {
+        instanceMenuContext = nil
+        guard let payload = body as? [String: Any],
+              let id = payload["instanceId"] as? String, UUID(uuidString: id) != nil,
+              let name = payload["name"] as? String,
+              let keys = payload["actions"] as? [String], keys.count <= InstanceMenuAction.allCases.count else { return }
+        let actions = keys.compactMap(InstanceMenuAction.init(rawValue:))
+        guard actions.count == keys.count else { return }
+        instanceMenuContext = InstanceMenuContext(instanceId: id, name: String(name.prefix(80)), actions: Set(actions))
+    }
+
+    func makeInstanceMenu() -> NSMenuItem {
+        let item = NSMenuItem(title: "实例", action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: item.title)
+        menu.delegate = self
+        menu.addItem(withTitle: "未选择实例", action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        for action in InstanceMenuAction.allCases {
+            let command = menu.addItem(withTitle: action.title, action: #selector(performInstanceMenuAction(_:)), keyEquivalent: "")
+            command.target = self
+            command.representedObject = action.rawValue
+        }
+        item.submenu = menu
+        return item
+    }
+
+    private var activeInstanceMenuContext: InstanceMenuContext? {
+        guard let window, window.isVisible, !window.isMiniaturized, window.isKeyWindow, NSApp.isActive,
+              window.attachedSheet == nil, !eulaInProgress, !stopInProgress else { return nil }
+        return instanceMenuContext
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.items.first?.title = activeInstanceMenuContext?.name ?? "未选择实例"
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let key = menuItem.representedObject as? String, let action = InstanceMenuAction(rawValue: key) else { return false }
+        return activeInstanceMenuContext?.actions.contains(action) == true
+    }
+
+    @objc private func performInstanceMenuAction(_ item: NSMenuItem) {
+        guard validateMenuItem(item), let key = item.representedObject as? String, let context = activeInstanceMenuContext else { return }
+        webView?.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('mc001-instance-menu-action', { detail }));",
+            arguments: ["detail": ["instanceId": context.instanceId, "action": key]],
+            in: nil, in: .page, completionHandler: nil
+        )
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        instanceMenuContext = nil
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        instanceMenuContext = nil
+    }
+
+    private func loadUI() {
+        let config = WKWebViewConfiguration()
+        if verifiedDaemon != nil {
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "confirmInstanceEula")
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chooseImportDirectory")
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "setInstanceMenuContext")
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "revealDownloadResource")
+        }
+        config.userContentController.addUserScript(
+            WKUserScript(source: authInjectionJS(token: token), injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), configuration: config)
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        webView = web
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "MC-001 控制台"
+        window.isReleasedWhenClosed = false
+        window.contentView = web
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+        NSApp.activate(ignoringOtherApps: !isSmoke)
+
+        let url = URL(string: "http://127.0.0.1:\(daemonPort)/app/")!
+        web.load(URLRequest(url: url))
+        emit(["stage": "webview-load", "url": url.absoluteString])
+    }
+
+    func restoreMainWindow(_ app: NSApplication) {
+        // AppKit counts minimized windows as visible in the reopen callback.
+        // Use the retained window's actual state and keep its WebView session.
+        guard let window else { return }
+        if smokeReopen && reopenSmokeStarted {
+            emit(["stage": "system-reopen", "miniaturized": window.isMiniaturized, "visible": window.isVisible])
+        }
+        app.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @MainActor
+    private func smokeInstanceMenu(_ web: WKWebView) async throws {
+        enum Check: Error { case failed(String) }
+        func require(_ value: Bool, _ label: String) throws {
+            guard value else { throw Check.failed(label) }
+            emit(["stage": "instance-menu-check", "check": label, "ok": true])
+        }
+        func until(_ label: String, _ condition: () async throws -> Bool) async throws {
+            for _ in 0..<60 {
+                if try await condition() { return }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            throw Check.failed(label)
+        }
+        func evaluate(_ code: String, arguments: [String: Any] = [:]) async throws -> Any? {
+            try await withCheckedThrowingContinuation { continuation in
+                web.callAsyncJavaScript(code, arguments: arguments, in: nil, in: .page) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+
+        guard let menu = NSApp.mainMenu?.item(withTitle: "实例")?.submenu, let window else {
+            throw Check.failed("native menu exists")
+        }
+        let commands = Dictionary(uniqueKeysWithValues: menu.items.compactMap { item -> (String, NSMenuItem)? in
+            guard let key = item.representedObject as? String else { return nil }
+            return (key, item)
+        })
+        try require(commands.count == InstanceMenuAction.allCases.count, "native menu items registered")
+        restoreMainWindow(NSApp)
+        menu.update()
+        try require(menu.items.first?.title == "未选择实例" && commands.values.allSatisfy { !$0.isEnabled }, "no instance disables all commands")
+
+        let seeded = try await evaluate("""
+            const instances = [];
+            for (const name of ['菜单测试 A', '菜单测试 B']) {
+              const response = await fetch('/api/v1/instances', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ name, mcVersion: '1.21.4', core: 'paper', port: null })
+              });
+              if (response.status !== 201) throw Error('create fixture ' + response.status);
+              instances.push((await response.json()).instance.id);
+            }
+            return instances;
+            """) as? [String]
+        guard let seeded, seeded.count == 2 else { throw Check.failed("two isolated instances") }
+        func select(_ index: Int, _ name: String) async throws {
+            _ = try await evaluate("location.hash = '#/instance/' + id + '/overview'; return true;", arguments: ["id": seeded[index]])
+            try await until("instance menu is scoped to " + name) {
+                menuNeedsUpdate(menu)
+                menu.update()
+                return menu.items.first?.title == name && commands["core"]?.isEnabled == true
+            }
+            try require(true, "context follows " + name)
+        }
+        func invoke(_ key: String, _ index: Int, _ suffix: String) async throws {
+            menu.update()
+            guard let item = commands[key], item.isEnabled, let action = item.action else {
+                throw Check.failed("enabled " + key)
+            }
+            try require(NSApp.sendAction(action, to: item.target, from: item), "native action " + key)
+            try await until("route " + suffix) {
+                try await evaluate("return location.hash === expected && !document.querySelector('nav.instance-section-links');",
+                    arguments: ["expected": "#/instance/\(seeded[index])/\(suffix)"]) as? Bool == true
+            }
+        }
+        try await select(0, "菜单测试 A")
+        try await invoke("players", 0, "console/players")
+        try await invoke("tasks", 0, "tasks")
+        let task = try await evaluate("""
+            const result = await fetch('/api/v1/instances/' + id + '/backups', {
+              method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+            });
+            if (result.status !== 202) throw Error('create task fixture ' + result.status);
+            return (await result.json()).operation.id;
+            """, arguments: ["id": seeded[0]]) as? String
+        guard let task else { throw Check.failed("create task fixture") }
+        _ = try await evaluate("location.hash = route; return true;",
+            arguments: ["route": "#/instance/\(seeded[0])/tasks/\(task)"])
+        try await until("task detail mounted") {
+            try await evaluate("return !!document.getElementById('instance-task-detail-title');") as? Bool == true
+        }
+        try await invoke("logs", 0, "console/logs")
+        try await until("return to task is available") {
+            menu.update()
+            return commands["returnTask"]?.isEnabled == true
+        }
+        try await invoke("returnTask", 0, "tasks/\(task)")
+        try await invoke("logs", 0, "console/logs")
+        try await invoke("overview", 0, "overview")
+        try await invoke("java", 0, "overview/java")
+        try await invoke("core", 0, "overview/core")
+        _ = try await evaluate("document.getElementById('tab-config').click(); return true;")
+        try await until("config toolbar shortcut removed") {
+            try await evaluate("""
+                const panel = document.getElementById('panel-config');
+                return !!panel && ![...panel.querySelectorAll('button')].some(button => button.textContent === '打开服务器属性');
+                """) as? Bool == true
+        }
+        try await invoke("properties", 0, "properties")
+        try await select(1, "菜单测试 B")
+        try await invoke("players", 1, "console/players")
+        window.miniaturize(nil)
+        try await until("minimized window") { window.isMiniaturized }
+        menu.update()
+        try require(commands.values.allSatisfy { !$0.isEnabled }, "minimized window disables commands")
+        restoreMainWindow(NSApp)
+        try await until("restored window") { window.isKeyWindow && NSApp.isActive }
+        try await invoke("overview", 1, "overview")
+        try await until("first launch available") {
+            try await evaluate("""
+                const button = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '启动（本机）');
+                if (!button || button.disabled) return false;
+                button.click();
+                return true;
+                """) as? Bool == true
+        }
+        try await until("first launch core and Java links") {
+            try await evaluate("""
+                const buttons = [...document.querySelectorAll('[role="dialog"] button')].map(button => button.textContent.trim());
+                return buttons.includes('打开核心安装') && buttons.includes('打开 Java 绑定');
+                """) as? Bool == true
+        }
+        try require(true, "first-launch guidance preserves core and Java actions")
+    }
+
+    @MainActor
+    private func smokeDirectoryPicker(_ web: WKWebView, fixture: String) async throws {
+        enum Check: Error { case failed(String) }
+        guard fixture.hasPrefix("/private/tmp/mc001-directory-fixture.") else { throw Check.failed("isolated fixture required") }
+        func check(_ ok: Bool, _ label: String) throws {
+            guard ok else { throw Check.failed(label) }
+            emit(["stage": "directory-picker-check", "check": label, "ok": true])
+        }
+        func evaluate(_ code: String) async throws -> Any? {
+            try await withCheckedThrowingContinuation { continuation in
+                web.callAsyncJavaScript(code, arguments: [:], in: nil, in: .page) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+        func wait(_ code: String, _ label: String) async throws {
+            for _ in 0..<160 {
+                if try await evaluate(code) as? Bool == true { return }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            throw Check.failed(label)
+        }
+        func clickPicker() async throws {
+            _ = try await evaluate("""
+                const button = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '选择目录…');
+                if (!button || button.disabled) throw Error('picker unavailable');
+                button.click();
+                return true;
+                """)
+        }
+        restoreMainWindow(NSApp)
+        _ = try await evaluate("location.hash = '#/library/imports'; return true;")
+        let ready = "return [...document.querySelectorAll('button')].some(button => button.textContent.trim() === '选择目录…' && !button.disabled);"
+        try await wait(ready, "native picker entry")
+        try await clickPicker()
+        try await wait(ready, "cancel returns")
+        let stageRoot = runtimeDir + "/desktop-imports"
+        try check(!FileManager.default.fileExists(atPath: stageRoot), "cancel creates no stage")
+        try await wait(#"return !document.querySelector('[aria-label="导入预检结果"]');"#, "cancel creates no plan")
+        let root = URL(fileURLWithPath: fixture, isDirectory: true)
+        for invalid in ["软链包", "权限包"] {
+            let selected = root.appendingPathComponent(invalid)
+            try check((try? stageImportDirectory(selected)) == nil, "unsafe staging rejects " + invalid)
+        }
+        directoryPickerSmokeChoice = root.appendingPathComponent("中文 整合包", isDirectory: true)
+        try await clickPicker()
+        try await wait(#"return !!document.querySelector('[aria-label="导入预检结果"]');"#, "selected directory preflight")
+        try await wait("""
+            const button = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '确认创建新实例');
+            const response = await fetch('/api/v1/instances');
+            return !!button?.disabled && (await response.json()).items.length === 0;
+            """, "inspection creates no instance and requires confirmation")
+        _ = try await evaluate("""
+            const pane = document.querySelector('[aria-label="创建新实例（导入计划提交）"]');
+            pane.querySelector('input[type=checkbox]').click();
+            [...pane.querySelectorAll('button')].find(button => button.textContent.trim() === '确认创建新实例').click();
+            return true;
+            """)
+        try await wait("return document.body.innerText.includes('已创建新实例：');", "confirmed import")
+        try check(true, "native panel and WebView committed selected directory")
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
+        guard isSmoke else { return }
+        if let key = env["MC001_SHELL_SMOKE_DOWNLOAD_KEY"], key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
+            Task { @MainActor in
+                do {
+                    let found = try await webView.callAsyncJavaScript("""
+                        location.hash = '#/library/cores';
+                        const button = async (root, label) => {
+                          for (let i = 0; i < 80; i++) {
+                            const match = [...root.querySelectorAll('button')].find(el => el.textContent.trim() === label && !el.disabled);
+                            if (match) return match;
+                            await new Promise(r => setTimeout(r, 100));
+                          }
+                          throw Error('Missing action: ' + label);
+                        };
+                        (await button(document, '文件管理')).click();
+                        (await button(document, '在 Finder 显示')).click();
+                        for (let i = 0; i < 80 && !document.body.innerText.includes('已请求 Finder 显示文件'); i++)
+                          await new Promise(r => setTimeout(r, 100));
+                        const rejected = await window.webkit.messageHandlers.revealDownloadResource.postMessage({kind:'core-cache', id:key, path:'/etc/passwd'});
+                        return document.body.innerText.includes('已请求 Finder 显示文件') && rejected.state === 'error';
+                        """, arguments: ["key": key], in: nil, contentWorld: .page)
+                    let ok = found as? Bool == true
+                    emit(["stage": "download-resource-finder", "ok": ok])
+                    self.finish(code: ok ? 0 : 12)
+                } catch {
+                    emit(["stage": "download-resource-finder", "ok": false, "reason": String(describing: error)])
+                    self.finish(code: 12)
+                }
+            }
+            return
+        }
+        if let fixture = env["MC001_SHELL_SMOKE_IMPORT_ROOT"] {
+            Task { @MainActor in
+                do {
+                    try await self.smokeDirectoryPicker(webView, fixture: fixture)
+                    self.finish(code: 0)
+                } catch {
+                    emit(["stage": "directory-picker-failure", "reason": String(describing: error)])
+                    self.finish(code: 11)
+                }
+            }
+            return
+        }
+        if env["MC001_SHELL_SMOKE_INSTANCE_MENU"] == "1" {
+            Task { @MainActor in
+                do {
+                    try await self.smokeInstanceMenu(webView)
+                    self.finish(code: 0)
+                } catch {
+                    emit(["stage": "instance-menu-failure", "reason": String(describing: error)])
+                    self.finish(code: 10)
+                }
+            }
+            return
+        }
+        if smokeReopen {
+            guard !reopenSmokeStarted, let window else { return }
+            reopenSmokeStarted = true
+            // Allow the initial Launch Services event and focus transition to settle.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                window.miniaturize(nil)
+                self.observeReopenSmokeWindow(window, validation: { window.isMiniaturized }, stage: "window-minimized") {
+                    self.observeReopenSmokeWindow(window, validation: {
+                        !window.isMiniaturized && window.isVisible && window.isKeyWindow && NSApp.isActive
+                    }, stage: "window-restored") {
+                        window.performClose(nil)
+                        self.observeReopenSmokeWindow(window, validation: { !window.isVisible }, stage: "window-closed") {
+                            self.observeReopenSmokeWindow(window, validation: {
+                                window.isVisible && window.isKeyWindow && NSApp.isActive
+                            }, stage: "closed-window-restored") {
+                                NSApp.terminate(nil)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(smokeHoldMs) / 1000.0) {
+            webView.evaluateJavaScript(
+                "({title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 400), theme: document.documentElement.dataset.theme || null, eulaBridge: typeof window.webkit?.messageHandlers?.confirmInstanceEula?.postMessage === 'function'})"
+            ) { value, error in
+                if let dict = value as? [String: Any] {
+                    emit(["stage": "smoke-check", "title": dict["title"] ?? "", "text": dict["text"] ?? "", "theme": dict["theme"] ?? "", "eulaBridge": dict["eulaBridge"] ?? false])
+                    let text = (dict["text"] as? String) ?? ""
+                    let ok = dict["title"] as? String == "MC-001 服务器控制台" && (text.contains("实例概览") || text.contains("实例"))
+                    if ok && smokeStopAndQuit { self.stopAndQuit() }
+                    else { self.finish(code: ok ? 0 : 4) }
+                } else {
+                    emit(["stage": "smoke-check", "ok": false, "error": error?.localizedDescription ?? "no result"])
+                    self.finish(code: 5)
+                }
+            }
+        }
+    }
+
+    private func observeReopenSmokeWindow(
+        _ window: NSWindow, validation: @escaping () -> Bool, stage: String, remaining: Int = 70,
+        completion: @escaping () -> Void
+    ) {
+        if self.window === window && validation() {
+            emit(["stage": stage, "ok": true, "pid": getpid()])
+            completion()
+        } else if remaining == 0 {
+            emit(["stage": stage, "ok": false, "miniaturized": window.isMiniaturized,
+                  "visible": window.isVisible, "key": window.isKeyWindow, "active": NSApp.isActive])
+            finish(code: 9)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.observeReopenSmokeWindow(
+                    window, validation: validation, stage: stage, remaining: remaining - 1, completion: completion
+                )
+            }
+        }
+    }
+
+    // 安全导航：主窗口只允许本机后端同源；外链交给系统默认浏览器，不在 WebView 内打开。
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let allowedHosts = ["127.0.0.1", "localhost"]
+        if url.scheme == "http", let host = url.host, allowedHosts.contains(host), url.port == daemonPort {
+            decisionHandler(.allow)
+            return
+        }
+        if url.scheme == "http" || url.scheme == "https" {
+            emit(["stage": "external-link", "url": url.absoluteString, "action": "open-in-default-browser"])
+            NSWorkspace.shared.open(url)
+        } else {
+            emit(["stage": "blocked-navigation", "url": url.absoluteString, "scheme": url.scheme ?? ""])
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, url.scheme == "http" || url.scheme == "https" {
+            emit(["stage": "external-link", "url": url.absoluteString, "action": "open-in-default-browser"])
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
+    private func finish(code: Int32) {
+        if finished { return }
+        finished = true
+        watchdogItem?.cancel()
+        emit(["stage": "shell-exit", "code": code])
+        if isSmoke {
+            // 仅测试夹具清理自己 spawn 的 daemon；不是用户停止服务路径。
+            if daemonOwned && !smokeKeepDaemon && !smokeStopAndQuit && daemon?.isRunning == true { daemon?.terminate() }
+            emit(["stage": "smoke-cleanup", "owned": daemonOwned, "keepDaemon": smokeKeepDaemon])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(code) }
+        } else {
+            exit(code)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // 关闭窗口不退出、不停止 daemon；显式「退出应用」才结束界面进程。
+        return false
+    }
+
+}
+
+func authInjectionJS(token: String) -> String {
+    let data = try? JSONSerialization.data(withJSONObject: [token], options: [])
+    let array = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+    let jsonToken = String(array.dropFirst().dropLast())
+    return """
+    (() => {
+      const token = \(jsonToken);
+      const originalFetch = window.fetch;
+      window.fetch = function(input, init) {
+        init = init || {};
+        try {
+          const raw = typeof input === 'string' ? input : (input && input.url) || String(input);
+          const url = new URL(raw, location.href);
+          if (url.origin === location.origin) {
+            const headers = new Headers(init.headers || {});
+            headers.set('Authorization', 'Bearer ' + token);
+            init = Object.assign({}, init, { headers });
+          }
+        } catch (e) { /* 非 http(s) 或不合法 URL 不注入 */ }
+        return originalFetch.call(this, input, init);
+      };
+    })();
+    """
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let shell = Shell()
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        shell.applicationDidFinishLaunching(notification)
+        buildMenu()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        shell.restoreMainWindow(sender)
+        return false
+    }
+
+    private func buildMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "退出界面（服务继续运行）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let stopItem = NSMenuItem(title: "停止服务并退出", action: #selector(stopServiceAndQuit), keyEquivalent: "")
+        stopItem.target = self
+        appMenu.addItem(stopItem)
+        appItem.submenu = appMenu
+        mainMenu.addItem(shell.makeInstanceMenu())
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func stopServiceAndQuit() {
+        shell.requestStopAndQuit()
+    }
+}
+
+let application = NSApplication.shared
+application.setActivationPolicy(.regular)
+let delegate = AppDelegate()
+application.delegate = delegate
+application.run()
+
+// Snapshot the directory selected in NSOpenPanel. Descriptor-relative opens keep
+// child lookups inside directory handles even if the source is renamed during a copy.
+private struct DirectorySelectionError: Error {}
+
+private func stageImportDirectory(_ source: URL) throws -> String {
+    let manager = FileManager.default
+    let id = UUID().uuidString.lowercased()
+    let root = URL(fileURLWithPath: runtimeDir, isDirectory: true)
+        .resolvingSymlinksInPath().appendingPathComponent("desktop-imports", isDirectory: true)
+    let normalizedSource = source.resolvingSymlinksInPath().standardizedFileURL.path
+    if normalizedSource == "/" || root.path == normalizedSource || root.path.hasPrefix(normalizedSource + "/") {
+        throw DirectorySelectionError()
+    }
+    let sourceFD = open(source.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard sourceFD >= 0 else { throw DirectorySelectionError() }
+    defer { close(sourceFD) }
+    if mkdir(root.path, 0o700) != 0 && errno != EEXIST { throw DirectorySelectionError() }
+    var rootInfo = stat()
+    guard lstat(root.path, &rootInfo) == 0, (rootInfo.st_mode & S_IFMT) == S_IFDIR,
+          rootInfo.st_uid == geteuid(), (rootInfo.st_mode & 0o777) == 0o700,
+          try manager.contentsOfDirectory(atPath: root.path).count < 4 else { throw DirectorySelectionError() }
+
+    let stage = root.appendingPathComponent(id, isDirectory: true)
+    guard mkdir(stage.path, 0o700) == 0 else { throw DirectorySelectionError() }
+    var completed = false
+    defer { if !completed { try? manager.removeItem(at: stage) } }
+    var entries = 0
+    var bytes: Int64 = 0
+    let disk = try stage.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity ?? 0
+    let budget = min(Int64(4) << 30, Int64(disk) - (256 << 20))
+
+    func copyFile(_ input: Int32, _ target: URL, _ size: Int64) throws {
+        let output = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw DirectorySelectionError() }
+        defer { close(output) }
+        var buffer = [UInt8](repeating: 0, count: 128 * 1024)
+        var copied: Int64 = 0
+        try buffer.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { throw DirectorySelectionError() }
+            while true {
+                let n = read(input, base, buffer.count)
+                if n < 0 && errno == EINTR { continue }
+                if n == 0 { break }
+                guard n > 0, Int64(n) <= size - copied else { throw DirectorySelectionError() }
+                var offset = 0
+                while offset < n {
+                    let written = write(output, base.advanced(by: offset), n - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    guard written > 0 else { throw DirectorySelectionError() }
+                    offset += written
+                }
+                copied += Int64(n)
+            }
+        }
+        guard copied == size else { throw DirectorySelectionError() }
+    }
+
+    func visit(_ fd: Int32, _ target: URL, depth: Int) throws {
+        guard depth <= 64 else { throw DirectorySelectionError() }
+        let scanFD = dup(fd)
+        guard scanFD >= 0 else { throw DirectorySelectionError() }
+        guard let dir = fdopendir(scanFD) else { close(scanFD); throw DirectorySelectionError() }
+        defer { closedir(dir) }
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                if errno != 0 { throw DirectorySelectionError() }
+                break
+            }
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
+            guard let name else { throw DirectorySelectionError() }
+            if name == "." || name == ".." || name == ".DS_Store" { continue }
+            entries += 1
+            guard entries <= 20_000 else { throw DirectorySelectionError() }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw DirectorySelectionError() }
+            let kind = info.st_mode & S_IFMT
+            guard kind == S_IFDIR || (kind == S_IFREG && info.st_nlink == 1) else { throw DirectorySelectionError() }
+            let child = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (kind == S_IFDIR ? O_DIRECTORY : 0))
+            guard child >= 0 else { throw DirectorySelectionError() }
+            defer { close(child) }
+            var opened = stat()
+            guard fstat(child, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+                  (opened.st_mode & S_IFMT) == kind else { throw DirectorySelectionError() }
+            let next = target.appendingPathComponent(name, isDirectory: kind == S_IFDIR)
+            if kind == S_IFDIR {
+                guard mkdir(next.path, 0o700) == 0 else { throw DirectorySelectionError() }
+                try visit(child, next, depth: depth + 1)
+            } else {
+                let size = Int64(opened.st_size)
+                guard opened.st_nlink == 1, size >= 0, size <= 512 << 20, size <= budget - bytes else { throw DirectorySelectionError() }
+                try copyFile(child, next, size)
+                var copied = stat()
+                guard fstat(child, &copied) == 0, copied.st_size == opened.st_size,
+                      copied.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
+                      copied.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec,
+                      copied.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec,
+                      copied.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec else { throw DirectorySelectionError() }
+                bytes += size
+            }
+        }
+    }
+
+    try visit(sourceFD, stage, depth: 0)
+    completed = true
+    return id
+}

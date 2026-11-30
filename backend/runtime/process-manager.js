@@ -1,0 +1,1317 @@
+// Process lifecycle (R11): spawn with an immutable Java binding, sanitized env,
+// single-instance lock, PID + start identity, bounded logs, safe stop/kill.
+// Start is gated on explicit EULA consent and explicit JAR trust.
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ApiError, ERRORS } from '../core/errors.js';
+import { buildJavaEnv } from './java.js';
+import { InstanceMemory } from './instance-memory.js';
+import { LogBuffer, LogLineFramer } from './log-buffer.js';
+import { queryMinecraftPlayerStatus } from './minecraft-player-status.js';
+import { parseMinecraftRoster } from './minecraft-player-roster.js';
+import { captureGenerationCleanStop } from './generation-clean-stop.js';
+import { verifyActiveConsent } from './eula-consent.js';
+import { parseJavaPropertiesDetailed } from './config-service.js';
+import { classifyMigrationTrialStdout } from './migration-service.js';
+import { classifyMigrationIntegrity } from './migration-integrity.js';
+import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
+import { spawnHotBackupWatchdog } from './hot-backup-watchdog.js';
+import { MANAGED_LOADER_MANIFEST, validCoreReceiptPath } from './managed-loader-spec.js';
+import { assertManagedLoaderJava, recheckManagedLoaderLaunch, verifyManagedLoaderLaunch } from './managed-loader-launch.js';
+import {
+  beginGenerationSpawn, cancelGenerationSpawn, generationLaunchCandidate, hasUnresolvedGenerationLaunch, markGenerationReady,
+  recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
+} from './generation-launch.js';
+import { assertComponentJournalClear } from '../components/crash-journal.mjs';
+import {
+  acquireInstanceLock,
+  buildStartToken,
+  isPortAvailable,
+  releaseInstanceLock,
+  resolveInside,
+} from './isolation.js';
+
+const READY_PATTERN = /(^READY\b|Done \()/;
+const execFileAsync = promisify(execFile);
+const PLAYER_SAMPLE_INTERVAL_MS = 10000;
+const ROSTER_SAMPLE_INTERVAL_MS = 1800;
+const ROSTER_TIMEOUT_MS = 1400;
+const MAX_CONSOLE_REPLY_LINES = 4;
+const unavailableRoster = (reason) => ({ sampledAtMs: Date.now(), online: null, max: null, players: null, reason });
+const unavailablePlayers = (reason) => ({ online: null, max: null, reason });
+
+async function ownedLoopbackListener({ child, procStartText, listenPort }) {
+  if (!procStartText || !Number.isInteger(listenPort) || child.exitCode !== null || child.signalCode !== null) return false;
+  if (readProcStartText(child.pid) !== procStartText) return false;
+  try {
+    const { stdout } = await execFileAsync('/usr/sbin/lsof', [
+      '-nP', '-a', '-p', String(child.pid), `-iTCP:${listenPort}`, '-sTCP:LISTEN', '-Fn',
+    ], { encoding: 'utf8', timeout: 800, maxBuffer: 16384 });
+    return stdout.split('\n').includes(`n127.0.0.1:${listenPort}`);
+  } catch {
+    return false;
+  }
+}
+
+// Hot-backup console ACK 只接受 Java/vanilla 的 Server thread/INFO 整行，且 message 必须精确相等。
+// 可选时间戳前缀；Paper 实际 console 可能是 `[HH:MM:SS INFO]:`（无 Server thread），本 strict grammar 不声称支持 Paper。
+// 聊天行（如 `<Steve> Saved the game`）、
+// 其他线程、泛化的 `Saved` 都不匹配。注意：同 UID 的恶意插件仍可伪造 stdout，这不是安全边界。
+const SERVER_INFO_LINE = /^(?:\[(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)\]\s*)?\[Server thread\/INFO\]:\s*(.*?)\s*$/;
+const SAVE_OFF_ACK = 'Automatic saving is now disabled';
+const SAVE_ON_ACK = 'Automatic saving is now enabled';
+const FLUSH_ACKS = new Set(['Saved the game', 'Saved the world']);
+const STOP_SAVE_ACK = 'ThreadedAnvilChunkStorage: All dimensions are saved';
+const HOT_VANILLA_SHA256 = 'sha256:c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363';
+function isServerInfoMessage(line, expected) {
+  const m = SERVER_INFO_LINE.exec(String(line));
+  if (!m) return false;
+  const message = m[1];
+  return expected instanceof Set ? expected.has(message) : message === expected;
+}
+
+function readBoundedNoFollow(file, maxBytes, code = 'FILE_UNSAFE') {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size > maxBytes) {
+      throw Object.assign(new Error('unsafe file'), { code });
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset);
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
+async function sha256HexFileStreaming(file, maxBytes) {
+  const hash = crypto.createHash('sha256');
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) {
+    throw Object.assign(new Error('unsafe jar'), { code: 'JAR_UNSAFE' });
+  }
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    await new Promise((resolve, reject) => {
+      const stream = fs.createReadStream(null, { fd, autoClose: false, highWaterMark: 1024 * 1024 });
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', resolve);
+      stream.on('error', reject);
+    });
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+  return hash.digest('hex');
+}
+
+function normalizeSha256(value) {
+  const text = String(value ?? '').replace(/^sha256:/i, '').toLowerCase();
+  return /^[0-9a-f]{64}$/.test(text) ? text : null;
+}
+
+const INSTANCE_CORE_FOR_SOURCE = {
+  mojang: 'vanilla', paper: 'paper', purpur: 'purpur', folia: 'folia',
+  fabric: 'fabric', forge: 'forge', neoforge: 'neoforge',
+};
+
+export function instanceCoreForSource(source) {
+  return INSTANCE_CORE_FOR_SOURCE[source] ?? null;
+}
+
+/**
+ * Validate the actual installer-written `.mc-core.json` contract. Provider tokens
+ * are authoritative (`launchPlan.core` / `artifactSource`), e.g. Mojang installer
+ * writes `mojang` while the instance core is `vanilla`.
+ */
+export function validateCoreMetadata(meta, instance) {
+  if (!meta || typeof meta !== 'object') throw ERRORS.JAR_NOT_FOUND({ reason: 'CORE_META_INVALID' });
+  const source = meta?.launchPlan?.core;
+  if (!source || instanceCoreForSource(source) !== instance.core) {
+    throw ERRORS.JAR_NOT_FOUND({ reason: 'LAUNCH_PLAN_CORE_MISMATCH' });
+  }
+  if (meta?.artifactSource !== source) throw ERRORS.JAR_NOT_FOUND({ reason: 'ARTIFACT_SOURCE_MISMATCH' });
+  if (meta?.source !== undefined && meta.source !== source) throw ERRORS.JAR_NOT_FOUND({ reason: 'CORE_SOURCE_MISMATCH' });
+  if (meta?.artifactGameVersion !== instance.mcVersion) throw ERRORS.JAR_NOT_FOUND({ reason: 'ARTIFACT_GAME_VERSION_MISMATCH' });
+  if (!meta?.installedAt || Number.isNaN(Date.parse(meta.installedAt))) throw ERRORS.JAR_NOT_FOUND({ reason: 'CORE_META_INSTALLED_AT_MISSING' });
+  return { source, core: instance.core };
+}
+
+/**
+ * Resolve the trusted core plan from the active DB receipt. `.mc-core.json` is
+ * display-only and is never required/parsed here. The actual jar is checked by
+ * bounded size + streaming sha256 against the receipt.
+ */
+async function resolveVerifiedCore(instance, receipts) {
+  if (!receipts) throw ERRORS.CONFLICT('缺少核心安装凭证服务，拒绝启动', { code: 'CORE_RECEIPT_REQUIRED' });
+  const receipt = receipts.getActive(instance.id);
+  if (!receipt) {
+    throw ERRORS.CONFLICT('实例没有权威核心安装凭证，请重新安装/验证核心', {
+      code: 'CORE_RECEIPT_REQUIRED', instanceId: instance.id,
+    });
+  }
+  if (!validCoreReceiptPath(receipt.provider, receipt.artifactPathRelative)) {
+    throw ERRORS.CONFLICT('核心凭证 path 不可信', { code: 'CORE_RECEIPT_UNSAFE' });
+  }
+  if (instanceCoreForSource(receipt.provider) !== instance.core) {
+    throw ERRORS.CONFLICT('核心凭证 provider 与实例 core 不匹配', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+  }
+  if (receipt.gameVersion !== instance.mcVersion) {
+    throw ERRORS.CONFLICT('核心凭证 gameVersion 与实例不匹配', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+  }
+  const expected = normalizeSha256(receipt.artifactSha256);
+  if (!expected) throw ERRORS.CONFLICT('核心凭证 sha256 不合法', { code: 'CORE_RECEIPT_UNSAFE' });
+  if (receipt.artifactPathRelative === MANAGED_LOADER_MANIFEST) {
+    const loader = await verifyManagedLoaderLaunch(instance, receipt);
+    return { receipt, loader, jarRelative: receipt.artifactPathRelative, jarSha256: `sha256:${expected}` };
+  }
+  const jarPath = resolveInside(instance.rootDir, receipt.artifactPathRelative);
+  let st;
+  try { st = fs.lstatSync(jarPath); } catch { st = null; }
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw ERRORS.CONFLICT('核心凭证对应的 JAR 不存在或不是普通文件', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+  }
+  if (st.size !== receipt.artifactSize) {
+    throw ERRORS.CONFLICT('核心凭证与 JAR size 不一致', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+  }
+  const actual = await sha256HexFileStreaming(jarPath, 2 * 1024 * 1024 * 1024);
+  if (actual !== expected) {
+    throw ERRORS.CONFLICT('核心凭证与 JAR sha256 不一致', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+  }
+  return { receipt, jarPath, jarRelative: receipt.artifactPathRelative, jarSha256: `sha256:${actual}`, jarStat: st };
+}
+
+function pinSameReceipt(receipts, instance, pinned) {
+  const current = receipts.getActive(instance.id);
+  if (!current || current.id !== pinned.receipt.id
+    || current.artifactSha256 !== pinned.receipt.artifactSha256
+    || current.artifactSize !== pinned.receipt.artifactSize
+    || current.provider !== pinned.receipt.provider
+    || current.gameVersion !== pinned.receipt.gameVersion
+    || current.artifactPathRelative !== pinned.receipt.artifactPathRelative) {
+    throw ERRORS.CONFLICT('核心凭证在启动过程中发生变化，拒绝启动', {
+      code: 'CORE_RECEIPT_PAIR_INCONSISTENT', reason: 'receipt-changed-during-start',
+    });
+  }
+  if (pinned.loader) {
+    recheckManagedLoaderLaunch(pinned.loader);
+    return current;
+  }
+  const st = fs.lstatSync(pinned.jarPath);
+  const { jarStat } = pinned;
+  if (!st.isFile() || st.size !== jarStat.size || st.dev !== jarStat.dev || st.ino !== jarStat.ino
+    || st.mtimeMs !== jarStat.mtimeMs || st.ctimeMs !== jarStat.ctimeMs) {
+    throw ERRORS.CONFLICT('JAR 在启动过程中发生变化，拒绝启动', {
+      code: 'CORE_RECEIPT_PAIR_INCONSISTENT', reason: 'jar-changed-during-start',
+    });
+  }
+  return current;
+}
+
+/**
+ * Strict canonical security-property read via the shared parser. Compares the
+ * decoded Java key (escaped aliases count as the same key) and fails closed on
+ * aliases, duplicates, continuations, whitespace, or noncanonical values.
+ */
+function strictProperty(blocks, key, { pattern, reason, required = true }) {
+  const decoded = blocks.filter((b) => b.kind === 'prop' && b.keyCanon === key);
+  if (decoded.length === 0) {
+    if (!required) return null;
+    throw ERRORS.CONFLICT(`server.properties 缺少 ${key}`, { reason });
+  }
+  if (decoded.length > 1) throw ERRORS.CONFLICT(`server.properties 重复 ${key}`, { reason: `${reason}_DUPLICATE` });
+  const block = decoded[0];
+  if (block.rawKey !== key) throw ERRORS.CONFLICT(`${key} 使用了转义/别名 key`, { reason: `${reason}_ALIAS` });
+  if (block.rawLines.length !== 1) throw ERRORS.CONFLICT(`${key} 不允许续行`, { reason: `${reason}_CONTINUATION` });
+  const raw = block.rawValue;
+  const match = raw.match(/^[=:]([^\s=:]+)$/);
+  if (!match || !pattern.test(match[1])) {
+    throw ERRORS.CONFLICT(`${key} 值必须是规范形式且无空白`, { reason });
+  }
+  return match[1];
+}
+
+function assertLaunchBinding(binding) {
+  if (!binding) throw ERRORS.JAVA_BINDING_REQUIRED();
+  if (process.platform === 'darwin' && binding.resolvedAbsPath === '/usr/bin/java') {
+    throw ERRORS.CONFLICT('此绑定指向 macOS 系统 Java 启动器，请重新登记具体 Java 可执行文件并绑定实例', {
+      code: 'JAVA_SYSTEM_BINDING_REQUIRES_REBIND',
+    });
+  }
+}
+
+function checkStartMigration(db, instanceId) {
+  const integrity = classifyMigrationIntegrity(db, instanceId);
+  if (integrity.startAllowed || generationLaunchCandidate(integrity)) return integrity;
+  throw ERRORS.CONFLICT(
+    integrity.reasonCode === 'MIGRATION_IN_PROGRESS'
+      ? '实例存在进行中的核心迁移，拒绝启动'
+      : '实例迁移状态不完整，需要恢复/重新安装核心，拒绝启动',
+    {
+      code: integrity.reasonCode,
+      migrationId: integrity.migrationId,
+      status: integrity.status,
+      reason: integrity.reason ?? undefined,
+    },
+  );
+}
+
+/** Effective loopback/world contract checked immediately before spawn. */
+async function assertComponentJournalStartable(dataDir, instanceId) {
+  try {
+    await assertComponentJournalClear({ dataDir, instanceId });
+  } catch (error) {
+    const code = error?.code === 'COMPONENT_JOURNAL_INCOMPLETE'
+      ? 'COMPONENT_JOURNAL_INCOMPLETE'
+      : (error?.code === 'COMPONENT_JOURNAL_UNSAFE' || error?.code === 'COMPONENT_JOURNAL_AMBIGUOUS')
+        ? 'COMPONENT_JOURNAL_UNSAFE'
+        : 'COMPONENT_JOURNAL_UNAVAILABLE';
+    throw ERRORS.CONFLICT(
+      code === 'COMPONENT_JOURNAL_INCOMPLETE'
+        ? '组件升级记录未完成，拒绝启动；需人工恢复（不做自动恢复）'
+        : '组件升级记录缺失/损坏/不安全，拒绝启动',
+      { code },
+    );
+  }
+}
+
+function readEffectiveLaunchConfig(instance) {
+  const propsPath = path.join(instance.rootDir, 'server.properties');
+  let st;
+  try { st = fs.lstatSync(propsPath); } catch { throw ERRORS.CONFLICT('缺少 server.properties，无法验证 loopback/port/world', { reason: 'SERVER_PROPERTIES_MISSING' }); }
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) throw ERRORS.CONFLICT('server.properties 必须是普通文件且无硬链接别名', { reason: 'SERVER_PROPERTIES_UNSAFE' });
+  const parsed = parseJavaPropertiesDetailed(readBoundedNoFollow(propsPath, 1024 * 1024, 'SERVER_PROPERTIES_UNSAFE').toString('utf8'));
+  const blocks = parsed.blocks;
+  const ip = strictProperty(blocks, 'server-ip', { pattern: /^127\.0\.0\.1$/, reason: 'EFFECTIVE_SERVER_IP' });
+  const portText = strictProperty(blocks, 'server-port', {
+    pattern: /^(0|[1-9][0-9]*)$/, reason: 'EFFECTIVE_SERVER_PORT',
+  });
+  if (Number(portText) !== instance.port) {
+    throw ERRORS.CONFLICT('server-port 必须等于实例分配端口', { reason: 'EFFECTIVE_SERVER_PORT', expected: instance.port, actual: portText });
+  }
+  const port = Number(portText);
+  for (const [key, code] of [['enable-rcon', 'RCON_ENABLED'], ['enable-query', 'QUERY_ENABLED']]) {
+    const value = strictProperty(blocks, key, { pattern: /^false$/i, reason: code, required: false });
+    if (value !== null && value.toLowerCase() !== 'false') {
+      throw ERRORS.CONFLICT(`测试实例必须禁用 ${key}`, { reason: code, key });
+    }
+  }
+  // Paper auxiliary config can carry ambiguous bind/world overrides; reject
+  // anything we cannot verify rather than silently ignoring it.
+  const bukkitPath = path.join(instance.rootDir, 'bukkit.yml');
+  if (fs.existsSync(bukkitPath)) {
+    const bst = fs.lstatSync(bukkitPath);
+    if (bst.isSymbolicLink() || !bst.isFile() || bst.nlink !== 1) throw ERRORS.CONFLICT('bukkit.yml 不安全', { reason: 'BUKKIT_UNSAFE' });
+    const btext = readBoundedNoFollow(bukkitPath, 512 * 1024, 'BUKKIT_UNSAFE').toString('utf8');
+    if (/^\s*(server-ip|server-port|port)\s*:/m.test(btext)) {
+      throw ERRORS.CONFLICT('bukkit.yml 含 bind/port 覆盖，拒绝启动', { reason: 'AUX_CONFIG_UNVERIFIED' });
+    }
+    const wc = btext.match(/^\s*world-container\s*:\s*(\S+)\s*$/m);
+    if (wc && !['world', '.', './'].includes(wc[1])) {
+      throw ERRORS.CONFLICT('bukkit.yml world-container 非默认安全值，需 Paper adapter 验证', {
+        reason: 'AUX_WORLD_CONTAINER_UNVERIFIED', value: wc[1],
+      });
+    }
+  }
+  const level = strictProperty(blocks, 'level-name', { pattern: /^[A-Za-z0-9._/\\\\-]{1,128}$/, reason: 'LEVEL_NAME', required: false }) ?? 'world';
+  const container = strictProperty(blocks, 'world-container', { pattern: /^[A-Za-z0-9._/\\\\-]{1,128}$/, reason: 'WORLD_CONTAINER', required: false }) ?? '.';
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(level) || level === '.' || level === '..') {
+    throw ERRORS.PATH_ESCAPE({ field: 'level-name' });
+  }
+  if (container !== '.' && container !== './') {
+    if (path.isAbsolute(container) || container.split(/[\\/]+/).includes('..') || !/^[A-Za-z0-9._/-]+$/.test(container)) {
+      throw ERRORS.PATH_ESCAPE({ field: 'world-container' });
+    }
+  }
+  const rel = container === '.' || container === './' ? level : path.join(container, level);
+  resolveInside(instance.rootDir, rel);
+  return { ip, port, level, container, propsPath };
+}
+
+
+function resolveInstanceTmpDir(instance) {
+  // Fixed, internal JVM argument source. The instance tmp must already exist as
+  // a canonical real directory inside the canonical instance root; symlinks,
+  // missing/non-directory entries and ancestor changes fail closed.
+  let rootReal;
+  try { rootReal = fs.realpathSync(instance.rootDir); } catch { throw ERRORS.CONFLICT('实例根不可用，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' }); }
+  const tmpPath = path.join(instance.rootDir, 'tmp');
+  let st;
+  try { st = fs.lstatSync(tmpPath); } catch { throw ERRORS.CONFLICT('实例 tmp 目录不存在，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' }); }
+  if (!st.isDirectory() || st.isSymbolicLink()) throw ERRORS.CONFLICT('实例 tmp 不是 canonical 目录，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' });
+  let real;
+  try { real = fs.realpathSync(tmpPath); } catch { throw ERRORS.CONFLICT('实例 tmp 不可解析，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' }); }
+  if (real !== path.join(rootReal, 'tmp')) throw ERRORS.CONFLICT('实例 tmp 路径不是 canonical instance tmp，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' });
+  try { fs.accessSync(real, fs.constants.W_OK | fs.constants.X_OK); }
+  catch { throw ERRORS.CONFLICT('实例 tmp 不可写入或进入，拒绝启动', { code: 'INSTANCE_TMPDIR_UNSAFE' }); }
+  return real;
+}
+
+function resolveInstanceLogsDir(instance) {
+  const realRoot = fs.realpathSync(instance.rootDir);
+  const logsPath = path.join(instance.rootDir, 'logs');
+  let st;
+  try { st = fs.lstatSync(logsPath); } catch { throw ERRORS.CONFLICT('实例 logs 目录不存在，拒绝启动', { code: 'INSTANCE_LOGDIR_UNSAFE' }); }
+  if (!st.isDirectory() || st.isSymbolicLink()) throw ERRORS.CONFLICT('实例 logs 不是 canonical 目录，拒绝启动', { code: 'INSTANCE_LOGDIR_UNSAFE' });
+  let real;
+  try { real = fs.realpathSync(logsPath); } catch { throw ERRORS.CONFLICT('实例 logs 不可解析，拒绝启动', { code: 'INSTANCE_LOGDIR_UNSAFE' }); }
+  if (real !== path.join(realRoot, 'logs')) throw ERRORS.CONFLICT('实例 logs 路径不是 canonical instance logs，拒绝启动', { code: 'INSTANCE_LOGDIR_UNSAFE' });
+  try { fs.accessSync(real, fs.constants.W_OK | fs.constants.X_OK); }
+  catch { throw ERRORS.CONFLICT('实例 logs 不可写入或进入，拒绝启动', { code: 'INSTANCE_LOGDIR_UNSAFE' }); }
+  return real;
+}
+
+export class ProcessManager {
+  constructor({ db, instances, bindings, audit, bus, dataDir, logCapacity = 2000, allowHotBackups = false, locks = null, coreReceipts = null, memory = new InstanceMemory({ db }) }) {
+    this.db = db;
+    this.instances = instances;
+    this.bindings = bindings;
+    this.audit = audit;
+    this.bus = bus;
+    this.dataDir = dataDir;
+    this.generationJournalRoot = path.join(fs.realpathSync(dataDir), 'generation-journal');
+    this.logCapacity = logCapacity;
+    this.allowHotBackups = allowHotBackups;
+    this.locks = locks;
+    this.coreReceipts = coreReceipts;
+    this.memory = memory;
+    this.bootEpoch = Date.now();
+    this.children = new Map();
+    this.logs = new Map();
+    this.logFramers = new Map();
+    this.hotCritical = new Map(); // instanceId -> owning adapter state；Map token 防 loser 清理 winner
+  }
+
+  logBuffer(instanceId) {
+    if (!this.logs.has(instanceId)) this.logs.set(instanceId, new LogBuffer({ capacity: this.logCapacity }));
+    return this.logs.get(instanceId);
+  }
+
+  getMemory(instanceId) {
+    const instance = this.instances.get(instanceId);
+    if (!instance || instance.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
+    return this.memory.inspect(instance, this.bindings.activeForInstance(instanceId));
+  }
+
+  async updateMemory(instanceId, input) {
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    return this.locks.withLock(instanceId, {
+      purpose: 'config-write', waitMs: 0, operationId: `memory:${instanceId}`,
+    }, () => {
+      const instance = this.instances.get(instanceId);
+      if (!instance || instance.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
+      this.memory.set(instanceId, input);
+      return this.getMemory(instanceId);
+    });
+  }
+
+  async metrics(instanceId) {
+    const instance = this.instances.get(instanceId);
+    if (!instance || instance.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
+    const rec = this.children.get(instanceId);
+    let process = null;
+    if (rec) {
+      try {
+        const out = execFileSync('ps', ['-p', String(rec.child.pid), '-o', '%cpu=,rss='], { encoding: 'utf8' }).trim();
+        const [cpu, rssKiB] = out.split(/\s+/).map(Number);
+        process = {
+          pid: rec.child.pid,
+          cpuPercent: Number.isFinite(cpu) ? cpu : null,
+          rssBytes: Number.isFinite(rssKiB) ? rssKiB * 1024 : null,
+          uptimeMs: Date.now() - rec.startedAtMs,
+          sampledFrom: 'ps',
+        };
+      } catch {
+        process = { pid: rec.child.pid, cpuPercent: null, rssBytes: null, uptimeMs: Date.now() - rec.startedAtMs };
+      }
+    }
+    let disk = null;
+    try {
+      const stat = fs.statfsSync(instance.rootDir);
+      disk = {
+        totalBytes: stat.bsize * stat.blocks,
+        freeBytes: stat.bsize * stat.bavail,
+        usedBytes: stat.bsize * (stat.blocks - stat.bavail),
+      };
+    } catch {
+      disk = null;
+    }
+    return {
+      instanceId,
+      sampledAtMs: Date.now(),
+      process,
+      disk,
+      players: await this.#playerMetrics(instanceId, rec),
+      tps: null,
+      mspt: null,
+      tpsReason: 'no-source',
+      msptReason: 'no-source',
+    };
+  }
+
+  async #playerMetrics(instanceId, rec) {
+    if (!rec || rec.stopping) return unavailablePlayers('not-running');
+    const now = Date.now();
+    if (!rec.playerSample || now - rec.playerSample.startedAtMs >= PLAYER_SAMPLE_INTERVAL_MS) {
+      const promise = (async () => {
+        if (!await ownedLoopbackListener(rec)) return unavailablePlayers('owned-status-listener-unavailable');
+        const sample = await queryMinecraftPlayerStatus(rec.listenPort);
+        if (!sample) return unavailablePlayers('minecraft-status-unavailable');
+        if (!await ownedLoopbackListener(rec)) return unavailablePlayers('owned-status-listener-unavailable');
+        return sample;
+      })();
+      rec.playerSample = { startedAtMs: now, promise };
+    }
+    const result = await rec.playerSample.promise;
+    if (this.children.get(instanceId) !== rec || rec.stopping || rec.child.exitCode !== null || rec.child.signalCode !== null) {
+      return unavailablePlayers('not-running');
+    }
+    return result;
+  }
+
+  async playerRoster(instanceId) {
+    const rec = this.children.get(instanceId);
+    if (!rec || rec.stopping) return unavailableRoster('not-running');
+    const now = Date.now();
+    if (!rec.rosterSample || now - rec.rosterSample.startedAtMs >= ROSTER_SAMPLE_INTERVAL_MS) {
+      rec.rosterSample = { startedAtMs: now, promise: this.#queryPlayerRoster(instanceId, rec) };
+    }
+    const result = await rec.rosterSample.promise;
+    if (this.children.get(instanceId) !== rec || rec.stopping || rec.child.exitCode !== null || rec.child.signalCode !== null) {
+      return unavailableRoster('not-running');
+    }
+    return result;
+  }
+
+  #queryPlayerRoster(instanceId, rec) {
+    return new Promise((resolve) => {
+      const startSeq = this.logBuffer(instanceId).seq;
+      const finish = (result) => {
+        clearTimeout(timer);
+        unsubscribe();
+        rec.child.off('exit', onExit);
+        resolve(result);
+      };
+      const onExit = () => finish(unavailableRoster('not-running'));
+      const unsubscribe = this.bus.subscribe((event) => {
+        if (event.topic !== 'log.line' || event.instanceId !== instanceId || event.data.seq <= startSeq || event.data.truncated) return;
+        const roster = parseMinecraftRoster(event.data);
+        if (roster) finish({ ...roster, sampledAtMs: event.data.tsMs });
+      });
+      const timer = setTimeout(() => finish(unavailableRoster('roster-unavailable')), ROSTER_TIMEOUT_MS);
+      timer.unref?.();
+      rec.child.once('exit', onExit);
+      try {
+        // The internal read operation sends only this fixed read-only command.
+        // Publish console write audit entries only for actual user commands.
+        const stdin = this.#consoleInput(instanceId, { expectedRec: rec });
+        if (stdin.writableNeedDrain) return finish(unavailableRoster('roster-unavailable'));
+        stdin.write('list\n');
+      } catch (error) {
+        const reason = error?.code === 'STORAGE_HOT_BUSY' ? 'hot-backup' : 'roster-unavailable';
+        finish(unavailableRoster(reason));
+      }
+    });
+  }
+
+  async portStatus(instanceId) {
+    const instance = this.instances.get(instanceId);
+    if (!instance || instance.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
+    const configuredPort = instance.port;
+    const rec = this.children.get(instanceId);
+    if (rec && await ownedLoopbackListener(rec) && this.children.get(instanceId) === rec) {
+      return { configuredPort, listenPort: rec.listenPort, listener: 'owned' };
+    }
+    const listener = configuredPort === null ? 'unconfigured'
+      : await isPortAvailable(configuredPort) ? 'free' : 'occupied-or-unavailable';
+    return { configuredPort, listenPort: null, listener };
+  }
+
+  status(instanceId) {
+    const rec = this.children.get(instanceId);
+    if (rec) return { running: true, pid: rec.child.pid, startedAtMs: rec.startedAtMs, stopping: rec.stopping };
+    return { running: false, pid: null, startedAtMs: null, stopping: false };
+  }
+
+  // Only clear ordinary rows once their process identity is demonstrably gone.
+  // Generation launches have a separate durable recovery protocol.
+  reconcileOrdinaryProcesses(instanceId = null) {
+    const rows = this.db.prepare(
+      'SELECT instance_id, pid, start_token, proc_start_text, boot_epoch FROM instance_process WHERE (? IS NULL OR instance_id=?)',
+    ).all(instanceId, instanceId);
+    for (const row of rows) {
+      if (this.children.has(row.instance_id) || hasUnresolvedGenerationLaunch(this.db, row.instance_id)) continue;
+      const currentStart = row.proc_start_text && readProcStartText(row.pid);
+      if (!processDefinitelyGone(row.pid) && !(currentStart && currentStart !== row.proc_start_text)) continue;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const removed = this.db.prepare('DELETE FROM instance_process WHERE instance_id=? AND pid=? AND start_token=?')
+          .run(row.instance_id, row.pid, row.start_token);
+        if (removed.changes === 1) {
+          const lock = this.db.prepare('SELECT owner_pid, owner_boot_id FROM instance_lock WHERE instance_id=?').get(row.instance_id);
+          if (lock && ((row.boot_epoch && lock.owner_boot_id === row.boot_epoch) || processDefinitelyGone(lock.owner_pid))) {
+            this.db.prepare('DELETE FROM instance_lock WHERE instance_id=? AND owner_pid=?').run(row.instance_id, lock.owner_pid);
+          }
+          this.db.prepare(`UPDATE instance SET state='crashed', state_reason='daemon-recovered-exit', updated_at_ms=?
+            WHERE id=? AND state IN ('running','starting','stopping') AND deleted_at_ms IS NULL`).run(Date.now(), row.instance_id);
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+  }
+
+  assertNoDetachedProcess(instanceId) {
+    const row = this.db.prepare('SELECT 1 FROM instance_process WHERE instance_id=?').get(instanceId);
+    if (!row || hasUnresolvedGenerationLaunch(this.db, instanceId)) return;
+    throw ERRORS.CONFLICT('后台重启后无法连接原服务器控制台。请先通过原进程的启动工具正常停服，进程退出后即可在此启动。', { code: 'INSTANCE_CONSOLE_DETACHED' });
+  }
+
+  async start(instanceId, input = {}, { actor = 'local-shell', requestId = null } = {}) {
+    this.reconcileOrdinaryProcesses(instanceId);
+    const instance = this.instances.get(instanceId);
+    if (!instance) throw ERRORS.INSTANCE_NOT_FOUND();
+    if (this.children.has(instanceId)) throw ERRORS.INSTANCE_ALREADY_RUNNING();
+    this.assertNoDetachedProcess(instanceId);
+    if (!['stopped', 'crashed'].includes(instance.state) && !hasUnresolvedGenerationLaunch(this.db, instanceId)) {
+      throw ERRORS.CONFLICT(`实例状态为 ${instance.state}，当前不可启动（导入/恢复/运行中）`);
+    }
+    assertLaunchBinding(this.bindings.activeForInstance(instanceId));
+    if (input.trustJar !== true) throw ERRORS.JAR_TRUST_REQUIRED();
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    if (typeof input.coreReceiptId !== 'string' || input.coreReceiptId.length === 0) {
+      throw ERRORS.CONFLICT('start 需要绑定当前核心安装凭证 coreReceiptId', { code: 'CORE_RECEIPT_REQUIRED' });
+    }
+    return this.locks.withLock(instanceId, {
+      purpose: 'start', waitMs: 0, operationId: `start:${crypto.randomUUID()}`,
+    }, ({ ownerToken }) => this._startLocked(instanceId, input, { actor, requestId, ownerToken }));
+  }
+
+  async _resolveLaunchInputs(instance, input) {
+    const instanceId = instance.id;
+    const binding = this.bindings.activeForInstance(instanceId);
+    assertLaunchBinding(binding);
+    if (input.trustJar !== true) throw ERRORS.JAR_TRUST_REQUIRED();
+
+    // EULA legal proof is ONLY an out-of-band user record + the user's stable
+    // eula.txt. The API boolean is never sufficient and is not read here.
+    checkStartMigration(this.db, instanceId);
+    const eulaPath = path.join(instance.rootDir, 'eula.txt');
+    verifyActiveConsent(this.db, instanceId, eulaPath);
+    // Component journal gate is after EULA (preserve expected error order) and
+    // before any core/port/spawn work. Old instances with no journal stay valid.
+    await assertComponentJournalStartable(this.dataDir, instanceId);
+
+    // Verified core launch plan (never an API-provided jarRelative).
+    const verified = await resolveVerifiedCore(instance, this.coreReceipts);
+    if (verified.receipt.id !== input.coreReceiptId) {
+      throw ERRORS.CONFLICT('coreReceiptId 不是当前 active receipt，拒绝启动', {
+        code: 'CORE_RECEIPT_PAIR_INCONSISTENT', reason: 'receipt-id-mismatch',
+      });
+    }
+    if (verified.loader) assertManagedLoaderJava(this.db, binding, verified.loader.javaMajor);
+    readEffectiveLaunchConfig(instance);
+    if (!Number.isInteger(instance.port)) throw ERRORS.CONFLICT('实例缺少 port，无法校验 effective server-port');
+    return { binding, verified, eulaPath };
+  }
+
+  async restart(instanceId, input = {}, { actor = 'local-shell', requestId = null } = {}) {
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    return this.locks.withLock(instanceId, {
+      purpose: 'start', waitMs: 0, operationId: `restart:${instanceId}`,
+    }, async ({ ownerToken }) => {
+      const instance = this.instances.get(instanceId);
+      if (!instance || instance.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
+      if (instance.state !== 'running') throw ERRORS.INSTANCE_NOT_RUNNING();
+      const running = this.requireChildren(instanceId);
+      this.verifyIdentity(instanceId);
+      this.assertHotControl(instanceId);
+      // Check the next launch before sending a stop to the current game.
+      const { binding } = await this._resolveLaunchInputs(instance, input);
+      const integrity = checkStartMigration(this.db, instanceId);
+      const generation = await evaluateGenerationStartupGate({ db: this.db, instanceId, journalRoot: this.generationJournalRoot });
+      if (!integrity.startAllowed || generation.status !== 'allow') {
+        throw ERRORS.CONFLICT('启动准备尚未完成，实例保持运行', {
+          code: 'GENERATION_START_BLOCKED', reason: generation.reason ?? integrity.reasonCode,
+        });
+      }
+      if (this.children.get(instanceId) !== running || this.instances.get(instanceId)?.state !== 'running') {
+        throw ERRORS.INSTANCE_NOT_RUNNING();
+      }
+      const replacement = this.memory.reserve(instance, binding);
+      try {
+        const stop = await this._stopLocked(instanceId, { gracefulOnly: true }, { actor, requestId });
+        if (!stop.stopped || !stop.graceful || stop.save !== 'confirmed') {
+          throw ERRORS.CONFLICT('未能确认保存和正常退出，重启未继续', {
+            code: 'RESTART_STOP_UNCONFIRMED', stopped: stop.stopped, save: stop.save,
+          });
+        }
+        const result = await this._startLocked(instanceId, input, { actor, requestId, ownerToken });
+        return { ...result, previousPid: stop.pid, save: stop.save };
+      } finally {
+        this.memory.release(instanceId, replacement);
+      }
+    });
+  }
+
+  async _startLocked(instanceId, input = {}, { actor = 'local-shell', requestId = null, ownerToken } = {}) {
+    recoverGenerationLaunch({ db: this.db, instanceId, locks: this.locks, lockToken: ownerToken });
+    const instance = this.instances.get(instanceId);
+    if (!instance) throw ERRORS.INSTANCE_NOT_FOUND();
+    if (this.children.has(instanceId)) throw ERRORS.INSTANCE_ALREADY_RUNNING();
+    if (!['stopped', 'crashed'].includes(instance.state)) {
+      throw ERRORS.CONFLICT(`实例状态为 ${instance.state}，当前不可启动（导入/恢复/运行中）`);
+    }
+    const { binding, verified, eulaPath } = await this._resolveLaunchInputs(instance, input);
+    let consent;
+    let effective;
+    const bindingId = binding.id;
+    if (!(await isPortAvailable(instance.port))) throw ERRORS.INSTANCE_PORT_BUSY(instance.port);
+
+    acquireInstanceLock(this.db, instanceId, { pid: process.pid, bootId: String(this.bootEpoch) });
+    let tmpDir;
+    let logsDir;
+    let runId;
+    // Revalidate all mutable inputs after the lock/port await and immediately
+    // before spawn; ConfigService writes do not take the instance process lock.
+    try {
+      const integrity = checkStartMigration(this.db, instanceId);
+      consent = verifyActiveConsent(this.db, instanceId, eulaPath);
+      await assertComponentJournalStartable(this.dataDir, instanceId);
+      // Pin the selected receipt/runtime across the process-lock recheck; do
+      // not re-hash the whole jar here (receipt/jar were hashed once above).
+      pinSameReceipt(this.coreReceipts, instance, verified);
+      if (verified.receipt.id !== input.coreReceiptId) {
+        throw ERRORS.CONFLICT('coreReceiptId 在启动过程中失效', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+      }
+      const bindingNow = this.bindings.activeForInstance(instanceId);
+      if (!bindingNow || bindingNow.id !== bindingId) {
+        throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
+      }
+      effective = readEffectiveLaunchConfig(instance);
+      if (!(await isPortAvailable(instance.port))) throw ERRORS.INSTANCE_PORT_BUSY(instance.port);
+      tmpDir = resolveInstanceTmpDir(instance);
+      logsDir = resolveInstanceLogsDir(instance);
+      // R73 production generation gate: fixed manager-owned journal path, called
+      // under the held start lock, immediately before spawn. No client override
+      // and no test-only bypass. Missing journal keeps historical instances valid.
+      let generationGate;
+      try { generationGate = await evaluateGenerationStartupGate({ db: this.db, instanceId, journalRoot: this.generationJournalRoot }); }
+      catch { throw ERRORS.CONFLICT('generation startup gate unavailable', { code: 'GENERATION_GATE_FAILED' }); }
+      if (generationLaunchCandidate(integrity) && generationGate.reason === 'FINALIZED_UNPROVEN') {
+        runId = await reserveGenerationLaunch({
+          db: this.db, dataDir: path.dirname(this.generationJournalRoot), instanceId,
+          gate: generationGate, verified, binding, locks: this.locks, lockToken: ownerToken, port: instance.port,
+          recheck: () => {
+            const current = this.instances.get(instanceId);
+            if (!current || current.deletedAtMs !== null || current.port !== instance.port || current.rootDir !== instance.rootDir) {
+              throw ERRORS.CONFLICT('实例启动范围在校验期间发生变化', { code: 'GENERATION_LAUNCH_UNPROVEN', reason: 'instance_scope' });
+            }
+            consent = verifyActiveConsent(this.db, instanceId, eulaPath);
+            pinSameReceipt(this.coreReceipts, instance, verified);
+            const currentBinding = this.bindings.activeForInstance(instanceId);
+            if (currentBinding?.id !== bindingId || currentBinding.resolvedAbsPath !== binding.resolvedAbsPath) {
+              throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
+            }
+            effective = readEffectiveLaunchConfig(instance);
+            tmpDir = resolveInstanceTmpDir(instance);
+            logsDir = resolveInstanceLogsDir(instance);
+          },
+        });
+      } else if (generationGate.status !== 'allow' || !integrity.startAllowed) {
+        throw ERRORS.CONFLICT('实例存在未闭合的 generation intent，拒绝启动', {
+          code: generationLaunchCandidate(integrity) ? integrity.reasonCode : 'GENERATION_START_BLOCKED',
+          reason: generationGate.reason, phase: generationGate.phase ?? null, db: generationGate.db ?? null,
+        });
+      }
+      if (verified.loader) {
+        const selected = this.bindings.activeForInstance(instanceId);
+        if (!selected || selected.id !== bindingId || selected.resolvedAbsPath !== binding.resolvedAbsPath) {
+          throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
+        }
+        assertManagedLoaderJava(this.db, selected, verified.loader.javaMajor);
+        pinSameReceipt(this.coreReceipts, instance, verified);
+      }
+    } catch (error) {
+      releaseInstanceLock(this.db, instanceId, { pid: process.pid });
+      throw error;
+    }
+    const jarRelative = verified.jarRelative;
+    const jarSha256 = verified.jarSha256;
+    let heap;
+    const env = buildJavaEnv(process.env, { instanceRoot: instance.rootDir });
+    // Keep the kernel probe next to spawn even when generation evidence took
+    // time to verify. Recheck the inputs that could change during that await.
+    try {
+      if (!(await isPortAvailable(instance.port))) throw ERRORS.INSTANCE_PORT_BUSY(instance.port);
+      const currentBinding = this.bindings.activeForInstance(instanceId);
+      if (currentBinding?.id !== bindingId || currentBinding.resolvedAbsPath !== binding.resolvedAbsPath) {
+        throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
+      }
+      effective = readEffectiveLaunchConfig(instance);
+      heap = this.memory.reserve(instance, currentBinding, { creditCurrentRss: false });
+    } catch (error) {
+      if (runId) cancelGenerationSpawn(this.db, instanceId, runId);
+      else releaseInstanceLock(this.db, instanceId, { pid: process.pid });
+      throw error;
+    }
+    const args = [
+      `-Xms${heap.initialMiB}m`,
+      `-Xmx${heap.maxMiB}m`,
+      `-XX:ErrorFile=${path.join(logsDir, 'hs_err_pid%p.log')}`,
+      `-XX:HeapDumpPath=${path.join(tmpDir, 'java_pid%p.hprof')}`,
+      `-Djava.io.tmpdir=${tmpDir}`,
+      ...(verified.loader?.argv ?? ['-jar', verified.jarPath, 'nogui']),
+    ];
+    let child;
+    try {
+      if (runId) beginGenerationSpawn(this.db, runId);
+      child = spawn(binding.resolvedAbsPath, args, {
+        cwd: instance.rootDir,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+    } catch (error) {
+      if (!child?.pid) {
+        this.memory.release(instanceId, heap);
+        if (runId) cancelGenerationSpawn(this.db, instanceId, runId);
+        else releaseInstanceLock(this.db, instanceId, { pid: process.pid });
+      }
+      throw ERRORS.JAVA_PROBE_FAILED(`启动进程失败：${error.message}`);
+    }
+
+    const startedAt = Date.now();
+    const procStartText = readProcStartText(child.pid);
+    const startToken = buildStartToken({ bootEpoch: this.bootEpoch, pid: child.pid, procStartEpoch: procStartText, argv: args });
+    const persistProcess = () => {
+      this.db
+        .prepare(`INSERT INTO instance_process (instance_id, pid, pgid, start_token, bound_java_path, started_at_ms,
+          proc_start_text, argv_hash, boot_epoch, bound_runtime_id, bound_vendor, bound_version, bound_arch, bound_at_ms,
+          heap_mode, initial_heap_mib, max_heap_mib, native_reserve_mib)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(instance_id) DO UPDATE SET pid=excluded.pid, pgid=excluded.pgid, start_token=excluded.start_token,
+          bound_java_path=excluded.bound_java_path, started_at_ms=excluded.started_at_ms,
+          proc_start_text=excluded.proc_start_text, argv_hash=excluded.argv_hash, boot_epoch=excluded.boot_epoch,
+          bound_runtime_id=excluded.bound_runtime_id, bound_vendor=excluded.bound_vendor,
+          bound_version=excluded.bound_version, bound_arch=excluded.bound_arch, bound_at_ms=excluded.bound_at_ms,
+          heap_mode=excluded.heap_mode, initial_heap_mib=excluded.initial_heap_mib, max_heap_mib=excluded.max_heap_mib,
+          native_reserve_mib=excluded.native_reserve_mib`)
+        .run(instanceId, child.pid, null, startToken, binding.resolvedAbsPath, startedAt, procStartText, args.join(' '), String(this.bootEpoch),
+          binding.runtimeId ?? null, binding.resolvedVendor ?? null, binding.resolvedVersion ?? null, binding.resolvedArch ?? null, startedAt,
+          heap.mode, heap.initialMiB, heap.maxMiB, heap.nativeMiB);
+      this.instances.setState(instanceId, 'running', null, startedAt);
+    };
+    try {
+      if (runId) recordGenerationSpawn(this.db, runId, { pid: child.pid, startToken }, persistProcess);
+      else persistProcess();
+    } catch (error) {
+      // Keep the reservation while an untracked child can still consume it.
+      // For generation launches the durable recovery marker also stays in place.
+      child.once('exit', () => {
+        this.memory.release(instanceId, heap);
+        if (!runId) {
+          this.db.prepare('DELETE FROM instance_process WHERE instance_id = ? AND start_token = ?').run(instanceId, startToken);
+          releaseInstanceLock(this.db, instanceId, { pid: process.pid });
+        }
+      });
+      child.stdout.resume();
+      child.stderr.resume();
+      if (procStartText && readProcStartText(child.pid) === procStartText) child.kill();
+      if (runId) {
+        throw ERRORS.CONFLICT('启动的进程未能落库，需要恢复', { code: 'GENERATION_LAUNCH_UNPROVEN', reason: 'spawn_bookkeeping' });
+      }
+      throw error;
+    }
+    this.memory.release(instanceId, heap);
+    const processRecord = {
+      child, args, jarSha256, stopping: false, startedAtMs: startedAt, runId, startToken, procStartText, listenPort: instance.port,
+      rootDir: instance.rootDir,
+      hotBackupEligible: this.hotBackupsEnabled() && instance.core === 'vanilla' && jarSha256 === HOT_VANILLA_SHA256
+        && verified.receipt.provider === 'mojang' && verified.receipt.gameVersion === '1.20.4'
+        && binding.resolvedVendor === 'Eclipse Adoptium' && binding.resolvedVersion === '17.0.21+9' && binding.resolvedArch === 'arm64',
+    };
+    this.children.set(instanceId, processRecord);
+    child.stdin.on('error', (error) => {
+      if (this.children.get(instanceId)?.child === child) {
+        this.bus.publish('process.console_unavailable', { instanceId, code: error.code ?? 'STREAM_ERROR' }, { instanceId });
+      }
+    });
+    const onOutput = (stream, chunk) => {
+      if (this.children.get(instanceId)?.child === child) this.onChunk(instanceId, stream, chunk);
+    };
+    child.stdout.on('data', (chunk) => {
+      const stop = processRecord.desktopStop;
+      if (stop && !stop.saved) {
+        stop.saved = stop.framer.read(chunk).some(({ text, truncated }) => !truncated &&
+          (isServerInfoMessage(text, STOP_SAVE_ACK)
+            || /^\[\d{2}:\d{2}:\d{2} INFO\]: ThreadedAnvilChunkStorage: All dimensions are saved$/.test(text)));
+      }
+      onOutput('stdout', chunk);
+    });
+    child.stderr.on('data', (chunk) => onOutput('stderr', chunk));
+    child.on('exit', (code, signal) => this.onExit(instanceId, code, signal));
+    this.logBuffer(instanceId).enableDisk(path.join(instance.rootDir, 'logs', 'console.log'));
+    this.audit.append({
+      instanceId,
+      actor,
+      action: 'instance.start',
+      detail: {
+        pid: child.pid,
+        java: binding.resolvedAbsPath,
+        jar: jarRelative,
+        jarSha256,
+        consentId: consent.consentId,
+        eulaFileSha256: consent.eulaFileSha256,
+        launchPlan: { ...(verified.loader ? { manifestRelative: jarRelative } : { jarRelative }), artifactSha256: jarSha256 },
+        effectiveLoopback: { serverIp: effective.ip, serverPort: effective.port, levelName: effective.level, worldContainer: effective.container },
+        trustJar: true,
+      },
+      requestId,
+    });
+    this.bus.publish('instance.state', { instanceId, state: 'running', pid: child.pid, startedAtMs: startedAt }, { instanceId });
+
+    return { pid: child.pid, state: 'running', startedAtMs: startedAt, jarSha256 };
+  }
+
+  async stop(instanceId, { graceful = true, timeoutMs = 15000, lockOwnerToken = null, gracefulOnly = false } = {}, { actor = 'local-shell', requestId = null } = {}) {
+    if (!this.children.has(instanceId)) {
+      this.reconcileOrdinaryProcesses(instanceId);
+      this.assertNoDetachedProcess(instanceId);
+      throw ERRORS.INSTANCE_NOT_RUNNING();
+    }
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    const run = () => this._stopLocked(instanceId, { graceful, timeoutMs, gracefulOnly }, { actor, requestId });
+    if (lockOwnerToken) {
+      // Nested path used by storage restore: exact live token + compatible
+      // operation; never a boolean bypass.
+      this.locks.assertOwned(instanceId, lockOwnerToken, { purpose: 'storage-write' });
+      return run();
+    }
+    return this.locks.withLock(instanceId, {
+      purpose: 'stop', waitMs: 2000, operationId: `stop:${instanceId}`,
+    }, run);
+  }
+
+  async _stopLocked(instanceId, { graceful = true, timeoutMs = 15000, gracefulOnly = false } = {}, { actor = 'local-shell', requestId = null } = {}) {
+    const rec = this.requireChildren(instanceId);
+    this.assertHotControl(instanceId);
+    this.verifyIdentity(instanceId);
+    if (gracefulOnly && (!rec.procStartText || readProcStartText(rec.child.pid) !== rec.procStartText)) {
+      throw ERRORS.PROCESS_IDENTITY_MISMATCH({ reason: 'shutdown-unverified' });
+    }
+    const desktopStop = gracefulOnly ? { saved: false, delivered: false, framer: new LogLineFramer() } : null;
+    if (desktopStop) rec.desktopStop = desktopStop;
+    const outputClosed = gracefulOnly ? waitForChildEvent(rec.child, 'close', timeoutMs) : null;
+    rec.stopping = true;
+    this.instances.setState(instanceId, 'stopping', null, Date.now());
+    this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
+    if (graceful && rec.child.stdin.writable) {
+      try {
+        const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
+        if (generationStop) rec.generationStop = generationStop;
+        rec.child.stdin.write('stop\n', error => {
+          if (generationStop) generationStop.delivered = !error;
+          if (desktopStop) desktopStop.delivered = !error;
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    const exited = await waitForExit(rec.child, timeoutMs);
+    if (outputClosed) {
+      const closed = await outputClosed;
+      const stopped = rec.child.exitCode !== null || rec.child.signalCode !== null;
+      const clean = stopped && desktopStop.delivered && rec.child.exitCode === 0 && rec.child.signalCode === null;
+      rec.desktopStop = null;
+      this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { graceful, timeoutMs, stopped }, requestId });
+      return { stopped: stopped && closed, pid: rec.child.pid, graceful: clean && closed, save: clean && desktopStop.saved ? 'confirmed' : 'unconfirmed' };
+    }
+    if (!exited) {
+      rec.generationStop = null;
+      try {
+        rec.child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      const term = await waitForExit(rec.child, 5000);
+      if (!term) {
+        try {
+          rec.child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        await waitForExit(rec.child, 5000);
+      }
+    }
+    this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { graceful, timeoutMs }, requestId });
+    const stopped = rec.child.exitCode !== null || rec.child.signalCode !== null;
+    return { stopped, pid: rec.child.pid ?? null };
+  }
+
+  async kill(instanceId, { actor = 'local-shell', requestId = null, lockOwnerToken = null } = {}) {
+    if (!this.children.has(instanceId)) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    const run = () => this._killLocked(instanceId, { actor, requestId });
+    if (lockOwnerToken) {
+      this.locks.assertOwned(instanceId, lockOwnerToken, { purpose: 'storage-write' });
+      return run();
+    }
+    return this.locks.withLock(instanceId, {
+      purpose: 'stop', waitMs: 2000, operationId: `kill:${instanceId}`,
+    }, run);
+  }
+
+  _killLocked(instanceId, { actor = 'local-shell', requestId = null } = {}) {
+    const rec = this.requireChildren(instanceId);
+    this.assertHotControl(instanceId);
+    this.verifyIdentity(instanceId);
+    rec.stopping = true;
+    rec.generationStop = null;
+    try {
+      rec.child.kill('SIGKILL');
+    } catch (error) {
+      throw ERRORS.PROCESS_IDENTITY_MISMATCH({ reason: 'kill-failed', message: error.message });
+    }
+    this.audit.append({ instanceId, actor, action: 'instance.kill', detail: { pid: rec.child.pid }, requestId });
+    return { killed: true, pid: rec.child.pid ?? null };
+  }
+
+  assertHotControl(instanceId, hotOwner = null) {
+    const owner = this.hotCritical.get(instanceId);
+    if (owner && owner !== hotOwner) {
+      throw new ApiError('STORAGE_HOT_BUSY', '实例正在热备，暂时无法进行控制台或进程操作', { status: 409 });
+    }
+  }
+
+  hotBackupsEnabled() {
+    return this.allowHotBackups && process.platform === 'darwin' && process.arch === 'arm64' && process.versions.node === '22.23.4';
+  }
+
+  canHotBackup(instanceId, rec = this.children.get(instanceId)) {
+    return Boolean(this.allowHotBackups && rec?.hotBackupEligible && this.children.get(instanceId) === rec
+      && !rec.stopping && !rec.hotBackupRecoveryRequired && rec.child.stdin?.writable);
+  }
+
+  writeConsole(instanceId, command, { actor = 'local-shell', requestId = null, expectedRec = null, hotOwner = null } = {}) {
+    if (typeof command !== 'string' || !command.trim() || command.length > 2000) throw ERRORS.BAD_REQUEST('command 不合法');
+    this.#consoleInput(instanceId, { expectedRec, hotOwner }).write(`${command.replace(/[\r\n]+/g, ' ')}\n`);
+    this.audit.append({ instanceId, actor, action: 'instance.console', detail: { command }, requestId });
+    return { accepted: true };
+  }
+
+  #consoleInput(instanceId, { expectedRec = null, hotOwner = null } = {}) {
+    this.assertHotControl(instanceId, hotOwner);
+    const current = this.children.get(instanceId);
+    if (!current) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (expectedRec && current !== expectedRec) {
+      throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝把 console 命令发给新进程', { status: 409 });
+    }
+    this.verifyIdentity(instanceId);
+    if (!current.child.stdin?.writable || current.child.stdin.destroyed) throw ERRORS.INSTANCE_NOT_RUNNING();
+    return current.child.stdin;
+  }
+
+  /**
+   * Storage adapter bridge for hot snapshots. `quiesce` sends save-off then
+   * save-all flush and waits for a matching console line; `release` always
+   * restores save-on in the caller's finally block.
+   */
+  adapterFor(instanceId, options = {}) {
+    const self = this;
+    const saveOffTimeoutMs = options.saveOffTimeoutMs ?? 5000;
+    const flushTimeoutMs = options.flushTimeoutMs ?? 60000;
+    const saveOnTimeoutMs = options.saveOnTimeoutMs ?? 5000;
+    // 绑定创建时的 spawned rec 与 identity；release/每条命令都复核，绝不把 save-on 发给替换进程。
+    const rec = this.children.get(instanceId);
+    if (!rec) throw ERRORS.INSTANCE_NOT_RUNNING();
+    const row = this.db.prepare('SELECT pid, proc_start_text FROM instance_process WHERE instance_id = ?').get(instanceId);
+    if (!row) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (row.pid !== rec.child.pid) {
+      throw ERRORS.PROCESS_IDENTITY_MISMATCH({ expected: row.pid, actual: rec.child.pid });
+    }
+    const state = { used: false, watchdog: null, attempted: false, release: null };
+    const cancelQuiesce = new AbortController();
+    const watchdogFailure = new AbortController();
+    const watchdogUnavailable = () => new ApiError('STORAGE_HOT_WATCHDOG_FAILED', '热备保存恢复进程不可用', { status: 409 });
+    const ownsControl = () => self.hotCritical.get(instanceId) === state;
+    const releaseOwnership = () => {
+      if (ownsControl()) self.hotCritical.delete(instanceId);
+    };
+    const capability = () => self.canHotBackup(instanceId, rec) ? 'hot' : 'unsupported';
+    const command = (line, expect, timeoutMs, signal = null) => self.consoleCommand(instanceId, line, {
+      expect: entry => isServerInfoMessage(entry, expect), timeoutMs, expectedRec: rec, hotOwner: state, signal,
+    });
+    const adapter = {
+      capability,
+      async quiesce({ signal = null } = {}) {
+        if (state.used) {
+          throw new ApiError('STORAGE_HOT_ADAPTER_USED', '该 hot adapter 已使用过，必须新建 adapter', { status: 409 });
+        }
+        state.used = true;
+        if (capability() !== 'hot') {
+          throw new ApiError('STORAGE_QUIESCE_UNSUPPORTED', '实例当前无法执行热备', { status: 409 });
+        }
+        if (self.hotCritical.has(instanceId)) {
+          throw new ApiError('STORAGE_HOT_BUSY', '同一实例已有 hot quiesce 进行中，拒绝并发关键操作', { status: 409 });
+        }
+        self.hotCritical.set(instanceId, state);
+        const signals = [cancelQuiesce.signal, watchdogFailure.signal];
+        if (signal) signals.push(signal);
+        const quiesceSignal = AbortSignal.any(signals);
+        try {
+          quiesceSignal.throwIfAborted();
+          self.verifyIdentity(instanceId);
+          // The unique missing function has no game effect. Its ACK drains
+          // earlier console work before save ACKs can be attributed to this backup.
+          const barrier = `mc001:hot_backup_${crypto.randomBytes(16).toString('hex')}`;
+          const drained = await command(`function ${barrier}`, `Unknown function ${barrier}`, saveOffTimeoutMs, quiesceSignal);
+          if (!drained.matched) {
+            throw new ApiError('STORAGE_HOT_CONSOLE_UNCONFIRMED', '热备无法确认旧控制台命令已处理', { status: 409 });
+          }
+          try { state.watchdog = spawnHotBackupWatchdog(rec.child.stdin, { leaseMs: options.watchdogLeaseMs }); }
+          catch { throw watchdogUnavailable(); }
+          state.watchdog.failure.addEventListener('abort', () => {
+            watchdogFailure.abort(watchdogUnavailable());
+            if (state.attempted && !state.release) void adapter.release().catch(() => {});
+          }, { once: true });
+          if (!(await state.watchdog.waitUntilArmed())) throw watchdogUnavailable();
+          quiesceSignal.throwIfAborted();
+          if (!state.watchdog.isArmed()) throw watchdogUnavailable();
+          state.attempted = true;
+          const saveOff = await command('save-off', SAVE_OFF_ACK, saveOffTimeoutMs, quiesceSignal);
+          if (!saveOff.matched) {
+            throw new ApiError('STORAGE_SAVE_OFF_UNCONFIRMED', 'save-off 未确认，拒绝热快照', { status: 409 });
+          }
+          if (!state.watchdog.isArmed()) throw watchdogUnavailable();
+          state.watchdog.startLease();
+          const flush = await command('save-all flush', FLUSH_ACKS, flushTimeoutMs, quiesceSignal);
+          if (!flush.matched) {
+            throw new ApiError('STORAGE_FLUSH_UNCONFIRMED', 'save-all flush 未确认，拒绝热快照', { status: 409 });
+          }
+          if (!state.watchdog.isArmed()) throw watchdogUnavailable();
+          return {
+            evidence: flush.output.slice(0, 500),
+            signal: watchdogFailure.signal,
+            confirmations: {
+              saveOff: { line: saveOff.line, seq: saveOff.seq },
+              flush: { line: flush.line, seq: flush.seq },
+            },
+          };
+        } catch (error) {
+          try {
+            await adapter.release();
+          } catch (releaseError) {
+            if (error instanceof Error) error.releaseError = String(releaseError?.message ?? releaseError);
+          }
+          throw error;
+        }
+      },
+      release() {
+        if (state.release) return state.release;
+        if (!ownsControl()) return;
+        cancelQuiesce.abort();
+        state.release = (async () => {
+          try {
+            if (!state.attempted) {
+              await state.watchdog?.rescue();
+              return;
+            }
+            const saveOn = await command('save-on', SAVE_ON_ACK, saveOnTimeoutMs);
+            if (!saveOn.matched) throw new ApiError('STORAGE_SAVE_ON_UNCONFIRMED', 'save-on 未确认', { status: 409 });
+            if (!(await state.watchdog.disarm())) throw watchdogUnavailable();
+          } catch (error) {
+            rec.hotBackupRecoveryRequired = true;
+            await state.watchdog?.rescue();
+            throw error;
+          } finally {
+            releaseOwnership();
+          }
+        })();
+        return state.release;
+      },
+    };
+    return adapter;
+  }
+
+  async consoleCommand(instanceId, line, { expect = null, timeoutMs = 10000, expectedRec = null, hotOwner = null, signal = null } = {}) {
+    const buffer = this.logBuffer(instanceId);
+    let cursor = buffer.seq;
+    signal?.throwIfAborted();
+    this.writeConsole(instanceId, line, { expectedRec, hotOwner });
+    const deadline = Date.now() + timeoutMs;
+    const collected = [];
+    const matches = (text) => {
+      if (!expect) return false;
+      if (typeof expect === 'function') return Boolean(expect(text));
+      return expect.test(text);
+    };
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      if (expectedRec && this.children.get(instanceId) !== expectedRec) {
+        throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝确认 console 命令', { status: 409 });
+      }
+      const lines = buffer.since(cursor);
+      for (const entry of lines) {
+        cursor = entry.seq;
+        collected.push(entry.line);
+        if (collected.length > MAX_CONSOLE_REPLY_LINES) collected.shift();
+        if (!entry.truncated && (!hotOwner || entry.stream === 'stdout') && matches(entry.line)) {
+          return { matched: true, output: collected.join('\n'), line: entry.line, seq: entry.seq, timedOut: false };
+        }
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return { matched: false, output: collected.join('\n'), timedOut: true };
+  }
+
+  requireChildren(instanceId) {
+    const rec = this.children.get(instanceId);
+    if (!rec) throw ERRORS.INSTANCE_NOT_RUNNING();
+    return rec;
+  }
+
+  verifyIdentity(instanceId) {
+    const rec = this.children.get(instanceId);
+    const row = this.db.prepare('SELECT pid, proc_start_text FROM instance_process WHERE instance_id = ?').get(instanceId);
+    if (!rec || !row) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (row.pid !== rec.child.pid) throw ERRORS.PROCESS_IDENTITY_MISMATCH({ expected: row.pid, actual: rec.child.pid });
+    const current = readProcStartText(row.pid);
+    if (!current) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (row.proc_start_text && current !== row.proc_start_text) {
+      throw ERRORS.PROCESS_IDENTITY_MISMATCH({ expected: row.proc_start_text, actual: current });
+    }
+  }
+
+  onChunk(instanceId, stream, chunk) {
+    const key = `${instanceId}:${stream}`;
+    let framer = this.logFramers.get(key);
+    if (!framer) {
+      framer = new LogLineFramer();
+      this.logFramers.set(key, framer);
+    }
+    const lines = framer.read(chunk);
+    if (lines.length === 0) return;
+    // Persist once per stdout chunk (or rotation boundary) before publishing.
+    const entries = this.logBuffer(instanceId).appendBatch(stream, lines);
+    for (const entry of entries) this.publishLog(instanceId, entry);
+  }
+
+  appendLog(instanceId, stream, line) {
+    if (!line) return;
+    this.publishLog(instanceId, this.logBuffer(instanceId).append(stream, line));
+  }
+
+  publishLog(instanceId, entry) {
+    const { stream, line } = entry;
+    this.bus.publish('log.line', entry, { instanceId });
+    if (!entry.truncated && READY_PATTERN.test(line)) {
+      const rec = this.children.get(instanceId);
+      if (stream === 'stdout' && rec?.runId && rec.procStartText && classifyMigrationTrialStdout(line + '\n') === 'mc-ready') {
+        try { markGenerationReady(this.db, rec.runId, rec.child.pid, rec.startToken); }
+        catch { this.bus.publish('process.recovery_required', { instanceId, reason: 'readiness_bookkeeping' }, { instanceId }); }
+      }
+      this.bus.publish('process.ready', { instanceId, evidence: line.slice(0, 200) }, { instanceId });
+    }
+  }
+
+  onExit(instanceId, code, signal) {
+    const rec = this.children.get(instanceId);
+    const wasStopping = rec?.stopping === true;
+    this.children.delete(instanceId);
+    this.logFramers.delete(`${instanceId}:stdout`);
+    this.logFramers.delete(`${instanceId}:stderr`);
+    const state = wasStopping ? 'stopped' : code === 0 ? 'stopped' : 'crashed';
+    const reason = state === 'crashed' ? `exit code ${code}${signal ? ` signal ${signal}` : ''}` : null;
+    const writeState = () => this.instances.setState(instanceId, state, reason, Date.now());
+    const exitLine = `process exited code=${code} signal=${signal ?? 'none'} state=${state}`;
+    let logged = false;
+    let cleanStop = null;
+    if (rec?.runId && rec.procStartText && rec.generationStop?.delivered && code === 0 && signal === null && wasStopping) {
+      // The final console append is the last manager write into the tree. Its
+      // filesystem ctime gives a fence without scanning worlds at shutdown.
+      const diskBefore = this.logBuffer(instanceId).info().disk;
+      this.appendLog(instanceId, 'system', exitLine);
+      logged = true;
+      const diskAfter = this.logBuffer(instanceId).info().disk;
+      if (diskBefore && diskAfter?.errors === diskBefore.errors) {
+        try { cleanStop = captureGenerationCleanStop(rec.rootDir, rec.generationStop.requestedAtMs); }
+        catch { /* Missing filesystem evidence does not prevent ordinary stop. */ }
+      }
+    }
+    if (rec?.runId) {
+      try {
+        recordGenerationExit(this.db, instanceId, {
+          runId: rec.runId, pid: rec.child.pid, startToken: rec.startToken,
+        }, writeState, cleanStop);
+      } catch {
+        this.bus.publish('process.recovery_required', { instanceId, reason: 'exit_bookkeeping' }, { instanceId });
+        return;
+      }
+    } else {
+      this.db.prepare('DELETE FROM instance_process WHERE instance_id = ?').run(instanceId);
+      releaseInstanceLock(this.db, instanceId, { pid: process.pid });
+      writeState();
+    }
+    if (!logged) this.appendLog(instanceId, 'system', exitLine);
+    this.bus.publish('instance.state', { instanceId, state, code, signal }, { instanceId });
+  }
+}
+
+async function hashFile(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(`sha256:${hash.digest('hex')}`));
+  });
+}
+
+function processDefinitelyGone(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+function readProcStartText(pid) {
+  try {
+    return execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function waitForExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return waitForChildEvent(child, 'exit', timeoutMs);
+}
+
+function waitForChildEvent(child, event, timeoutMs) {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off(event, done);
+      resolve(false);
+    }, timeoutMs);
+    child.once(event, done);
+  });
+}

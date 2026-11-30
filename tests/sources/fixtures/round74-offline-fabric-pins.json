@@ -1,0 +1,17 @@
+{
+  "derivedLaunch": {
+    "sha256": "ba9f7c13faa0d06582df761fba7baf5774713846acc6fa1700f97855d0d7c7be",
+    "size": 986,
+    "classPath": [
+      "libraries/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar",
+      "libraries/org/ow2/asm/asm-analysis/9.7.1/asm-analysis-9.7.1.jar",
+      "libraries/org/ow2/asm/asm-commons/9.7.1/asm-commons-9.7.1.jar",
+      "libraries/org/ow2/asm/asm-tree/9.7.1/asm-tree-9.7.1.jar",
+      "libraries/org/ow2/asm/asm-util/9.7.1/asm-util-9.7.1.jar",
+      "libraries/net/fabricmc/sponge-mixin/0.15.4+mixin.0.8.7/sponge-mixin-0.15.4+mixin.0.8.7.jar",
+      "libraries/net/fabricmc/intermediary/1.21.4/intermediary-1.21.4.jar",
+      "libraries/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
+    ]
+  },
+  "generatedLauncherSha256": "283d2675e78f9e5670330e2ed048331c533ee2d32f3746f9d56d527a74074e6c"
+}

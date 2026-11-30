@@ -1,0 +1,34 @@
+{
+  "name": "@mc/dsh-panel-candidate",
+  "version": "0.0.1-candidate.1",
+  "private": true,
+  "type": "module",
+  "description": "MC-001 R8 candidate DSH panel (inactive; isolated proof only)",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib/*.mjs",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "0.2.2-rc.3 || 0.2.2-rc.5"
+  }
+}

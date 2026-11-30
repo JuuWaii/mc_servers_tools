@@ -1,0 +1,29 @@
+.players-panel {
+  display: grid;
+  gap: 0.65rem;
+  margin-bottom: 1.15rem;
+}
+
+.players-panel__head,
+.players-panel__form,
+.command-completions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.players-panel__head .section-title,
+.players-panel .section-hint {
+  margin: 0;
+}
+
+.players-panel__form {
+  align-items: end;
+}
+
+.command-completions {
+  list-style: none;
+  margin: 0;
+  padding: 0.35rem 0;
+}

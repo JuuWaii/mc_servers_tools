@@ -1,0 +1,41 @@
+.library-subnav {
+  display: none;
+}
+
+.library-panels {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.library-panels > .binding-card,
+.library-panels .field__input {
+  min-width: 0;
+}
+
+.library-panels .field__input {
+  max-width: 100%;
+}
+
+.library-target-actions {
+  flex-wrap: wrap;
+}
+
+.library-target-actions .btn,
+.library-subnav .btn {
+  text-decoration: none;
+}
+
+@media (max-width: 720px) {
+  .library-subnav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-block-end: var(--space-4);
+  }
+
+  .library-subnav [aria-current="page"] {
+    background: var(--color-accent-subtle);
+    color: var(--color-text-primary);
+  }
+}

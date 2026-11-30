@@ -1,0 +1,184 @@
+// R10 Java 绑定切换向导：真实读取 runtimes/java-binding，显式确认后 PUT；只影响下一次启动。
+import { useCallback, useEffect, useState } from "react";
+import type { ApiClient } from "../../api/client";
+import type { JavaBindingResponse, PreflightResponse, RuntimeRecord } from "../../api/types";
+import { useAsync } from "../../app/hooks";
+import { Dialog } from "../../components/dialog";
+import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
+import { IconCheck } from "../../components/icons";
+import { JavaProvisionPanel } from "./JavaProvisionPanel";
+
+export function BindingDialog({
+  open,
+  api,
+  instanceId,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  api: ApiClient;
+  instanceId: string;
+  onClose: () => void;
+  onSaved: (message: string) => void;
+}) {
+  const [state, reload] = useAsync<JavaBindingResponse | null>(
+    () => (open ? api.getJavaBinding(instanceId) : Promise.resolve(null)),
+    [open, instanceId],
+  );
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [preflight, setPreflight] = useState<PreflightResponse | null>(null);
+  const [preflighting, setPreflighting] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setSelectedId(null);
+      setError(null);
+      setPreflight(null);
+      setSaving(false);
+      setPreflighting(false);
+    }
+  }, [open]);
+
+  const binding = state.data;
+  const current = binding?.javaBinding ?? null;
+  const runtimes = binding?.compatibleRuntimes ?? [];
+  const selected = runtimes.find((item) => item.id === selectedId) ?? null;
+  const changed = selected !== null && current?.runtimeId !== selected.id;
+  const onProvisioned = useCallback(() => {
+    setSelectedId(null);
+    setPreflight(null);
+    reload();
+    onSaved("已绑定官方 Java，将在实例下次启动时生效。");
+  }, [onSaved, reload]);
+
+  async function save() {
+    if (!selected || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.putJavaBinding(instanceId, selected.id);
+      onSaved("已更新 Java 绑定；该变更只影响下一次启动。");
+      onClose();
+    } catch (caught) {
+      setError(caught);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function runPreflight() {
+    setPreflighting(true);
+    try {
+      setPreflight(await api.preflight(instanceId));
+    } catch (caught) {
+      setError(caught);
+    } finally {
+      setPreflighting(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      title="更改 Java 绑定"
+      description="绑定按实例固定；运行中实例的 Java 版本不会变化，切换只影响下一次启动。不会修改系统 Java 或其它实例。"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button variant="primary" onClick={() => void save()} disabled={!changed || saving || !selected}>
+            {saving ? "保存中…" : "保存绑定"}
+          </Button>
+        </>
+      }
+    >
+      {state.status === "loading" ? <Spinner label="正在读取 Java 绑定" /> : null}
+      {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
+      {binding ? (
+        <div className="form">
+          <div className="binding-summary">
+            <div>
+              <p className="field__label">下次启动</p>
+              <p className="mono">
+                {current ? `${current.vendor} ${current.version} (${current.arch})` : "尚未绑定"}
+              </p>
+            </div>
+            <div>
+              <p className="field__label">运行中实际</p>
+              <p className="mono">
+                {binding.javaBindingRunning
+                  ? `${binding.javaBindingRunning.vendor} ${binding.javaBindingRunning.version}`
+                  : "未运行"}
+              </p>
+            </div>
+          </div>
+
+          <JavaProvisionPanel key={instanceId} api={api} instanceId={instanceId} onApplied={onProvisioned} disabled={saving} />
+
+          {runtimes.length === 0 ? (
+            <Banner tone="warning">
+              没有可用的 Java 运行时。可查找官方 Java，或到「资源库 → Java 运行时」登记本机 Java。
+            </Banner>
+          ) : (
+            <fieldset className="fieldset">
+              <legend className="fieldset__legend">选择运行时（仅兼容项）</legend>
+              <ul className="runtime-options">
+                {runtimes.map((runtime) => (
+                  <li key={runtime.id}>
+                    <label className="runtime-option">
+                      <input
+                        type="radio"
+                        name="runtime"
+                        value={runtime.id}
+                        checked={selectedId === runtime.id}
+                        onChange={() => setSelectedId(runtime.id)}
+                      />
+                      <span className="runtime-option__main">
+                        <span className="cell-strong">
+                          {runtime.vendor} {runtime.version}
+                        </span>
+                        <span className="cell-sub mono">{runtime.absPath}</span>
+                      </span>
+                      <span className="runtime-option__meta">
+                        {runtime.arch} · {runtime.verifiedAtMs != null || runtime.verified ? "已校验" : "未校验"} · 引用 {runtime.refCount ?? 0}
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>
+          )}
+
+          {changed ? (
+            <Banner tone="info">
+              已选择 {selected?.vendor} {selected?.version}。保存后不会影响运行中的实例；下一次启动时生效。
+            </Banner>
+          ) : null}
+
+          <div className="binding-preflight">
+            <Button variant="secondary" onClick={() => void runPreflight()} disabled={preflighting}>
+              {preflighting ? "预检中…" : "运行启动预检"}
+            </Button>
+            {preflight ? (
+              <ul className="preflight-list">
+                {preflight.checks.map((check) => (
+                  <li key={check.name} className={check.ok ? "preflight-list__ok" : "preflight-list__bad"}>
+                    <IconCheck size={12} /> {check.name}：{check.ok ? "通过" : "未通过"}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+
+          {error ? <ErrorState error={error} compact /> : null}
+        </div>
+      ) : null}
+    </Dialog>
+  );
+}
+
+export type { RuntimeRecord };

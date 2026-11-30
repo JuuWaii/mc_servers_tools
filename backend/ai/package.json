@@ -1,0 +1,13 @@
+{
+  "name": "@mc/ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MC-001 AI 汉化核心：token 保护、脱敏、缓存、预算/限流、OpenAI-compatible 适配、实例作用域计划与原子回退",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "test": "node --test ../../tests/ai/"
+  }
+}

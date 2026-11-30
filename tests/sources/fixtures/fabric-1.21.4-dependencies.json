@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "fetchedAt": "2026-11-19T16:24:07.089Z",
+  "targetMc": "1.21.4",
+  "loaderVersion": "0.20.1",
+  "installerVersion": "1.1.2",
+  "profileUrl": "https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.20.1/profile/json",
+  "releaseTime": "2026-11-18T19:07:02+0000",
+  "dependencies": [
+    {
+      "name": "org.ow2.asm:asm:9.10.1",
+      "sha1": "ada2141c0cc52ee8f5c48cd5fa4ce0e794f22236",
+      "sha256": "ed825d10ab1399c8c0cb669e688cf0c8c82629b4c8399b58352b68e92ca10fcb",
+      "size": 126151,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "org.ow2.asm:asm-analysis:9.10.1",
+      "sha1": "8d49f14d51f632cb1d87c88d1ceaf50db0d8af1b",
+      "sha256": "dede75a21306b65974ecd8f87114ff6970f09fb794157a4ca09ab25c888c2bfc",
+      "size": 35140,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "org.ow2.asm:asm-commons:9.10.1",
+      "sha1": "4229e4c55fd8e01c23f9fe9884075cc628aacc50",
+      "sha256": "6d0abefb7cbf972ea16edb37ec14835372505063a45f976ab7ea889ed9497895",
+      "size": 74840,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "org.ow2.asm:asm-tree:9.10.1",
+      "sha1": "e244332a17564c1d1572449399a842de35881be2",
+      "sha256": "3dfb0d5b6a106cd40b5b250e39935fbf2f927f4477546a5369a3ac609cf0506b",
+      "size": 51958,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "org.ow2.asm:asm-util:9.10.1",
+      "sha1": "7bb9d450e8d4cbf9f9e04096c44bbfe7fba80b15",
+      "sha256": "1bb99d091fba2597dc6d51193e9bbcf0d8447e7ed96bd8f0198b18152f09655c",
+      "size": 95628,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7",
+      "sha1": "0cef8519a91129d0c21fa03bb9378f0e8ca810e5",
+      "sha256": "03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d",
+      "size": 1551593,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "net.fabricmc:intermediary:1.21.4",
+      "sha1": null,
+      "sha256": null,
+      "size": null,
+      "urlHost": "maven.fabricmc.net"
+    },
+    {
+      "name": "net.fabricmc:fabric-loader:0.20.1",
+      "sha1": null,
+      "sha256": null,
+      "size": null,
+      "urlHost": "maven.fabricmc.net"
+    }
+  ],
+  "unresolvedMetadata": [
+    {
+      "name": "net.fabricmc:intermediary:1.21.4",
+      "hasSha1": false,
+      "hasSha256": false,
+      "hasSize": false
+    },
+    {
+      "name": "net.fabricmc:fabric-loader:0.20.1",
+      "hasSha1": false,
+      "hasSha256": false,
+      "hasSize": false
+    }
+  ],
+  "loader": {
+    "url": "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+    "sha1": "7c7f9831e9f27b303d5d08decb5f4258a9f03296",
+    "size": 1988880,
+    "sha256": "d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad",
+    "manifest": {
+      "mainClass": "net.fabricmc.loader.impl.launch.server.FabricServerLauncher",
+      "implementationVersion": null,
+      "manifestBytes": 115964
+    }
+  },
+  "installer": {
+    "url": "https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.1.2/fabric-installer-1.1.2.jar",
+    "sha1": "74685b5a0178c4dabd4be741a276d35c59b5ec96",
+    "size": 212123,
+    "sha256": "61e035bf7bf70153e127440ce34de47c9036f0a2d0c65d1529454bd35ceefe4f",
+    "manifest": {
+      "mainClass": "net.fabricmc.installer.Main",
+      "implementationVersion": "1.1.2",
+      "manifestBytes": 13023
+    }
+  },
+  "mojang": {
+    "sha1": "4707d00eb834b446575d89a61a11b5d548d8c001",
+    "size": 56880250,
+    "sha256": "1066970b09e9c671844572291c4a871cc1ac2b85838bf7004fa0e778e10f1358",
+    "reusedCachedActualBytes": true,
+    "networkDownloaded": false
+  },
+  "noExecution": true
+}

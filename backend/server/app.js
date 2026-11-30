@@ -1,0 +1,1300 @@
+// HTTP app: /api/v1 REST + SSE + /app static hosting (optional).
+// Loopback only. Host/Origin checks, body limits, security headers, auth
+// failure rate limiting, per-session instance ACL and bounded SSE are baseline.
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ERRORS, ApiError, errorBody } from '../core/errors.js';
+import { uuidv4 } from '../core/ids.js';
+import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
+import { isPortAvailable, resolveInside, resolveWorldRoot } from '../runtime/isolation.js';
+import { dispatchModule } from './modules.js';
+import { buildStartupEligibility } from '../runtime/startup-eligibility.js';
+import { buildMigrationPublicationStatus } from '../runtime/migration-publication-status.js';
+import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
+import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
+import { createCoreVersionCatalog } from '../sources/core-versions.mjs';
+import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
+import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
+import { aiProviderConfigured } from '../ai/provider-settings.mjs';
+
+const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json; charset=utf-8',
+};
+
+export function createApp({ config, bus, services, tokenStore, logger = console }) {
+  const limits = config.limits;
+  if (limits === null || typeof limits !== 'object' || Array.isArray(limits)) {
+    throw new TypeError('HTTP app requires a limits configuration object');
+  }
+  const state = { port: config.port || null };
+  const { instances } = services;
+  const staticIndex = path.join(STATIC_DIR, 'index.html');
+  const hasAiRoutes = fs.existsSync(fileURLToPath(new URL('../ai/routes.mjs', import.meta.url)));
+  const hasStatic = fs.existsSync(staticIndex);
+  const authFailures = new Map();
+  const coreVersions = createCoreVersionCatalog();
+  const sse = { global: 0, perSession: new Map(), streams: new Map() };
+  const panelRoutes = createPanelCredentialRoutes({
+    config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
+  });
+  // When the production TLS panel listener is configured, the plaintext HTTP
+  // surface is local-admin mint/revoke ONLY. Redeem/me/panel reads are TLS-only;
+  // there is no plaintext fallback and no normal-session fallback.
+  const PANEL_HTTP_ADMIN_PATHS = new Set([
+    '/api/v1/auth/panel-credential/mint',
+    '/api/v1/auth/panel-credential/revoke',
+  ]);
+  const panelHttpRoutes = config.panelTlsOnly === true
+    ? async (req, res, url, requestId) => {
+      if (!PANEL_HTTP_ADMIN_PATHS.has(url.pathname)) throw ERRORS.NOT_FOUND('未知资源');
+      if (panelRoutes === null) throw ERRORS.NOT_FOUND('未知资源');
+      return panelRoutes(req, res, url, requestId);
+    }
+    : panelRoutes;
+
+  let activeRequests = 0;
+  const server = http.createServer((req, res) => {
+    if (services.isClosing?.()) {
+      const requestId = uuidv4();
+      sendJson(res, 503, { error: { code: 'DAEMON_CLOSING', message: '后台正在停止', requestId } }, requestId);
+      return;
+    }
+    activeRequests++;
+    handle(req, res).catch((error) => {
+      const requestId = res.locals?.requestId ?? uuidv4();
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (error instanceof ApiError) {
+        sendJson(res, error.status, errorBody(error, requestId), requestId);
+        return;
+      }
+      logger.error?.('[mc001] unhandled error', error);
+      sendJson(res, 500, errorBody(ERRORS.INTERNAL(), requestId), requestId);
+    }).finally(() => { activeRequests--; });
+  });
+  // Never assign an omitted/invalid value to Node's public timeout fields.
+  // Its periodic connection scan forwards them to the native HTTP parser.
+  for (const key of ['requestTimeoutMs', 'headersTimeoutMs', 'keepAliveTimeoutMs']) {
+    const value = limits[key];
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 0x7fffffff)) {
+      throw new TypeError(`Invalid HTTP timeout: ${key}`);
+    }
+  }
+  const requestTimeout = limits.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUTS.requestTimeoutMs;
+  const defaultHeadersTimeout = DEFAULT_HTTP_TIMEOUTS.headersTimeoutMs;
+  const headersTimeout = limits.headersTimeoutMs ?? (requestTimeout === 0 ? defaultHeadersTimeout : Math.min(defaultHeadersTimeout, requestTimeout));
+  if (requestTimeout > 0 && headersTimeout > requestTimeout) {
+    throw new RangeError('headersTimeoutMs must not exceed requestTimeoutMs');
+  }
+  server.requestTimeout = requestTimeout;
+  server.headersTimeout = headersTimeout;
+  server.keepAliveTimeout = limits.keepAliveTimeoutMs ?? DEFAULT_HTTP_TIMEOUTS.keepAliveTimeoutMs;
+  server.maxHeadersCount = 100;
+  server.maxConnections = 128;
+  server.on('listening', () => {
+    state.port = server.address().port;
+  });
+
+  async function handle(req, res) {
+    const requestId = pickRequestId(req);
+    res.locals = { requestId };
+    securityHeaders(res);
+    res.setHeader('x-request-id', requestId);
+    res.setHeader('x-api-version', '1');
+
+    const url = parseUrl(req);
+    assertHost(req, state.port);
+    const corsOrigin = allowedOrigin(req, config, state.port);
+    if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
+    if (req.headers.origin && corsOrigin) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/v1/')) {
+      if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
+      res.writeHead(204, {
+        'access-control-allow-origin': corsOrigin ?? req.headers.origin,
+        'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+        'access-control-allow-headers': 'authorization,content-type,if-match,x-request-id,idempotency-key',
+        'access-control-expose-headers': 'x-request-id,retry-after',
+        'access-control-max-age': '600',
+        ...securityHeaderValues(),
+      });
+      return res.end();
+    }
+
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          app: 'mc001-backend',
+          version: config.version,
+          uptimeMs: Math.round(process.uptime() * 1000),
+          sqlite: 'experimental',
+          nonce: config.shellNonce ?? null,
+        },
+        requestId,
+      );
+    }
+
+    if (hasStatic && (url.pathname === '/app' || url.pathname.startsWith('/app/'))) {
+      return serveStatic(req, res, url);
+    }
+
+    if (!url.pathname.startsWith('/api/v1/')) throw ERRORS.NOT_FOUND('未知资源');
+
+    // Panel credential boundary runs before normal session auth so a panel token can
+    // never fall back to, or be confused with, a regular scoped session.
+    if (url.pathname === '/api/v1/auth/panel-credential' || url.pathname === '/api/v1/panel'
+      || url.pathname.startsWith('/api/v1/auth/panel-credential/') || url.pathname.startsWith('/api/v1/panel/')) {
+      if (panelHttpRoutes === null) throw ERRORS.NOT_FOUND('未知资源');
+      const handled = await panelHttpRoutes(req, res, url, requestId);
+      if (handled) return;
+      throw ERRORS.NOT_FOUND('未知资源');
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/v1/auth/pair') {
+      if (!config.remoteEnabled) throw ERRORS.NOT_IMPLEMENTED('远程配对未启用（需 MC001_REMOTE=1）');
+      if (typeof tokenStore.redeemPairingCode !== 'function') throw ERRORS.NOT_IMPLEMENTED('配对未配置');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      return sendJson(res, 200, { session: tokenStore.redeemPairingCode(body) }, requestId);
+    }
+
+    const session = authenticate(req, res);
+    const parts = url.pathname.split('/').filter(Boolean); // api, v1, ...
+    if (parts[2] === 'instances' && parts[3]) {
+      const raw = services.instances.get(parts[3]);
+      if (!raw || raw.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/v1/meta') {
+      requireScope(session, 'read');
+      const meta = metaBody(config, hasStatic, hasAiRoutes, services);
+      const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
+      return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
+        canDownloadCore: session.instanceIds === null && tokenStore.hasScope(session, 'admin') && tokenStore.hasScope(session, 'operate'),
+        canInspectDownloadResources: Boolean(services.downloadManagement),
+        ...(scope ? { marketplaceRecoveryScope: scope } : {}) }, requestId);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/v1/core-versions') {
+      requireScope(session, 'read');
+      return sendJson(res, 200, await coreVersions(url.searchParams.get('source')), requestId);
+    }
+
+    if (url.pathname === '/api/v1/auth/pair/code' && req.method === 'POST') {
+      requireScope(session, 'admin');
+      if (!config.remoteEnabled) throw ERRORS.NOT_IMPLEMENTED('远程配对未启用');
+      if (typeof tokenStore.createPairingCode !== 'function') throw ERRORS.NOT_IMPLEMENTED('配对未配置');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      return sendJson(res, 201, tokenStore.createPairingCode(body, { actor: session.actor }), requestId);
+    }
+    if (url.pathname === '/api/v1/auth/sessions' && req.method === 'GET') {
+      requireScope(session, 'admin');
+      return sendJson(res, 200, { items: tokenStore.listSessions ? tokenStore.listSessions() : [] }, requestId);
+    }
+    if (url.pathname === '/api/v1/auth/revoke' && req.method === 'POST') {
+      requireScope(session, 'admin');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      if (!tokenStore.revokeSession) throw ERRORS.NOT_IMPLEMENTED('会话撤销未配置');
+      const result = tokenStore.revokeSession(body.sessionId);
+      sendJson(res, 200, result, requestId);
+      if (result.revoked === true) closeSessionStreams(result.sessionId ?? body.sessionId);
+      return undefined;
+    }
+    if (url.pathname === '/api/v1/audit' && req.method === 'GET') {
+      requireScope(session, 'admin');
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50), 1), 200);
+      const rows = services.audit.list({ limit });
+      return sendJson(res, 200, { items: rows, nextCursor: null }, requestId);
+    }
+    if (url.pathname === '/api/v1/admin/shutdown') {
+      return sendJson(res, 403, { error: { code: 'DESKTOP_CONTROL_REQUIRED', message: '请通过 macOS 菜单停止服务并退出', requestId } }, requestId);
+    }
+    if (url.pathname === '/api/v1/events') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      return streamEvents(req, res, url, session);
+    }
+
+    if (parts[2] === 'instances' && parts[4] === 'core') {
+      const handled = await dispatchModule('sources', {
+        req,
+        res,
+        url,
+        session,
+        parts,
+        services,
+        config,
+        bus,
+        requestId,
+        readJson: (r) => readJson(r, config.limits.maxBodyBytes),
+        sendJson: (r, status, body) => sendJson(r, status, body, requestId),
+      });
+      if (handled) return undefined;
+    }
+    const STORAGE_SUBROUTES = new Set(['backups', 'snapshots', 'worlds', 'reindex', 'restores', 'retention']);
+    if (parts[2] === 'instances' && STORAGE_SUBROUTES.has(parts[4])) {
+      if (!config.backupsEnabled) throw ERRORS.NOT_IMPLEMENTED('当前守护进程关闭了存档备份');
+      // Canonical route stays /api/v1/instances/{id}/backups; storage's handler
+      // is mounted under /api/v1/storage/*, so rewrite the view it receives.
+      const storageUrl = new URL(url.toString());
+      storageUrl.pathname = `/api/v1/storage${url.pathname.slice('/api/v1'.length)}`;
+      const storageParts = ['api', 'v1', 'storage', ...parts.slice(2)];
+      const handled = await dispatchModule('storage', {
+        req,
+        res,
+        url: storageUrl,
+        session,
+        parts: storageParts,
+        services,
+        config,
+        bus,
+        requestId,
+        readJson: (r) => readJson(r, config.limits.maxBodyBytes),
+        sendJson: (r, status, body) => sendJson(r, status, body, requestId),
+      });
+      if (handled) return undefined;
+    }
+    if (parts[2] === 'instances' && parts[4] === 'components') {
+      const handled = await dispatchModule('components', {
+        req,
+        res,
+        url,
+        session,
+        parts,
+        services,
+        config,
+        bus,
+        requestId,
+        readJson: (r) => readJson(r, config.limits.maxBodyBytes),
+        sendJson: (r, status, body) => sendJson(r, status, body, requestId),
+      });
+      if (handled) return undefined;
+    }
+    if (parts[2] === 'instances') return handleInstances(req, res, url, session, parts, requestId);
+    if (parts[2] === 'runtimes') return handleRuntimes(req, res, session, parts, requestId);
+    if (parts[2] === 'operations') return handleOperations(req, res, session, parts, requestId);
+    if (parts[2] === 'download-resources' && parts.length === 3 && services.downloadManagement) {
+      const ref = Object.fromEntries(['kind', 'id', 'instanceId'].map(key => [key, url.searchParams.get(key)]));
+      if (req.method === 'GET') return sendJson(res, 200, await services.downloadManagement.get(ref, session), requestId);
+      if (req.method === 'PATCH' || req.method === 'DELETE') {
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const method = req.method === 'PATCH' ? 'annotate' : 'removeCache';
+        return sendJson(res, 200, await services.downloadManagement[method](ref, body, session), requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    // Module routes: /api/v1/{storage|imports|sources|ai}/... (teammate modules).
+    if (['storage', 'imports', 'sources', 'ai'].includes(parts[2])) {
+      const handled = await dispatchModule(parts[2], {
+        req,
+        res,
+        url,
+        session,
+        parts,
+        services,
+        config,
+        bus,
+        requestId,
+        readJson: (r) => readJson(r, config.limits.maxBodyBytes),
+        sendJson: (r, status, body) => sendJson(r, status, body, requestId),
+      });
+      if (handled) return undefined;
+    }
+
+    throw ERRORS.NOT_FOUND('未知资源');
+  }
+
+  async function handleInstances(req, res, url, session, parts, requestId) {
+    requireScope(session, 'read');
+    const instanceId = parts[3];
+
+    if (parts.length === 3) {
+      if (req.method === 'GET') {
+        const page = services.instanceService.list({
+          limit: url.searchParams.get('limit') === null ? undefined : Number(url.searchParams.get('limit')),
+          state: url.searchParams.get('state') ?? undefined,
+          cursor: decodeCursor(url.searchParams.get('cursor')),
+          allowedIds: session.instanceIds,
+        });
+        return sendJson(res, 200, { items: page.items, nextCursor: encodeCursor(page.nextCursor) }, requestId);
+      }
+      if (req.method === 'POST') {
+        requireScope(session, 'operate');
+        if (session.instanceIds) throw ERRORS.FORBIDDEN('实例限定会话无法创建新实例');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const instance = await services.instanceService.createWithPort(body, { requestId, actor: session.actor });
+        return sendJson(res, 201, { instance }, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 4) {
+      if (req.method === 'GET') {
+        requireInstanceAccess(session, instanceId);
+        return sendJson(res, 200, { instance: services.instanceService.getOrThrow(instanceId) }, requestId);
+      }
+      if (req.method === 'DELETE') {
+        requireScope(session, 'admin');
+        requireInstanceAccess(session, instanceId);
+        const rawPurge = url.searchParams.get('purgeData');
+        const remove = () => services.instanceService.delete(
+          instanceId,
+          { confirmName: url.searchParams.get('confirm'), purgeData: rawPurge === 'true' },
+          { requestId, actor: session.actor },
+        );
+        const result = services.instanceLocks
+          ? await services.instanceLocks.withLock(instanceId, { purpose: 'delete', operationId: `delete:${instanceId}` }, remove)
+          : remove();
+        return sendJson(res, 200, result, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'preflight') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      return sendJson(res, 200, await preflight(instanceId, await readJson(req, config.limits.maxBodyBytes)), requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'startup-eligibility') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'read');
+      requireInstanceAccess(session, instanceId);
+      const instance = services.instances.get(instanceId);
+      if (!instance || instance.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
+      const eligibility = await buildStartupEligibility({
+        db: services.instances.db,
+        instances: services.instances,
+        bindings: services.bindings,
+        coreReceipts: services.coreReceipts,
+        instanceId,
+        dataDir: config.dataDir,
+      });
+      return sendJson(res, 200, eligibility, requestId);
+    }
+
+    if (parts.length === 7 && parts[4] === 'migrations' && parts[6] === 'publication-status') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'read');
+      requireInstanceAccess(session, instanceId);
+      const migrationId = parts[5];
+      const status = buildMigrationPublicationStatus({
+        db: services.instances.db,
+        receipts: services.coreReceipts,
+        instanceId,
+        migrationId,
+      });
+      return sendJson(res, 200, status, requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'port-status') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireInstanceAccess(session, instanceId);
+      const result = await services.processManager.portStatus(instanceId);
+      return sendJson(res, 200, result, requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'actions') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const action = body.action;
+      const ctx2 = { requestId, actor: session.actor };
+      if (action === 'start') {
+        const result = await services.processManager.start(instanceId, body, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      if (action === 'restart' && services.processManager?.restart) {
+        const result = await services.processManager.restart(instanceId, body, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      if (action === 'stop') {
+        const result = await services.processManager.stop(instanceId, body, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      if (action === 'save' && services.scheduler) {
+        const result = await services.scheduler.saveNow(instanceId, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      if (action === 'kill') {
+        const result = services.processManager.kill(instanceId, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      throw ERRORS.ACTION_UNSUPPORTED(String(action));
+    }
+
+    if (parts.length === 5 && parts[4] === 'players') {
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') {
+        const roster = await services.processManager.playerRoster(instanceId);
+        return sendJson(res, 200, { ...roster, canOperate: tokenStore.hasScope(session, 'operate') }, requestId);
+      }
+      if (req.method === 'POST') {
+        requireScope(session, 'operate');
+        const command = playerActionCommand(await readJson(req, config.limits.maxBodyBytes));
+        if (command === null) throw ERRORS.BAD_REQUEST('玩家名称、操作或原因不合法');
+        const result = services.processManager.writeConsole(instanceId, command, { requestId, actor: session.actor });
+        return sendJson(res, 200, result, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'console') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const result = services.processManager.writeConsole(instanceId, body.command, { requestId, actor: session.actor });
+      return sendJson(res, 200, result, requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'logs') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireInstanceAccess(session, instanceId);
+      const buffer = services.processManager.logBuffer(instanceId);
+      const rawCursor = url.searchParams.get('cursor');
+      const cursor = Number(rawCursor ?? 0);
+      if (!Number.isInteger(cursor) || cursor < 0) throw ERRORS.BAD_REQUEST('cursor 不合法');
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit === null ? null : Number(rawLimit);
+      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 200)) throw ERRORS.BAD_REQUEST('limit 必须为 1..200');
+      const entries = buffer.since(cursor);
+      const items = limit === null ? entries : rawCursor === null ? entries.slice(-limit) : entries.slice(0, limit);
+      return sendJson(res, 200, { items, ...buffer.info() }, requestId);
+    }
+
+    if (parts.length === 6 && parts[4] === 'logs' && parts[5] === 'stream') {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireInstanceAccess(session, instanceId);
+      return streamLogs(req, res, url, session, instanceId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'migrations') {
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') {
+        return sendJson(res, 200, { items: services.migrationService.list(instanceId) }, requestId);
+      }
+      if (req.method === 'POST') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 201, { migration: services.migrationService.begin(instanceId, body, { requestId, actor: session.actor }) }, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 6 && parts[4] === 'migrations' && parts[5] === 'publish') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      if (!services.managedMigrations) throw ERRORS.NOT_FOUND('受管发布服务不可用');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const op = services.managedMigrations.publish(instanceId, body, { requestId, actor: session.actor });
+      return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
+    }
+
+    if (parts.length === 7 && parts[4] === 'migrations' && parts[6] === 'trial') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      return sendJson(res, 200, { migration: await services.migrationService.trial(instanceId, parts[5], body, { requestId, actor: session.actor }) }, requestId);
+    }
+
+    if (parts.length === 7 && parts[4] === 'migrations' && parts[6] === 'rollback-published') {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      if (!services.managedMigrations) throw ERRORS.NOT_FOUND('受管回滚服务不可用');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const op = services.managedMigrations.rollbackPublished(instanceId, parts[5], body, { requestId, actor: session.actor });
+      return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
+    }
+
+    if (parts.length === 7 && parts[4] === 'migrations' && ['confirm', 'rollback'].includes(parts[6])) {
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      const fn = parts[6];
+      const context = { requestId, actor: session.actor };
+      const managed = fn === 'rollback' ? await services.managedMigrations?.rollback(instanceId, parts[5], context) : null;
+      const migration = managed ?? services.migrationService[fn](instanceId, parts[5], context);
+      return sendJson(res, 200, { migration }, requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'schedules') {
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') return sendJson(res, 200, { items: services.scheduler.list(instanceId) }, requestId);
+      if (req.method === 'POST') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 201, { schedule: services.scheduler.create(instanceId, body, { requestId, actor: session.actor }) }, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 6 && parts[4] === 'schedules') {
+      requireInstanceAccess(session, instanceId);
+      requireScope(session, 'operate');
+      if (req.method === 'PATCH') {
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 200, { schedule: services.scheduler.update(instanceId, parts[5], body, { requestId, actor: session.actor }) }, requestId);
+      }
+      if (req.method === 'DELETE') {
+        return sendJson(res, 200, services.scheduler.remove(instanceId, parts[5], { requestId, actor: session.actor }), requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'memory') {
+      requireInstanceAccess(session, instanceId);
+      if (!services.processManager?.getMemory) throw ERRORS.NOT_IMPLEMENTED();
+      const editable = tokenStore.hasScope(session, 'operate');
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        return sendJson(res, 200, { ...services.processManager.getMemory(instanceId), editable }, requestId);
+      }
+      if (req.method === 'PUT') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const memory = await services.processManager.updateMemory(instanceId, body);
+        return sendJson(res, 200, { ...memory, editable }, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'metrics') {
+      requireInstanceAccess(session, instanceId);
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      let metrics;
+      if (services.processManager?.metrics) {
+        metrics = await services.processManager.metrics(instanceId);
+      } else {
+        const raw = services.instances.get(instanceId);
+        let disk = null;
+        try {
+          const stat = fs.statfsSync(raw.rootDir);
+          disk = { totalBytes: stat.bsize * stat.blocks, freeBytes: stat.bsize * stat.bavail, usedBytes: stat.bsize * (stat.blocks - stat.bavail) };
+        } catch { /* disk unavailable */ }
+        metrics = { instanceId, sampledAtMs: Date.now(), process: null, disk, players: { online: null, max: null, reason: 'no-source' }, tps: null, mspt: null, tpsReason: 'no-source', msptReason: 'no-source' };
+      }
+      return sendJson(res, 200, { metrics }, requestId);
+    }
+
+    if (parts.length === 5 && parts[4] === 'files') {
+      requireInstanceAccess(session, instanceId);
+      requireScope(session, 'read');
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      const rel = url.searchParams.get('path') ?? '';
+      return sendJson(res, 200, services.configService.list(instanceId, rel), requestId);
+    }
+
+    if (parts.length === 6 && parts[4] === 'files' && parts[5] === 'content') {
+      requireInstanceAccess(session, instanceId);
+      const rel = url.searchParams.get('path');
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        return sendJson(res, 200, services.configService.read(instanceId, rel), requestId);
+      }
+      if (req.method === 'PUT') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const result = await services.configService.write(instanceId, rel, { content: body.content, ifMatch: req.headers['if-match'] }, { requestId, actor: session.actor });
+        return sendJson(res, 200, result, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'server-properties' && services.configService?.readServerProperties) {
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        return sendJson(res, 200, services.configService.readServerProperties(instanceId, tokenStore.hasScope(session, 'operate')), requestId);
+      }
+      if (req.method === 'PATCH') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const result = await services.configService.writeServerProperties(instanceId, body, req.headers['if-match'], { requestId, actor: session.actor });
+        return sendJson(res, 200, result, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'config') {
+      requireInstanceAccess(session, instanceId);
+      const rel = url.searchParams.get('path');
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        return sendJson(res, 200, services.configService.read(instanceId, rel), requestId);
+      }
+      if (req.method === 'PUT') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 200, await services.configService.write(instanceId, rel, { content: body.content, ifMatch: req.headers['if-match'] }, { requestId, actor: session.actor }), requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 6 && parts[4] === 'java-binding' && parts[5] === 'provision' && services.javaProvisioner) {
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        const plan = services.javaProvisioner.plan(instanceId);
+        return sendJson(res, 200, { ...plan, canProvision: tokenStore.hasScope(session, 'admin') }, requestId);
+      }
+      if (req.method === 'POST') {
+        requireScope(session, 'admin');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const op = services.javaProvisioner.start(instanceId, body, { requestId, actor: session.actor });
+        return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'java-binding') {
+      requireScope(session, req.method === 'GET' ? 'read' : 'operate');
+      requireInstanceAccess(session, instanceId);
+      if (req.method === 'GET') return sendJson(res, 200, services.javaService.bindingFor(instanceId), requestId);
+      if (req.method === 'PUT') {
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 200, services.javaService.setBinding(instanceId, body, { requestId, actor: session.actor }), requestId);
+      }
+      throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if ((parts.length === 5 || parts.length === 6) && parts[4] === 'operations' && services.operations?.listForInstance) {
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'read');
+      requireInstanceAccess(session, instanceId);
+      const instance = services.instances.get(instanceId);
+      if (!instance || instance.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
+      if (parts.length === 6) {
+        services.marketplaceAttempts?.assertOperationAccess(session, parts[5]);
+        return sendJson(res, 200, { operation: services.operations.getForInstance(instanceId, parts[5]) }, requestId);
+      }
+      const encodedCursor = url.searchParams.get('cursor');
+      if (encodedCursor && encodedCursor.length > 160) throw ERRORS.BAD_REQUEST('任务游标不合法');
+      const { items, nextCursor } = services.operations.listForInstance(instanceId, {
+        limit: Number(url.searchParams.get('limit') ?? 20),
+        state: url.searchParams.get('state'),
+        cursor: decodeCursor(encodedCursor),
+        marketplaceViewer: services.marketplaceAttempts?.viewer(session),
+      });
+      return sendJson(res, 200, { items, nextCursor: encodeCursor(nextCursor) }, requestId);
+    }
+
+    throw ERRORS.NOT_FOUND('未知资源');
+  }
+
+  async function handleOperations(req, res, session, parts, requestId) {
+    if (parts.length === 4 && req.method === 'GET') {
+      requireScope(session, 'read');
+      services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
+      const op = services.operations.get(parts[3]);
+      if (op.instanceId !== null) requireInstanceAccess(session, op.instanceId);
+      else requireScope(session, 'admin');
+      if ([JAVA_LIBRARY_OPERATION, CORE_LIBRARY_OPERATION].includes(op.kind) && session.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      return sendJson(res, 200, { operation: op }, requestId);
+    }
+    if (parts.length === 5 && parts[4] === 'cancel' && req.method === 'POST') {
+      requireScope(session, 'operate');
+      services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
+      const existing = services.operations.get(parts[3]);
+      if (existing.kind === JAVA_PROVISION_OPERATION) requireScope(session, 'admin');
+      if (existing.instanceId !== null) requireInstanceAccess(session, existing.instanceId);
+      else requireScope(session, 'admin');
+      if ([JAVA_LIBRARY_OPERATION, CORE_LIBRARY_OPERATION].includes(existing.kind) && session.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      return sendJson(res, 200, { operation: services.operations.cancel(parts[3]) }, requestId);
+    }
+    throw ERRORS.NOT_FOUND('未知资源');
+  }
+
+  async function handleRuntimes(req, res, session, parts, requestId) {
+    if (parts[3] === 'library' && services.javaProvisioner) {
+      requireScope(session, 'admin');
+      if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      if (parts.length === 4 && req.method === 'GET') {
+        return sendJson(res, 200, services.javaProvisioner.libraryOptions(), requestId);
+      }
+      if (parts.length === 5 && parts[4] === 'plan' && req.method === 'POST') {
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        return sendJson(res, 200, { plan: await services.javaProvisioner.libraryPlan(body) }, requestId);
+      }
+      if (parts.length === 4 && req.method === 'POST') {
+        requireScope(session, 'operate');
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const op = services.javaProvisioner.startLibrary(body, { requestId, actor: session.actor });
+        return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
+      }
+    }
+
+    if (parts.length === 3 && req.method === 'GET') {
+      requireScope(session, 'read');
+      const canManage = tokenStore.hasScope(session, 'admin');
+      const canDownload = Boolean(services.javaProvisioner && session.instanceIds === null && canManage && tokenStore.hasScope(session, 'operate'));
+      return sendJson(res, 200, { items: services.javaService.list(), canManage, canDownload }, requestId);
+    }
+    if (parts.length === 4 && parts[3] === 'install' && req.method === 'POST') {
+      requireScope(session, 'admin');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const op = services.javaInstaller.startInstall(body, { requestId, actor: session.actor });
+      return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
+    }
+    if (parts.length === 4 && parts[3] === 'import' && req.method === 'POST') {
+      requireScope(session, 'admin');
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const result = services.javaService.importRuntime(body, { requestId, actor: session.actor });
+      return sendJson(res, result.existing ? 200 : 201, result, requestId);
+    }
+    if (parts.length === 5 && parts[4] === 'delete-preflight' && req.method === 'GET') {
+      requireScope(session, 'admin');
+      return sendJson(res, 200, services.javaService.deletePreflight(parts[3]), requestId);
+    }
+    if (parts.length === 5 && parts[4] === 'restore' && req.method === 'POST') {
+      requireScope(session, 'admin');
+      return sendJson(res, 200, services.javaService.restore(parts[3], { requestId, actor: session.actor }), requestId);
+    }
+    if (parts.length === 4 && req.method === 'DELETE') {
+      requireScope(session, 'admin');
+      return sendJson(res, 200, services.javaService.remove(parts[3], { requestId, actor: session.actor }), requestId);
+    }
+    throw ERRORS.NOT_FOUND('未知资源');
+  }
+
+  async function preflight(instanceId, input) {
+    const instance = services.instanceService.getOrThrow(instanceId);
+    const raw = services.instances.get(instanceId);
+    const checks = [];
+    const push = (name, ok, detail = null) => checks.push({ name, ok, detail });
+
+    try {
+      resolveInside(raw.rootDir, 'server');
+      push('path_boundary', true);
+    } catch (error) {
+      push('path_boundary', false, error.code);
+    }
+
+    try {
+      const propsFile = path.join(raw.rootDir, 'server.properties');
+      const props = fs.existsSync(propsFile) ? fs.readFileSync(propsFile, 'utf8') : '';
+      const worldRoot = resolveWorldRoot(raw.rootDir, props);
+      push('world_root', true, worldRoot.replace(raw.rootDir, '<instance>'));
+    } catch (error) {
+      push('world_root', false, error.code);
+    }
+
+    const port = input.port ?? instance.port ?? null;
+    if (port === null) push('port', true, 'no-port-configured');
+    else if (!Number.isInteger(port) || port < 1 || port > 65535) push('port', false, 'invalid');
+    else push('port', await isPortAvailable(port), { port });
+
+    const lock = services.instances.db.prepare('SELECT owner_pid FROM instance_lock WHERE instance_id = ?').get(instanceId);
+    push('lock', !lock || lock.owner_pid === null, lock ? { ownerPid: lock.owner_pid } : null);
+    push('java_binding', instance.javaBinding !== null, instance.javaBinding?.version ?? null);
+    return { instanceId, ok: checks.every((c) => c.ok), checks };
+  }
+
+  function authenticate(req) {
+    const header = req.headers.authorization;
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    // A missing header is normal for unauthenticated page loads: 401 only,
+    // never counted. Only a presented-but-invalid credential is a failure.
+    if (typeof header !== 'string' || header.length === 0) throw ERRORS.UNAUTHORIZED();
+    const session = tokenStore.verify(header);
+    if (session) {
+      // Successful auth clears this peer's failure window immediately.
+      authFailures.delete(ip);
+      // Every authenticated session gets an opaque, stable id for SSE ownership.
+      // Product SessionStore already supplies one; custom/scoped token stores get a
+      // non-reversible token hash here (never the raw bearer, never a guessed actor).
+      if (typeof session.sessionId !== 'string' || session.sessionId.length === 0) {
+        const presented = header.slice('Bearer '.length).trim();
+        session.sessionId = `sid_${createHash('sha256').update(presented, 'utf8').digest('hex').slice(0, 32)}`;
+        session.clientName ??= 'token-derived';
+      }
+      if (session.expiresAtMs === undefined) session.expiresAtMs = null;
+      return session;
+    }
+    const now = Date.now();
+    const entry = authFailures.get(ip);
+    const window = entry && entry.resetAt > now ? entry : { count: 0, resetAt: now + 60000 };
+    window.count += 1;
+    authFailures.set(ip, window);
+    if (window.count > config.limits.authFailuresPerMinute) throw ERRORS.AUTH_RATE_LIMITED();
+    throw ERRORS.UNAUTHORIZED();
+  }
+
+  function requireScope(session, scope) {
+    if (!tokenStore.hasScope(session, scope)) throw ERRORS.FORBIDDEN(`需要 ${scope} 权限`);
+  }
+
+  function requireInstanceAccess(session, instanceId) {
+    if (!session.instanceIds) return;
+    if (!session.instanceIds.includes(instanceId)) throw ERRORS.INSTANCE_FORBIDDEN(instanceId);
+  }
+
+  /** Reserve one SSE slot; the matching release happens exactly once in trackSseStream(). */
+  function reserveSse(session) {
+    if (typeof session.sessionId !== 'string' || session.sessionId.length === 0) {
+      throw ERRORS.UNAUTHORIZED('会话标识缺失');
+    }
+    const perSession = sse.perSession.get(session.sessionId) ?? 0;
+    if (sse.global >= config.limits.sseMaxGlobal || perSession >= config.limits.sseMaxPerSession) {
+      throw ERRORS.SSE_CONNECTION_LIMIT();
+    }
+    sse.global += 1;
+    sse.perSession.set(session.sessionId, perSession + 1);
+  }
+
+  function releaseSse(session) {
+    sse.global = Math.max(0, sse.global - 1);
+    const next = Math.max(0, (sse.perSession.get(session.sessionId) ?? 1) - 1);
+    if (next === 0) sse.perSession.delete(session.sessionId);
+    else sse.perSession.set(session.sessionId, next);
+  }
+
+  /**
+   * Track one open SSE stream by its opaque authenticated sessionId. Expiry closes
+   * only that stream; explicit revoke closes every stream of exactly that session.
+   * Timers are bounded and unref'ed; listeners are removed on close.
+   */
+  function trackSseStream(session, req, res, { kind, instanceId = null, cleanup }) {
+    const entry = { sessionId: session.sessionId, kind, instanceId, closed: false, cleaned: false };
+    entry.cleanup = () => {
+      if (entry.cleaned) return;
+      entry.cleaned = true;
+      try { cleanup?.(); } catch { /* listener/timer cleanup must not throw */ }
+      const set = sse.streams.get(entry.sessionId);
+      if (set !== undefined) {
+        set.delete(entry);
+        if (set.size === 0) sse.streams.delete(entry.sessionId);
+      }
+      releaseSse(session);
+    };
+    entry.close = (reason = 'closed') => {
+      if (entry.closed) return;
+      entry.closed = true;
+      try { res.write(`event: stream.end\ndata: ${JSON.stringify({ reason })}\n\n`); } catch { /* gone */ }
+      try { res.end(); } catch { /* gone */ }
+      entry.cleanup();
+    };
+    let set = sse.streams.get(entry.sessionId);
+    if (set === undefined) { set = new Set(); sse.streams.set(entry.sessionId, set); }
+    set.add(entry);
+    let expiryTimer = null;
+    if (Number.isInteger(session.expiresAtMs)) {
+      const delay = Math.max(0, session.expiresAtMs - Date.now());
+      expiryTimer = setTimeout(() => entry.close('expired'), Math.min(delay, 2 ** 31 - 1));
+      expiryTimer.unref?.();
+    }
+    const onDisconnect = () => entry.close('disconnect');
+    req.once('close', onDisconnect);
+    res.once('close', onDisconnect);
+    entry.cleanup = ((inner) => () => { clearTimeout(expiryTimer); req.off('close', onDisconnect); res.off('close', onDisconnect); inner(); })(entry.cleanup);
+    return entry;
+  }
+
+  function closeSessionStreams(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return 0;
+    const set = sse.streams.get(sessionId);
+    if (set === undefined) return 0;
+    let closed = 0;
+    for (const stream of [...set]) { stream.close('revoked'); closed += 1; }
+    return closed;
+  }
+
+  function streamLogs(req, res, url, session, instanceId) {
+    const cursor = parseLastEventId(req.headers['last-event-id'] ?? url.searchParams.get('fromSeq'));
+    reserveSse(session);
+    let heartbeat, unsubscribe, replay;
+    let stream;
+    try {
+      stream = trackSseStream(session, req, res, {
+        kind: 'instance',
+        instanceId,
+        cleanup: () => { clearInterval(heartbeat); unsubscribe?.(); if (replay) res.off('drain', replay); },
+      });
+      const buffer = services.processManager.logBuffer(instanceId);
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-accel-buffering': 'no',
+        ...securityHeaderValues(),
+      });
+      let last = cursor;
+      let blocked = !res.write(': connected\n\n');
+      const send = (line) => {
+        last = line.seq;
+        blocked = !writeEvent(res, { seq: line.seq, topic: 'log.line', instanceId, atMs: line.tsMs, data: line });
+      };
+      replay = () => {
+        blocked = false;
+        // Reuse the instance ring when the socket drains. Slow connections hold
+        // only their cursor, even while the process continues producing logs.
+        const { firstSeq } = buffer.info();
+        if (last + 1 < firstSeq) {
+          const dropped = firstSeq - last - 1;
+          last = firstSeq - 1;
+          blocked = !res.write(`event: stream.dropped\ndata: ${JSON.stringify({ dropped })}\n\n`);
+        }
+        if (blocked) return;
+        for (const line of buffer.since(last)) {
+          send(line);
+          if (blocked) break;
+        }
+      };
+      res.on('drain', replay);
+      if (!blocked) replay();
+      unsubscribe = bus.subscribe((event) => {
+        if (blocked || event.topic !== 'log.line' || event.instanceId !== instanceId || event.data.seq <= last) return;
+        send(event.data);
+      });
+      heartbeat = setInterval(() => { if (!blocked) blocked = !res.write(': ping\n\n'); }, config.limits.heartbeatMs);
+      heartbeat.unref?.();
+      return undefined;
+    } catch (error) {
+      if (stream !== undefined) stream.close('error');
+      else releaseSse(session);
+      throw error;
+    }
+  }
+
+  function streamEvents(req, res, url, session) {
+    requireScope(session, 'read');
+    reserveSse(session);
+    const state = { heartbeat: null, unsubscribe: null };
+    let stream;
+    let flush = null;
+    try {
+      stream = trackSseStream(session, req, res, {
+        kind: 'global',
+        instanceId: null,
+        cleanup: () => {
+          clearInterval(state.heartbeat);
+          state.unsubscribe?.();
+          if (flush !== null) res.off('drain', flush);
+        },
+      });
+
+      const lastEventId = parseLastEventId(req.headers['last-event-id'] ?? url.searchParams.get('lastEventId'));
+      const topics = parseTopics(url.searchParams.get('topics'));
+      const allow = (event) => visible(session, event) && topicAllowed(topics, event.topic);
+
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-accel-buffering': 'no',
+        ...securityHeaderValues(),
+      });
+      res.write(': connected\n\n');
+
+      let lastSent = lastEventId;
+      let blocked = false;
+      const pending = [];
+      let dropped = 0;
+
+      flush = () => {
+        blocked = false;
+        while (pending.length > 0 && !blocked) {
+          const event = pending.shift();
+          blocked = !writeEvent(res, event);
+        }
+        if (dropped > 0) {
+          const n = dropped;
+          dropped = 0;
+          res.write(`event: stream.dropped\ndata: ${JSON.stringify({ dropped: n })}\n\n`);
+        }
+      };
+      const send = (event) => {
+        if (blocked) {
+          if (pending.length < config.limits.sseMaxPending) pending.push(event);
+          else dropped += 1;
+          return;
+        }
+        blocked = !writeEvent(res, event);
+      };
+
+      const first = bus.firstSeq();
+      if (lastEventId > 0 && lastEventId < first - 1) {
+        writeEvent(res, { seq: first, topic: 'stream.reset', instanceId: null, atMs: Date.now(), data: { firstSeq: first } });
+        lastSent = first - 1;
+      }
+      for (const event of bus.since(lastEventId)) {
+        if (!allow(event)) continue;
+        writeEvent(res, event);
+        lastSent = Math.max(lastSent, event.seq);
+      }
+      state.unsubscribe = bus.subscribe((event) => {
+        if (event.seq <= lastSent || !allow(event)) return;
+        lastSent = event.seq;
+        send(event);
+      });
+      state.heartbeat = setInterval(() => {
+        if (!blocked) blocked = !res.write(': ping\n\n');
+      }, config.limits.heartbeatMs);
+      state.heartbeat.unref?.();
+      res.on('drain', flush);
+      return undefined;
+    } catch (error) {
+      if (stream !== undefined) stream.close('error');
+      else releaseSse(session);
+      throw error;
+    }
+  }
+
+  return { server, state, bus, hasStatic, activeRequests: () => activeRequests };
+}
+
+function visible(session, event) {
+  if (!session.instanceIds) return true;
+  return event.instanceId === null ? false : session.instanceIds.includes(event.instanceId);
+}
+
+function securityHeaderValues() {
+  return {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+  };
+}
+
+function securityHeaders(res) {
+  for (const [key, value] of Object.entries(securityHeaderValues())) res.setHeader(key, value);
+}
+
+function parseTopics(value) {
+  if (!value) return null;
+  const list = value.split(',').map((t) => t.trim()).filter(Boolean);
+  return list.length ? list : null;
+}
+
+function topicAllowed(topics, topic) {
+  if (!topics) return true;
+  return topics.some((prefix) => topic === prefix || topic.startsWith(`${prefix}.`));
+}
+
+function writeEvent(res, event) {
+  if (!res.writable) return true;
+  return res.write(`id: ${event.seq}\nevent: ${event.topic}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+function metaBody(config, hasStatic, hasAiRoutes, services) {
+  const providerConfigured = aiProviderConfigured(config, services);
+  const exposeStub = process.env.MC001_EXPOSE_TEST_CAPS === '1';
+  const aiCapabilities = hasAiRoutes
+    ? {
+        overlay: true,
+        planFile: providerConfigured,
+        applyFile: providerConfigured,
+        rollbackFile: true,
+        paid: false,
+        providerConfigured,
+        ...(exposeStub ? { outboundStub: true } : {}),
+      }
+    : false;
+  return {
+    version: config.version,
+    node: process.version,
+    sqlite: 'experimental',
+    events: { bufferSize: config.limits.eventBufferSize, maxPerSession: config.limits.sseMaxPerSession },
+    limits: { maxBodyBytes: config.limits.maxBodyBytes, requestTimeoutMs: config.limits.requestTimeoutMs },
+    capabilities: {
+      instances: { create: true, list: true, get: true },
+      events: { sse: true, replay: true, topics: true },
+      actions: { start: true, stop: true, restart: Boolean(services.processManager?.restart), save: Boolean(services.scheduler), kill: true },
+      instanceTasks: Boolean(services.operations?.listForInstance),
+      startupEligibility: true,
+      logs: true,
+      metrics: true,
+      instanceMemory: Boolean(services.processManager?.getMemory),
+      schedules: { save: Boolean(services.scheduler), snapshot: config.backupsEnabled && Boolean(services.scheduler) },
+      console: true,
+      config: true,
+      serverProperties: Boolean(services.configService?.readServerProperties),
+      files: true,
+      backups: config.backupsEnabled,
+      components: { list: true, install: true, lifecycle: true, upgrade: true, remove: true,
+        settings: Boolean(services.configService?.readEditableSnapshot) },
+      marketplace: true,
+      marketplaceInstallRecovery: Boolean(services.marketplaceAttempts),
+      runtimes: true,
+      runtimeInstall: true,
+      javaBinding: true,
+      preflight: true,
+      migrations: {
+        available: true,
+        partial: true,
+        managedPublish: {
+          available: services.managedMigrations?.isAvailable() === true,
+          targetCore: 'purpur',
+          targetVersions: ['1.21.4', '1.21.5'],
+          requiresExactBuild: true,
+        },
+        reason: 'managed publish requires an eligible stopped instance and an exact official build',
+      },
+      remote: Boolean(config.remoteEnabled),
+      staticWeb: hasStatic,
+      adminShutdown: false,
+      ai: aiCapabilities,
+      core: {
+        plan: true,
+        install: true,
+        installerDownloadOnly: true,
+        foliaInstall: true,
+        replaceExisting: false,
+        eulaStartGate: true,
+      },
+    },
+  };
+}
+
+function pickRequestId(req) {
+  const header = req.headers['x-request-id'];
+  if (typeof header === 'string' && REQUEST_ID_RE.test(header) && header.length <= 64) return header;
+  return uuidv4();
+}
+
+function parseUrl(req) {
+  try {
+    return new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+  } catch {
+    throw ERRORS.BAD_REQUEST('URL 不合法');
+  }
+}
+
+function allowedHosts(port) {
+  return new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+}
+
+function assertHost(req, port) {
+  const host = req.headers.host;
+  if (!port || typeof host !== 'string' || !allowedHosts(port).has(host.toLowerCase())) {
+    throw new ApiError('HOST_REJECTED', 'Host 不被允许', { status: 403 });
+  }
+}
+
+function allowedOrigin(req, config, port) {
+  const origin = req.headers.origin;
+  if (!origin) return null;
+  const sameOrigin = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`]);
+  if (sameOrigin.has(origin.toLowerCase())) return origin;
+  if (config.remoteEnabled && config.remoteOrigins.includes(origin)) return origin;
+  return null;
+}
+
+function parseLastEventId(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) throw ERRORS.BAD_REQUEST('Last-Event-ID 不合法');
+  return n;
+}
+
+function decodeCursor(value) {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    if (!Number.isInteger(parsed.c) || typeof parsed.i !== 'string') throw new Error('bad cursor');
+    return { createdAtMs: parsed.c, id: parsed.i };
+  } catch {
+    throw ERRORS.BAD_REQUEST('cursor 不合法');
+  }
+}
+
+export function encodeCursor(cursor) {
+  if (!cursor) return null;
+  return Buffer.from(JSON.stringify({ c: cursor.createdAtMs, i: cursor.id }), 'utf8').toString('base64url');
+}
+
+async function readJson(req, maxBytes) {
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  if (!contentType.startsWith('application/json')) throw ERRORS.BAD_REQUEST('Content-Type 必须为 application/json');
+  const declared = Number(req.headers['content-length'] ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) throw ERRORS.PAYLOAD_TOO_LARGE();
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      req.destroy();
+      throw ERRORS.PAYLOAD_TOO_LARGE();
+    }
+    chunks.push(chunk);
+  }
+  if (total === 0) return {};
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw ERRORS.BAD_REQUEST('请求体必须是 JSON 对象');
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw ERRORS.BAD_REQUEST('JSON 解析失败');
+  }
+}
+
+function serveStatic(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw ERRORS.METHOD_NOT_ALLOWED();
+  let relative = decodeURIComponent(url.pathname.slice('/app'.length));
+  if (!relative || relative === '/') relative = '/index.html';
+  let file;
+  try {
+    file = resolveInside(STATIC_DIR, relative.replace(/^\/+/, ''));
+  } catch {
+    throw ERRORS.PATH_ESCAPE({ path: relative });
+  }
+  if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
+  if (!fs.existsSync(file)) {
+    // SPA fallback for client-side routes (never for asset-like paths).
+    if (path.extname(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
+    file = path.join(STATIC_DIR, 'index.html');
+  }
+  const stat = fs.statSync(file);
+  const ext = path.extname(file).toLowerCase();
+  const immutable = relative.startsWith('/assets/') || /-[A-Za-z0-9]{8,}\./.test(path.basename(file));
+  res.writeHead(200, {
+    'content-type': MIME[ext] ?? 'application/octet-stream',
+    'content-length': stat.size,
+    'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'content-security-policy': "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    ...securityHeaderValues(),
+    // Preserve Origin on same-origin browser POSTs while suppressing cross-origin referrers.
+    ...(ext === '.html' && { 'referrer-policy': 'same-origin' }),
+  });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(file).pipe(res);
+}
+
+function sendJson(res, status, body, requestId) {
+  const payload = JSON.stringify(body);
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(payload),
+    'cache-control': 'no-store',
+    'x-request-id': requestId,
+    ...securityHeaderValues(),
+  };
+  if (status === 429) headers['retry-after'] = '60';
+  res.writeHead(status, headers);
+  res.end(payload);
+}

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "purpose": "negative fixture: tampered static candidate classpath/file hash must be rejected; read-only",
+  "base": ".local/r5-static-candidate-v3",
+  "tamperedClassPath": "libraries/net/fabricmc/fabric-loader/0.20.1/tampered.jar",
+  "tamperedFileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "expected": {
+    "classPathRejected": true,
+    "fileHashRejected": true,
+    "launchReady": false,
+    "candidateUnmodified": true
+  }
+}

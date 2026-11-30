@@ -1,0 +1,8 @@
+# Candidate only. Not installed/enabled in any profile.
+- insert:
+    - id: mc-panel-candidate
+      name: '@mc/dsh-panel-candidate'
+      inject:
+        - connection
+        - credentials
+      config: {}

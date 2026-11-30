@@ -1,0 +1,408 @@
+# MC-001 HTTP API 参考（v1）
+
+- 版本前缀：`/api/v1`。破坏性变更升 `/api/v2`；响应头 `X-Api-Version: 1`。
+- 传输：HTTPS（远端，经 TLS/反代）或 `http://127.0.0.1:<高位端口>`（本机默认）。默认只绑定 loopback。批量停止从 macOS 应用菜单发起。旧 HTTP 端点 `POST /api/v1/admin/shutdown` 向已认证客户端返回 `403 DESKTOP_CONTROL_REQUIRED`。
+- 编码：UTF-8 JSON；时间戳为 Unix epoch 毫秒整数；ID 为 UUIDv7 字符串；布尔为 JSON true/false（库内存 0/1）。
+- 请求追踪：每个响应带 `X-Request-Id`（客户端可传，服务端校验格式）；错误体同含 `requestId`。
+
+## 1. 鉴权与权限
+
+| 模式 | 场景 | 说明 |
+| --- | --- | --- |
+| 本机会话 token | 桌面壳/本机浏览器 | 守护进程启动生成短期 token（≥128 bit），仅存 `0600` 文件或经 stdin；请求头 `Authorization: Bearer <token>` |
+| 远程配对 | 其他浏览器 | `POST /api/v1/auth/pair` 用一次性配对码换短期会话；配对码由管理员在本机生成/确认 |
+| DSH 面板 | DSH 侧边栏 | 同一 token/会话机制，经用户明确配置的后端地址；不复用旧内部 API |
+
+- 配对返回会话的授权信息和有效期。后续请求可用 `GET /api/v1/meta` 检查可用能力。
+- 权限三级：`read`（查看/订阅）、`operate`（启停/配置/存档/组件）、`admin`（用户、运行时安装、删除实例、远程监听）。
+- 只读 token 不得用于写接口；控制台 stdin 需 `operate` 且写审计。
+- Token/配对码**不得**出现在 URL、日志、错误体或 Git；服务端对 `Authorization`、密码、token 字段脱敏。
+- **SSE 客户端必须用 `fetch` + `ReadableStream` 并在 `Authorization: Bearer` 头携带会话**；禁止 `EventSource` 把 token 放 URL/query（浏览器不会给 EventSource 加自定义头，这是硬规则，前端实现按此）。
+- 浏览器端：`Origin` 校验 + CSRF token（cookie 模式时）/Bearer 模式；CORS 默认关闭；远程模式按白名单。
+- 限流：按会话/IP 令牌桶；SSE/WS 连接数上限；429 带 `Retry-After`。
+- 基线传输防护（M1 即实现）：Host/Origin 校验、请求体大小上限（默认 1 MiB，导入类另行流式限制）、请求头/URL 长度、并发连接、读写超时、慢客户端与 SSE 断开/背压；默认仅 `127.0.0.1`。
+- 远程配对需要管理员显式配置 HTTPS 监听。可用能力由 `GET /api/v1/meta` 返回。
+
+## 2. 统一错误模型
+
+```json
+{
+  "error": {
+    "code": "INSTANCE_PORT_CONFLICT",
+    "message": "端口 25566 已被占用（实例 alpha）",
+    "details": { "port": 25566, "occupiedBy": "instance:..." },
+    "requestId": "req_01J..."
+  }
+}
+```
+
+- `message` 面向中文用户可展示；客户端**不得**解析 message 做逻辑，按 `code` 分支。
+- 通用 code：`BAD_REQUEST`、`UNAUTHORIZED`、`FORBIDDEN`、`NOT_FOUND`、`CONFLICT`、`PRECONDITION_FAILED`、`RATE_LIMITED`、`INTERNAL`、`NOT_IMPLEMENTED`。
+- 领域 code 前缀：`INSTANCE_*`、`JAVA_*`、`STORAGE_*`、`IMPORT_*`、`AUTH_*`、`OPERATION_*`。
+- 校验错误附 `details.fields[]`；路径/沙箱错误 `PATH_ESCAPE`；EULA 未同意 `EULA_REQUIRED`。
+
+## 3. 通用约定
+
+- 分页：`?limit=1..200&cursor=<opaque>`，响应 `{items:[], nextCursor:null}`；日志用递增 `seq` 游标。
+- 异步操作：写接口返回 `202 { operation }`（长任务）或 `200 { instance }`（同步元数据写）。市场安装的 `Idempotency-Key` 规则见下文。
+- 条件请求：配置/元数据带 `ETag`，写用 `If-Match`，冲突返回 `412 PRECONDITION_FAILED` + 当前版本摘要。
+- 实例作用域：所有实例相关路径含 `{instanceId}`，服务端按会话授权 + 路径沙箱校验（realpath 必须在实例根内），不依赖 UI 当前选择。
+- 不做通用系统 shell 端点。
+
+## 4. 资源模型
+
+### Instance
+
+```json
+{
+  "id": "0199...",
+  "name": "生存服",
+  "state": "running",
+  "stateReason": null,
+  "mcVersion": "1.21.4",
+  "core": { "type": "paper", "version": "1.21.4-232", "loader": null, "loaderVersion": null },
+  "javaBinding": {
+    "_comment": "下次启动将使用的绑定（不可变，仅显式切换时新建）；运行中实际绑定见 javaBindingRunning",
+    "runtimeId": "0199...",
+    "absPath": "/Users/.../runtimes/temurin-21/Contents/Home/bin/java",
+    "vendor": "Eclipse Adoptium",
+    "version": "21.0.5+11-LTS",
+    "arch": "arm64",
+    "source": "adoptium_api",
+    "sha256": "…",
+    "verified": true
+  },
+  "port": 25566,
+  "players": { "online": 2, "max": 20 },
+  "metrics": {
+    "cpuPercent": 12.4,
+    "rssBytes": 734003200,
+    "diskBytes": 123456789,
+    "tps": null, "mspt": null,
+    "tpsReason": "no-source", "msptReason": "no-source"
+  },
+  "javaBindingRunning": null,
+  "effectiveLaunchPlan": null,
+  "isolation": { "rootDir": "/…/instances/<id>", "pid": 12345, "startedAtMs": 0, "trustBoundary": "same-user-process" },
+  "createdAtMs": 0, "updatedAtMs": 0
+}
+```
+
+- `state`: `stopped|starting|running|stopping|crashed|installing|restoring|unknown`。
+- `javaBinding` 只表示**下一次启动**的解析绑定（含 absPath/vendor/version/arch/source/sha256/verified）；`javaBindingRunning` 表示**当前进程实际**绑定，停服时为 `null`；两者差异即“运行中版本固定、切换只影响下次启动”。`effectiveLaunchPlan` 摘要在实例运行时给出 `{resolvedAtMs, argvHash, cwd, envPolicy, tmpDir, crashDumpPath}`（敏感环境值不返回）。
+- `GET /instances` 列表项返回同一 Instance 摘要（含 `metrics`、`javaBinding`/`javaBindingRunning`、`isolation`），前端概览无需逐行再请求详情；`players` 无真实来源时为 `null`。
+- 指标无真实来源时**必须**为 `null` 且给 `*Reason`，前端显示“暂无数据”，不得以 0 冒充。
+- `trustBoundary` 固定提示：逻辑/进程/数据隔离，非恶意 mod 的 OS 级沙箱。
+
+### Operation
+
+```json
+{ "id":"op_...", "kind":"instance.start|instance.stop|runtime.install|backup.create|backup.restore|import.apply",
+  "instanceId":"…", "state":"running|succeeded|failed|cancelled", "progress":{"phase":"download","done":12,"total":40,"bytes":0},
+  "steps":[{"name":"precheck","state":"succeeded"}], "error":null, "createdAtMs":0, "updatedAtMs":0, "cancellable":true }
+```
+
+### 访问控制与传输安全（M1 baseline）
+
+- 实例级 ACL 中央校验：list 按 `session.instanceIds` 过滤；get/preflight/java-binding 对他实例返回 403 `INSTANCE_FORBIDDEN`；scoped/read-only 不得写。
+- `/api/v1/meta` 需要 `read`；
+- 配置读写限于实例内的 `server.properties`、`config/**`、`plugins/**` 和 `mods/**`。`eula.txt` 返回 403，越界的 `level-name` 返回 400。读取按敏感键脱敏。保存使用响应正文中的 `etag` 作为 `If-Match`，缺失或过期均返回 412。成功后返回 `restartRequired: true`。
+- 存档默认提供停服备份、校验和恢复。设置 `MC001_BACKUPS_ENABLED=0` 可关闭备份和快照计划，保存操作和保存计划仍可用。
+- 存档启用时显式设置 `MC001_ALLOW_HOT_BACKUPS=1`，可为 macOS arm64 上经固定 Mojang 工件启动、绑定 Temurin 17.0.21+9 的 Vanilla 1.20.4 实例显式请求 `mode: "hot"`。全局 `GET /storage/capabilities` 返回 `storage.hotBackup`。单实例可用性由 `GET /storage/instances/{id}/capabilities` 的 `hotBackup` 布尔值给出。未启用时显式热备请求返回 501，启用后不符合条件的实例返回 409 `STORAGE_QUIESCE_UNSUPPORTED`。正常热备须经 `save-on` 回显才发布。 [R4 验收](MC-001_R4_HOT_RESTORE.md)
+- 远程（显式 opt-in）：默认 `remote=false`，`/api/v1/auth/pair` 返回 501；`MC001_REMOTE=1` + `MC001_REMOTE_ORIGINS` 白名单启用一次性配对码（5min）→ 12h session（DB 仅存 hash）→ revoke；CORS preflight 仅白名单；TLS 由反代终止，daemon 不自行监听公网。
+Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管安装。先绑定 Java 25，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。详情见 [运行适配](MC-001_FORGE_FAMILY.md)。
+
+受管发布使用 `POST /api/v1/instances/{id}/migrations/publish`。需要实例范围的 `read` 和 `operate` 权限。当前范围为 macOS arm64，源实例必须是已停止、已初始化主世界的 Vanilla 1.21.3–1.21.5，且已记录本地 EULA 同意。目标为同版本或更高版本的 Purpur 1.21.4 / 1.21.5。
+
+```json
+{"targetCore":"purpur","targetMcVersion":"1.21.4","build":"2416","trustJar":true}
+```
+
+可选的 `expectedMd5` 为页面核对的 32 位 Purpur 官方 MD5。服务端在下载前比较最新解析到的构建元数据。不匹配时操作返回 `MANAGED_MIGRATION_ARTIFACT_CHANGED`，此时需要重新核对构建并确认。省略该字段的命令行请求仍可使用。
+
+`GET /api/v1/meta` 的 `capabilities.migrations.managedPublish` 提供 `available`、`targetCore`、`targetVersions` 和 `requiresExactBuild`。提交成功返回 `202 { "operation": { ... } }`，`operation.kind` 为 `migration.publish`。通过 `GET /api/v1/operations/{operation.id}` 查询实例范围内的进度。成功结果持久化 `result.instanceId`、`result.migrationId` 和 `result.receiptId`。启动时将新收据 ID 作为 `coreReceiptId`。操作在候选落盘前可以取消，进入候选准备后保留证据并完成或进入受管恢复。
+
+暂停或中断时，使用 `GET /api/v1/instances/{id}/migrations/{migrationId}/publication-status` 查看 `managed.action`。若提示 `try-rollback-unstarted-candidate`，可以调用同迁移的 `POST .../rollback`。后端仅在试运行尚未绑定 Java、没有换位日志且源树匹配时执行撤销，并保留候选供核查。若提示 `preserve-for-recovery`，应保留候选、原目录和日志，等待核验后再尝试启动或发布。生产旧 `POST /instances/{id}/migrations` 和旧 confirm 返回 `409 MANAGED_GENERATION_PUBLICATION_REQUIRED`。
+
+已完整发布且停服时，可以调用 `POST /api/v1/instances/{id}/migrations/{migrationId}/rollback-published`。请求需要实例的 `read`、`operate` 权限，以及显式确认和当前生效的新收据 ID。
+
+```json
+{"confirm":"rollback-published-generation","expectedReceiptId":"当前新收据的 UUID"}
+```
+
+返回 `202 { "operation": { ... } }`，操作种类为 `migration.rollback-published`。成功结果含 `instanceId`、`migrationId` 和恢复后的旧 `receiptId`。该收据可用于正式启动。回滚要求无进程、端口空闲，并核验发布日志、原 Java launcher 证明以及两棵树和配置。首次启动前按发布证据核验。启动后要求当前同一已就绪进程由管理器正常停服，且新树在停服后无可见变化。新树连同已保存的游戏进度移入独立保留位，旧树连同原配置回到实例根。已完成的回滚可用原确认重试，返回同一旧收据。崩溃、强制终止、缺失停服证据及未知换位仍需人工核验。
+
+`publication-status.managed.postpublishRollback` 可为 `{state:"candidate",expectedReceiptId}`、`{state:"unavailable"}`、`{state:"complete"}` 或 `{state:"recovery_required"}`。`candidate` 表示元数据预检通过，实际回滚还会在同实例租约内复核磁盘状态。若操作返回 `ROLLBACK_PUBLISHED_RECOVERY_REQUIRED`，保留原位根、保留目录和记录，交由外部恢复核验。该状态会阻止正式启动和再次尝试回滚。
+
+
+- SSE 每会话/全局连接上限默认为 2/32，超限返回 429 `SSE_CONNECTION_LIMIT`。全局事件流对慢连接使用最多 100 条的等待队列，溢出发送 `stream.dropped`。实例级过滤生效，限定实例的会话无法读取全局审计事件。
+- 认证失败按 IP 限流（默认 20/min → 429 `AUTH_RATE_LIMITED`），**只对已提交但无效的凭据计数**；缺失 `Authorization` 仅为 401 不计数；任何成功认证立即清零该 IP 的失败窗口，避免未登录页面探针锁死合法会话。Host/Origin/体积/超时限制 + `nosniff`/`X-Frame-Options: DENY`/`Referrer-Policy`。
+- `/app` 静态资源：realpath 边界、mime 白名单、CSP `default-src 'self'`、index no-cache、hash 资源 immutable；静态壳免 Bearer，`/api/v1/*` 必须 Bearer。
+
+### Event（SSE）
+
+`GET /api/v1/events?topics=instance,log,operation,storage,java`：`topics` 为逗号分隔的**事件前缀白名单**（如 `instance` 匹配 `instance.*`），缺省全部。仅吐会话有权实例的事件（实例级 ACL 由后端过滤）。
+
+`GET /api/v1/events?topics=instance,log,operation,storage,java`，`text/event-stream`：
+
+```
+id: 1024
+event: instance.state
+data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs":0}
+```
+
+- `seq` 全局单调、从 1 起；断线重连带 `Last-Event-ID`，服务端从环缓冲重放；超出缓冲发 `event: stream.reset`（含 `firstSeq`），客户端重新拉取快照。
+- 事件类型：`instance.state`、`instance.metrics`、`log.line`、`operation.progress`、`storage.snapshot.progress`、`storage.restore.progress`、`runtime.install.progress`、`audit.entry`（admin）。
+- 实例日志流使用 `GET /api/v1/instances/{id}/logs/stream?fromSeq=0`。`log.line` 的 `id` 和外层 `seq` 都是实例日志序号，日志行在载荷的 `data` 字段。重连优先使用 `Last-Event-ID`。慢客户端暂停写入，并在连接可写时从实例日志环重放。若部分日志已被环覆盖，先发送 `stream.dropped`，其中 `dropped` 为该连接跳过的行数。
+- 环形缓冲大小可配置，`GET /api/v1/meta` 返回 `logBuffer{size,dropped}`，前端可见丢弃。
+- 客户端断开仅取消订阅，不停止守护进程或服务器。
+
+## 5. 端点
+
+### 系统
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/health` | 公开（loopback） | `{ok,version,uptimeMs,sqlite:"experimental"}`，不泄露敏感信息 |
+| GET | `/api/v1/meta` | read | 版本、能力矩阵（已实现/未实现）、限制、缓冲配置 |
+| GET | `/api/v1/audit` | admin | 审计分页查询 |
+
+### 实例
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/instances` | read | 分页；`?state=`；返回摘要 |
+| POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
+| GET | `/api/v1/instances/{id}` | read | 完整对象 |
+| POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
+| GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
+
+#### 市场安装恢复
+
+`GET /api/v1/meta` 以 `capabilities.marketplaceInstallRecovery` 声明支持，且对有 `operate` 的会话返回顶层 `marketplaceRecoveryScope`。它是受域分隔的会话 ID 哈希，可用于区分同一浏览器的非凭据安装恢复记录。
+
+市场客户端可为已确认的 `POST /api/v1/sources/marketplace/pack-import` 和 Modrinth 模组或插件 `POST /api/v1/instances/{id}/components` 发送 `Idempotency-Key`（16–128 位 ASCII 字母、数字、连字符或下划线，推荐随机 UUID）。组件请求须明确提交 `source: "modrinth"`、`kind`、精确项目 ID、精确 `versionId`、审查过的 `expectedSha512` 和 `confirm: true`。无键请求保持原接口行为。
+
+服务端在异步元数据预检前，将尝试记录和任务行放在同一个持久事务中。有键 POST 返回 `202 { operation, retryable }`，重新提交同一键和 JSON 内容会得到同一任务。JSON 对象字段顺序不影响请求摘要。原会话用同一键提交不同目标、不同操作或不同内容返回 `409 MARKETPLACE_IDEMPOTENCY_CONFLICT`；未知键 GET 或其他会话重用已接受的键均返回 `404 MARKETPLACE_ATTEMPT_NOT_FOUND`。保留映射以供重启后查询，已接受的键不会按 24 小时回收。
+
+有键 POST 和查询均返回 `retryable`。仅任务已失败或已取消、工作已经结束、并且未进入持久化提交屏障时为 `true`，表示可以重新审查后用新键显式提交。取消已登记但仍在清理时返回 `settling: true`，客户端继续用原键查询。超时或丢失 POST 响应时使用原键查询，或显式用原键和原请求重发。同一会话的相同请求仍在进行、清理或提交结果待核对时，改用新键返回 `409 MARKETPLACE_ATTEMPT_UNRESOLVED`。计划失效可能由任务报告 `MARKETPLACE_PLAN_STALE`。后端重启时尚未结束的尝试报告 `MARKETPLACE_INSTALL_INTERRUPTED`，`retryable` 仍按提交屏障判定。进入提交屏障后的失败须核对安装结果。
+
+带市场键的任务也受原会话与当前目标授权约束。其他会话无法通过通用任务详情、取消接口、实例任务列表或单项详情发现这些任务。市场进度由任务查询接口提供。
+
+| GET | `/api/v1/instances/{id}/port-status` | read + 实例 ACL | `configuredPort` 是实例配置，`listenPort` 是当前已核实归属的监听端口或 `null`。 `listener` 为 `owned`、`free`、`occupied-or-unavailable` 或 `unconfigured`。 |
+| PATCH | `/api/v1/instances/{id}` | operate | 改名/端口（未运行）/描述；`If-Match` |
+| DELETE | `/api/v1/instances/{id}` | admin | 默认仅删除已停实例，需 `?confirm=<name>`；数据默认保留并提示 |
+| GET | `/api/v1/instances/{id}/startup-eligibility` | read + 实例 ACL | 启动候选预检；`notGuarantee:true`，返回 checks 和当前 receipt 摘要，无本机路径，不读 JAR 内容 |
+| POST | `/api/v1/instances/{id}/actions` | operate | `start` 需要 `trustJar:true` 和当前 `coreReceiptId`。支持 `stop`。运行中的实例支持 `restart`，复用启动凭证，在同一实例锁内先确认保存和正常退出再启动。 `save` 与该实例的快照、恢复及自动保存串行，游戏确认后返回 `result.saved:true`。 |
+| GET | `/api/v1/instances/{id}/logs` | read | `?limit=1…200` 返回最近日志。指定 `cursor` 时从该序号之后顺序返回，分页使用响应中最后一条记录的 `seq`。 |
+| GET | `/api/v1/instances/{id}/logs/stream` | read | SSE 实时日志（Last-Event-ID） |
+| POST | `/api/v1/instances/{id}/console` | operate | `{command}` 写 stdin，审计；返回 `{accepted:true}`，回显走日志流 |
+| GET | `/api/v1/instances/{id}/players` | read | 当前受管进程的完整在线列表。返回 `players`、`online`、`max`、`sampledAtMs`、`reason` 和会话的 `canOperate`。停服、热备或无法识别控制台回复时，列表与人数为 `null`。 |
+| POST | `/api/v1/instances/{id}/players` | operate | `{action,player,reason?}`。支持 `op`、`deop`、`ban`、`pardon`、`kick`。原因只适用于封禁和踢出。`accepted` 确认写入当前进程 stdin，结果由服务端日志回显。操作写入审计。 |
+| GET | `/api/v1/instances/{id}/metrics` | read | 玩家数来自当前受管 JVM 的回环 Minecraft Status，每实例最多每 10 秒采集一次。未取得数据时返回空值和原因。TPS/MSPT 仍按数据来源分别报告。 |
+| GET | `/api/v1/instances/{id}/memory` | read + 实例 ACL | 返回已保存模式、自动建议、下次启动堆、当前进程启动堆和 RSS 采样。 |
+| PUT | `/api/v1/instances/{id}/memory` | operate + 实例 ACL | 提交 `{mode:"auto"}` 或 `{mode:"manual",initialMiB,maxMiB}`，保存后在下次启动或正常重启时生效。 |
+| GET | `/api/v1/instances/{id}/files?path=` | read | 沙箱内的目录条目和 `editable` 标记。根目录的 `parent` 为 `null`，一级目录的 `parent` 为空字符串。 |
+| GET | `/api/v1/instances/{id}/config?path=` 或 `/api/v1/instances/{id}/files/content?path=` | read | 返回相对路径、格式、脱敏文本、`etag`、`redactedKeys` 和 `errors`。 |
+| PUT | `/api/v1/instances/{id}/config?path=` 或 `/api/v1/instances/{id}/files/content?path=` | operate | 请求正文为 `{content}`，带 `If-Match`。语法校验和敏感值还原通过后原子保存。 |
+| GET | `/api/v1/instances/{id}/server-properties` | read | 返回实际文件属性行、中文词表、控件定义、托管设置和当前访问权限。秘密仅返回遮蔽标记，未生成的文件返回 `exists:false` 和条件初始化用 ETag。 |
+| PATCH | `/api/v1/instances/{id}/server-properties` | operate | 带 `If-Match`。正文支持 `changes:[{line,key,value}]`、`additions:[{key,value}]`、`syncManaged`，或明确 `initialize:true`。`changes` 的 `value:null` 移除该非敏感、非托管行。 |
+
+`meta.capabilities.instanceMemory` 声明实例内存设置能力。未设置的实例使用自动模式。手动堆接受 128–65536 MiB 的整数，初始堆须小于或等于最大堆。自动建议使用 Java 绑定、实例核心、宿主可用内存、系统预留和同一 daemon 内其他实例的启动及运行预算。每次启动重新计算可用预算并同时预留非堆内存。预算不足时返回 `409 INSTANCE_MEMORY_INSUFFICIENT`。正常重启会在停止现有进程前检查并占用预算，并在实际启动前再次检查宿主内存。RSS 是整进程的操作系统采样。升级前启动的进程可能没有启动堆记录，仍计入预算。
+
+`meta.capabilities.serverProperties` 声明可视化属性能力。行号和英文键与 ETag 一同确定更新目标，普通重复键按文件中的行分别显示，旧值无需重写。变更经服务器校验，支持保持注释、未修改行的原始转义和换行。端口同步使用当前实例已分配的端口，创建文件时按同一分配写入。
+
+`online-mode` 由具有实例操作权限的会话选择，保存后在下次启动生效。新建和市场导入使用 `true`，普通文件导入保留源文件的显式值，旧文件缺少此键时沿用 Java 版默认值。编辑器显示重复定义中最后生效的一条，明确保存选择会消去该键的重复项。同步托管网络设置保留玩家账号验证选择。`false` 跳过服务端账号验证，可能导致玩家名被冒用或玩家 UUID 与原有资料、白名单、管理员权限不匹配。[PaperMC 玩家身份说明](https://docs.papermc.io/velocity/security/)
+
+常用属性使用对应版本的控件，其余键使用文本输入。[PaperMC 属性参考](https://docs.papermc.io/paper/reference/server-properties/)
+
+配置接口支持 UTF-8 的 `.properties`、`.json`、`.yml`、`.yaml` 和 `.toml`，文件上限为 1 MiB。内容无法安全解析时，读取返回 `raw: null` 和不含源文的 `errors`。YAML 锚点、别名、显式标签及复杂键无法安全脱敏，返回该诊断。保存时需要保留脱敏占位，含敏感字段的 YAML/TOML 数组需要原样保留。
+
+`startup-eligibility` 中 `GENERATION_NOT_PENDING.ok=false` 表示未决、不可读、损坏或未能证明安全的整树迁移，`reasonCode` 是分类码而不是路径。`generation.classification` 取 `clear`、`pending_generation`、`completed_but_unproven`、`blocked_generation` 或 `unavailable`；`generation.gate` 只包含状态、原因、阶段和 DB 分类，不返回路径、nonce、迁移 ID 或 witness。该字段只描述整树日志，不是 JAR 候选试运行，也不授权启动、发布或自动恢复。旧版响应可能不含该项；客户端不以缺项取代实际 `start` 校验。若启动时才发现阻止，`start` 返回 `409 CONFLICT`，`details.code` 为 `GENERATION_START_BLOCKED` 或 `GENERATION_GATE_FAILED`；停止不会被此检查阻断。
+
+#### 自定义来源
+
+自定义来源使用 MC-001 JSON v1 清单。清单顶层包含 `schemaVersion: 1` 与 `entries`。清单上限 512 KiB、256 条，最多登记 32 个来源。每条清单记录需要下表中的通用字段，并按类型补充对应字段。
+
+| 类别 | 必填字段与格式 |
+| --- | --- |
+| 通用 | `id`（来源与类别内稳定且唯一）、`kind`、`name`、`version`、精确 `gameVersion`、同主机 `url`、简单文件名 `fileName`、精确字节数 `size`、64 位十六进制 `sha256`。可选 `license`。 |
+| `core` | `provider` 为 `paper` 或 `folia`，`build` 为精确的数字字符串。JAR 上限 256 MiB，SHA-256 必须匹配独立取得的官方构建记录。核心凭证保存官方来源，实例核心元数据另记下载镜像主机。 |
+| `mod` | `loader` 为 `fabric`、`forge` 或 `neoforge`。JAR 上限 64 MiB，安装前检查实际类型、加载器和可识别的服务端环境。 |
+| `plugin` | Bukkit 插件 JAR，上限 64 MiB。Folia 实例需要清单声明 `foliaCompatible: true`。 |
+| `modpack` | `loader` 为 `fabric`、`forge`、`neoforge` 或 `vanilla`。Modrinth `.mrpack` 上限 256 MiB。压缩包清单中的依赖继续遵守既有官方 Modrinth 主机和哈希政策。 |
+
+清单、文件和每次重定向使用登记的同一公开 HTTPS 主机，只允许标准 HTTPS 端口。拒绝地址中的凭据、查询参数和片段，逐跳核对 DNS 并固定连接地址。下载后核对实际大小与 SHA-256，核心与组件只写入目标停服实例，整合包只创建新的停服实例。安装阶段不运行脚本、安装器或 JVM，也不会同意 EULA。
+
+| 方法 | 路径 | 权限与说明 |
+| --- | --- | --- |
+| GET | `/api/v1/sources/custom` | read。返回启用的来源和当前会话权限。不受实例范围限制的 admin + operate 可见完整清单地址和停用记录。 |
+| POST | `/api/v1/sources/custom` | 不受实例范围限制的 admin + operate。提交 `{name,manifestUrl,kinds,trustConfirmed:true}`，验证后登记。 |
+| PATCH、DELETE | `/api/v1/sources/custom/{sourceId}` | 与登记权限相同。PATCH 支持 `{enabled}` 或与登记相同的确认正文。DELETE 移除登记，保留已装资源及实例。 |
+| GET | `/api/v1/sources/custom/{sourceId}/search` | read。选择 `kind`，可带 `q`。核心、模组和插件须带授权 `instanceId`，严格根据实际 Minecraft 版本、核心和加载器筛选。整合包省略 `instanceId`，可用 `gameVersion`、`loader` 筛选。 |
+| POST | `/api/v1/sources/custom/{sourceId}/plan` | read，目标实例 ACL。提交 `{kind,entryId,instanceId?}`，返回文件事实、阻断/提示和用于确认的 `reviewId`。整合包必须省略实例 ID。 |
+| POST | `/api/v1/sources/custom/{sourceId}/install` | operate 与目标实例 ACL。整合包另需不受实例范围限制的 admin，并传新实例 `name`。在预检正文上加 `reviewId`、`expectedSha256`、`confirm:true`、`trustConfirmed:true`。须提供 `Idempotency-Key`，同键恢复使用市场安装尝试查询。 |
+
+已审查的来源、目标或资源有变化时，任务报告 `CUSTOM_SOURCE_REVIEW_STALE`。可按任务的 `retryable` 状态重新预检。
+
+### Java 运行时（R10）
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/runtimes` | read | 返回运行时的完整 build、架构、来源、校验、所有权、引用计数和回收状态。`refCount` 含当前及历史绑定，`activeRefCount` 仅含当前绑定。`canManage` 表示当前会话是否有管理员权限。 |
+| GET | `/api/v1/runtimes/library` | 不限实例范围的 admin | 列出可选 Java 主版本、macOS 架构、本机推荐架构及活动任务 ID。 |
+| POST | `/api/v1/runtimes/library/plan` | 不限实例范围的 admin | 提交 `{major,architecture}`，核对 Adoptium 对应主版本的当前发行包，返回 `{plan}`，包含构建号、文件名、字节数和 SHA-256。 |
+| POST | `/api/v1/runtimes/library` | 不限实例范围的 admin + operate | 提交 `{major,architecture,expectedSha256,confirm:true}`，返回 `202 {operation}`。校验并安装到 Java 全局库，实例绑定由用户另行选择。 |
+| POST | `/api/v1/runtimes/install` | admin | 提交 `{archivePath,sha256,expectedMajor?,expectedArch?}`，返回 Operation。本机归档须位于配置的下载根，提交阶段前可取消。 |
+| POST | `/api/v1/runtimes/import` | admin | 以 `{absPath,consentToProbeJava:true}` 探测并登记已知 JDK 根下的可执行文件。macOS 的 `/usr/bin/java` 会解析并登记当时选中的具体 JDK 路径。 |
+| GET | `/api/v1/runtimes/{id}/delete-preflight` | admin | 返回 `allowed`、保护原因、引用计数及回收状态。路径和引用在写入时重新校验。 |
+| DELETE | `/api/v1/runtimes/{id}` | admin | 将未被引用、未运行且未锁定的托管 Java 移入私有回收目录，保留原 runtime ID 和可恢复记录。受保护的运行时返回 `409 JAVA_RUNTIME_IN_USE`。 |
+| POST | `/api/v1/runtimes/{id}/restore` | admin | 恢复可识别的回收目录、原 runtime ID 及原登记状态。目标路径占用或文件身份变化返回 409。 |
+| GET | `/api/v1/instances/{id}/java-binding` | read | 当前绑定 + 可用运行时兼容矩阵 |
+| PUT | `/api/v1/instances/{id}/java-binding` | operate | `{runtimeId,confirm}`；返回预检差异；仅影响下次启动 |
+| GET | `/api/v1/instances/{id}/java-binding/provision` | read + 实例授权 | 返回所需 Java 主版本（由官方游戏元数据决定时为 `null`）、macOS 本机架构、实例版本和绑定的修订值，以及当前会话是否可以确认。 |
+| POST | `/api/v1/instances/{id}/java-binding/provision` | admin + 实例授权 | 提交 `{confirm:true,revision}` 获得 `runtime.provision` Operation。发现、校验并安装官方 Temurin 后绑定本实例，或复用同一已验证归档。绑定在下次启动生效。 |
+
+Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
+
+### 核心缓存
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/sources/core-library` | 不限实例范围的 admin | 返回 `{items,operationId}`，列表包含文件名、来源、版本、构建、大小、缓存 SHA-256 及文件是否可用。 |
+| GET | `/api/v1/sources/core-library/builds?source=…&gameVersion=…` | 不限实例范围的 admin | 返回该版本的官方构建列表，Vanilla 的发行版本即构建。 |
+| POST | `/api/v1/sources/core-library/plan` | 不限实例范围的 admin + operate | 提交 `{source,gameVersion,build}`，返回 `{plan}`，包含文件、官方校验值和本次计划键。 |
+| POST | `/api/v1/sources/core-library` | 不限实例范围的 admin + operate | 提交 `{source,gameVersion,build,expectedKey,confirm:true}`，返回 `202 {operation}`。下载前重新核对计划键。 |
+| POST | `/api/v1/sources/core-library/{key}/verify` | 不限实例范围的 admin | 重新计算缓存文件的 SHA-256，成功返回 `{sha256,verified:true}`。 |
+
+核心缓存支持 Vanilla、Paper、Purpur、Folia、Forge 和 NeoForge。Forge、NeoForge 下载官方安装器，执行由实例流程另行确认。Fabric 生成的启动器缺少官方校验值，仍通过实例流程处理。实例安装复用缓存前重新比对官方校验值，并写入实例独立副本。Java 与核心库的任务通过通用操作 API 查询和取消，查询需要不限实例范围的 `read` 和 `admin`，取消还需要 `operate` 且仅在提交前有效。
+
+### 下载文件管理
+
+`GET /api/v1/download-resources?kind=…&id=…&instanceId=…` 返回归属、相对位置、显示名称与备注、以及适用的移除预检。资源类型包括全局 Java（`runtime`）、共享核心（`core-cache`）、实例当前核心（`core`）、已登记组件（`component`）、加载器安装器（`installer`）、整合包归档（`archive`）、清单中的导入模组（`imported-mod`）和导入收件箱原件（`inbox-file`）。实例当前核心直接以实例 ID 作为 `id`。组件、安装器、归档和导入模组需另传 `instanceId`。
+
+管理信息用 `PATCH` 提交 `{annotation:{title,note},expectedRevision}`。需要 `read`、`operate` 和当前实例授权。全局资源还需不限实例范围的 `admin`。管理信息独立存储，配置文件在实例配置或插件设置编辑器中修改。
+
+共享缓存用相同路径的 `DELETE` 提交 `{confirm:true,expectedRevision}`。需要不限实例范围的 `read`、`operate` 和 `admin`。任务进行中或未完成的迁移依赖该缓存时禁止移除。缓存移除保留实例副本。Java 仍用回收预检及恢复接口，已登记组件仍用停服后带修订值的组件移除接口。启动回执保护实例当前核心。来源记录与用户原件保留。
+
+Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。桌面壳取得并核对文件身份后调用 Finder。HTTP 只返回相对位置，常规浏览器不提供 Finder 操作。
+
+### 操作/任务
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/operations/{opId}` | read | 状态/进度/步骤/错误；按 operation 所属 instance 做 ACL，不能凭已知 opId 越权 |
+| POST | `/api/v1/operations/{opId}/cancel` | operate | 同上 ACL；可取消阶段取消，不可取消阶段返回 `OPERATION_NOT_CANCELLABLE` |
+| GET | `/api/v1/instances/{id}/operations` | read + 实例授权 | 按创建时间倒序列出该实例的任务，支持 `limit`（1–50）、`state` 和 `cursor`。响应为 `{items,nextCursor}`。 |
+| GET | `/api/v1/instances/{id}/operations/{opId}` | read + 实例授权 | 返回 `{operation}`。按实例 ID 与任务 ID 同时核对，名称、状态、阶段、进度、时间和错误码为公开字段。 |
+
+`capabilities.instanceTasks` 表示实例任务查询可用。任务行展示实例、状态、阶段、进度或错误码及更新时间。下载阶段可附加 `transfer`。其中 `bytes` 和 `totalBytes` 分别表示已下载字节与总字节，总量未知时返回 `null`。任务页的日志入口打开同实例控制台。控制台的行号定位基于当前日志缓冲，记录已滚动淘汰时显示查找结果。
+
+### 存档/备份（storage 提供域实现，契约在此约定）
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/instances/{id}/backups` | read | 分页索引（时间/大小/版本/hash/种类） |
+| GET | `/api/v1/storage/instances/{id}/capabilities` | read | 当前实例能力 `{hotBackup: boolean}` |
+| POST | `/api/v1/instances/{id}/backups` | operate | 手动快照 → HTTP 202 `{operation}`。停服可省略 `mode` 或使用 `"stopped"`，符合条件的运行中实例可显式使用 `"hot"` |
+| GET | `/api/v1/instances/{instanceId}/backups/{backupId}` | read | 详情 + 清单摘要 |
+| DELETE | `/api/v1/instances/{instanceId}/backups/{backupId}` | operate | 在锁内重新检查保护后删除，受保护时返回 409 STORAGE_SNAPSHOT_PROTECTED |
+| POST | `/api/v1/instances/{instanceId}/backups/{backupId}/restore` | operate | 默认 `mode:"production"`，须先显式停服，先备份当前状态并校验哈希及空间，→ `202` Operation。不兼容返回 `409 STORAGE_RESTORE_VERSION_INCOMPATIBLE`，`confirmVersionChange:true` 也不能覆盖原世界。`mode:"sandbox"` 可经明确确认将不兼容数据复制到隔离目录，只返回测试结果，不替换原世界。其它 mode 返回 400 |
+
+备份列表和详情包含 `deleteProtection`。`null` 表示当前无保护，仍需检查快照可用状态和删除响应。保护原因 `pre-restore` 表示恢复前保全，`referenced-by-restore` 表示已有恢复作业引用，`latest` 表示同一世界最新的可用快照。删除时重新计算，并在保护错误的 `details.reason` 中返回相同原因。
+
+### AI 文件翻译与撤销（R7）
+
+文件计划支持 JSON、文本和 Java properties、YAML、TOML 的单行展示字段。 `server.properties` 只允许翻译唯一的 `motd`。保留原键、注释、换行和占位符，保护策略字段与未选值。应用和撤销使用实例配置写锁，锁忙时可继续使用原凭据。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/v1/ai/plan-file` | operate + 实例 ACL | 接受允许类型的实例内文件。生成翻译计划可能外发文本，必须明确 `confirmOutbound:true`；仅计划，不写目标文件 |
+| POST | `/api/v1/ai/apply-file` | 同上 + 原会话 | `{planId,confirm:true,challenge}` → `{applied:true,instanceId,relPath,beforeHash,afterHash,runId}`。写入前须能保留撤销凭证；容量不足返回 `429 ROLLBACK_CAPACITY`，不写目标文件 |
+| POST | `/api/v1/ai/rollback-file` | 同上 + 原会话 | `{runId}` → `{rolledBack:true,runId,instanceId,relPath,restoredHash}`；只用同一会话成功应用后的 `runId`，不接收文件内容或路径、不调用翻译服务 |
+
+句柄在进程内最长 10 分钟、一次性使用，进程重启即失效。陌生、过期或其他会话的 ID 不可用（`404 UNKNOWN_RUN`）；实例范围不符 `403`；根路径变动或文件不再等于翻译后哈希时拒绝（`409`）。一个获得执行权的请求即消费该句柄，后续不重试覆盖。撤销比较当前内容后原子替换目标；并非与任意外部编辑器之间的跨进程事务，也不是通用文件历史或崩溃恢复。
+
+守护进程可通过本机 DSH bridge 使用 Bing 或 Google。将 `MC001_AI_DSH_ORIGIN` 设为 DSH 的 IPv4 回环 HTTP origin（含端口），将 `MC001_AI_DSH_TOKEN_ENV` 设为保存 bridge token 的环境变量名。DSH Host 配置仍须允许该 Host，并持有同一 token。DSH 与 OpenAI-compatible 配置互斥。客户端沿用原有的 `provider` 字段及外发确认流程。bridge token 只用于守护进程与 DSH 的 Authorization 请求头。文件计划最多外发 10 次，且受字符数、估算 token 数和共同限流约束。已验证译文按会话与实例缓存，最多保留 10 分钟，进程退出后清空。每次生成计划仍要求明确的外发确认。
+
+### 认证
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/v1/auth/pair` | `{code,clientName}` → `{token,expiresAtMs,scopes}`；失败计数限流 |
+| POST | `/api/v1/auth/revoke` | 撤销当前会话；admin 可撤销指定会话 |
+
+## 6. 非目标与安全
+
+- 不提供任意 shell/命令执行、任意文件写、SSRF 代理；下载走受控来源与重定向/内网地址校验。
+- 不自动公网映射/改防火墙；默认无密码配对不成立（必须管理员生成配对码）。
+- 新建和导入的受管实例初始化为 `eula=false`。导入时仅记录源包中的 EULA 信息，受管实例的文件由导入器独立创建。
+- 在实例首启提示中阅读协议并打开本机 macOS 确认框。选择「我同意」后，同一实例的 `eula.txt`、文件摘要及同意审计一起生效。HTTP 和远程配对会话没有同意入口。已有有效历史记录继续可用。
+- 启动资格和实际启服均校验当前文件与持久记录是否匹配，缺少有效同意时返回 `EULA_REQUIRED`。启动仍需单独确认当前核心回执。[Minecraft 官方协议](https://www.minecraft.net/en-us/eula)
+- 世界目录只读浏览受限；文件写入仅经配置/组件/存档受控接口。
+
+## 7. 前端联调
+
+`GET /api/v1/meta` 返回当前会话的能力、限制和事件缓冲区信息。依赖本机配置、平台或实例权限的功能以实际响应为准。
+
+### 启动与 token（开发期）
+
+```sh
+MC001_DATA_DIR=$(mktemp -d) MC001_PORT=31000 node backend/server/main.js
+# token: $MC001_DATA_DIR/runtime/session-token（0600）或 MC001_TOKEN 环境变量
+```
+
+Vite dev server 代理 `target=http://127.0.0.1:31000`，并在代理层注入 `Authorization`（不要把 token 暴露到 URL/构建产物）；生产由后端静态托管。
+
+### SSE 客户端
+
+- 必须用 `fetch` + `ReadableStream`，`Authorization: Bearer`；**禁止 EventSource/URL token**。
+- 重连携带 `Last-Event-ID: <lastSeq>`；收到 `stream.reset{firstSeq}` 后重拉 `GET /instances`、`GET /meta` 与打开中的详情，再按新 seq 续订阅。
+- `topics` 用逗号前缀过滤（`instance,log,operation,storage,java`）。
+
+### 静态托管 `/app`
+
+- 后端同源托管 `frontend/dist`，`index.html` 用 `Cache-Control: no-cache`，带 hash 的 JS/CSS 用 `immutable, max-age=31536000`；`Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self'`；`X-Content-Type-Options: nosniff`。
+- 静态资源可免 Bearer（只是 UI 壳），**所有 `/api/v1/*` 必须 Bearer**；壳只对 `http://127.0.0.1:<port>`/`http://localhost:<port>` 同源请求注入 Authorization，绝不注入其他源。
+
+## 9. 内部模块契约（sources / storage / runtime）
+
+- 目录归属：`<data>/cache/downloads/`（sources 下载暂存，可清）、`<data>/cache/artifacts/<sha256>/`（校验后不可变工件，0444、只读共享，禁止 hardlink 写）、`<data>/instances/.staging/<opId>/`（导入/恢复暂存，成功后原子 rename）、`<data>/instances/<id>/`（实例可变根）。
+- Job/Operation 字段：`{id, kind, instanceId, state, progress:{phase,done,total,bytes}, steps:[{name,state,detail?}], error:{code,message}?}`；事件 `operation.progress` / `import.*` / `storage.*` 载荷与 Events 模型一致（含 seq/instanceId/operationId）。
+- 实例路径边界：所有模块以 `instanceId` 解析 `rootDir`，读写前 `realpath` 校验前缀；拒绝绝对路径、`..`、越界 symlink、大小写/NFD 冲突。
+- 下载/导入不得直接执行包内脚本/JAR；EULA 未同意不得启动需要同意的服务端。
+
+## 10. Runtime 适配器接口（storage 用，最终签名）
+
+```ts
+runtime.get(instanceId): InstanceMeta
+runtime.isRunning(instanceId): boolean
+runtime.consoleCommand(instanceId, line, { expect?: RegExp, timeoutMs?: number }):
+  Promise<{ matched: boolean, output: string, timedOut: boolean }>
+runtime.adapterFor(instanceId): CoreSaveAdapter
+interface CoreSaveAdapter {
+  capability(): 'hot' | 'unsupported'
+  quiesce(): Promise<{ evidence: string }>
+  release(): Promise<void>
+}
+runtime.stop(instanceId, { graceful: boolean, timeoutMs: number }):
+  Promise<{ stopped: boolean, pid: number | null }>
+```
+
+- 回显文本/正则由核心适配器维护，storage 不硬编码 `save-all flush` 等文本。
+- `stop` 内部按 `pid + start_token + 所有权` 校验，storage 不得自行 kill。
+- 事件仍走 `/api/v1/events`，`topics=storage` 过滤。
+
+### APFS clone 事实（storage 实测，2026-11-17）
+
+Node `fs.copyFile` 的 `COPYFILE_FICLONE` 在 macOS 上**不产生 clone**（静默全量复制，128 MiB 77–86 ms；`FICLONE_FORCE` 返回 ENOSYS）。真 clone 需 `cp -c`（≈2 ms/128 MiB）或 clonefile(2)。因此：同卷 clone 只作为**可选加速**（受控 `cp -c` 子进程），失败/跨卷自动 fallback 全量流式复制；正确性来自 quiesce + manifest hash + staging→原子 rename，不依赖 clone。
+
+### 模块路由挂载
+
+后端对 `/api/v1/storage|imports|sources|ai/...` 前缀会尝试加载 `backend/<name>/routes.mjs`，其导出：
+
+```ts
+export async function handle({ req, res, url, session, parts, services, config, bus }): Promise<boolean>
+```
+
+返回 `true` 表示已写响应；模块必须自行按 `session.instanceIds` 做实例 ACL，不得自带 HTTP server/端口。

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "catalogId": "core-cache-pins-v1",
+  "note": "Authoritative local pin fixture for review only; not a product route",
+  "pins": [
+    {
+      "source": "mojang",
+      "gameVersion": "1.20.4",
+      "artifactSha256": "c03fa6f39daa69ddf413c965a3a83084db746a7a138ce535a693293b5472d363",
+      "artifactSha1": "8dd1a28015f51b1803213892b50b7b4fc76e594d",
+      "size": 49150256,
+      "url": "https://piston-data.mojang.com/v1/objects/8dd1a28015f51b1803213892b50b7b4fc76e594d/server.jar",
+      "provider": "mojang",
+      "verifiedAt": "2026-11-20"
+    }
+  ]
+}

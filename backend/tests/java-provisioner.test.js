@@ -1,0 +1,402 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
+import tar from 'tar-stream';
+
+import { openDatabase } from '../db/database.js';
+import { AuditRepository, InstanceRepository, JavaBindingRepository, RuntimeRepository } from '../db/repositories.js';
+import { InstanceLocks } from '../runtime/instance-locks.js';
+import { InstanceService } from '../runtime/instance-service.js';
+import { JavaInstaller } from '../runtime/java-installer.js';
+import { JavaProvisioner } from '../runtime/java-provisioner.js';
+import { JavaService } from '../runtime/java-service.js';
+import { nativeJavaArch } from '../runtime/java.js';
+import { OperationService } from '../runtime/operations.js';
+import { createApp } from '../server/app.js';
+import { EventBus } from '../server/events.js';
+
+const migrations = fileURLToPath(new URL('../db/migrations', import.meta.url));
+const architecture = nativeJavaArch();
+const platform = process.platform;
+const VERSION = '25.0.99+7-LTS';
+const RELEASE = 'jdk-25.0.99+7';
+const FILE = 'temurin-fixture.tar.gz';
+const ASSET_URL = `https://github.com/adoptium/temurin25-binaries/releases/download/${encodeURIComponent(RELEASE)}/${FILE}`;
+const SHASUM = `${ASSET_URL}.sha256.txt`;
+const LIVE = process.env.MC001_ADOPTIUM_LIVE === '1';
+
+async function setup(t, transport, overrides = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-adoptium-test-'));
+  const dbFile = path.join(root, 'mc.sqlite');
+  const db = openDatabase(dbFile, migrations);
+  const bus = new EventBus();
+  const instances = new InstanceRepository(db);
+  const runtimes = new RuntimeRepository(db);
+  const bindings = new JavaBindingRepository(db);
+  const audit = new AuditRepository(db);
+  const operations = new OperationService({ db, bus, audit });
+  const locks = new InstanceLocks({ db });
+  const context = { instances, runtimes, bindings, audit, bus, dataDir: root };
+  const instanceService = new InstanceService(context);
+  const javaService = new JavaService(context);
+  const javaInstaller = new JavaInstaller({ ...context, operations });
+  const provisioner = new JavaProvisioner({ javaService, javaInstaller, operations, locks, transport, ...overrides });
+  const a = instanceService.create({ name: 'target', core: 'forge', mcVersion: '26.3', loaderVersion: '66.1.8' });
+  const b = instanceService.create({ name: 'peer', core: 'vanilla', mcVersion: '1.21.4' });
+  const auth = new Map([
+    ['admin', { scopes: ['read', 'operate', 'admin'], actor: 'fixture-admin', instanceIds: null }],
+    ['limited', { scopes: ['read', 'operate', 'admin'], actor: 'fixture-limited', instanceIds: [b.id] }],
+    ['reader', { scopes: ['read'], actor: 'fixture-reader', instanceIds: [a.id] }],
+    ['operator', { scopes: ['read', 'operate'], actor: 'fixture-operator', instanceIds: [a.id] }],
+  ]);
+  const app = createApp({
+    config: { host: '127.0.0.1', port: 0, limits: { maxBodyBytes: 4096 } }, bus,
+    services: { ...context, instanceService, javaService, operations, javaProvisioner: provisioner },
+    tokenStore: {
+      verify(header) { return auth.get(header?.slice('Bearer '.length)) ?? null; },
+      hasScope(session, scope) { return session.scopes.includes(scope); },
+    },
+    logger: { error() {} },
+  });
+  t.after(async () => {
+    try {
+      await provisioner.stop();
+      if (app.server.listening) await new Promise(resolve => app.server.close(resolve));
+      db.close();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}/api/v1`;
+  const route = id => `/instances/${id}/java-binding/provision`;
+  async function request(endpoint, { method = 'GET', body, auth = 'admin' } = {}) {
+    const res = await fetch(`${base}${endpoint}`, {
+      method, headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, value: await res.json() };
+  }
+  async function start(id = a.id) {
+    const { value } = await request(route(id));
+    return request(route(id), { method: 'POST', body: { confirm: true, revision: value.revision } });
+  }
+  async function settled(operation) {
+    await operations.whenSettled(operation.id);
+    return (await request(`/operations/${operation.id}`)).value.operation;
+  }
+  return { a, b, request, start, settled, route, root, db, dbFile, bus, runtimes,
+    locks, javaService, bindings, operations };
+}
+
+async function buildArchive(root) {
+  const cPath = path.join(root, 'fixture.c');
+  const executable = path.join(root, 'fixture-java');
+  fs.writeFileSync(cPath, `#include <stdio.h>
+int main(void) {
+  puts("    java.version = 25.0.99");
+  puts("    java.runtime.version = ${VERSION}");
+  puts("    java.vendor = Eclipse Adoptium");
+  puts("    os.arch = ${architecture}");
+  return 0;
+}`);
+  execFileSync('/usr/bin/cc', ['-arch', architecture, cPath, '-o', executable]);
+  const archive = tar.pack();
+  archive.entry({ name: 'jdk/bin/java', mode: 0o755 }, fs.readFileSync(executable));
+  archive.finalize();
+  const chunks = [];
+  for await (const chunk of archive) chunks.push(chunk);
+  return gzipSync(Buffer.concat(chunks));
+}
+
+function makeTransport({ archive = Buffer.from('not used'), alterMetadata, alterChecksum, expectedBytes, onBinary } = {}) {
+  const hash = createHash('sha256').update(archive).digest('hex');
+  const archiveSize = expectedBytes ?? archive.length;
+  const official = {
+    release_name: RELEASE, vendor: 'eclipse', version: { major: 25, openjdk_version: VERSION },
+    binary: { architecture: architecture === 'arm64' ? 'aarch64' : 'x64', os: 'mac', image_type: 'jdk',
+      project: 'jdk', jvm_impl: 'hotspot', heap_size: 'normal',
+      package: { name: FILE, link: ASSET_URL, checksum_link: SHASUM, checksum: hash, size: archiveSize } },
+  };
+  const accesses = [];
+  return {
+    accesses,
+    resolver: async () => [{ address: '8.8.8.8', family: 4 }],
+    async requestImpl(url, { signal }) {
+      accesses.push(url);
+      let data;
+      if (url.startsWith('https://api.adoptium.net/')) data = JSON.stringify(alterMetadata ? alterMetadata(official) : [official]);
+      else if (url === SHASUM) data = alterChecksum ?? `${hash}  ${FILE}\n`;
+      else if (url === ASSET_URL) data = onBinary ? await onBinary(signal, archive) : archive;
+      else throw new Error('unexpected fixture source URL');
+      return { status: 200, headers: {}, stream: Readable.from([Buffer.from(data)]) };
+    },
+  };
+}
+
+test('Java plan uses host and verified loader versions and enforces ACL before outbound access', async t => {
+  const transport = makeTransport();
+  const f = await setup(t, transport, { platform: 'darwin', architecture: 'arm64' });
+  assert.equal((await f.request(f.route(f.a.id), { auth: 'limited' })).status, 403);
+  const { status, value } = await f.request(f.route(f.a.id), { auth: 'reader' });
+  assert.equal(status, 200);
+  assert.deepEqual([value.requiredMajor, value.architecture, value.loaderVersion, value.canProvision], [25, 'arm64', '66.1.8', false]);
+  assert.deepEqual([(await f.request(f.route(f.b.id))).value.requiredMajor, transport.accesses.length], [21, 0]);
+  const start = { method: 'POST', body: { confirm: true, revision: value.revision } };
+  assert.equal((await f.request(f.route(f.a.id), { ...start, auth: 'reader' })).status, 403);
+  assert.equal((await f.request(f.route(f.a.id), { ...start, auth: 'limited' })).status, 403);
+  assert.equal((await f.request(f.route(f.a.id), { ...start, body: { ...start.body, archivePath: '/tmp/jdk' } })).status, 400);
+  f.db.prepare("UPDATE instance SET loader_version='0.1' WHERE id=?").run(f.a.id);
+  const unsupported = await f.request(f.route(f.a.id));
+  assert.equal(unsupported.value.reason, 'unknown_requirement');
+  assert.equal(transport.accesses.length, 0);
+});
+
+test('unmapped game versions resolve the requirement through the official Mojang manifest', { skip: platform !== 'darwin' }, async t => {
+  const gameVersion = '27.1';
+  const manifest = 'https://launchermeta.mojang.com/mc/game/version_manifest_v2.json';
+  const entry = 'https://piston-meta.mojang.com/fixture/game-version.json';
+  const transport = makeTransport({ alterMetadata: () => [] });
+  const original = transport.requestImpl;
+  transport.requestImpl = async (url, options) => {
+    const json = url === manifest ? { versions: [{ id: gameVersion, url: entry }] }
+      : url === entry ? { id: gameVersion, javaVersion: { majorVersion: 25 } } : null;
+    if (!json) return original(url, options);
+    transport.accesses.push(url);
+    return { status: 200, headers: {}, stream: Readable.from([Buffer.from(JSON.stringify(json))]) };
+  };
+  const f = await setup(t, transport);
+  f.db.prepare('UPDATE instance SET mc_version=? WHERE id=?').run(gameVersion, f.b.id);
+  const { value: plan } = await f.request(f.route(f.b.id));
+  assert.equal(plan.available, true);
+  assert.equal(plan.requiredMajor, null);
+  assert.deepEqual(transport.accesses, []);
+  const started = await f.start(f.b.id);
+  assert.equal(started.status, 202);
+  assert.equal((await f.settled(started.value.operation)).error.code, 'JAVA_ADOPTIUM_UNAVAILABLE');
+  assert.deepEqual(transport.accesses.slice(0, 2), [manifest, entry]);
+  assert.match(transport.accesses[2], /\/assets\/latest\/25\/hotspot\?/);
+});
+
+test('metadata and sidecar validation fail closed before downloading or binding', { skip: platform !== 'darwin' }, async t => {
+  for (const [policy, code] of [
+    [{ alterMetadata: () => [] }, 'JAVA_ADOPTIUM_UNAVAILABLE'],
+    [{ alterMetadata: entry => [{ ...entry, binary: { ...entry.binary, package: { ...entry.binary.package, link: 'https://github.com/other/file' } } }] }, 'JAVA_ADOPTIUM_METADATA_INVALID'],
+    [{ alterChecksum: '0'.repeat(64) }, 'JAVA_ADOPTIUM_CHECKSUM_MISMATCH'],
+    [{ expectedBytes: 1 }, 'JAVA_ADOPTIUM_CHECKSUM_MISMATCH'],
+  ]) {
+    await t.test(code, async subtest => {
+      const transport = makeTransport(policy);
+      const f = await setup(subtest, transport);
+      const start = await f.start();
+      assert.equal(start.status, 202);
+      const done = await f.settled(start.value.operation);
+      assert.equal(done.state, 'failed');
+      assert.equal(done.error.code, code);
+      assert.equal(f.bindings.activeForInstance(f.a.id), null);
+      assert.deepEqual(f.runtimes.list(), []);
+      if (policy.expectedBytes === undefined) assert.equal(transport.accesses.includes(ASSET_URL), false);
+    });
+  }
+});
+
+test('cancellation and stale binding revision preserve the old instance and clean downloaded staging', { skip: platform !== 'darwin' }, async t => {
+  let downloading;
+  const entered = new Promise(resolve => { downloading = resolve; });
+  const transport = makeTransport({ onBinary: async signal => {
+    downloading();
+    await new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  } });
+  const f = await setup(t, transport);
+  const { value: first } = await f.request(f.route(f.a.id));
+  const dispatched = await f.start();
+  assert.equal(dispatched.status, 202);
+  await entered;
+  const op = dispatched.value.operation;
+  assert.equal((await f.start()).status, 409);
+  assert.equal((await f.request(`/operations/${op.id}/cancel`, { method: 'POST', auth: 'operator' })).status, 403);
+  const cancelled = await f.request(`/operations/${op.id}/cancel`, { method: 'POST' });
+  assert.equal(cancelled.status, 200);
+  assert.equal((await f.settled(op)).state, 'cancelled');
+  assert.equal(f.bindings.activeForInstance(f.a.id), null);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+  f.db.prepare("UPDATE instance SET core='neoforge', loader_version='26.3.0.109' WHERE id=?").run(f.a.id);
+  const stale = await f.request(f.route(f.a.id), { method: 'POST', body: { confirm: true, revision: first.revision } });
+  assert.equal(stale.status, 412);
+});
+
+test('an instance version change during an accepted download blocks the installation commit', { skip: platform !== 'darwin' }, async t => {
+  let downloading;
+  let finishDownload;
+  const entered = new Promise(resolve => { downloading = resolve; });
+  const finish = new Promise(resolve => { finishDownload = resolve; });
+  const f = await setup(t, makeTransport({ onBinary: async (_signal, file) => {
+    downloading();
+    await finish;
+    return file;
+  } }));
+  const start = await f.start();
+  assert.equal(start.status, 202);
+  await entered;
+  try {
+    f.db.prepare("UPDATE instance SET core='neoforge', loader_version='26.3.0.109' WHERE id=?").run(f.a.id);
+  } finally {
+    finishDownload();
+  }
+  const done = await f.settled(start.value.operation);
+  assert.equal(done.state, 'failed');
+  assert.equal(done.error.code, 'JAVA_PROVISION_TARGET_CHANGED');
+  assert.equal(f.bindings.activeForInstance(f.a.id), null);
+  assert.deepEqual(f.runtimes.list(), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+});
+
+test('automatic downloads refuse a redirected runtime directory', { skip: platform !== 'darwin' }, async t => {
+  const transport = makeTransport();
+  const f = await setup(t, transport);
+  const redirected = path.join(f.root, 'unrelated');
+  fs.mkdirSync(redirected);
+  const runtimes = path.join(f.root, 'runtimes');
+  fs.mkdirSync(runtimes);
+  fs.symlinkSync(redirected, path.join(runtimes, 'downloads'));
+  const started = await f.start();
+  const done = await f.settled(started.value.operation);
+  assert.equal(done.error.code, 'PATH_ESCAPE');
+  assert.equal(transport.accesses.includes(ASSET_URL), false);
+  assert.deepEqual(fs.readdirSync(redirected), []);
+});
+
+test('installer rollback includes binding rows and retry reuses one verified runtime across two isolated instances', { skip: platform !== 'darwin' }, async t => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-adoptium-archive-'));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const transport = makeTransport({ archive: await buildArchive(work) });
+  const f = await setup(t, transport);
+  f.db.prepare("UPDATE instance SET core='neoforge', mc_version='26.3', loader_version='26.3.0.109' WHERE id=?").run(f.b.id);
+  f.db.exec(`CREATE TRIGGER fail_bind BEFORE INSERT ON audit_log WHEN NEW.action='instance.javaBinding.set'
+    BEGIN SELECT RAISE(ABORT, 'fixture binding audit failed'); END`);
+  const failed = await f.start();
+  assert.equal((await f.settled(failed.value.operation)).state, 'failed');
+  assert.equal(f.bindings.activeForInstance(f.a.id), null);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  assert.deepEqual(f.runtimes.list(), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', '.staging')), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+  f.db.exec('DROP TRIGGER fail_bind');
+
+  const provisioned = await f.start();
+  const done = await f.settled(provisioned.value.operation);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  assert.equal(done.result.bindingId, f.bindings.activeForInstance(f.a.id).id);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  assert.equal(done.result.runtimeId, f.runtimes.list()[0].id);
+  assert.equal(f.runtimes.list()[0].sourceKind, 'adoptium_api');
+  const cold = new OperationService({ db: f.db });
+  assert.deepEqual(cold.get(done.id).result, done.result);
+  assert.ok(f.bus.since(0).filter(e => e.topic === 'operation.progress' && e.data.operationId === done.id)
+    .every(e => e.instanceId === f.a.id));
+
+  const firstBinding = f.bindings.activeForInstance(f.a.id);
+  const reused = await f.start(f.b.id);
+  const reusedResult = await f.settled(reused.value.operation);
+  assert.equal(reusedResult.state, 'succeeded', JSON.stringify(reusedResult.error));
+  assert.equal(reusedResult.result.runtimeId, done.result.runtimeId);
+  const repeated = await f.start();
+  assert.deepEqual((await f.settled(repeated.value.operation)).result, done.result);
+  assert.deepEqual(f.bindings.activeForInstance(f.a.id), firstBinding);
+  assert.equal(f.runtimes.list().length, 1);
+  assert.equal(transport.accesses.filter(url => url === ASSET_URL).length, 2);
+  assert.equal(f.locks.inspect(f.a.id), null);
+  assert.equal(f.locks.inspect(f.b.id), null);
+});
+
+test('live Adoptium origin discovers, downloads, verifies and binds macOS Java for Forge without launching Minecraft', {
+  skip: !LIVE || platform !== 'darwin', timeout: 360_000,
+}, async t => {
+  const f = await setup(t);
+  const peer = f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id);
+  const started = await f.start();
+  assert.equal(started.status, 202);
+  const done = await f.settled(started.value.operation);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  const [runtime] = f.runtimes.list();
+  assert.equal(runtime.major, 25);
+  assert.equal(runtime.arch, architecture);
+  assert.equal(runtime.binaryArch, architecture);
+  assert.equal(runtime.vendor, 'Eclipse Adoptium');
+  assert.equal(runtime.sourceKind, 'adoptium_api');
+  assert.match(runtime.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(f.bindings.activeForInstance(f.a.id).runtimeId, runtime.id);
+  assert.deepEqual(f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id), peer);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM instance_process').get().n, 0);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', '.staging')), []);
+  t.diagnostic(JSON.stringify({ java: runtime.version, major: runtime.major, architecture, sha256: runtime.sha256,
+    operation: done.state, reused: false, peerUnchanged: true, instanceProcesses: 0, stagingEmpty: true }));
+});
+
+test('global official Java review and install require unscoped admin and leave both bindings untouched', { skip: platform !== 'darwin' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-global-java-fixture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const archive = await buildArchive(root);
+  const transport = makeTransport({ archive });
+  const f = await setup(t, transport);
+  const route = '/runtimes/library';
+  const body = { major: 25, architecture };
+  assert.equal((await f.request(route, { auth: 'limited' })).status, 403);
+  assert.equal((await f.request(route + '/plan', { method: 'POST', body, auth: 'reader' })).status, 403);
+  assert.equal(transport.accesses.length, 0);
+  const reviewed = await f.request(route + '/plan', { method: 'POST', body });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.value));
+  const expectedSha256 = createHash('sha256').update(archive).digest('hex');
+  assert.equal(reviewed.value.plan.sha256, expectedSha256);
+  const stale = await f.request(route, { method: 'POST', body: { ...body, confirm: true, expectedSha256: '0'.repeat(64) } });
+  assert.equal((await f.settled(stale.value.operation)).error.code, 'JAVA_LIBRARY_PLAN_CHANGED');
+  assert.equal(transport.accesses.includes(ASSET_URL), false);
+  const started = await f.request(route, { method: 'POST', body: { ...body, confirm: true, expectedSha256 } });
+  assert.equal(started.status, 202);
+  assert.equal((await f.request('/operations/' + started.value.operation.id, { auth: 'limited' })).status, 403);
+  const complete = await f.settled(started.value.operation);
+  assert.equal(complete.state, 'succeeded', JSON.stringify(complete.error));
+  assert.equal(complete.result.runtimeId, f.runtimes.list()[0].id);
+  assert.equal(f.bindings.activeForInstance(f.a.id), null);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  assert.equal(f.runtimes.list()[0].pinnedByUser, false);
+});
+
+test('cancelling a global Java download leaves the library and instances untouched', { skip: platform !== 'darwin' }, async t => {
+  let downloading;
+  const entered = new Promise(resolve => { downloading = resolve; });
+  const f = await setup(t, makeTransport({ onBinary: async signal => {
+    downloading();
+    await new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  } }));
+  const route = '/runtimes/library';
+  const body = { major: 25, architecture };
+  const { value: { plan } } = await f.request(route + '/plan', { method: 'POST', body });
+  const result = await f.request(route, { method: 'POST', body: { ...body, confirm: true, expectedSha256: plan.sha256 } });
+  assert.equal(result.status, 202);
+  const { operation } = result.value;
+  await entered;
+  assert.equal((await f.request(route)).value.operationId, operation.id);
+  const cancel = '/operations/' + operation.id + '/cancel';
+  assert.equal((await f.request(cancel, { method: 'POST', auth: 'limited' })).status, 403);
+  assert.equal((await f.request(cancel, { method: 'POST' })).status, 200);
+  assert.equal((await f.settled(operation)).state, 'cancelled');
+  assert.equal((await f.request(route)).value.operationId, null);
+  assert.deepEqual(f.runtimes.list(), []);
+  assert.equal(f.bindings.activeForInstance(f.a.id), null);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+});

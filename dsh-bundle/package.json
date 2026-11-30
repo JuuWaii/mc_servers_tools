@@ -1,0 +1,41 @@
+{
+  "name": "@mc/dsh-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MC-001 服务器管理：DSH 侧栏入口与管理面板（连接本机或明确配置的 MC 后端，agent 工具与面板共用 Host 服务）",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "bridge-handler.js",
+    "client.js",
+    "host-contract.js",
+    "translator-provider.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "0.2.2-rc.3 || 0.2.2-rc.5"
+  }
+}

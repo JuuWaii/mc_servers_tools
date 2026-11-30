@@ -1,0 +1,47 @@
+{
+  "artifact": {
+    "cachePath": "/fixture/cache/artifacts/9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc/blob",
+    "fileName": "folia-26.3-8.jar",
+    "license": {
+      "name": "Folia repo is GPL-3.0 (inherits Paper/Spigot upstream)",
+      "notes": "Binary inherits Paper/Spigot/Bukkit terms; do not redistribute until reviewed.",
+      "redistribution": "restricted",
+      "spdx": "GPL-3.0-only",
+      "url": "https://github.com/PaperMC/Folia"
+    },
+    "sha256": "9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc",
+    "size": 55568930,
+    "upstreamHashes": {
+      "sha256": "9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc"
+    },
+    "url": "https://fill-data.papermc.io/v1/objects/9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc/folia-26.3-8.jar"
+  },
+  "artifactCachePath": "/fixture/cache/artifacts/9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc/blob",
+  "artifactGameVersion": "26.3",
+  "artifactSha256": "9be1d199d7156dbfecfaf85d2c1cae114eb7e963c098f24d79c34071b6c84ddc",
+  "artifactSource": "folia",
+  "capabilities": {
+    "pluginCompatibility": "unverified",
+    "regionThreading": true,
+    "tpsMsptComparableToPaper": false
+  },
+  "gameVersion": "26.3",
+  "installedAt": "2020-01-01T00:00:00.000Z",
+  "javaMajor": 25,
+  "launchPlan": {
+    "core": "folia",
+    "jarRelative": "server/server.jar",
+    "note": "start requires explicit eulaAccepted=true; installer/none is auto-accepted",
+    "requiresEula": true
+  },
+  "loader": null,
+  "metrics": {
+    "mspt": null,
+    "reason": "region-threaded; no comparable TPS/MSPT source",
+    "tps": null
+  },
+  "regionThreading": true,
+  "schemaVersion": 1,
+  "source": "folia",
+  "status": "installed-not-started"
+}

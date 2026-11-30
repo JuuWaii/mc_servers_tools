@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MC 服务器工具",
+    "description": "MC-001 Minecraft 服务器管理器的 DSH 侧栏入口与管理面板。通过已认证的 DSH Host 路由连接本机（或明确配置的）MC 后端，查看实例与日志，并执行启动/停止/保存/备份等与 agent 工具共用的受权限动作。后端 token 存为 DSH 凭据记录，不写入配置，面板只显示是否已配置。逻辑/进程/数据隔离不等于恶意 JAR 的 OS 级沙箱；显示的 Java 绑定只影响下次启动。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

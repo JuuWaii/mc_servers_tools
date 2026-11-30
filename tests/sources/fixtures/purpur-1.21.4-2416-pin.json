@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "source": "purpur",
+  "official": true,
+  "gameVersion": "1.21.4",
+  "build": "2416",
+  "fileName": "purpur-1.21.4-2416.jar",
+  "url": "https://api.purpurmc.org/v2/purpur/1.21.4/latest/download",
+  "buildInfoUrl": "https://api.purpurmc.org/v2/purpur/1.21.4/2416",
+  "buildTimestampMs": 1744500645780,
+  "upstreamCommit": "51aafbc731b33dfebc4b6180970570cfbbd14d3c",
+  "upstreamPublished": {
+    "md5": "e3832b46efa4a2a56d31bc7ce26df6f0",
+    "sha1": null,
+    "sha256": null,
+    "sha512": null,
+    "note": "Purpur API publishes MD5 only; SHA-1/SHA-256/SHA-512 below are local digests, not upstream-published hashes."
+  },
+  "localDigest": {
+    "sha256": "5d5e7fbac52581f468768260a6ca3fa5879dcb7839ecf2bfbba342a1c639793d",
+    "sha1": "886099a5acb4624dd2c8b12c0928e0451095aa69",
+    "sha512": "d9f51eb258fb5755287c85668154e8cd97f056a0954660353532ada3cdfb984cdd601022838a061f1146ea9a6586a6df0c96bcebe84156dc659ecf1b1c08cf0b",
+    "size": 54293399,
+    "computedLocally": true
+  },
+  "cache": {
+    "rootLabel": ".local/r88-purpur-1.21.4",
+    "contentAddressed": true,
+    "blobRel": "cache/5d5e7fbac52581f468768260a6ca3fa5879dcb7839ecf2bfbba342a1c639793d/blob",
+    "metaRel": "cache/5d5e7fbac52581f468768260a6ca3fa5879dcb7839ecf2bfbba342a1c639793d/meta.json",
+    "immutable": true,
+    "redistribution": "restricted",
+    "note": "Private local cache only; do not redistribute this binary."
+  },
+  "staticLayout": {
+    "format": "paperclip",
+    "mainClass": "io.papermc.paperclip.Main",
+    "entries": 628,
+    "topLevelClasses": 259,
+    "topLevelClassMajors": { "48": 102, "49": 135, "50": 17, "61": 5 },
+    "nestedJars": 80,
+    "nestedJarBytes": 34981602,
+    "nestedClasses": 11076,
+    "nestedClassMajors": { "46": 12, "47": 133, "49": 155, "50": 804, "51": 402, "52": 7215, "53": 23, "54": 2, "55": 7, "60": 2, "61": 137, "65": 2162, "66": 22 },
+    "java21ClassMajorPresent": true,
+    "uniformJava21": false,
+    "versionedEntries": ["META-INF/versions/", "META-INF/versions/1.21.4/", "META-INF/versions/1.21.4/server-1.21.4.jar.patch"],
+    "hasExtractedLibrariesDir": false
+  },
+  "comparison": {
+    "java21": "Class major 65 present in nested libraries, but top-level and nested classes are mixed (48..66); static scan does not prove Java 21 runtime compatibility. No JVM/game was run.",
+    "cacheLayout": "Content-addressed cache blob+meta only; unlike R5 Fabric candidate, no .fabric/server extracted layout or derived launcher. A future install would place this paperclip JAR as core artifact; runtime behavior unverified.",
+    "fabricCandidate": ".local/r5-static-candidate-v3: .fabric/server + Mojang 1.21.4 jar + derived launcher + 8 libs; Purpur cache has none of those."
+  },
+  "noExecution": true
+}

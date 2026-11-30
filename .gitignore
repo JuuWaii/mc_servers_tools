@@ -1,0 +1,36 @@
+# Dependencies / build
+node_modules/
+target/
+dist/
+.build/
+.DS_Store
+# Private local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*token*.json
+# Runtime data / artifacts (never version real worlds)
+.local/
+data/
+logs/
+cache/
+artifacts/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.log
+# Local editor and browser state
+.idea/
+.vscode/
+playwright-report/
+test-results/
+# Disposable test worlds / Python bytecode
+/tests/security/.tmp/
+__pycache__/
+*.py[cod]
+# Locally generated UI evidence
+/tests/ui/evidence/

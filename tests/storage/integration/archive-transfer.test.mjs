@@ -1,0 +1,302 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { createGzip } from 'node:zlib';
+import { bootTestBackend, startApp, closeApp, httpJson, pollOperation } from './http-boot.mjs';
+import { buildLevelDat } from '../lib/nbt.mjs';
+import { buildManifest } from '../../../backend/storage/manifest.js';
+import { getStorageService } from '../../../backend/storage/bootstrap.js';
+import { SchedulerService } from '../../../backend/runtime/scheduler.js';
+
+const require = createRequire(new URL('../../../backend/package.json', import.meta.url));
+const tar = require('tar-stream');
+
+async function fixture(env, name) {
+  const { id } = env.instanceService.create({ name, mcVersion: '1.21.4', core: 'vanilla' });
+  const instance = env.instances.get(id);
+  const world = path.join(instance.rootDir, 'world');
+  await fs.mkdir(path.join(world, 'region'), { recursive: true });
+  await fs.mkdir(path.join(world, 'empty'));
+  await fs.writeFile(path.join(world, 'level.dat'), buildLevelDat({ levelName: name, versionName: '1.21.4', dataVersion: 4189 }));
+  await fs.writeFile(path.join(world, 'region', 'r.0.0.mca'), `isolated-${name}`);
+  return { instance, world };
+}
+
+function malformedBackup(entry, bytes = Buffer.from('altered')) {
+  const pack = tar.pack();
+  const out = pack.pipe(createGzip());
+  const chunks = [];
+  pack.entry({ name: 'backup.json' }, JSON.stringify({
+    format: 'mc001.backup-archive.v1', instance: { gameVersion: '1.21.4', core: { type: 'vanilla' } },
+    fileCount: 1, totalBytes: bytes.length, manifestHash: 'a'.repeat(64), directoryHash: '0'.repeat(64),
+  }));
+  pack.entry({ name: entry }, bytes);
+  pack.finalize();
+  return (async () => {
+    for await (const chunk of out) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  })();
+}
+
+test('browser-compatible HTTP archive transfer, protected restore, ACL and rejected unsafe archives', async t => {
+  const env = bootTestBackend('archive-transfer');
+  t.after(() => closeApp(env));
+  const a = await fixture(env, 'Archive-A');
+  const b = await fixture(env, 'Archive-B');
+  const { base, tokens } = await startApp(env, { sessions: [
+    { token: 'a'.repeat(40), scopes: ['read', 'operate'], actor: 'archive-op', instanceIds: [a.instance.id] },
+    { token: 'b'.repeat(40), scopes: ['read'], actor: 'archive-read', instanceIds: [a.instance.id] },
+  ] });
+  const [operator, reader] = tokens.map(entry => entry.token);
+  const uri = `/api/v1/instances/${a.instance.id}`;
+  const endpoint = `${uri}/backups`;
+  const req = (method, route, body) => httpJson(base, operator, method, route, body);
+  const original = await buildManifest(a.world);
+  const peerBefore = await buildManifest(b.world);
+  const worlds = await req('GET', `${uri}/worlds`);
+  const worldId = worlds.body.items[0].id;
+  const creation = await req('POST', endpoint, { worldId, clone: false });
+  assert.equal(creation.status, 202);
+  assert.equal((await pollOperation(base, operator, creation.body.operation.id)).state, 'succeeded');
+  const [backup] = (await req('GET', endpoint)).body.items;
+
+  const download = await fetch(`${base}${endpoint}/${backup.id}/download`, { headers: { authorization: `Bearer ${reader}` }, signal: AbortSignal.timeout(5000) });
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition'), /attachment; filename="mc001-backup-[a-f0-9-]+\.tar\.gz"/);
+  assert.equal(download.headers.get('content-type'), 'application/gzip');
+  const exported = Buffer.from(await download.arrayBuffer());
+  assert.deepEqual([...exported.subarray(0, 2)], [0x1f, 0x8b]);
+  const upload = (body, token = operator) => fetch(`${base}${endpoint}/import?worldId=${worldId}`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/gzip' }, body,
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal((await upload(exported, reader)).status, 403);
+  const other = await fetch(`${base}/api/v1/instances/${b.instance.id}/backups/${backup.id}/download`, {
+    headers: { authorization: `Bearer ${operator}` },
+  });
+  assert.equal(other.status, 403);
+  for (const bad of [
+    exported.subarray(0, exported.length - 12),
+    await malformedBackup('data/../outside.txt'),
+    await malformedBackup('data/level.dat'),
+  ]) {
+    const response = await upload(bad);
+    assert.equal(response.status, 400, JSON.stringify(await response.json()));
+  }
+  assert.equal((await req('GET', endpoint)).body.items.length, 1);
+  assert.ok((await fs.readdir(path.join(a.instance.rootDir, '.mc-tools/backups'))).every(name => !name.startsWith('.staging')));
+  assert.equal((await buildManifest(a.world)).manifestHash, original.manifestHash);
+
+  const importedResponse = await upload(exported);
+  assert.equal(importedResponse.status, 201, importedResponse.ok ? undefined : JSON.stringify(await importedResponse.clone().json()));
+  const { snapshot } = await importedResponse.json();
+  assert.equal(snapshot.source, 'imported');
+  assert.equal(snapshot.worldId, worldId);
+  assert.notEqual(snapshot.id, backup.id);
+  assert.equal(snapshot.consistency, 'unknown');
+  assert.equal((await req('GET', endpoint)).body.items.find(item => item.id === snapshot.id).source, 'imported');
+  const verified = await req('POST', `${endpoint}/${snapshot.id}/verify`, {});
+  assert.equal(verified.body.manifestHash, original.manifestHash);
+  assert.equal(verified.body.ok, true);
+  const marker = path.join(a.world, 'after-export.txt');
+  await fs.writeFile(marker, 'irreversible without preservation');
+  const changed = await buildManifest(a.world);
+  const restore = await req('POST', `${endpoint}/${snapshot.id}/restore`, { preRestoreSnapshot: false });
+  assert.equal(restore.status, 202);
+  const operation = await pollOperation(base, operator, restore.body.operation.id);
+  assert.equal(operation.state, 'succeeded', JSON.stringify(operation.error));
+  const [job] = (await req('GET', `${uri}/restores`)).body.items;
+  assert.ok(job.preRestoreSnapshotId);
+  assert.equal((await buildManifest(a.world)).manifestHash, original.manifestHash);
+  await fs.access(path.join(a.world, 'empty'));
+  const preserved = await req('POST', `${endpoint}/${job.preRestoreSnapshotId}/verify`, {});
+  assert.equal(preserved.body.manifestHash, changed.manifestHash);
+  assert.equal((await req('DELETE', `${endpoint}/${job.preRestoreSnapshotId}`)).status, 409);
+  const removed = await req('DELETE', `${endpoint}/${backup.id}`);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.deleted, true);
+  assert.equal((await buildManifest(b.world)).manifestHash, peerBefore.manifestHash);
+  assert.equal(env.instanceLocks.inspect(a.instance.id), null);
+});
+
+test('backup list, detail and delete report one protection reason even when a ready snapshot becomes the newest', async t => {
+  const env = bootTestBackend('archive-delete-protection');
+  t.after(() => closeApp(env));
+  const { instance } = await fixture(env, 'Archive-Protection');
+  const { base, token } = await startApp(env, {});
+  const instancePath = `/api/v1/instances/${instance.id}`;
+  const backups = `${instancePath}/backups`;
+  const req = (method, url, body) => httpJson(base, token, method, url, body);
+  const { body: { items: [world] } } = await req('GET', `${instancePath}/worlds`);
+  async function save() {
+    const response = await req('POST', backups, { worldId: world.id, clone: false });
+    assert.equal(response.status, 202);
+    const operation = await pollOperation(base, token, response.body.operation.id);
+    assert.equal(operation.state, 'succeeded');
+    return (await req('GET', backups)).body.items[0];
+  }
+  async function row(id) {
+    return (await req('GET', `${backups}/${id}`)).body.snapshot;
+  }
+  async function blocked(id, reason) {
+    const result = await req('DELETE', `${backups}/${id}`);
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, 'STORAGE_SNAPSHOT_PROTECTED');
+    assert.equal(result.body.error.details.reason, reason);
+    assert.equal((await row(id)).deleteProtection.reason, reason);
+  }
+
+  const stale = await save();
+  assert.deepEqual(stale.deleteProtection, { reason: 'latest' });
+  await blocked(stale.id, 'latest');
+  const newer = await save();
+  assert.equal((await row(stale.id)).deleteProtection, null);
+
+  // A failed newer snapshot is not a replacement for the last usable one.
+  env.db.prepare("UPDATE storage_snapshots SET state='failed' WHERE instance_id=? AND id=?").run(instance.id, newer.id);
+  await blocked(stale.id, 'latest');
+  const restore = await req('POST', `${backups}/${stale.id}/restore`, {});
+  assert.equal((await pollOperation(base, token, restore.body.operation.id)).state, 'succeeded');
+  const [job] = (await req('GET', `${instancePath}/restores`)).body.items;
+  const history = (await req('GET', backups)).body.items;
+  assert.deepEqual(history.find(item => item.id === job.preRestoreSnapshotId).deleteProtection, { reason: 'pre-restore' });
+  assert.deepEqual(history.find(item => item.id === stale.id).deleteProtection, { reason: 'referenced-by-restore' });
+  await blocked(job.preRestoreSnapshotId, 'pre-restore');
+  await blocked(stale.id, 'referenced-by-restore');
+  assert.equal(env.instanceLocks.inspect(instance.id), null);
+});
+
+test('HTTP save plan and backup plan show actual outcome, next run, and changing retention', async t => {
+  const env = bootTestBackend('archive-schedules');
+  t.after(() => closeApp(env));
+  const { instance, world } = await fixture(env, 'Schedule-A');
+  const responses = [];
+  const first = '[00:00:01] [Server thread/INFO]: <fixture> Saved the game';
+  const second = '[00:00:02] [Server thread/INFO]: Saved the game';
+  env.services.processManager.consoleCommand = async (_id, line, { expect }) => {
+    assert.equal(line, 'save-all flush');
+    const output = responses.shift();
+    return { output, matched: expect.test(output), timedOut: false };
+  };
+  env.services.scheduler = new SchedulerService({
+    db: env.db, instances: env.instances, processManager: env.services.processManager, audit: env.audit, bus: env.bus, locks: env.instanceLocks,
+    storageProvider: async () => getStorageService({ services: env.services, config: env.config, bus: env.bus }),
+  });
+  const { base, token } = await startApp(env, {});
+  const req = (method, route, body) => httpJson(base, token, method, route, body);
+  const uri = `/api/v1/instances/${instance.id}`;
+  const worlds = await req('GET', `${uri}/worlds`);
+  const worldId = worlds.body.items[0].id;
+  const running = () => env.instances.setState(instance.id, 'running', null, Date.now());
+  const forceDue = id => env.db.prepare('UPDATE instance_schedule SET next_run_at_ms = 1 WHERE id = ?').run(id);
+
+  assert.equal((await req('POST', `${uri}/actions`, { action: 'save' })).status, 409);
+  running();
+  responses.push(first, second);
+  assert.equal((await req('POST', `${uri}/actions`, { action: 'save' })).status, 409);
+  assert.equal((await req('POST', `${uri}/actions`, { action: 'save' })).body.result.saved, true);
+  const { body: { schedule: save } } = await req('POST', `${uri}/schedules`, { kind: 'save', rrule: 'FREQ=MINUTELY;INTERVAL=1' });
+  responses.push(first, second);
+  forceDue(save.id);
+  await env.services.scheduler.tick();
+  forceDue(save.id);
+  await env.services.scheduler.tick();
+  const { body: { schedule } } = await req('POST', `${uri}/schedules`, {
+    kind: 'snapshot', rrule: 'FREQ=MINUTELY;INTERVAL=1', snapshotOptions: { worldId, mode: 'auto', retention: { keepLast: 2 } },
+  });
+  const patch = await req('PATCH', `${uri}/schedules/${schedule.id}`, { snapshotOptions: { worldId, mode: 'auto', retention: { keepLast: 0, maxAgeMs: 86_400_000 } } });
+  assert.equal(patch.body.schedule.snapshotOptions.retention.maxAgeMs, 86_400_000);
+  const updateCount = await req('PATCH', `${uri}/schedules/${schedule.id}`, { snapshotOptions: { worldId, mode: 'auto', retention: { keepLast: 1 } } });
+  assert.equal(updateCount.body.schedule.snapshotOptions.retention.keepLast, 1);
+  const status = await req('PATCH', `${uri}/schedules/${save.id}`, { enabled: false });
+  assert.equal(status.body.schedule.nextRunAtMs, null);
+
+  env.services.processManager.status = () => ({ running: true });
+  env.services.processManager.adapterFor = () => ({ capability: () => 'unsupported' });
+  forceDue(schedule.id);
+  await env.services.scheduler.tick();
+  const deferred = (await req('GET', `${uri}/schedules`)).body.items.find(item => item.id === schedule.id);
+  assert.equal(deferred.lastResult.state, 'skipped');
+  assert.equal(deferred.lastResult.reason, 'hot-unavailable');
+  assert.ok(deferred.nextRunAtMs > Date.now());
+
+  env.services.processManager.status = () => ({ running: false });
+  env.instances.setState(instance.id, 'stopped', null, Date.now());
+  const manual = await req('POST', `${uri}/backups`, { worldId, clone: false });
+  assert.equal((await pollOperation(base, token, manual.body.operation.id)).state, 'succeeded');
+  forceDue(schedule.id);
+  await env.services.scheduler.tick();
+  await fs.writeFile(path.join(world, 'scheduled-marker.txt'), 'safe fixture');
+  forceDue(schedule.id);
+  await env.services.scheduler.tick();
+  const results = (await req('GET', `${uri}/schedules`)).body.items;
+  const auto = results.find(item => item.id === schedule.id);
+  assert.equal(auto.lastResult.state, 'succeeded');
+  assert.equal(auto.lastResult.consistency, 'stopped');
+  assert.deepEqual(auto.history.map(item => item.state), ['succeeded', 'succeeded', 'skipped']);
+  assert.deepEqual(results.find(item => item.id === save.id).history.map(item => item.state), ['succeeded', 'failed']);
+  const backups = (await req('GET', `${uri}/backups`)).body.items;
+  assert.deepEqual(backups.map(item => item.kind).sort(), ['manual', 'scheduled']);
+});
+
+test('same-instance save and backup plans due together execute sequentially without starvation', async t => {
+  const env = bootTestBackend('archive-same-slot');
+  t.after(() => closeApp(env));
+  const { instance } = await fixture(env, 'Same-Slot');
+  env.instances.setState(instance.id, 'running', null, Date.now());
+  const events = [];
+  const scheduler = new SchedulerService({
+    db: env.db, instances: env.instances, locks: env.instanceLocks, audit: env.audit, bus: env.bus,
+    processManager: { async consoleCommand() {
+      events.push('save-start');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      events.push('save-end');
+      return { matched: true, output: '[00:00:00] [Server thread/INFO]: Saved the game' };
+    } },
+    storageProvider: async () => ({ async createScheduledSnapshot() {
+      events.push('snapshot');
+      throw Object.assign(new Error('fixture hot unavailable'), { code: 'STORAGE_QUIESCE_UNSUPPORTED' });
+    } }),
+  });
+  const rule = { rrule: 'FREQ=DAILY;BYHOUR=3;BYMINUTE=0' };
+  const save = scheduler.create(instance.id, { ...rule, kind: 'save' });
+  const backup = scheduler.create(instance.id, { ...rule, kind: 'snapshot' });
+  for (const id of [save.id, backup.id]) env.db.prepare('UPDATE instance_schedule SET next_run_at_ms = 1 WHERE id = ?').run(id);
+  await scheduler.tick();
+  assert.deepEqual(events, ['save-start', 'save-end', 'snapshot']);
+  assert.equal(scheduler.get(save.id).lastResult.state, 'succeeded');
+  assert.equal(scheduler.get(backup.id).lastResult.reason, 'hot-unavailable');
+  assert.equal(scheduler.get(save.id).nextRunAtMs, scheduler.get(backup.id).nextRunAtMs);
+});
+
+test('disabled backups also close legacy storage aliases while save actions and plans remain available', async t => {
+  const env = bootTestBackend('archive-explicitly-off', { backupsEnabled: false });
+  t.after(() => closeApp(env));
+  const { instance } = await fixture(env, 'Archive-Off');
+  const output = '[00:00:00] [Server thread/INFO]: Saved the game';
+  env.services.scheduler = new SchedulerService({
+    db: env.db, instances: env.instances, audit: env.audit, bus: env.bus, locks: env.instanceLocks,
+    snapshotsEnabled: false, storageProvider: async () => null,
+    processManager: { async consoleCommand(_id, _command, { expect }) { return { matched: expect.test(output), output }; } },
+  });
+  const { base, token } = await startApp(env, {});
+  const req = (method, route, body) => httpJson(base, token, method, route, body);
+  const instancePath = `/api/v1/instances/${instance.id}`;
+  const storagePath = `/api/v1/storage/instances/${instance.id}`;
+  assert.deepEqual((await req('GET', `${storagePath}/capabilities`)).body, { hotBackup: false });
+  for (const [method, endpoint, payload] of [
+    ['GET', `${instancePath}/backups`], ['GET', `${storagePath}/backups`], ['GET', `${storagePath}/worlds`],
+    ['POST', `${storagePath}/reindex`, {}], ['POST', `${storagePath}/backups/import`, {}],
+    ['GET', `${storagePath}/backups/00000000-0000-4000-8000-000000000000/download`],
+  ]) {
+    const response = await req(method, endpoint, payload);
+    assert.equal(response.status, 501, `${method} ${endpoint}`);
+    assert.equal(response.body.error.code, 'NOT_IMPLEMENTED');
+  }
+  env.instances.setState(instance.id, 'running', null, Date.now());
+  assert.equal((await req('POST', `${instancePath}/actions`, { action: 'save' })).body.result.saved, true);
+  assert.equal((await req('POST', `${instancePath}/schedules`, { kind: 'save', rrule: 'FREQ=DAILY' })).status, 201);
+  assert.equal((await req('POST', `${instancePath}/schedules`, { kind: 'snapshot', rrule: 'FREQ=DAILY' })).status, 501);
+});

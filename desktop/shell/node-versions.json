@@ -1,0 +1,20 @@
+{
+  "node": "22.23.4",
+  "sourceBase": "https://nodejs.org/dist/v22.23.4/",
+  "license": {
+    "pathInTar": "LICENSE",
+    "sha256": "c738ae413cf561f174e34f6961f8ca458aae2369a73640dda6234c629b98bcc4"
+  },
+  "darwin-arm64": {
+    "tar": "node-v22.23.4-darwin-arm64.tar.xz",
+    "tarSha256": "037650d0839f457747396f052073fb48333d31bf5abd3c98b74da20d89ebb1ad",
+    "binPathInTar": "bin/node"
+  },
+  "darwin-x64": {
+    "tar": "node-v22.23.4-darwin-x64.tar.xz",
+    "tarSha256": "f42abca7aaac61efc57d49fb42ea84fc53bbeba9a749cb03a291ce6e4e7a69c1",
+    "binPathInTar": "bin/node",
+    "binSha256": "e55a748c81980fda1399e65b686708960d6bb9b7e8ea5913d85a97c6a19e7a7b"
+  },
+  "note": "固定已核验官方 SHASUMS256.txt 值；来源 URL 记录在 sourceBase + tar。不把用户自报 sha 当官方证明。"
+}

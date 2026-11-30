@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MC server tools",
+    "description": "A sidebar entry and management panel for the MC-001 Minecraft server manager. It connects to a local (or explicitly configured) MC backend through authenticated DSH Host routes, lists instances, shows logs/state, and offers start/stop/save/backup actions shared with the agent tools. The backend token is stored as a DSH credential record, never in configuration, and the panel shows only whether it is configured. Logical process/data isolation is not an OS sandbox against malicious JARs; the Java binding shown applies to the next launch only.",
+    "detail": "docs/DETAIL.md"
+  }
+}

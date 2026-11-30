@@ -1,0 +1,97 @@
+import { useState } from "react";
+import type { ApiClient } from "../../api/client";
+import type { CoreLibraryPlan, CoreSource } from "../../api/types";
+import { useAsync } from "../../app/hooks";
+import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
+import { downloadSize, useLibraryDownload } from "./LibraryDownloadTask";
+import { ResourceFileActions } from "./ResourceFileActions";
+
+export function CoreLibraryDownload({ api, source, version, manage }: { api: ApiClient; source: CoreSource; version: string; manage?: boolean }) {
+  const [records, reload] = useAsync(() => api.listCoreLibrary(), [api]);
+  const task = useLibraryDownload(api, "core.library.download", records.data?.operationId, reload);
+  const [verifying, setVerifying] = useState("");
+  const [verified, setVerified] = useState("");
+  const [error, setError] = useState<unknown>(null);
+  async function verify(key: string) {
+    setVerifying(key);
+    setVerified("");
+    setError(null);
+    try {
+      const result = await api.verifyCoreLibrary(key);
+      if (!result.verified) throw new Error("缓存文件未能通过校验");
+      setVerified(key);
+    } catch (caught) { setError(caught); }
+    finally { setVerifying(""); }
+  }
+  return <>
+    <section className="binding-card" aria-labelledby="download-core-library">
+      <h2 className="section-title" id="download-core-library">下载到核心缓存</h2>
+      {source === "fabric" ? <p className="field-hint">Fabric 生成的启动器缺少官方校验值，此入口仅接收可核验的工件。</p>
+        : !version ? <p className="field-hint">先选择 Minecraft 版本，再核对具体构建。</p>
+        : <CoreBuildPicker key={`${source}:${version}`} source={source} version={version} api={api} task={task} />}
+      {task.feedback}
+    </section>
+    <section className="binding-card" aria-labelledby="downloaded-cores">
+      <h2 className="section-title" id="downloaded-cores">已下载核心</h2>
+      {records.status === "loading" ? <Spinner label="读取核心缓存" /> : null}
+      {records.status === "error" ? <ErrorState error={records.error} onRetry={reload} compact /> : null}
+      {records.status === "success" && !records.data?.items.length ? <EmptyState title="暂无已下载核心" /> : null}
+      <ul className="plan__warnings">
+        {records.data?.items.map(item => <li key={item.key}>
+          <p>{item.source === "mojang" ? "Vanilla" : item.source} · Minecraft {item.gameVersion} · 构建 {item.build}</p>
+          <p>{item.fileName} · {downloadSize(item.size)}{item.available ? "" : " · 文件缺失或状态异常"}</p>
+          <p>SHA-256 <code className="mono">{item.sha256}</code></p>
+          <Button variant="secondary" disabled={!item.available || Boolean(verifying)} onClick={() => void verify(item.key)}>重新校验</Button>
+          {manage ? <ResourceFileActions api={api} resource={{ kind: "core-cache", id: item.key }} onRemoved={reload} /> : null}
+          {verified === item.key ? <span role="status">校验通过</span> : null}
+        </li>)}
+      </ul>
+      {error ? <ErrorState error={error} compact /> : null}
+    </section>
+  </>;
+}
+
+function CoreBuildPicker({ api, source, version, task }: {
+  api: ApiClient; source: CoreSource; version: string; task: ReturnType<typeof useLibraryDownload>;
+}) {
+  const [builds, retryBuilds] = useAsync(() => api.coreLibraryBuilds(source, version), [api, source, version]);
+  const [selection, setSelection] = useState("");
+  const [plan, setPlan] = useState<CoreLibraryPlan | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const catalog = builds.data?.builds ?? [];
+  const build = selection || (catalog.length === 1 ? catalog[0] : "");
+  const locked = reviewing || task.busy;
+  async function review() {
+    if (!build) return;
+    setPlan(null);
+    setError(null);
+    setReviewing(true);
+    try { setPlan((await api.planCoreLibrary({ source, gameVersion: version, build })).plan); }
+    catch (caught) { setError(caught); }
+    finally { setReviewing(false); }
+  }
+  return <div className="form">
+    {builds.status === "loading" ? <Spinner label="读取官方构建" /> : null}
+    {builds.status === "error" ? <ErrorState error={builds.error} onRetry={retryBuilds} compact /> : null}
+    {builds.status === "success" && !catalog.length ? <p>此版本暂无可核验的构建。</p> : null}
+    {catalog.length ? <>
+      <label className="field"><span className="field__label">官方构建</span>
+        <select className="field__input" value={build} disabled={locked} onChange={event => { setSelection(event.target.value); setPlan(null); }}>
+          <option value="">请选择</option>{catalog.map(value => <option key={value}>{value}</option>)}
+        </select>
+      </label>
+      <Button variant="secondary" disabled={!build || locked} onClick={() => void review()}>核对核心构建</Button>
+    </> : null}
+    {plan ? <>
+      <p>{plan.artifact.fileName}{plan.artifact.size ? ` · ${downloadSize(plan.artifact.size)}` : ""}</p>
+      {Object.entries(plan.artifact.hashes ?? {}).map(([algorithm, digest]) => <p key={algorithm}>{algorithm.toUpperCase()} <code className="mono">{digest}</code></p>)}
+      {plan.source === "purpur" ? <p>上游提供 MD5，下载后会另外计算缓存的 SHA-256。</p> : null}
+      {(plan.source === "forge" || plan.source === "neoforge") ? <p>缓存的是官方安装器。可在实例中确认运行。</p> : null}
+      <Button variant="primary" disabled={locked} onClick={() => void task.start(() => api.downloadCoreLibrary({
+        source: plan.source, gameVersion: plan.gameVersion, build: plan.build,
+      }, plan.key))}>确认下载核心</Button>
+    </> : null}
+    {error ? <ErrorState error={error} compact /> : null}
+  </div>;
+}
