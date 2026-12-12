@@ -64,6 +64,8 @@
   overflow-wrap: anywhere;
 }
 
+.instance-task-row__elapsed { color: var(--color-text-secondary); }
+
 .instance-task-row__status,
 .instance-task-row time {
   color: var(--color-text-secondary);
