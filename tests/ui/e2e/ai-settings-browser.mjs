@@ -137,11 +137,11 @@ try {
     })()`), true, `field ${element}`);
   }
   async function authenticate() {
-    await waitFor(async () => await has("需要本机会话令牌") || await has("使用一次性配对码登录"), "login gate");
-    if (await has("使用一次性配对码登录")) await click("会话令牌");
+    await waitFor(() => has("登录控制台"), "login gate");
+    if (await has("使用配对码登录")) await click("会话令牌");
     await edit('input[type="password"]', token);
     await click("使用此令牌");
-    await waitFor(async () => await has("连接与认证") || await has("实例概览"), "authenticated app");
+    await waitFor(async () => await has("连接与认证") || await has("实例概览") || await has("创建你的第一台服务器"), "authenticated app");
   }
   const aiText = text => waitFor(() => has(text), text);
   const save = () => click("保存 AI 设置", section);
