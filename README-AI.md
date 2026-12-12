@@ -36,6 +36,8 @@ MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 
 先阅读[停服、离线备份与退回](README.md#从旧版升级或退回)。用独立临时目录运行测试，每套服务独占数据根和端口。不要移除仍在使用的数据库、锁、令牌或世界目录。Mac 的「退出界面」会保留后台，`GET /api/v1/meta` 反映当前后台版本。若版本不同，先在原控制台完整停服，再切换应用。
 
+macOS 壳新建托管后台时向 Node 传入 `--max-semi-space-size=4`，将 V8 新生代的单个半空间上限设为 4 MiB，以控制密集日志下的内存增长。该参数仅作用于新建后台，接续已有后台及直接运行 CLI 时维持原设置。Minecraft 的 JVM 堆大小仍由实例内存设置控制。
+
 - 按 `backend/core/config.js`、`backend/package.json` 和锁文件核对版本。桌面构建号由 [bundle-version.mjs](desktop/shell/bundle-version.mjs) 生成。旧后台接续测试使用 `node desktop/shell/attachment-smoke.mjs NEW.app OLD_RESOURCES_OR_CHECKOUT`，传入同一旧版本的后端和已构建前端目录所在的上级目录。
 - 先在旧版创建合成实例和备份，停服并退出后台后复制完整测试目录。用新版打开原路径，验证 0034 克隆记录、0035 世界恢复记录和 0036 名称修订迁移，核对实例 ID、目录、绑定、备份和权限。模拟退回需先停新版，另存升级后数据，将升级前的完整副本还原到原路径，再开匹配的旧版。
 - 配置草稿位于前端当前会话内存，按实例和文件区分。切换会话、刷新或删除实例后检查隔离。并发测试应验证旧 `If-Match` 被拒绝及原文件中的敏感值、注释和换行保持不变。

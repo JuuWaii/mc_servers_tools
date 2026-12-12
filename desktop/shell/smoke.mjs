@@ -126,6 +126,20 @@ if (!Number.isInteger(daemon.pid) || !Number.isInteger(daemon.port) || typeof da
 if (daemon.port === 39999) fail("attach used stale log port 39999 instead of daemon.json");
 const healthB = await fetch(`http://127.0.0.1:${daemon.port}/health`).then((r) => r.json());
 if (healthB?.nonce !== daemon.nonce) fail("attach daemon health nonce mismatch");
+// Inspect only this smoke's authenticated daemon. Keep ps output private, and
+// defer failing this check until the native shutdown below has reclaimed it.
+const owned = stages(firstDone.out).find(s => s.stage === "daemon-spawn" && s.ok);
+let daemonArgsOk = false;
+if (owned?.pid === daemon.pid && owned.node === spawnStage.node &&
+    stages(attach.out).some(s => s.stage === "attach" && s.ok && s.pid === owned.pid)) {
+  try {
+    const args = execFileSync("/bin/ps", ["-ww", "-p", String(daemon.pid), "-o", "command="], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
+    }).trim();
+    const entry = path.resolve(path.dirname(owned.node), "../backend/server/main.js");
+    daemonArgsOk = args === `${owned.node} --max-semi-space-size=4 ${entry}`;
+  } catch { /* Report only the check result. */ }
+}
 const token = fs.readFileSync(path.join(dataB, "runtime/session-token"), "utf8").trim();
 if (firstDone.out.includes(token) || firstDone.out.includes(daemon.nonce)) fail("short smoke leaked token/nonce to stdout");
 const api = `http://127.0.0.1:${daemon.port}/api/v1`;
@@ -171,6 +185,8 @@ let gone = false;
 for (let i = 0; i < 40; i += 1) { try { process.kill(daemon.pid, 0); await sleep(250); } catch { gone = true; break; } }
 if (!gone) fail("daemon still alive after shutdown; refusing to remove data dir");
 safeRemove(dataB, "mc001-lock-data-");
+log(JSON.stringify({ stage: "daemon-v8-arguments", ok: daemonArgsOk }));
+if (!daemonArgsOk) fail("unexpected managed Node arguments or process identity");
 
 // C) Live identity but unhealthy: must fail closed and MUST NOT spawn a duplicate daemon.
 const dataC = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-attachfail-"));

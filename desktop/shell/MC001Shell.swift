@@ -600,7 +600,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         logHandle.seekToEndOfFile()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: nodePath)
-        process.arguments = [backendDir + "/server/main.js"]
+        // Bound V8 young-generation growth during log bursts in this Node process only.
+        process.arguments = ["--max-semi-space-size=4", backendDir + "/server/main.js"]
         var minimalEnv: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": env["HOME"] ?? NSHomeDirectory(),
