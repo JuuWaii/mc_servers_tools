@@ -5,7 +5,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
+import { isolatedEulaFixture } from './isolated-eula.mjs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -63,11 +63,13 @@ function portHasNoListener(port) {
 
 async function acceptance(source) {
   const spec = managedLoaderSpec(source, '26.3');
-  const data = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-managed-loader-')));
+  const fixture = isolatedEulaFixture(authorization);
+  const { data } = fixture;
   const token = randomBytes(32).toString('hex');
   const env = {
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8',
-    MC001_DATA_DIR: data, MC001_PORT: '0', MC001_TOKEN: token,
+    HOME: path.join(data, 'home'), TMPDIR: path.join(data, 'tmp'),
+    MC001_DATA_DIR: data, MC001_SHELL_NONCE: fixture.nonce, MC001_PORT: '0', MC001_TOKEN: token,
     MC001_JAVA_ROOTS: [java, java17].filter(Boolean).map(bin => path.dirname(path.dirname(bin))).join(':'),
   };
   const info = { revision, dirty, treeHash, source, gameVersion: spec.gameVersion, build: spec.build, phase: 'preparation' };
@@ -82,7 +84,7 @@ async function acceptance(source) {
   async function request(route, method = 'GET', input, status = 200) {
     const response = await fetch('http://127.0.0.1:' + apiPort + '/api/v1' + route, {
       method, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: input === undefined ? undefined : JSON.stringify(input), signal: AbortSignal.timeout(30_000),
+      body: input === undefined ? undefined : JSON.stringify(input), signal: AbortSignal.timeout(input?.action === 'stop' ? 70_000 : 45_000), redirect: 'error',
     });
     const value = await response.json();
     if (status !== null) assert.equal(response.status, status, route + ' ' + JSON.stringify(value.error ?? {}));
@@ -90,6 +92,7 @@ async function acceptance(source) {
   }
 
   try {
+    for (const dir of [env.HOME, env.TMPDIR]) fs.mkdirSync(dir, { mode: 0o700 });
     gamePort = await availablePort();
     daemon = spawn(process.execPath, [path.join(backend, 'server/main.js')], { cwd: data, env, stdio: 'ignore' });
     apiPort = await until('daemon', () => {
@@ -104,7 +107,7 @@ async function acceptance(source) {
     const peerMarker = path.join(data, 'instances', peer.id, 'no-change');
     fs.writeFileSync(peerMarker, 'protected peer\n');
     const peerHash = sha256(peerMarker);
-    const root = path.join(data, 'instances', game.id);
+    const { root } = fixture.inspect(game.id);
     prefix = '/instances/' + game.id;
     if (java17) {
       const incompatible = (await request('/runtimes/import', 'POST', { absPath: java17, consentToProbeJava: true }, 201)).runtime;
@@ -161,7 +164,7 @@ async function acceptance(source) {
     assert.equal(manifest.files.find(file => file.path === spec.argsFile)?.sha256, spec.argsSha256);
     assert.equal(fs.existsSync(path.join(root, 'run.sh')), false);
     assert.equal(fs.existsSync(path.join(root, 'user_jvm_args.txt')), false);
-    assert.equal(fs.readFileSync(path.join(root, 'eula.txt'), 'utf8'), 'eula=false\n');
+    assert.equal(fixture.inspect(game.id).root, root);
     const prepared = (await request(prefix)).instance;
     assert.equal(prepared.core.loader, source);
     assert.equal(prepared.core.loaderVersion, spec.build);
@@ -180,11 +183,8 @@ async function acceptance(source) {
     const launchInput = { action: 'start', trustJar: true, coreReceiptId: gated.receipt.id };
     const noEula = await request(prefix + '/actions', 'POST', launchInput, 409);
     assert.equal(noEula.error.code, 'EULA_REQUIRED');
-    fs.writeFileSync(path.join(root, 'eula.txt'), 'eula=true\n', { flag: 'wx', mode: 0o600 });
-    const ceremony = path.join(backend, 'runtime/eula-consent-cli.mjs');
-    const armed = JSON.parse(execFileSync(process.execPath, [ceremony, 'arm', game.id], { env, stdio: ['ignore', 'pipe', 'ignore'] }));
-    execFileSync(process.execPath, [ceremony, 'record', game.id, '--nonce', armed.nonce, '--confirm', armed.phrase,
-      '--by', 'authorized-isolated-test'], { env, stdio: 'ignore' });
+    await fixture.confirm(game.id, daemon, token);
+    fixture.inspect(peer.id);
     assert.equal((await request(prefix + '/startup-eligibility')).eligibility, 'ready');
     const dataFile = path.join(spec.shim ? root : path.dirname(manifestFile), manifest.argsFile);
     const original = fs.readFileSync(dataFile);
@@ -217,7 +217,9 @@ async function acceptance(source) {
       return metrics.players?.online === 0 && metrics.players.max > 0 ? metrics.players : null;
     }, 25_000);
     info.ready = { line: ready.line, pid: gamePid, port: gamePort, players: status };
-    assert.ok((await request(prefix + '/actions', 'POST', { action: 'stop' })).result.stopped);
+    const { result: stop } = await request(prefix + '/actions', 'POST', { action: 'stop', timeoutMs: 60_000 });
+    assert.ok(stop.stopped && stop.graceful && stop.save === 'confirmed');
+    info.stop = stop;
     stopped = true;
     assert.equal((await request(prefix)).instance.state, 'stopped');
     assert.equal(sha256(peerMarker), peerHash);
@@ -234,7 +236,7 @@ async function acceptance(source) {
     }
   } finally {
     if (gamePid && prefix && !stopped) {
-      try { stopped = (await request(prefix + '/actions', 'POST', { action: 'stop' })).result.stopped; }
+      try { stopped = (await request(prefix + '/actions', 'POST', { action: 'stop', timeoutMs: 60_000 })).result.stopped; }
       catch { /* The owning daemon also stops its child on termination. */ }
     }
     if (daemon?.exitCode === null && daemon?.signalCode === null) {

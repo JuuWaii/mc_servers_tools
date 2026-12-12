@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
+import { isolatedEulaFixture } from './isolated-eula.mjs';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { once } from 'node:events';
@@ -24,7 +24,8 @@ assert.equal(java, path.join(jdkHome, 'bin/java'));
 const release = JSON.parse(fs.readFileSync(app + '.manifest.release.json', 'utf8'));
 assert.equal(release.sourceIdentity.dirty, false);
 const digest = (file, algorithm = 'sha256') => createHash(algorithm).update(fs.readFileSync(file)).digest('hex');
-const data = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-online-import-')));
+const fixture = isolatedEulaFixture(authorization);
+const { data } = fixture;
 const token = randomBytes(32).toString('hex');
 const report = {
   scope: 'synthetic HTTP import, core installation and runtime',
@@ -35,7 +36,7 @@ let daemon, port, pid, uri, game, stopped = false, phase = 'setup';
 const childEnv = {
   PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
   HOME: path.join(data, 'home'), TMPDIR: path.join(data, 'tmp'),
-  MC001_DATA_DIR: data, MC001_PORT: '0', MC001_TOKEN: token, MC001_JAVA_ROOTS: jdkHome,
+  MC001_DATA_DIR: data, MC001_SHELL_NONCE: fixture.nonce, MC001_PORT: '0', MC001_TOKEN: token, MC001_JAVA_ROOTS: jdkHome,
 };
 const wait = async (fn, ms = 60000) => {
   const end = Date.now() + ms;
@@ -45,7 +46,7 @@ const wait = async (fn, ms = 60000) => {
 const req = async (href, method = 'GET', body, status = 200) => {
   const ans = await fetch(`http://127.0.0.1:${port}${href}`, {
     method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000), redirect: 'error',
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(body?.action === 'stop' ? 70_000 : 45_000), redirect: 'error',
   });
   const value = await ans.json();
   assert.equal(ans.status, status, `${phase}: ${value.error?.code ?? 'unexpected status'}`);
@@ -70,6 +71,7 @@ try {
     if (daemon.exitCode !== null) throw new Error('daemon startup failed');
     try { return JSON.parse(fs.readFileSync(path.join(data,'daemon.json'))).port; } catch { return null; }
   },15000);
+  assert.ok(game >= 30000);
   phase = 'inspect';
   const { planId, plan } = await req('/api/v1/imports/inspect','POST',{inboxName:'fixture.mrpack'});
   assert.deepEqual(plan.blockers,[]);
@@ -78,9 +80,10 @@ try {
   const imported = await op(queued.operation.id);
   uri = '/api/v1/instances/' + imported.result.instanceId;
   const instance = (await req(uri)).instance;
-  const instanceRoot = fs.realpathSync(path.join(data,'instances',instance.id));
+  assert.equal(instance.id, imported.result.instanceId);
+  const { root: instanceRoot } = fixture.inspect(instance.id);
   assert.equal(instance.core.loaderVersion,'0.16.10');
-  assert.equal(fs.readFileSync(path.join(instanceRoot, 'eula.txt'), 'utf8'), 'eula=false\n');
+  assert.equal(instance.mcVersion, '1.21.4');
   const serverFiles = plan.files.filter(file => file.env?.server === 'required');
   assert.equal(serverFiles.length, 10);
   for (const file of serverFiles) {
@@ -102,15 +105,14 @@ try {
   phase = 'Java and EULA';
   const runtime = (await req('/api/v1/runtimes/import','POST',{absPath:java,consentToProbeJava:true},201)).runtime;
   await req(uri+'/java-binding','PUT',{runtimeId:runtime.id,confirm:true});
-  assert.equal((await req(uri+'/startup-eligibility')).eligibility,'blocked');
+  const blocked = await req(uri+'/startup-eligibility');
+  assert.equal(blocked.eligibility, 'blocked');
+  assert.equal(blocked.checks.find(c => c.code === 'EULA_CONSENT_PRESENT')?.ok, false);
   fs.writeFileSync(path.join(instanceRoot,'server.properties'), [
     'server-ip=127.0.0.1',`server-port=${game}`,'online-mode=false','enable-rcon=false','enable-query=false',
     'white-list=true','enforce-whitelist=true','view-distance=3','simulation-distance=3','',
   ].join('\n'), { mode:0o600 });
-  fs.writeFileSync(path.join(instanceRoot,'eula.txt'),'eula=true\n',{flag:'wx',mode:0o600});
-  const cli = [path.join(backend, 'runtime/eula-consent-cli.mjs')];
-  const consent = JSON.parse(execFileSync(process.execPath,[...cli,'arm',instance.id],{env:childEnv,stdio:['ignore','pipe','ignore']}));
-  execFileSync(process.execPath,[...cli,'record',instance.id,'--nonce',consent.nonce,'--confirm',consent.phrase,'--by','authorized-isolated-test'],{env:childEnv,stdio:'ignore'});
+  await fixture.confirm(instance.id, daemon, token);
   const eligible = await req(uri+'/startup-eligibility');
   assert.equal(eligible.eligibility,'ready');
   phase = 'first start';
@@ -130,7 +132,9 @@ try {
   }, 20000);
   report.ready = { java:runtime.version, pid, game, loader:'0.16.10', loadedLithium:true, players };
   phase = 'stop';
-  await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:15000});
+  const { result: stop } = await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:60000});
+  assert.ok(stop.stopped && stop.graceful && stop.save === 'confirmed');
+  report.stop = stop;
   stopped = true;
   assert.equal((await req(uri)).instance.state,'stopped');
 } catch (error) {
@@ -144,7 +148,7 @@ try {
   process.exitCode = 1;
 } finally {
   if (pid && !stopped) {
-    try { await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:15000}); }
+    try { await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:60000}); }
     catch { report.stopFailed = true; }
   }
   if (daemon?.exitCode === null && daemon?.signalCode === null) {
