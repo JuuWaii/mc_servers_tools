@@ -10,6 +10,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { openDatabase } from '../../backend/db/database.js';
+import { watchDownload } from './library-download-watch.mjs';
 import { removeCached } from '../../backend/sources/cache.mjs';
 
 const [tools, output] = process.argv.slice(2);
@@ -56,11 +57,11 @@ try {
   const base = `http://127.0.0.1:${port}`;
   const request = async (route, method = 'GET', body, status = 200) => {
     const res = await fetch(base + '/api/v1' + route, {
-      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      method, signal: AbortSignal.timeout(45_000), headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       ...(body && { body: JSON.stringify(body) }),
     });
     const result = await res.json();
-    assert.equal(res.status, status, JSON.stringify(result));
+    if (res.status !== status) throw Object.assign(new Error(`${method} ${route} HTTP ${res.status} ${result?.error?.code ?? ''}`), { status: res.status });
     return result;
   };
   db = openDatabase(path.join(data, 'data/mc001.sqlite'), migrations);
@@ -79,40 +80,73 @@ try {
   await page.getByRole('button', { name: '会话令牌', exact: true }).click();
   await page.getByLabel('会话令牌', { exact: true }).fill(token);
   await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
-  await page.getByRole('button', { name: '读取官方版本' }).click();
-  await page.locator('#library-core-version').selectOption('1.20.4', { timeout: 30000 });
-  await page.getByRole('button', { name: '核对核心构建' }).click();
-  await page.getByRole('button', { name: '确认下载核心' }).click({ timeout: 30000 });
-  const cached = page.getByRole('region', { name: '已下载核心', exact: true });
-  await cached.getByRole('button', { name: '重新校验' }).click({ timeout: 90000 });
+  const region = name => page.getByRole('region', { name, exact: true });
+  const button = (root, name) => root.getByRole('button', { name, exact: true });
+  const picker = region('获取服务端核心');
+  const core = region('下载到核心缓存');
+  const cached = region('已下载核心');
+  const java = region('下载官方 Java');
+  const read = async id => (await request('/operations/' + encodeURIComponent(id))).operation;
+
+  async function action(name, route, method, control, status = 200) {
+    stage = name;
+    const [response] = await Promise.all([
+      page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1' + route &&
+        res.request().method() === method, { timeout: 60_000 }),
+      control(),
+    ]);
+    const body = await response.json();
+    assert.equal(response.status(), status, `${name} HTTP ${response.status()} ${body?.error?.code ?? ''}`);
+    return body;
+  }
+
+  async function selectCore(source, version) {
+    await picker.getByRole('combobox', { name: '服务端核心', exact: true }).selectOption(source);
+    const catalog = await action(source + ' versions', '/core-versions', 'GET',
+      () => button(picker, '读取官方版本').click());
+    assert.ok(catalog.versions.includes(version), `${source} missing ${version}`);
+    const { builds } = await action(source + ' builds', '/sources/core-library/builds', 'GET',
+      () => picker.getByRole('combobox', { name: 'Minecraft 版本', exact: true }).selectOption(version));
+    assert.ok(builds.length, `No ${source} build for ${version}`);
+    const build = String(builds[0]);
+    await core.getByRole('combobox', { name: '官方构建', exact: true }).selectOption(build);
+    return build;
+  }
+
+  async function download(root, review, confirm, route, kind) {
+    const { plan } = await action(kind + ' plan', route + '/plan', 'POST', () => button(root, review).click());
+    const { operation } = await action(kind + ' submit', route, 'POST', () => button(root, confirm).click(), 202);
+    stage = kind + ' status';
+    const result = await watchDownload({ receipt: operation, kind, read, note });
+    stage = kind + ' UI completion';
+    await root.getByText(root === core ? '已下载并校验' : 'Java 已安装到全局库', { exact: true }).waitFor();
+    return { plan, result };
+  }
+  const downloadCore = () => download(core, '核对核心构建', '确认下载核心', '/sources/core-library', 'core.library.download');
+  await selectCore('vanilla', '1.20.4');
+  const vanilla = await downloadCore();
+  await button(cached, '重新校验').click();
   await cached.getByText('校验通过', { exact: true }).waitFor();
   const { items } = await request('/sources/core-library');
   const selected = items.find(item => item.source === 'mojang' && item.build === '1.20.4');
   assert.ok(selected?.available);
+  assert.equal(selected.sha256, vanilla.result.sha256);
   const blob = path.join(data, 'cache/artifacts', selected.sha256, 'blob');
   assert.equal(createHash('sha1').update(fs.readFileSync(blob)).digest('hex'), '8dd1a28015f51b1803213892b50b7b4fc76e594d');
   assert.equal(instanceCount(), 0);
   assert.equal(bindingCount(), 0);
   note('empty-core-download', { sha256: selected.sha256, size: selected.size, instances: 0, bindings: 0 });
-  await cached.screenshot({ path: path.join(evidence, 'core-cache.png') });
+  await cached.screenshot({ path: path.join(evidence, 'vanilla-cache.png') });
 
   stage = 'Purpur exact build UI';
-  await page.locator('#library-core').selectOption('purpur');
-  await page.getByRole('button', { name: '读取官方版本' }).click();
-  await page.locator('#library-core-version').selectOption('1.21.4', { timeout: 30000 });
-  const buildSelect = page.getByRole('combobox', { name: /官方构建/ });
-  await buildSelect.waitFor({ timeout: 30000 });
-  const available = await buildSelect.locator('option').allTextContents();
-  assert.ok(available.length > 2);
-  const build = available[1];
-  await buildSelect.selectOption(build);
-  await page.getByRole('button', { name: '核对核心构建' }).click();
-  await page.getByRole('button', { name: '确认下载核心' }).click({ timeout: 30000 });
-  await cached.getByText(`purpur · Minecraft 1.21.4 · 构建 ${build}`, { exact: true }).waitFor({ timeout: 90000 });
+  const build = await selectCore('purpur', '1.21.4');
+  const { plan: reviewed, result } = await downloadCore();
+  assert.equal(reviewed.build, build);
+  await cached.getByText(`purpur · Minecraft 1.21.4 · 构建 ${build}`, { exact: true }).waitFor();
   const purpur = (await request('/sources/core-library')).items.find(item => item.source === 'purpur');
   assert.deepEqual([purpur?.gameVersion, purpur?.build, purpur?.available], ['1.21.4', build, true]);
   const md5 = createHash('md5').update(fs.readFileSync(path.join(data, 'cache/artifacts', purpur.sha256, 'blob'))).digest('hex');
-  const { plan: reviewed } = await request('/sources/core-library/plan', 'POST', { source: 'purpur', gameVersion: '1.21.4', build });
+  assert.equal(purpur.sha256, result.sha256);
   assert.equal(md5, reviewed.artifact.hashes.md5);
   assert.equal(instanceCount(), 0);
   note('empty-purpur-exact-build', { build, sha256: purpur.sha256, md5, instances: 0 });
@@ -120,14 +154,14 @@ try {
 
   stage = 'Java UI';
   await page.goto(base + '/app/#/library/runtimes');
-  await page.locator('#java-library-major').selectOption('17');
-  const architecture = await page.locator('#java-library-architecture').inputValue();
-  await page.getByRole('button', { name: '核对 Java 发行包' }).click();
-  await page.getByRole('button', { name: '下载并安装 Java' }).click({ timeout: 40000 });
-  await page.getByRole('region', { name: '下载官方 Java' }).getByText('Java 已安装到全局库').waitFor({ timeout: 300000 });
+  await java.getByRole('combobox', { name: 'Java 主版本', exact: true }).selectOption('17');
+  const architecture = await java.getByRole('combobox', { name: 'macOS 架构', exact: true }).inputValue();
+  const installedJava = await download(java, '核对 Java 发行包', '下载并安装 Java', '/runtimes/library', 'runtime.library.install');
   const { items: runtimes } = await request('/runtimes');
   const runtime = runtimes.find(item => item.kind === 'managed' && item.major === 17 && item.arch === architecture);
   assert.ok(runtime?.sha256);
+  assert.equal(runtime.id, installedJava.result.runtimeId);
+  assert.equal(runtime.sha256, installedJava.plan.sha256);
   assert.equal(instanceCount(), 0);
   assert.equal(bindingCount(), 0);
   note('empty-java-download', { runtimeId: runtime.id, arch: runtime.arch, sha256: runtime.sha256, instances: 0, bindings: 0 });
@@ -140,11 +174,7 @@ try {
   await request(prefix + '/java-binding', 'PUT', { runtimeId: runtime.id, confirm: true });
   assert.equal(bindingCount(), 1);
   const { operation } = await request(prefix + '/core', 'POST', { source: 'mojang', gameVersion: '1.20.4', build: '1.20.4', confirm: true }, 202);
-  await until(async () => {
-    const { operation: op } = await request('/operations/' + operation.id);
-    assert.notEqual(op.state, 'failed', JSON.stringify(op.error));
-    return op.state === 'succeeded';
-  }, 40000);
+  await watchDownload({ receipt: operation, kind: 'core.install', instanceId: instance.id, read, note });
   const installed = path.join(instance.isolation.rootDir, 'server/server.jar');
   assert.equal(createHash('sha256').update(fs.readFileSync(installed)).digest('hex'), selected.sha256);
   assert.notEqual(fs.statSync(installed).ino, fs.statSync(blob).ino);
@@ -152,9 +182,10 @@ try {
   assert.equal(installedMetadata.artifact.cacheHit, true);
   note('instance-reuse', { runtimeId: runtime.id, sameCoreSha256: true, independentCopy: true, cacheHit: true });
 } catch (error) {
-  note('failure', { phase: stage, reason: error.message.replaceAll(token, '<redacted>') });
+  const redact = value => value.replaceAll(token, '<redacted>').replace(/https?:\/\/[^\s"'<>]+/g, '<url>');
+  note('failure', { phase: stage, reason: redact(error.message).slice(0, 650) });
   if (page) {
-    const visible = (await page.locator('body').innerText().catch(() => '')).replaceAll(token, '<redacted>');
+    const visible = redact(await page.getByRole('alert').allTextContents().then(items => items.join('\n')).catch(() => ''));
     fs.writeFileSync(path.join(evidence, 'failure.txt'), visible);
   }
   process.exitCode = 1;

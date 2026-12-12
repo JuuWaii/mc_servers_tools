@@ -23,6 +23,7 @@ export async function downloadArtifact({
   requestImpl = undefined,
   resolver = undefined,
   timeoutMs = 300_000,
+  idleTimeoutMs = undefined,
   maxBytes = undefined,
   retries = 2,
   retryDelayMs = 250,
@@ -50,19 +51,20 @@ export async function downloadArtifact({
       attempts += 1;
       try {
         result = await downloadImpl(artifact.url, {
-      dest: tmpDest,
-      allowedHosts: hosts,
-      hashes: artifact.hashes || {},
-      size: artifact.size ?? undefined,
-      signal,
-      onProgress,
-      requestImpl,
-      resolver,
-        timeoutMs,
-        ...(maxBytes === undefined ? {} : { maxBytes }),
-        partialPath: tmpDest,
-        keepPartial: true,
-        resumeFrom,
+          dest: tmpDest,
+          allowedHosts: hosts,
+          hashes: artifact.hashes || {},
+          size: artifact.size ?? undefined,
+          signal,
+          onProgress: onProgress && ((bytes, total) => onProgress(bytes, total, attempts)),
+          requestImpl,
+          resolver,
+          timeoutMs,
+          idleTimeoutMs,
+          ...(maxBytes === undefined ? {} : { maxBytes }),
+          partialPath: tmpDest,
+          keepPartial: true,
+          resumeFrom,
         });
         break;
       } catch (e) {

@@ -20,7 +20,9 @@ test('library cache verifies actual bytes, reuses checked content, and keeps can
   const key = createHash('sha256').update(JSON.stringify([artifact.source, artifact.url, artifact.size, hashes])).digest('hex');
   const plan = { source: 'mojang', gameVersion: '1.20.4', build: '1.20.4', artifact, key };
   t.after(async () => { await removeCached(cacheRoot, sha256); await rm(root, { recursive: true, force: true }); });
-  const downloadImpl = async (url, { dest }) => {
+  const downloadImpl = async (url, { dest, timeoutMs, idleTimeoutMs }) => {
+    assert.equal(timeoutMs, 30_000);
+    assert.equal(idleTimeoutMs, 60_000);
     await writeFile(dest, bytes);
     return { finalUrl: url, hashes: { ...hashes, sha256 }, size: bytes.length };
   };

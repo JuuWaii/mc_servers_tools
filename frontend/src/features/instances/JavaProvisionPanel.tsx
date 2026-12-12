@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { JavaProvisionPlan } from "../../api/java-provision";
 import type { OperationRecord } from "../../api/types";
+import { downloading, transferText, uncertainResponse, useDownloadPoll } from "../library/downloadTracking";
 import { Button, ErrorState } from "../../components/primitives";
 
 const PHASES: Record<string, string> = {
@@ -16,7 +17,7 @@ const PHASES: Record<string, string> = {
 };
 
 function inProgress(operation: OperationRecord | null) {
-  return operation?.state === "queued" || operation?.state === "running";
+  return Boolean(operation && downloading(operation));
 }
 
 export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
@@ -30,36 +31,21 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
   const [requesting, setRequesting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [pollError, setPollError] = useState<unknown>(null);
-  const [retry, setRetry] = useState(0);
   const operationId = operation?.id;
   const running = inProgress(operation);
 
-  useEffect(() => {
-    if (!operationId || !running) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const { operation: current } = await api.getOperation(operationId);
-        if (disposed) return;
-        if (current.kind !== "runtime.provision" || current.instanceId !== instanceId || current.id !== operationId) {
-          throw new Error("Java 配置任务与当前实例不匹配");
-        }
-        setOperation(old => inProgress(old) ? current : old);
-        if (!inProgress(current)) {
-          setPlan(null);
-          if (current.state === "succeeded") onApplied();
-        } else {
-          timer = setTimeout(poll, 750);
-        }
-      } catch (caught) {
-        if (!disposed) setPollError(caught);
-      }
-    };
-    timer = setTimeout(poll, 750);
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [api, instanceId, onApplied, operationId, running, retry]);
+  function accept(current: OperationRecord, expectedId?: string) {
+    if (!current?.id || current.kind !== "runtime.provision" || current.instanceId !== instanceId ||
+      (expectedId && current.id !== expectedId)) {
+      throw new Error("Java 配置任务与当前实例不匹配");
+    }
+    setOperation(current);
+    if (!inProgress(current)) {
+      setPlan(null);
+      if (current.state === "succeeded") onApplied();
+    }
+  }
+  const poll = useDownloadPoll(api, running && !cancelling ? operationId : undefined, current => accept(current, operationId));
 
   async function readPlan() {
     setRequesting(true);
@@ -69,15 +55,8 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
       if (reviewed.instanceId !== instanceId) throw new Error("Java 配置计划与当前实例不匹配");
       if (reviewed.activeOperationId) {
         const { operation: active } = await api.getOperation(reviewed.activeOperationId);
-        if (active.kind !== "runtime.provision" || active.instanceId !== instanceId || active.id !== reviewed.activeOperationId) {
-          throw new Error("Java 配置任务与当前实例不匹配");
-        }
-        setOperation(active);
-        if (!inProgress(active)) {
-          if (active.state === "succeeded") onApplied();
-          setPlan(null);
-          return;
-        }
+        accept(active, reviewed.activeOperationId);
+        if (!inProgress(active)) return;
       } else {
         setOperation(null);
       }
@@ -93,16 +72,13 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
     if (!plan?.available || !plan.canProvision) return;
     setRequesting(true);
     setError(null);
-    setPollError(null);
     try {
       const { operation: started } = await api.provisionJava(instanceId, plan.revision);
-      if (started.kind !== "runtime.provision" || started.instanceId !== instanceId) {
-        throw new Error("Java 配置任务与当前实例不匹配");
-      }
-      setOperation(started);
+      accept(started);
     } catch (caught) {
       setPlan(null);
-      setError(caught);
+      setError(uncertainResponse(caught)
+        ? new Error("提交结果待核对。请再次查找适用的官方 Java，查询已有任务和绑定状态。") : caught);
     } finally {
       setRequesting(false);
     }
@@ -114,12 +90,7 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
     setError(null);
     try {
       const { operation: updated } = await api.cancelRuntimeInstall(operationId);
-      if (updated.kind !== "runtime.provision" || updated.instanceId !== instanceId || updated.id !== operationId) {
-        throw new Error("Java 配置任务与当前实例不匹配");
-      }
-      setOperation(old => inProgress(old) ? updated : old);
-      if (!inProgress(updated)) setPlan(null);
-      setPollError(null);
+      accept(updated, operationId);
     } catch (caught) {
       setError(caught);
     } finally {
@@ -128,8 +99,6 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
   }
 
   const phase = operation?.progress?.phase ?? "";
-  const bytes = operation?.progress?.bytes ?? 0;
-  const total = operation?.progress?.total ?? 0;
   return (
     <section aria-label="官方 Java">
       {!plan && !running ? (
@@ -154,7 +123,7 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
           {running ? PHASES[phase] ?? "正在配置 Java" :
             operation.state === "succeeded" ? "Java 已绑定，将在下次启动时生效。" :
               operation.state === "cancelled" ? "已取消 Java 配置。" : "Java 配置失败。"}
-          {running && phase === "download" && total > 0 ? ` ${Math.min(100, Math.floor(bytes * 100 / total))}%` : ""}
+          {running ? transferText(operation.progress) : ""}
         </p>
       ) : null}
       {running && operation?.cancellable && plan?.canProvision ? (
@@ -162,7 +131,8 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
       ) : null}
       {operation?.state === "failed" && operation.error?.message ? <p role="alert">{operation.error.message}</p> : null}
       {error ? <ErrorState error={error} compact /> : null}
-      {pollError ? <ErrorState error={pollError} compact onRetry={() => { setPollError(null); setRetry(value => value + 1); }} /> : null}
+      {poll.message ? <p role="status">{poll.message}</p> : null}
+      {poll.error ? <ErrorState error={poll.error} compact onRetry={poll.retry} /> : null}
     </section>
   );
 }

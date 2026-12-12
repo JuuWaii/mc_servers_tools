@@ -414,8 +414,8 @@ async function handleCore({ req, res, session, services, config, instanceId, tai
       const downloadsRoot = join(config.dataDir, "cache", "downloads");
       const downloaded = await downloadCoreArtifact({
         artifact, cacheRoot, downloadsRoot, signal,
-        onProgress: (bytes, total) => progress({
-          phase: "download", done: bytes, total: total || artifact.size || 0, bytes,
+        onProgress: (bytes, total, attempt) => progress({
+          phase: "download", done: bytes, total: total || artifact.size || 0, bytes, attempt,
         }),
       });
       if (!downloaded.verified || !downloaded.sha256) {
@@ -468,11 +468,13 @@ async function handleCoreLibrary({ req, res, url, session, services, config, tai
         if (plan.key !== body.expectedKey) throw new HttpError(412, "CORE_LIBRARY_PLAN_CHANGED", "官方构建信息已变化，请重新核对。");
         progress({ phase: "download", done: 0, total: plan.artifact.size ?? 0 });
         let reported = 0;
+        let lastReport = 0;
         const record = await saveCoreLibraryDownload(plan, {
           cacheRoot, downloadsRoot: join(config.dataDir, "cache", "downloads"), signal, beginCommit,
-          onProgress: (bytes, total) => {
-            if (bytes - reported >= 1024 * 1024 || bytes === total) {
-              progress({ phase: "download", done: bytes, bytes, total: total ?? plan.artifact.size ?? 0 });
+          onProgress: (bytes, total, attempt) => {
+            if (bytes - reported >= 1024 * 1024 || bytes === total || bytes < reported || Date.now() - lastReport >= 2000) {
+              lastReport = Date.now();
+              progress({ phase: "download", done: bytes, bytes, total: total ?? plan.artifact.size ?? 0, attempt });
               reported = bytes;
             }
           },

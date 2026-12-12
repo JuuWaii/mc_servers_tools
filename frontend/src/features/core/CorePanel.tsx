@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreInfo, CorePlan, InstanceDetail, Meta, OperationRecord } from "../../api/types";
+import { transferText, uncertainResponse, useDownloadPoll } from "../library/downloadTracking";
 import { ResourceFileActions } from "../library/ResourceFileActions";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
-import { ApiError, NetworkError, describeApiError } from "../../api/errors";
+import { ApiError, describeApiError } from "../../api/errors";
 import { Banner, Button, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 
 const SOURCES = ["mojang", "paper", "purpur", "fabric", "forge", "neoforge", "folia"] as const;
@@ -37,7 +38,6 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
   const [installerTrusted, setInstallerTrusted] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [op, setOp] = useState<OperationRecord | null>(null);
-  const [opUnknown, setOpUnknown] = useState(false);
   const [submissionUnknown, setSubmissionUnknown] = useState(false);
   const [core, reloadCore] = useAsync<{ core: CoreInfo | null }>(() => (enabled ? api.getInstanceCore(instance.id) : Promise.resolve({ core: null })), [instance.id, enabled]);
   const mounted = useRef(false);
@@ -46,9 +46,12 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
     return () => { mounted.current = false; };
   }, []);
   const stopped = instance.state === "stopped";
+  const operationActive = Boolean(op && !TERMINAL.has(op.state));
+  const poll = useDownloadPoll(api, enabled && operationActive ? op?.id : undefined, next => {
+    if (op) applyOperationResult(readOperation(next, op));
+  });
   if (!enabled) return null;
 
-  const operationActive = opUnknown || Boolean(op && !TERMINAL.has(op.state));
   const busyOrBlocked = planning || installing || operationActive || submissionUnknown;
 
   function readOperation(actual: OperationRecord | undefined, expected: OperationRecord): OperationRecord {
@@ -61,7 +64,6 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
   function applyOperationResult(next: OperationRecord) {
     setOp(next);
     onTask?.(next);
-    setOpUnknown(false);
     if (next.state === "succeeded") {
       const message = next.kind === INSTALLER_INSTALL ? "官方安装器已完成核心准备，可进行启动检查"
         : next.kind === INSTALLER_DOWNLOAD ? "安装器已下载并校验"
@@ -84,7 +86,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
   async function makePlan() {
     if (busyOrBlocked) return;
     resetPlan();
-    setPlanning(true); setOp(null); setOpUnknown(false); setSubmissionUnknown(false);
+    setPlanning(true); setOp(null); setSubmissionUnknown(false);
     try {
       const body = {
         source, gameVersion,
@@ -128,12 +130,12 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
     : !compatibleInstallerJava ? `请为实例绑定 Java ${installerJavaMajor ?? "所需版本"}，再重新生成计划。`
     : null;
   const installBlocked = busyOrBlocked || !stopped || (trustRequired && !installerTrusted)
-    || Boolean(installerBlocker) || needsNewPlan || (executeInstaller && op?.state === "succeeded")
+    || Boolean(installerBlocker) || needsNewPlan || op?.state === "succeeded"
     || (plan?.source === "folia" && !foliaInstall);
 
   async function install() {
     if (!plan || installBlocked) return;
-    setInstalling(true); setPlanError(null); setOpUnknown(false);
+    setInstalling(true); setPlanError(null);
     let createdOp: OperationRecord | null = null;
     try {
       // 冻结到当前 plan，而不是可变的 source/gameVersion 选择器。
@@ -150,7 +152,8 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
       };
       const created = await api.installCore(instance.id, body);
       if (!mounted.current) return;
-      if (!created?.operation?.id || (executeInstaller && created.operation.kind !== INSTALLER_INSTALL)
+      const expectedKinds = executeInstaller ? [INSTALLER_INSTALL] : !plan.executable ? [INSTALLER_DOWNLOAD] : ["core.install", "sources.core"];
+      if (!created?.operation?.id || (created.operation.kind ? !expectedKinds.includes(created.operation.kind) : executeInstaller)
         || (created.operation.instanceId && created.operation.instanceId !== instance.id)) {
         setSubmissionUnknown(true);
         setPlanError(new Error("提交结果未知，未收到匹配的安装操作。请先核对核心状态。"));
@@ -160,48 +163,15 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
       setOp(created.operation);
       if (!TERMINAL.has(created.operation.state)) onTask?.(created.operation);
       if (TERMINAL.has(created.operation.state)) { applyOperationResult(created.operation); return; }
-      for (let i = 0; i < 120; i += 1) {
-        await new Promise((r) => setTimeout(r, 750));
-        if (!mounted.current) return;
-        let polled: OperationRecord;
-        try {
-          const result = await api.getOperation(created.operation.id);
-          if (!mounted.current) return;
-          polled = readOperation(result.operation, created.operation);
-        } catch (pollError) {
-          if (!mounted.current) return;
-          setOpUnknown(true);
-          setPlanError(new Error(`无法查询 Operation ${created.operation.id} 状态：${(pollError as Error)?.message ?? "unknown"}。请点击“查询操作状态”，不要重复安装。`));
-          return;
-        }
-        applyOperationResult(polled);
-        if (TERMINAL.has(polled.state)) return;
-      }
-      setOpUnknown(true);
-      setPlanError(new Error(`Operation ${created.operation.id} 超过轮询窗口仍未终态。请点击“查询操作状态”，不要重复安装。`));
     } catch (e) {
       if (!mounted.current) return;
-      const unconfirmed = !createdOp && (e instanceof NetworkError || (e instanceof ApiError && e.status >= 500) ||
-        (e instanceof Error && (e.name === "AbortError" || /abort/i.test(e.message))));
+      const unconfirmed = !createdOp && (uncertainResponse(e) || (e instanceof Error && /abort/i.test(e.message)));
       if (unconfirmed) {
         setSubmissionUnknown(true);
-        setPlanError(new Error(`提交结果未知（未获得 opId）：${(e as Error)?.message ?? "network/5xx/abort"}。已禁止重复安装/重新规划；本页不会自动清除该状态。`));
+        setPlanError(new Error("提交结果未知。请打开本实例的「任务」核对安装记录，确认核心状态后再重新规划。"));
       } else {
         setPlanError(e);
       }
-    } finally { if (mounted.current) setInstalling(false); }
-  }
-
-  async function refreshOperation() {
-    if (!op || installing) return;
-    setInstalling(true); setPlanError(null);
-    try {
-      const polled = await api.getOperation(op.id);
-      if (mounted.current) applyOperationResult(readOperation(polled.operation, op));
-    } catch (pollError) {
-      if (!mounted.current) return;
-      setOpUnknown(true);
-      setPlanError(new Error(`Operation ${op.id} 仍无法确认：${(pollError as Error)?.message ?? "unknown"}。请稍后重试查询，不要重复安装。`));
     } finally { if (mounted.current) setInstalling(false); }
   }
 
@@ -330,7 +300,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
               <input
                 type="checkbox"
                 checked={installerTrusted}
-                disabled={busyOrBlocked || !stopped || Boolean(installerBlocker) || needsNewPlan || (executeInstaller && op?.state === "succeeded")}
+                disabled={busyOrBlocked || !stopped || Boolean(installerBlocker) || needsNewPlan || op?.state === "succeeded"}
                 onChange={(e) => setInstallerTrusted(e.target.checked)}
               />
               <span>{executeInstaller ? "我信任此官方安装器，并授权执行。" : "我信任该安装器来源，并确认仅下载和校验。"}</span>
@@ -345,7 +315,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
             disabled={installBlocked}
             disabledReason={
               operationActive
-                ? `Operation ${op?.id ?? ""} 尚未终态；请先查询状态，不要重复安装`
+                ? "已有安装任务，请先核对结果，避免重复安装"
                 : installerBlocker ?? (plan.source === "folia" && !foliaInstall ? "后端未声明 core.foliaInstall=true" : undefined)
             }
           >
@@ -356,13 +326,14 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
           {op ? (
             <p className="inline-note" role="status">
               {op.state === "queued" ? "等待准备核心" : op.state === "succeeded" ? "任务已完成" : op.state === "failed" ? "任务失败" : op.state === "cancelled" ? "任务已取消" : "正在准备核心"}
-              {op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""}
-              {op.cancellable === false ? "（当前阶段不可取消）" : ""}
-              {opUnknown ? "（状态未知）" : ""}
+              {operationActive && (transferText(op.progress) || (op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""))}
+              {operationActive && op.cancellable === false ? "（当前阶段不可取消）" : ""}
+              {poll.message}
             </p>
           ) : null}
-          {op && operationActive ? (
-            <Button variant="secondary" onClick={() => void refreshOperation()} disabled={installing}>
+          {poll.error ? <ErrorState compact error={poll.error} /> : null}
+          {op && operationActive && poll.error ? (
+            <Button variant="secondary" onClick={poll.retry}>
               查询操作状态（不重复安装）
             </Button>
           ) : null}

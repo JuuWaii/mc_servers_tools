@@ -3,7 +3,8 @@ import type { ApiClient } from "../../api/client";
 import type { CoreLibraryPlan, CoreSource } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
-import { downloadSize, useLibraryDownload } from "./LibraryDownloadTask";
+import { downloadSize } from "./downloadTracking";
+import { useLibraryDownload } from "./LibraryDownloadTask";
 import { ResourceFileActions } from "./ResourceFileActions";
 
 export function CoreLibraryDownload({ api, source, version, manage }: { api: ApiClient; source: CoreSource; version: string; manage?: boolean }) {
@@ -28,6 +29,7 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
       <h2 className="section-title" id="download-core-library">下载到核心缓存</h2>
       {source === "fabric" ? <p className="field-hint">Fabric 生成的启动器缺少官方校验值，此入口仅接收可核验的工件。</p>
         : !version ? <p className="field-hint">先选择 Minecraft 版本，再核对具体构建。</p>
+        : records.status !== "success" ? <p className="field-hint">需要先读取核心缓存，确认是否已有下载任务。</p>
         : <CoreBuildPicker key={`${source}:${version}`} source={source} version={version} api={api} task={task} />}
       {task.feedback}
     </section>
@@ -70,6 +72,7 @@ function CoreBuildPicker({ api, source, version, task }: {
     if (!build) return;
     setPlan(null);
     setError(null);
+    task.clearFeedback();
     setReviewing(true);
     try { setPlan((await api.planCoreLibrary({ source, gameVersion: version, build })).plan); }
     catch (caught) { setError(caught); }
@@ -94,9 +97,9 @@ function CoreBuildPicker({ api, source, version, task }: {
       </details>
       {plan.source === "purpur" ? <p>上游提供 MD5，下载后会另外计算缓存的 SHA-256。</p> : null}
       {(plan.source === "forge" || plan.source === "neoforge") ? <p>缓存的是官方安装器。可在实例中确认运行。</p> : null}
-      <Button variant="primary" disabled={locked} onClick={() => void task.start(() => api.downloadCoreLibrary({
+      <Button variant="primary" disabled={locked} onClick={() => { setPlan(null); void task.start(() => api.downloadCoreLibrary({
         source: plan.source, gameVersion: plan.gameVersion, build: plan.build,
-      }, plan.key))}>确认下载核心</Button>
+      }, plan.key)); }}>确认下载核心</Button>
     </> : null}
     {error ? <ErrorState error={error} compact /> : null}
   </div>;

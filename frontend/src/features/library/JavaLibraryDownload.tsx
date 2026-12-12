@@ -3,7 +3,8 @@ import type { ApiClient } from "../../api/client";
 import type { JavaLibraryPlan, LibraryJavaArchitecture } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { Button, ErrorState, Spinner } from "../../components/primitives";
-import { downloadSize, useLibraryDownload } from "./LibraryDownloadTask";
+import { downloadSize } from "./downloadTracking";
+import { useLibraryDownload } from "./LibraryDownloadTask";
 
 export function JavaLibraryDownload({ api, reload }: { api: ApiClient; reload: () => void }) {
   const [options, retryOptions] = useAsync(() => api.javaLibraryOptions(), [api]);
@@ -20,6 +21,7 @@ export function JavaLibraryDownload({ api, reload }: { api: ApiClient; reload: (
     if (!selectedArch || !major) return;
     setPlan(null);
     setError(null);
+    task.clearFeedback();
     setReviewing(true);
     try { setPlan((await api.planJavaLibrary(Number(major), selectedArch)).plan); }
     catch (caught) { setError(caught); }
@@ -54,7 +56,7 @@ export function JavaLibraryDownload({ api, reload }: { api: ApiClient; reload: (
           <p className="mono">{plan.fileName}</p>
           <p>SHA-256 <code className="mono">{plan.sha256}</code></p>
         </details>
-        <Button variant="primary" disabled={locked} onClick={() => void task.start(() => api.installJavaLibrary(plan))}>下载并安装 Java</Button>
+        <Button variant="primary" disabled={locked} onClick={() => { setPlan(null); void task.start(() => api.installJavaLibrary(plan)); }}>下载并安装 Java</Button>
       </div> : null}
     </> : null}
     {error ? <ErrorState error={error} compact /> : null}

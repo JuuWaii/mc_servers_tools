@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { CorePanel } from "./CorePanel";
 import { NetworkError } from "../../api/errors";
@@ -20,7 +20,8 @@ function setup(installCore: ReturnType<typeof vi.fn>) {
     installCore,
     getOperation: vi.fn(async () => ({ operation: { id: "op-1", kind: "sources.core", state: "running" } })),
   } as unknown as ApiClient;
-  return render(<CorePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
+  render(<CorePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
+  return api;
 }
 
 describe("核心安装 Operation 状态与去重（mock，非真实后端）", () => {
@@ -39,6 +40,28 @@ describe("核心安装 Operation 状态与去重（mock，非真实后端）", (
     expect(screen.getByRole("button", { name: /安装中|操作进行中/ })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: /生成安装计划/ }));
     expect(installCore).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps tracking the same core after 90 seconds and consumes the successful plan", async () => {
+    const user = userEvent.setup();
+    const job = { id: "op-1", kind: "core.install", state: "running", instanceId: instance.id };
+    const installCore = vi.fn(async () => ({ operation: job }));
+    const api = setup(installCore);
+    await user.click(await screen.findByRole("button", { name: /生成安装计划/ }));
+    const confirm = await screen.findByRole("button", { name: /下载并安装核心/ });
+    vi.mocked(api.getOperation).mockResolvedValue({ operation: { ...job, progress: { phase: "download", bytes: 2097152 } } });
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(confirm); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(95_000); });
+      expect(screen.getByText(/2.0 MiB/)).toBeVisible();
+      expect(confirm).toBeDisabled();
+      vi.mocked(api.getOperation).mockResolvedValueOnce({ operation: { ...job, state: "succeeded" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+      expect(screen.getByText("任务已完成")).toBeVisible();
+      expect(confirm).toBeDisabled();
+      expect(installCore).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 
   it("POST 网络错误且无 opId → 未知提交，禁止重试/重新规划", async () => {

@@ -163,7 +163,7 @@ async function cached(options, key) {
 /** Use the same reviewed immutable blob for both the library and instance installs. */
 export async function downloadCoreArtifact(options) {
   const key = cacheKey(options.artifact);
-  return (key && await cached(options, key)) || downloadArtifact(options);
+  return (key && await cached(options, key)) || downloadArtifact({ timeoutMs: 30_000, idleTimeoutMs: 60_000, ...options });
 }
 
 export async function saveCoreLibraryDownload(plan, options) {
