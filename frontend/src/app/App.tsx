@@ -11,6 +11,7 @@ import { ApiClient } from "../api/client";
 import { describeApiError } from "../api/errors";
 import type { HealthResponse, InstanceDetail, InstanceSummary, Meta } from "../api/types";
 import { useAsync, useLiveEvents } from "./hooks";
+import { useVisibleRead } from "./useVisibleRead";
 import { navigate, useRoute } from "./router";
 import type { InstanceFocus, TabId } from "./router";
 import { useTheme } from "./theme";
@@ -223,13 +224,13 @@ function AppShell({
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
   const [eventTick, setEventTick] = useState(0);
 
-  const [instancesState, instancesReload] = useAsync(async () => {
-    const page = await api.listInstances();
+  const [instancesState, instancesReload] = useVisibleRead(async signal => {
+    const page = await api.listInstances({}, signal);
     const seen = new Set<string>();
     while (page.nextCursor) {
       if (seen.has(page.nextCursor)) throw new Error("实例列表分页异常，请刷新重试。");
       seen.add(page.nextCursor);
-      const next = await api.listInstances({ cursor: page.nextCursor });
+      const next = await api.listInstances({ cursor: page.nextCursor }, signal);
       page.items.push(...next.items);
       page.nextCursor = next.nextCursor;
     }
@@ -253,9 +254,10 @@ function AppShell({
 
   const refreshTimer = useRef<number | null>(null);
   const scheduleRefresh = useCallback(() => {
-    if (refreshTimer.current !== null) return;
+    if (document.hidden || refreshTimer.current !== null) return;
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = null;
+      if (document.hidden) return;
       instancesReload();
       setEventTick((value) => value + 1);
     }, 350);
@@ -275,8 +277,7 @@ function AppShell({
     },
     onStreamReset: () => {
       notify("事件缓冲已重置，正在重新加载数据", "warning");
-      instancesReload();
-      setEventTick((value) => value + 1);
+      scheduleRefresh();
     },
   });
 
@@ -450,7 +451,17 @@ function InstanceRoute({
   onDeleted: (message: string) => void;
   onRenamed: () => void;
 }) {
-  const [state, reload] = useAsync<InstanceDetail>(() => api.getInstance(id).then((response) => response.instance), [id, eventTick]);
+  // Follow a late stop exit even if the event stream is disconnected.
+  const [state, reload] = useVisibleRead<InstanceDetail>(
+    signal => api.getInstance(id, signal).then(response => response.instance), [api, id], {
+      interval: state => state.data?.state === "stopping" ? 2000 : undefined,
+    });
+  const lastEvent = useRef(eventTick);
+  useEffect(() => {
+    if (lastEvent.current === eventTick) return;
+    lastEvent.current = eventTick;
+    reload();
+  }, [eventTick, reload]);
   return (
     <InstancePage
       api={api}

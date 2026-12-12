@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
-import { useAsync } from "../../app/hooks";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 import { IconChevronRight, IconRefresh } from "../../components/icons";
 
@@ -104,13 +104,18 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
   const [filter, setFilter] = useState<InstanceTaskState | "">("");
   const [cursors, setCursors] = useState<string[]>([]);
   const cursor = cursors.at(-1);
-  const [page, reloadPage] = useAsync(() => api.listInstanceTasks(instanceId, { limit: 20, state: filter || undefined, cursor }), [api, instanceId, filter, cursor]);
-  const [detail, reloadDetail] = useAsync(async () => {
+  const [page, reloadPage] = useVisibleRead(
+    signal => api.listInstanceTasks(instanceId, { limit: 20, state: filter || undefined, cursor }, signal),
+    [api, instanceId, filter, cursor], {
+      interval: state => state.status === "success" && (!cursor ||
+        state.data?.items.some(task => task.instanceId === instanceId && isPending(task))) ? 5000 : undefined,
+    });
+  const [detail, reloadDetail] = useVisibleRead(async signal => {
     if (!taskId) return null;
-    const { operation } = await api.getInstanceTask(instanceId, taskId);
+    const { operation } = await api.getInstanceTask(instanceId, taskId, signal);
     if (operation.id !== taskId || operation.instanceId !== instanceId) throw new Error("找不到当前实例的这项任务");
     return operation;
-  }, [api, instanceId, taskId]);
+  }, [api, instanceId, taskId], { enabled: !!taskId, interval: state => isPending(state.data) ? 3000 : undefined });
   const heading = useRef<HTMLHeadingElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const focusedTask = useRef<string | undefined>(undefined);
@@ -121,8 +126,6 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
     : selected.kind.startsWith("components.") ? "components"
     : selected.kind.startsWith("storage.") ? "archive"
     : selected.kind.startsWith("core.") || selected.kind === "sources.core" ? "core" : null;
-  const shouldRefreshDetail = isPending(selected);
-  const shouldRefreshPage = !cursor || items.some(isPending);
 
   useEffect(() => {
     if (!taskId) {
@@ -134,18 +137,6 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
     focusedTask.current = taskId;
     heading.current?.focus();
   }, [taskId, detail.status]);
-
-  useEffect(() => {
-    if (page.status !== "success" || !shouldRefreshPage) return;
-    const timer = setTimeout(reloadPage, 5000);
-    return () => clearTimeout(timer);
-  }, [page.loadedAtMs, page.status, reloadPage, shouldRefreshPage]);
-
-  useEffect(() => {
-    if (detail.status !== "success" || !shouldRefreshDetail) return;
-    const timer = setTimeout(reloadDetail, 3000);
-    return () => clearTimeout(timer);
-  }, [detail.loadedAtMs, detail.status, reloadDetail, shouldRefreshDetail]);
 
   const pendingPage = page.status === "loading";
   return (

@@ -1,19 +1,17 @@
 // /instances/{id}/metrics：停服 process=null、players/tps/mspt 无来源 null+reason → “暂无数据”，不显示 0。
 import { useEffect } from "react";
 import type { ApiClient } from "../../api/client";
-import type { InstanceDetail, InstanceMetrics } from "../../api/types";
-import { useAsync } from "../../app/hooks";
+import type { InstanceDetail } from "../../api/types";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, ErrorState, MetricValue, Spinner, formatBytes, formatRelative } from "../../components/primitives";
 import { IconRefresh } from "../../components/icons";
 
 export function MetricsPanel({ api, instance, available = true, onStateMismatch }: { api: ApiClient; instance: InstanceDetail; available?: boolean; onStateMismatch?: () => void }) {
-  const [state, reload] = useAsync<{ metrics: InstanceMetrics } | null>(() =>
-    available ? api.getInstanceMetrics(instance.id) : Promise.resolve(null), [instance.id, instance.state, available]);
-  useEffect(() => {
-    if (!available || instance.state !== "running" || state.status !== "success") return;
-    const timer = setInterval(() => { if (!document.hidden) reload(); }, 10000);
-    return () => clearInterval(timer);
-  }, [instance.state, available, state.status, reload]);
+  const [state, reload] = useVisibleRead(signal => api.getInstanceMetrics(instance.id, signal),
+    [api, instance.id, instance.state], {
+      enabled: available,
+      interval: state => instance.state === "running" && state.status === "success" ? 10_000 : undefined,
+    });
   const mismatch = instance.state === "running" && state.status === "success"
     && state.data?.metrics.instanceId === instance.id && state.data.metrics.players?.reason === "not-running";
   useEffect(() => {

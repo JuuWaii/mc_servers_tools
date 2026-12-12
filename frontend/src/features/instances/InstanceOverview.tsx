@@ -1,7 +1,8 @@
+import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
 import { useEffect, useRef } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
-import { useAsync } from "../../app/hooks";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, ErrorState, Spinner, formatRelative } from "../../components/primitives";
 import { LocalEulaInstructions } from "./LocalEulaInstructions";
 import { repairFor, repairLabel, type Repairs, type StartupCheck } from "./useStartupCheck";
@@ -73,15 +74,15 @@ export function ConnectionLine({ api, instance, meta, copy, logs }: {
 }) {
   const local = meta.localSession === true && ["127.0.0.1", "[::1]", "localhost"].includes(window.location.hostname);
   const verify = local && meta.capabilities.portStatus === true && instance.state === "running";
-  const [port, refresh] = useAsync(async () => verify ? api.getPortStatus(instance.id) : null,
-    [verify, instance.id, instance.port, instance.isolation.pid]);
-  const confirmed = verify && port.status !== "error" && port.data?.listener === "owned"
-    && port.data.listenPort === instance.port && port.data.configuredPort === instance.port && !!instance.port;
-  useEffect(() => {
-    if (!verify) return;
-    const timer = window.setInterval(() => { if (!document.hidden && port.status !== "loading") refresh(); }, confirmed ? 15000 : 5000);
-    return () => window.clearInterval(timer);
-  }, [verify, confirmed, refresh, port.status]);
+  function matchesPort(port: Awaited<ReturnType<ApiClient["getPortStatus"]>> | null) {
+    return port?.listener === "owned" && port.listenPort === instance.port &&
+      port.configuredPort === instance.port && !!instance.port;
+  }
+  const [port, refresh] = useVisibleRead(signal => api.getPortStatus(instance.id, signal),
+    [api, instance.id, instance.port, instance.isolation.pid], {
+      enabled: verify, interval: state => matchesPort(state.data) ? 15_000 : 5000,
+    });
+  const confirmed = verify && matchesPort(port.data);
   const message = port.status === "error" ? "无法读取端口状态，请检查管理器连接。"
     : !port.data ? "正在核对游戏端口…"
     : port.data.listener === "free" ? "进程已启动，正在等待游戏监听端口。"
@@ -101,25 +102,29 @@ export function ConnectionLine({ api, instance, meta, copy, logs }: {
 
 // Keep one relevant task visible while preparing a server. Only poll when an
 // actual task is still active. The task page remains the full history.
+function isActive(state: InstanceTaskState | undefined) {
+  return state === "queued" || state === "running";
+}
+
 export function RecentPreparation({ api, id, revision, open, settled }: {
   api: ApiClient; id: string; revision: string; open: (id: string) => void; settled: () => void;
 }) {
-  const [page, reload] = useAsync(() => api.listInstanceTasks(id, { limit: 10 }), [api, id, revision]);
-  const latest = page.data?.items.find(item => item.instanceId === id && /^(runtime\.provision|core\.|sources\.core|instance\.clone|storage\.restore)/.test(item.kind));
-  const active = latest?.state === "queued" || latest?.state === "running";
+  const findLatest = (items: readonly InstanceTask[] | undefined) => items?.find(item =>
+    item.instanceId === id && /^(runtime\.provision|core\.|sources\.core|instance\.clone|storage\.restore)/.test(item.kind));
+  const [page, reload] = useVisibleRead(signal => api.listInstanceTasks(id, { limit: 10 }, signal),
+    [api, id, revision], { interval: state => isActive(findLatest(state.data?.items)?.state) ? 1800 : undefined });
+  const latest = findLatest(page.data?.items);
   const watching = useRef<string | null>(null);
   const onSettled = useRef(settled);
   onSettled.current = settled;
   useEffect(() => {
-    if (!active || !latest) {
-      if (latest && watching.current === latest.id) onSettled.current();
+    if (!latest) return;
+    if (isActive(latest.state)) watching.current = latest.id;
+    else if (watching.current === latest.id) {
       watching.current = null;
-      return;
+      onSettled.current();
     }
-    watching.current = latest.id;
-    const timer = window.setTimeout(reload, 1800);
-    return () => window.clearTimeout(timer);
-  }, [active, latest, page.loadedAtMs, reload]);
+  }, [latest]);
   if (page.status === "error") return <Button variant="ghost" onClick={reload}>重新读取准备任务</Button>;
   if (!latest) return null;
   return <div className="instance-line recent-task">

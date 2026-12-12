@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ApiClient } from "../../api/client";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { describeApiError } from "../../api/errors";
 import type { InstanceDetail, Meta } from "../../api/types";
 import { Dialog } from "../../components/dialog";
@@ -27,8 +28,9 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
   logSequence?: number;
   onLocateLog?: (seq?: number) => void;
 }) {
-  const [roster, setRoster] = useState<PlayerRoster | null>(null);
-  const [pollError, setPollError] = useState<unknown>(null);
+  const running = instance.state === "running";
+  const [{ data: roster, error: pollError }] = useVisibleRead<PlayerRoster>(
+    signal => api.getPlayerRoster(instance.id, signal), [api, instance.id, instance.isolation?.startedAtMs], { enabled: running, interval: 2000 });
   const [actionError, setActionError] = useState<unknown>(null);
   const [target, setTarget] = useState("");
   const [action, setAction] = useState<PlayerAction>("op");
@@ -36,33 +38,9 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
   const [submitting, setSubmitting] = useState(false);
 
   const [confirm, setConfirm] = useState(false);
-  const running = instance.state === "running";
   useEffect(() => {
     setConfirm(false);
-    setRoster(null);
-    setPollError(null);
     setActionError(null);
-    if (!running) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      try {
-        const result = await api.getPlayerRoster(instance.id, controller.signal);
-        if (!controller.signal.aborted) {
-          setRoster(result);
-          setPollError(null);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          setRoster(null);
-          setPollError(error);
-        }
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(() => void refresh(), 2000);
-      }
-    }
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
   }, [api, instance.id, running, instance.isolation?.startedAtMs]);
 
   const canOperate = running && meta?.canOperateInstances !== false && roster?.canOperate === true

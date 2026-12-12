@@ -12,7 +12,7 @@ const item = (name: string, state: InstanceSummary["state"]): InstanceSummary =>
 });
 
 function display(items: InstanceSummary[], editable = true) {
-  const getInstanceMetrics = vi.fn(async (id: string) => ({
+  const getInstanceMetrics = vi.fn(async (id: string, _signal?: AbortSignal) => ({
     metrics: { instanceId: id, players: id === "A" ? { online: 0, max: 12 } : null },
   }));
   const meta = { capabilities: { instances: { create: true }, metrics: true, console: true }, canPrepareCore: editable } as Meta;
@@ -28,7 +28,7 @@ afterEach(() => localStorage.removeItem("mc001.recentInstances"));
 it("shows sampled zero players separately from absent samples and does not probe stopped instances", async () => {
   const { getInstanceMetrics } = display([item("A", "running"), item("B", "stopped"), item("C", "running")]);
   expect(await screen.findByText("0 / 12")).toBeVisible();
-  expect(getInstanceMetrics.mock.calls).toEqual([["A"], ["C"]]);
+  expect(getInstanceMetrics.mock.calls).toEqual([["A", expect.any(AbortSignal)], ["C", expect.any(AbortSignal)]]);
   expect(screen.getAllByText("—")).toHaveLength(2);
 });
 

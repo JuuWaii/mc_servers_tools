@@ -95,12 +95,6 @@ export function InstancePage({
   const instance = state.data;
   const check = useStartupCheck(api, instance, meta);
   const [taskRevision, setTaskRevision] = useState("");
-  // Follow a late exit even without a live event stream.
-  useEffect(() => {
-    if (instance?.state !== "stopping" || state.status !== "success") return;
-    const timer = window.setTimeout(reload, 2000);
-    return () => window.clearTimeout(timer);
-  }, [instance?.state, state.status, state.loadedAtMs, reload]);
   const section = focus?.kind;
   useEffect(() => {
     if (!section || section === "log" || section === "task" || !instance) return;

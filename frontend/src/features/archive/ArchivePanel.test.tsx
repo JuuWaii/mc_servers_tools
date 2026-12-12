@@ -194,7 +194,7 @@ it("keeps confirmed game saves and save plans reachable when backup APIs are dis
   expect(saveWorld).toHaveBeenCalledWith(instance.id);
   fireEvent.click(screen.getByRole("button", { name: "定时计划" }));
   await screen.findByRole("heading", { name: "自动保存和备份" });
-  expect(listSchedules).toHaveBeenCalledWith(instance.id);
+  expect(listSchedules).toHaveBeenCalledWith(instance.id, expect.any(AbortSignal));
   expect(api.listWorlds).not.toHaveBeenCalled();
   expect(api.listBackups).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "导入备份" })).not.toBeInTheDocument();
