@@ -67,7 +67,8 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
   </section>;
 }
 
-export function ConnectionLine({ api, instance, meta, copy }: {
+export function ConnectionLine({ api, instance, meta, copy, logs }: {
+  logs?: () => void;
   api: ApiClient; instance: InstanceDetail; meta: Meta; copy: (text: string) => void;
 }) {
   const local = meta.localSession === true && ["127.0.0.1", "[::1]", "localhost"].includes(window.location.hostname);
@@ -81,12 +82,19 @@ export function ConnectionLine({ api, instance, meta, copy }: {
     const timer = window.setInterval(() => { if (!document.hidden && port.status !== "loading") refresh(); }, confirmed ? 15000 : 5000);
     return () => window.clearInterval(timer);
   }, [verify, confirmed, refresh, port.status]);
+  const message = port.status === "error" ? "无法读取端口状态，请检查管理器连接。"
+    : !port.data ? "正在核对游戏端口…"
+    : port.data.listener === "free" ? "进程已启动，正在等待游戏监听端口。"
+    : port.data.listener === "occupied-or-unavailable" ? "端口被占用或无法确认归属，请检查启动日志。"
+    : port.data.listener === "unconfigured" ? "未配置游戏端口，请停服后检查服务器属性。"
+    : "暂未确认监听地址，配置端口与运行端口可能不一致。";
   const address = "127.0.0.1:" + instance.port;
   return <div className="instance-line connection-line">
     {confirmed ? <><span>本机连接 <code>{address}</code></span><Button onClick={() => copy(address)}>复制地址</Button></>
-      : !local ? <span>游戏监听在服务器所在 Mac 的本机回环地址。远程控制台地址不能用于加入游戏。</span>
+      : !local ? <span>游戏仅允许从服务器所在 Mac 本机连接，远程控制台地址不能用于加入游戏。</span>
       : !verify ? <span>当前管理器不支持核对监听端口。</span>
-      : <><span>{port.status === "loading" ? "正在核对游戏端口…" : "暂未确认当前实例的监听端口"}</span>
+      : <><span>{message}</span>
+        {logs && port.data?.listener === "occupied-or-unavailable" && <Button onClick={logs}>查看启动日志</Button>}
         <Button variant="ghost" disabled={port.status === "loading"} onClick={refresh}>检查端口</Button></>}
   </div>;
 }

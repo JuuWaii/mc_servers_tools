@@ -6,7 +6,7 @@ import { useAsync } from "../../app/hooks";
 import { Button, ErrorState, MetricValue, Spinner, formatBytes, formatRelative } from "../../components/primitives";
 import { IconRefresh } from "../../components/icons";
 
-export function MetricsPanel({ api, instance, available = true }: { api: ApiClient; instance: InstanceDetail; available?: boolean }) {
+export function MetricsPanel({ api, instance, available = true, onStateMismatch }: { api: ApiClient; instance: InstanceDetail; available?: boolean; onStateMismatch?: () => void }) {
   const [state, reload] = useAsync<{ metrics: InstanceMetrics } | null>(() =>
     available ? api.getInstanceMetrics(instance.id) : Promise.resolve(null), [instance.id, instance.state, available]);
   useEffect(() => {
@@ -14,6 +14,11 @@ export function MetricsPanel({ api, instance, available = true }: { api: ApiClie
     const timer = setInterval(() => { if (!document.hidden) reload(); }, 10000);
     return () => clearInterval(timer);
   }, [instance.state, available, state.status, reload]);
+  const mismatch = instance.state === "running" && state.status === "success"
+    && state.data?.metrics.instanceId === instance.id && state.data.metrics.players?.reason === "not-running";
+  useEffect(() => {
+    if (mismatch) onStateMismatch?.();
+  }, [mismatch, onStateMismatch]);
   if (!available) {
     const { metrics: m } = instance;
     return <div className="metrics-grid">
@@ -37,7 +42,7 @@ export function MetricsPanel({ api, instance, available = true }: { api: ApiClie
       </div>
       {state.status === "loading" && !m ? <Spinner label="读取指标" /> : null}
       {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} compact /> : null}
-      {m ? (
+      {mismatch ? <p className="section-hint" role="status">采样时未找到运行进程，请核对实例状态。</p> : m ? (
         <>
           <div className="metrics-grid">
             <MetricValue label="CPU" metric={{ value: m.process?.cpuPercent ?? null, unit: "%", reason: processCpuReason, source: "process" }} />

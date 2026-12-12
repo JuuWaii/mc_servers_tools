@@ -326,3 +326,65 @@ test('cloning and target lookup require an unrestricted administrator even with 
   assert.notEqual(completed.result.instanceId, id);
   assert.equal((await json(await post(AUTH_ADMIN))).body.operation.id, op.id);
 });
+
+test('renaming is instance-scoped, conditional and atomic without touching server data or history', async t => {
+  const { instance: a } = (await create({ name: 'Rename A', core: 'vanilla', mcVersion: '1.21.4' })).body;
+  const { instance: b } = (await create({ name: 'Café', core: 'vanilla', mcVersion: '1.21.4' })).body;
+  const endpoint = id => ctx.base + '/api/v1/instances/' + id;
+  const operator = randomUUID();
+  ctx.sessions.set(operator, { actor: 'one', scopes: ['read', 'operate'], instanceIds: [a.id] });
+  t.after(() => ctx.sessions.delete(operator));
+  const rename = async (id, name, tag, headers = AUTH_ADMIN, extra = {}) => json(await fetch(endpoint(id), {
+    method: 'PATCH', headers: { ...headers, ...(tag ? { 'if-match': tag } : {}) },
+    body: JSON.stringify({ name, ...extra }),
+  }));
+  const read = async id => (await json(await fetch(endpoint(id), { headers: AUTH_ADMIN }))).body.instance;
+  assert.equal((await rename(b.id, 'Forbidden', b.nameEtag, auth(operator))).status, 403);
+  assert.equal((await rename(a.id, 'Forbidden', a.nameEtag, AUTH_RO)).status, 403);
+  assert.equal((await json(await fetch(ctx.base + '/api/v1/meta', { headers: AUTH_RO }))).body.canRenameInstance, false);
+  assert.equal((await json(await fetch(ctx.base + '/api/v1/meta', { headers: auth(operator) }))).body.canRenameInstance, true);
+  assert.equal((await rename(a.id, 'New')).status, 412);
+  assert.equal((await rename(a.id, 'New', b.nameEtag)).status, 412);
+  for (const name of [' ', 'x'.repeat(81), 'x\ny', 'x\u202ey', 17]) {
+    assert.equal((await rename(a.id, name, a.nameEtag)).status, 400);
+  }
+  assert.equal((await rename(a.id, 'New', a.nameEtag, AUTH_ADMIN, { rootDir: '/tmp' })).status, 400);
+  const duplicate = await rename(a.id, ' CAFE\u0301 ', a.nameEtag);
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.error.details.code, 'INSTANCE_NAME_TAKEN');
+  assert.equal(JSON.stringify(duplicate.body).includes(b.id), false);
+  const root = a.isolation.rootDir;
+  const save = path.join(root, 'world', 'level.dat');
+  fs.writeFileSync(save, 'fixture world');
+  const files = fs.readdirSync(root);
+  const original = fs.statSync(root);
+  const row = () => ctx.db.prepare('SELECT * FROM instance WHERE id=?').get(a.id);
+  ctx.db.prepare("UPDATE instance SET state='running' WHERE id=?").run(a.id);
+  const before = row();
+  const winners = await Promise.all(['新名称', '另一个名称'].map(n => rename(a.id, n, a.nameEtag, auth(operator))));
+  assert.deepEqual(winners.map(r => r.status).sort(), [200, 412]);
+  const next = winners.find(r => r.status === 200).body.instance;
+  assert.equal(next.id, a.id);
+  assert.equal(next.state, 'running');
+  assert.deepEqual({ ...row() }, { ...before, name: next.name, name_revision: 1, updated_at_ms: next.updatedAtMs });
+  assert.equal((await rename(a.id, a.name, next.nameEtag)).status, 200);
+  assert.equal((await rename(a.id, 'Stale', a.nameEtag)).status, 412);
+  const after = await read(a.id);
+  assert.notEqual(after.nameEtag, a.nameEtag);
+  assert.equal(after.name, a.name);
+  assert.deepEqual(await read(b.id), b);
+  assert.equal(fs.statSync(root).ino, original.ino);
+  assert.deepEqual(fs.readdirSync(root), files);
+  assert.equal(fs.readFileSync(save, 'utf8'), 'fixture world');
+  assert.deepEqual(ctx.db.prepare('SELECT action FROM audit_log WHERE instance_id=? ORDER BY rowid').all(a.id)
+    .map(row => row.action), ['instance.create', 'instance.rename', 'instance.rename']);
+  ctx.db.prepare("UPDATE instance SET state='stopped' WHERE id=?").run(a.id);
+});
+
+test('renames racing from separate instances cannot both take the same display name', async () => {
+  const pair = await Promise.all(['one', 'two'].map(name => create({ name, core: 'vanilla', mcVersion: '1.21.4' })));
+  const results = await Promise.all(pair.map(({ body: { instance } }) => fetch(ctx.base + '/api/v1/instances/' + instance.id, {
+    method: 'PATCH', headers: { ...AUTH_ADMIN, 'if-match': instance.nameEtag }, body: JSON.stringify({ name: 'same destination' }),
+  })));
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+});

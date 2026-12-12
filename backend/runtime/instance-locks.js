@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { ERRORS } from '../core/errors.js';
 
 export const LOCK_PURPOSES = new Set([
-  'start', 'stop', 'core-write', 'config-write', 'storage-write', 'save', 'restore', 'delete', 'java-binding',
+  'start', 'stop', 'core-write', 'config-write', 'storage-write', 'save', 'restore', 'delete', 'rename', 'java-binding',
 ]);
 
 function sleep(ms, signal) {

@@ -9,6 +9,7 @@ function mapInstance(row) {
   return {
     id: row.id,
     name: row.name,
+    nameRevision: row.name_revision ?? 0,
     mcVersion: row.mc_version,
     core: row.core,
     coreVersion: row.core_version,
@@ -55,12 +56,22 @@ export class InstanceRepository {
   }
 
   get(id) {
-    return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS} FROM instance WHERE id = ?`).get(id));
+    return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance WHERE id = ?`).get(id));
+  }
+
+  otherNames(id) {
+    return this.db.prepare('SELECT name FROM instance WHERE id <> ? AND deleted_at_ms IS NULL').iterate(id);
+  }
+
+  rename(id, name, revision, now) {
+    return this.db.prepare(`UPDATE instance SET name = ?, name_revision = name_revision + 1,
+      updated_at_ms = MAX(updated_at_ms, ?) WHERE id = ? AND name_revision = ? AND deleted_at_ms IS NULL`)
+      .run(name, now, id, revision).changes === 1;
   }
 
   findByPort(port) {
     if (port === null || port === undefined) return null;
-    return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS} FROM instance WHERE server_port = ?`).get(port));
+    return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance WHERE server_port = ?`).get(port));
   }
 
   /**
@@ -90,7 +101,7 @@ export class InstanceRepository {
     where += where ? ' AND' : ' WHERE';
     where += ' deleted_at_ms IS NULL';
     const rows = this.db
-      .prepare(`SELECT ${INSTANCE_COLUMNS} FROM instance${where} ORDER BY created_at_ms DESC, id DESC LIMIT ?`)
+      .prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance${where} ORDER BY created_at_ms DESC, id DESC LIMIT ?`)
       .all(...params, limit + 1);
     const hasMore = rows.length > limit;
     const items = rows.slice(0, limit).map(mapInstance);

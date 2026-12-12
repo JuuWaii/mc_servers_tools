@@ -349,6 +349,7 @@ function AppShell({
               onBack={() => navigate({ kind: "instances" })}
               onTabChange={(tab, focus) => navigate({ kind: "instance", id: route.id, tab, focus })}
               onNotify={(message) => notify(message)}
+              onRenamed={instancesReload}
               onDeleted={(message) => {
                 notify(message, "warning");
                 instancesReload();
@@ -429,6 +430,7 @@ function InstanceRoute({
   onTabChange,
   onNotify,
   onDeleted,
+  onRenamed,
 }: {
   api: ApiClient;
   id: string;
@@ -440,6 +442,7 @@ function InstanceRoute({
   onTabChange: (tab: TabId, focus?: InstanceFocus) => void;
   onNotify: (message: string) => void;
   onDeleted: (message: string) => void;
+  onRenamed: () => void;
 }) {
   const [state, reload] = useAsync<InstanceDetail>(() => api.getInstance(id).then((response) => response.instance), [id, eventTick]);
   return (
@@ -454,6 +457,7 @@ function InstanceRoute({
       onTabChange={onTabChange}
       onNotify={onNotify}
       onDeleted={onDeleted}
+      onRenamed={onRenamed}
     />
   );
 }

@@ -14,6 +14,12 @@ const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 
 export const SKELETON = ['server', 'world', 'plugins', 'mods', 'config', 'logs', 'cache', 'backups', 'tmp'];
 
+function nameEtag(instance) {
+  return `"name-${instance.id}-${instance.nameRevision ?? 0}"`;
+}
+
+const comparisonName = value => value.trim().normalize('NFC').toLowerCase();
+
 export class InstanceService {
   /**
    * @param {{db: import('node:sqlite').DatabaseSync, instances: import('../db/repositories.js').InstanceRepository, audit: import('../db/repositories.js').AuditRepository, bus: {publish: Function}, dataDir: string}} deps
@@ -220,6 +226,44 @@ export class InstanceService {
     return { instanceId, state: 'unknown' };
   }
 
+  rename(instanceId, input, ifMatch, { actor = 'local-shell', requestId = null } = {}) {
+    if (!input || typeof input.name !== 'string' || Object.keys(input).length !== 1) {
+      throw ERRORS.BAD_REQUEST('请仅提交实例名称');
+    }
+    const name = input.name.trim().normalize('NFC');
+    if (!name || name.length > 80 || !name.isWellFormed() || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(input.name)) {
+      throw ERRORS.INSTANCE_NAME_INVALID('请输入 1–80 个字符的单行实例名称');
+    }
+    // Serialize the collision check across different instance IDs. Only the
+    // display name and its revision change, never the root or the game config.
+    const db = this.instances.db;
+    const stale = () => ERRORS.PRECONDITION_FAILED('实例名称已变更，请重新读取后再确认');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.instances.get(instanceId);
+      if (!current || current.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
+      if (ifMatch !== nameEtag(current)) throw stale();
+      if (current.name === name) {
+        db.exec('COMMIT');
+        return this.view(current);
+      }
+      const key = comparisonName(name);
+      for (const other of this.instances.otherNames(instanceId)) {
+        if (comparisonName(other.name) === key) {
+          throw ERRORS.CONFLICT('此名称已被使用，请换一个名称', { code: 'INSTANCE_NAME_TAKEN' });
+        }
+      }
+      if (!this.instances.rename(instanceId, name, current.nameRevision, Date.now())) throw stale();
+      this.audit.append({ instanceId, actor, requestId, action: 'instance.rename', detail: { from: current.name, to: name } });
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+    this.bus.publish('instance.renamed', { instanceId }, { instanceId });
+    return this.getOrThrow(instanceId);
+  }
+
   delete(instanceId, { confirmName = null, purgeData = false } = {}, { actor = 'local-shell', requestId = null } = {}) {
     const instance = this.instances.get(instanceId);
     if (!instance || instance.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
@@ -252,6 +296,7 @@ export class InstanceService {
     return {
       id: instance.id,
       name: instance.name,
+      nameEtag: nameEtag(instance),
       state: instance.state,
       stateReason: instance.stateReason ?? null,
       mcVersion: instance.mcVersion,

@@ -193,6 +193,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
         canOperateInstances: tokenStore.hasScope(session, 'operate'),
         canDeleteInstance: tokenStore.hasScope(session, 'admin'),
+        canRenameInstance: Boolean(services.instanceLocks && services.instanceService?.rename)
+          && tokenStore.hasScope(session, 'operate'),
         localSession: session.clientName === 'static-local' && session.expiresAtMs === null
           && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress),
         canCloneInstance: Boolean(services.instanceLocks && services.operations && services.coreReceipts)
@@ -359,6 +361,15 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       if (req.method === 'GET') {
         requireInstanceAccess(session, instanceId);
         return sendJson(res, 200, { instance: services.instanceService.getOrThrow(instanceId) }, requestId);
+      }
+      if (req.method === 'PATCH') {
+        requireScope(session, 'operate');
+        requireInstanceAccess(session, instanceId);
+        if (!services.instanceLocks) throw ERRORS.LOCK_UNAVAILABLE();
+        const body = await readJson(req, config.limits.maxBodyBytes);
+        const instance = await services.instanceLocks.withLock(instanceId, { purpose: 'rename', waitMs: 0 },
+          () => services.instanceService.rename(instanceId, body, req.headers['if-match'], { requestId, actor: session.actor }));
+        return sendJson(res, 200, { instance }, requestId);
       }
       if (req.method === 'DELETE') {
         requireScope(session, 'admin');

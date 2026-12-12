@@ -15,6 +15,7 @@ import { ArchivePanel } from "../archive/ArchivePanel";
 import { CorePanel } from "../core/CorePanel";
 import { MetricsPanel } from "../metrics/MetricsPanel";
 import { CloneInstance } from "./CloneInstance";
+import { RenameInstance } from "./RenameInstance";
 import { DeleteInstanceDialog } from "./DeleteInstanceDialog";
 import { InstanceTasksPanel } from "./InstanceTasksPanel";
 import type { AsyncState } from "../../app/hooks";
@@ -75,6 +76,7 @@ export function InstancePage({
   onTabChange,
   onNotify,
   onDeleted,
+  onRenamed,
 }: {
   api: ApiClient;
   tab: TabId;
@@ -86,6 +88,7 @@ export function InstancePage({
   onTabChange: (tab: TabId, focus?: InstanceFocus) => void;
   onNotify: (message: string) => void;
   onDeleted: (message: string) => void;
+  onRenamed?: () => void;
 }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [taskForLog, setTaskForLog] = useState<string>();
@@ -211,22 +214,26 @@ export function InstancePage({
           实例
         </button>
         <IconChevronRight size={12} />
+        <span className="instance-crumb" title={instance.name}>{instance.name}</span>
+        <IconChevronRight size={12} />
         <span>{TAB_LABEL[tab]}</span>
       </nav>
 
       <header className="instance-header">
         <div className="instance-header__main">
           <div className="instance-header__title-row">
-            <h1 id="instance-title" className="page__title">
+            <h1 id="instance-title" className="page__title" title={instance.name}>
               {instance.name}
             </h1>
             <StatusPill state={instance.state} reason={instance.stateReason} />
+            {operate && meta?.canRenameInstance && instance.nameEtag && <RenameInstance key={instance.id}
+              api={api} instance={instance} refresh={() => { reload(); onRenamed?.(); }} onNotify={onNotify} />}
           </div>
           <p className="instance-header__facts">
             <span>{coreLabel(instance)}</span>
             <span>Minecraft {instance.mcVersion}</span>
             <span>端口 {instance.port ?? "未分配"}</span>
-            {operate && capabilityOf("properties") && tab !== "properties" ? <button className="linkish" type="button" onClick={() => onTabChange("properties")}>修改端口</button> : null}
+            {operate && capabilityOf("properties") && tab !== "properties" ? <button className="linkish" type="button" onClick={() => onTabChange("properties")}>{running ? "查看端口" : "修改端口"}</button> : null}
             <span>更新于 {formatRelative(instance.updatedAtMs)}</span>
           </p>
         </div>
@@ -267,7 +274,7 @@ export function InstancePage({
             {repairs.logs && <Button onClick={repairs.logs}>查看停服日志</Button>}
           </div>}
           {launchable && meta && <LaunchChecklist check={check} instance={instance} meta={meta} repairs={repairs} />}
-          {running && meta && <ConnectionLine key={`port-${instance.id}`} api={api} instance={instance} meta={meta}
+          {running && meta && <ConnectionLine key={`port-${instance.id}-${instance.isolation.pid}-${instance.port}`} api={api} logs={repairs.logs} instance={instance} meta={meta}
             copy={text => void copy(text, "本机连接地址")} />}
           {!running && !launchable && <div className="instance-line" role="status">
             <span>{{ starting: "正在启动，等待服务器就绪", stopping: instance.stateReason === "kill-requested" ? "已请求强制结束，等待进程退出" : "正在保存并停止服务器，请等待进程退出", installing: "正在安装实例",
@@ -281,7 +288,7 @@ export function InstancePage({
             {repairs.logs && <Button variant="ghost" onClick={repairs.logs}>查看日志</Button>}
             {repairs.tasks && <Button variant="ghost" onClick={repairs.tasks}>查看任务</Button>}
           </nav>}
-          {running && <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
+          {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
           <div className="instance-settings">
             {!restoreBlocked && meta?.capabilities.core?.plan && <details className="instance-fold">
               <summary id={SECTION_TARGETS.core}>核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
@@ -316,7 +323,7 @@ export function InstancePage({
               复制 ID
             </Button>
           </p>
-          <dl className="facts-grid"><Fact label="状态说明" value={instance.stateReason ?? "—"} /></dl>
+          <dl className="facts-grid"><Fact label="实例名称" value={instance.name} /><Fact label="状态说明" value={instance.stateReason ?? "—"} /></dl>
           <h2 className="section-title">启动环境</h2>
           {instance.effectiveLaunchPlan ? (
             <dl className="facts-grid">
@@ -413,7 +420,7 @@ export function InstancePage({
             } : undefined} />
         </div>
       )}
-      <DeleteInstanceDialog open={deleteOpen} api={api} instance={instance}
+      <DeleteInstanceDialog key={instance.nameEtag} open={deleteOpen} api={api} instance={instance}
         onClose={() => setDeleteOpen(false)}
         onDeleted={result => onDeleted(result.purged ? "实例与数据已永久删除。" : "实例已删除，数据保留在归档回收目录。")} />
       <BindingDialog open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}

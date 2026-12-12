@@ -190,7 +190,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 带市场键的任务也受原会话与当前目标授权约束。其他会话无法通过通用任务详情、取消接口、实例任务列表或单项详情发现这些任务。市场进度由任务查询接口提供。
 
 | GET | `/api/v1/instances/{id}/port-status` | read + 实例 ACL | `configuredPort` 是实例配置，`listenPort` 是当前已核实归属的监听端口或 `null`。 `listener` 为 `owned`、`free`、`occupied-or-unavailable` 或 `unconfigured`。 |
-| PATCH | `/api/v1/instances/{id}` | operate | 改名/端口（未运行）/描述；`If-Match` |
+| PATCH | `/api/v1/instances/{id}` | read + operate + 实例 ACL | 仅修改显示名称，正文 `{"name":"新名称"}`。将实例详情的 `nameEtag` 原样放入 `If-Match`，缺失或过期返回 412。改名时与其他未删除实例重名返回 409，按 NFC 归一化、去首尾空白并忽略大小写。返回更新后的 `{instance}`。端口另走服务器属性。 |
 | DELETE | `/api/v1/instances/{id}` | admin | 默认仅删除已停实例，需 `?confirm=<name>`；数据默认保留并提示 |
 | GET | `/api/v1/instances/{id}/startup-eligibility` | read + 实例 ACL | 启动候选预检；`notGuarantee:true`，返回 checks 和当前 receipt 摘要，无本机路径，不读 JAR 内容 |
 | POST | `/api/v1/instances/{id}/actions` | operate | `start` 需要 `trustJar:true` 和当前 `coreReceiptId`。支持正常停服 `stop` 和单独的强制结束 `kill`，均限定授权实例。运行中的实例支持 `restart`，复用启动凭证，在同一实例锁内先确认保存和正常退出再启动。 `save` 与该实例的快照、恢复及自动保存串行，游戏确认后返回 `result.saved:true`。 |

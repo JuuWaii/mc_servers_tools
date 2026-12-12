@@ -202,6 +202,12 @@ export class ApiClient {
     return this.request<InstanceResponse>(`/instances/${encodeURIComponent(instanceId)}`, { method: "GET" }, true);
   }
 
+  renameInstance(id: string, name: string, etag: string): Promise<InstanceResponse> {
+    return this.request<InstanceResponse>(`/instances/${encodeURIComponent(id)}`, {
+      method: "PATCH", headers: { "If-Match": etag }, body: JSON.stringify({ name }),
+    });
+  }
+
   /** 供 SSE 日志流等需要自定义头的请求使用；浏览器不会得到 token 以外的信息。 */
   authHeaders(): Record<string, string> {
     return this.authHeadersInternal();

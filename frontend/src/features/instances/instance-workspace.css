@@ -256,3 +256,23 @@
   .instance-workspace .launch-checks__step > :first-child { max-width: calc(100% - 1.5rem); }
   .instance-workspace .launch-checks__step > .btn { margin-inline-start: auto; }
 }
+
+.instance-workspace .instance-crumb {
+  min-width: 0;
+  max-width: min(38%, 22rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.instance-workspace .instance-header__title-row .page__title {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.instance-workspace .instance-header__facts { flex-wrap: wrap; }
+.instance-name-form { min-width: 0; overflow-wrap: anywhere; }

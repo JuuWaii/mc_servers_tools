@@ -71,6 +71,7 @@ export interface PlayersInfo {
 /** GET /api/v1/instances/{id} 的完整对象 */
 export interface InstanceDetail {
   id: string;
+  nameEtag?: string;
   name: string;
   state: InstanceState;
   stateReason: string | null;
@@ -190,6 +191,7 @@ export interface Meta {
   localSession?: boolean;
   canOperateInstances?: boolean;
   canDeleteInstance?: boolean;
+  canRenameInstance?: boolean;
   canCloneInstance?: boolean;
   canPrepareCore?: boolean;
   marketplaceRecoveryScope?: string;
