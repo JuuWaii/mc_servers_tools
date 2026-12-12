@@ -155,7 +155,13 @@ try {
   };
   const choose = async (x, from, to) => {
     const region = await openProperties(x);
-    const current = region.getByRole('combobox');
+    if (x === legacy) {
+      await region.getByText(/未写入文件.*游戏默认值 true/).waitFor();
+      assert.equal(configuredMode(x), undefined);
+      await region.getByRole('button', { name: '添加 online-mode', exact: true }).click();
+      assert.equal(configuredMode(x), undefined, 'staged addition must not touch disk');
+    }
+    const current = region.getByRole('combobox', { name: /正版验证.*online-mode/ });
     assert.equal(await current.inputValue(), from);
     assert.match(await region.innerText(), /可能冒用玩家名.*玩家 UUID/);
     await current.selectOption(to);

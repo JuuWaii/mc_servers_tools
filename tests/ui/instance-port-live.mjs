@@ -147,7 +147,7 @@ try {
   await page.getByRole('button', { name: '会话令牌', exact: true }).click();
   await page.getByLabel('会话令牌', { exact: true }).fill(token);
   await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
-  await page.getByRole('button', { name: '修改端口', exact: true }).click();
+  await page.getByRole('button', { name: '查看端口', exact: true }).click();
   const form = page.getByRole('form', { name: '服务器端口', exact: true });
   const input = form.getByLabel('实例端口', { exact: true });
   const save = form.getByRole('button', { name: '保存端口', exact: true });
@@ -171,7 +171,8 @@ try {
   await save.click();
   await page.getByRole('region', { name: '服务器属性编辑器' }).getByText(new RegExp(`服务器端口已更改为 ${nextPort}`)).waitFor();
   await until(async () => (await api(url(a))).instance.port === nextPort && (await input.inputValue()) === String(nextPort), 'new port not shown');
-  await page.getByRole('button', { name: new RegExp(`${a.name}.*${nextPort}`) }).waitFor();
+  await page.getByRole('navigation', { name: '最近使用' }).getByRole('button', { name: new RegExp(`${a.name}.*${nextPort}`) }).waitFor();
+  await page.locator('.instance-header').getByText(`端口 ${nextPort}`, { exact: true }).waitFor();
   assert.equal(configuredPort(a), nextPort);
   assert.equal(fs.readFileSync(inputPath(a), 'utf8'), original.replace(`server-port=${a.port}`, `server-port=${nextPort}`));
   assert.equal((await patchPort(a, a.port, stopped.portEdit.etag, 412)).error.code, 'PRECONDITION_FAILED');
