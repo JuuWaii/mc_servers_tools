@@ -126,6 +126,26 @@ test('save schedule: stopped skipped, running with confirmation succeeded', asyn
   assert.ok(ctx.consoleCalls.some((c) => c.line === 'save-all flush'));
 });
 
+test('a scheduler without a process manager can manage plans but never confirms a save', async () => {
+  const instanceId = makeInstance();
+  const scheduler = new SchedulerService({
+    db: ctx.db, instances: ctx.instances, processManager: null, locks: ctx.locks,
+    audit: ctx.scheduler.audit, bus: ctx.scheduler.bus, storageProvider: async () => null,
+  });
+  const plan = scheduler.create(instanceId, { kind: 'save', rrule: 'FREQ=MINUTELY;INTERVAL=1' });
+  assert.equal(scheduler.update(instanceId, plan.id, { enabled: false }).enabled, false);
+  assert.equal(scheduler.update(instanceId, plan.id, { enabled: true }).enabled, true);
+  assert.deepEqual(await scheduler.runSave(instanceId), { state: 'skipped', reason: 'stopped' });
+
+  ctx.instances.setState(instanceId, 'running', null, Date.now());
+  await scheduler.runOne(ctx.db.prepare('SELECT * FROM instance_schedule WHERE id = ?').get(plan.id));
+  assert.deepEqual(scheduler.get(plan.id).lastResult, { state: 'failed', reason: 'save-confirm-missing' });
+  await assert.rejects(scheduler.saveNow(instanceId, { actor: 'test' }), e => e.details?.code === 'SAVE_CONFIRM_UNAVAILABLE');
+  assert.equal(ctx.db.prepare("SELECT 1 FROM audit_log WHERE instance_id=? AND action='instance.save'").get(instanceId), undefined);
+  scheduler.remove(instanceId, plan.id);
+  assert.deepEqual(scheduler.list(instanceId), []);
+});
+
 test('manual save confirms game output and respects the same instance lock and storage busy gate', async () => {
   const instanceId = makeInstance();
   const identity = { actor: 'scoped-operator', requestId: 'save-test' };

@@ -224,7 +224,7 @@ export class SchedulerService {
   }
 
   assertSaveSupported(instance) {
-    if (this.processManager.saveRestriction?.(instance)) {
+    if (this.processManager?.saveRestriction?.(instance)) {
       throw ERRORS.CONFLICT('Folia 1.21.4 #6 不支持手动或定时保存。请正常停服，确认世界保存后再备份。', { code: 'SAVE_UNSUPPORTED' });
     }
   }
@@ -385,8 +385,9 @@ export class SchedulerService {
 
   async runSave(instanceId, timeoutMs = 60_000) {
     const instance = this.instances.get(instanceId);
-    if (this.processManager.saveRestriction?.(instance)) return { state: 'skipped', reason: 'save-unsupported' };
+    if (this.processManager?.saveRestriction?.(instance)) return { state: 'skipped', reason: 'save-unsupported' };
     if (!instance || instance.state !== 'running') return { state: 'skipped', reason: 'stopped' };
+    if (typeof this.processManager?.consoleCommand !== 'function') return { state: 'failed', reason: 'save-confirm-missing' };
     const storage = await this.storageProvider();
     if (storage?.isBusy) {
       const busy = storage.isBusy(instanceId);
