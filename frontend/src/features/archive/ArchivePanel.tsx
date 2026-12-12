@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { exportBackup } from "./backup-export";
 import type { ApiClient } from "../../api/client";
 import type { BackupDeleteProtectionReason, BackupRecord, InstanceDetail, Meta, OperationRecord, WorldRecord } from "../../api/types";
 import { useAsync } from "../../app/hooks";
@@ -182,6 +183,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
   const [world, setWorld] = useState<WorldRecord | null>(null);
   const [op, setOp] = useState<OperationRecord | null>(null);
   const [busy, setBusy] = useState(false);
+  const [savingBackup, setSavingBackup] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [restore, setRestore] = useState<BackupRecord | null>(null);
   const [deleting, setDeleting] = useState<ArchiveBackup | null>(null);
@@ -346,15 +348,13 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
 
   async function download(backup: ArchiveBackup) {
     await runAction(async () => {
-      const blob = await api.downloadBackup(instance.id, backup.id);
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `mc001-backup-${backup.id}.tar.gz`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      setSavingBackup(backup.id);
+      try {
+        const result = await exportBackup(api, instance.id, backup.id);
+        onNotify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
+      } finally {
+        setSavingBackup(null);
+      }
     });
   }
 
@@ -506,7 +506,9 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
                         <Button variant="ghost" disabled={!ready || busy || verifyStates[verifyKey(b.id)]?.status === "checking"} onClick={() => void verifyBackup(b)}>
                           {verifyStates[verifyKey(b.id)]?.status === "checking" ? "校验中…" : "校验"}
                         </Button>
-                        <Button variant="ghost" disabled={!ready || busy} onClick={() => void download(b)}>下载备份</Button>
+                        <Button variant="ghost" disabled={!ready || busy} onClick={() => void download(b)}>
+                          {savingBackup === b.id ? "正在保存备份…" : "下载备份"}
+                        </Button>
                         <Button variant="ghost" disabled={restoreBlocked || !ready || !stopped || busy} disabledReason={!stopped ? "恢复前需要停服" : undefined} onClick={() => setRestore(b)}>恢复…</Button>
                         <Button variant="ghost" disabled={!ready || busy} onClick={() => openDelete(b)}>
                           {protection ? "查看保护原因" : "删除…"}
