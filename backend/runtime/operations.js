@@ -19,6 +19,9 @@ export const JAVA_LIBRARY_OPERATION = 'runtime.library.install';
 export const CORE_LIBRARY_OPERATION = 'core.library.download';
 
 function publicResult(op) {
+  if (op.kind === 'instance.clone') {
+    return op.state === 'succeeded' && isUuid(op.result?.instanceId) ? { instanceId: op.result.instanceId } : null;
+  }
   if (op.kind === JAVA_LIBRARY_OPERATION) {
     const runtimeId = op.result?.runtimeId;
     return op.state === 'succeeded' && /^managed-[a-z0-9._+-]{1,200}$/.test(runtimeId ?? '') ? { runtimeId } : null;
@@ -70,7 +73,7 @@ function instanceTask(row) {
   };
 }
 
-function durableWrite(db, write) {
+export function durableWrite(db, write) {
   const { synchronous } = db.prepare('PRAGMA synchronous').get();
   if (synchronous >= 2) return write();
   db.exec('PRAGMA synchronous=FULL');
@@ -226,7 +229,8 @@ export class OperationService {
         }
         op.state = 'succeeded';
         op.result = result;
-        this.persist(op);
+        // A clone commits the result in the same transaction as its new instance.
+        if (op.kind !== 'instance.clone') this.persist(op);
         const eventResult = (op.kind === 'import.commit' || MANAGED_MIGRATION_OPERATIONS.has(op.kind) ||
           op.kind === JAVA_PROVISION_OPERATION) ? publicResult(op) : result;
         this.publishProgress(op, { operationId: op.id, kind: op.kind, state: 'succeeded', result: eventResult });

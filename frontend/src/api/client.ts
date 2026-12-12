@@ -799,6 +799,18 @@ export class ApiClient {
     return this.request(`/runtimes/${encodeURIComponent(runtimeId)}/restore`, { method: "POST" });
   }
 
+  cloneInstance(id: string, input: { name: string; port: number | null; copyWorld: boolean; attemptId: string }): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(id)}/clone`, { method: "POST", body: JSON.stringify(input) });
+  }
+
+  lookupClone(id: string, attemptId: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(id)}/clone?attemptId=${encodeURIComponent(attemptId)}`, { method: "GET" }, true);
+  }
+
+  cancelOperation(id: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/operations/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+  }
+
   createInstance(input: CreateInstanceInput): Promise<InstanceResponse> {
     return this.request<InstanceResponse>("/instances", {
       method: "POST",

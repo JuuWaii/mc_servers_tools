@@ -186,6 +186,7 @@ export interface Meta {
   canInspectDownloadResources?: boolean;
   canDownloadCore?: boolean;
   version: string;
+  canCloneInstance?: boolean;
   canPrepareCore?: boolean;
   marketplaceRecoveryScope?: string;
   /** 部分宿主（如 AI fixture）在 meta 直接给实例摘要；生产 backend 以 /instances 为准。 */

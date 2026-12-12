@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERRORS, ApiError, errorBody } from '../core/errors.js';
+import { startClone, lookupClone } from '../runtime/instance-clone.js';
 import { uuidv4 } from '../core/ids.js';
 import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
 import { isPortAvailable, resolveInside, resolveWorldRoot } from '../runtime/isolation.js';
@@ -189,6 +190,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
+        canCloneInstance: Boolean(services.instanceLocks && services.operations && services.coreReceipts)
+          && session.instanceIds === null && tokenStore.hasScope(session, 'operate') && tokenStore.hasScope(session, 'admin'),
         canDownloadCore: session.instanceIds === null && tokenStore.hasScope(session, 'admin') && tokenStore.hasScope(session, 'operate'),
         canInspectDownloadResources: Boolean(services.downloadManagement),
         ...(scope ? { marketplaceRecoveryScope: scope } : {}) }, requestId);
@@ -367,6 +370,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         return sendJson(res, 200, result, requestId);
       }
       throw ERRORS.METHOD_NOT_ALLOWED();
+    }
+
+    if (parts.length === 5 && parts[4] === 'clone') {
+      if (!['GET', 'POST'].includes(req.method)) throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      requireScope(session, 'admin');
+      requireInstanceAccess(session, instanceId);
+      if (session.instanceIds !== null) throw ERRORS.FORBIDDEN('限定会话无法克隆实例');
+      if (req.method === 'GET') {
+        requireScope(session, 'read');
+        const operation = lookupClone(services, instanceId, url.searchParams.get('attemptId'));
+        return sendJson(res, 200, { operation }, requestId);
+      }
+      const body = await readJson(req, config.limits.maxBodyBytes);
+      const operation = startClone(services, instanceId, body, { actor: session.actor, requestId });
+      return sendJson(res, 202, { operation }, requestId);
     }
 
     if (parts.length === 5 && parts[4] === 'preflight') {
@@ -711,6 +730,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireScope(session, 'read');
       services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
       const op = services.operations.get(parts[3]);
+      if (op.kind === 'instance.clone') {
+        requireScope(session, 'admin');
+        if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      }
       if (op.instanceId !== null) requireInstanceAccess(session, op.instanceId);
       else requireScope(session, 'admin');
       if ([JAVA_LIBRARY_OPERATION, CORE_LIBRARY_OPERATION].includes(op.kind) && session.instanceIds !== null) throw ERRORS.FORBIDDEN();
@@ -720,6 +743,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireScope(session, 'operate');
       services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
       const existing = services.operations.get(parts[3]);
+      if (existing.kind === 'instance.clone') {
+        requireScope(session, 'admin');
+        if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      }
       if (existing.kind === JAVA_PROVISION_OPERATION) requireScope(session, 'admin');
       if (existing.instanceId !== null) requireInstanceAccess(session, existing.instanceId);
       else requireScope(session, 'admin');

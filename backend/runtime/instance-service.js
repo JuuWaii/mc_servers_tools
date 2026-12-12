@@ -12,7 +12,7 @@ import { initializeEulaFile } from './eula-consent.js';
 export const CORES = Object.freeze(['vanilla', 'paper', 'purpur', 'folia', 'fabric', 'forge', 'neoforge']);
 const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 
-const SKELETON = ['server', 'world', 'plugins', 'mods', 'config', 'logs', 'cache', 'backups', 'tmp'];
+export const SKELETON = ['server', 'world', 'plugins', 'mods', 'config', 'logs', 'cache', 'backups', 'tmp'];
 
 export class InstanceService {
   /**
@@ -27,14 +27,14 @@ export class InstanceService {
   }
 
   createWithPort(input, context) {
-    return this.#withReservedPort(input, selected => this.create(selected, { ...context, initializeProperties: true }));
+    return this.withReservedPort(input, selected => this.create(selected, { ...context, initializeProperties: true }));
   }
 
   beginImportWithPort(input, context) {
-    return this.#withReservedPort(input, selected => this.beginImport(selected, context));
+    return this.withReservedPort(input, selected => this.beginImport(selected, context));
   }
 
-  async #withReservedPort(input, persist) {
+  async withReservedPort(input, persist) {
     const explicit = input.port !== undefined && input.port !== null;
     if (explicit && (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535)) {
       throw ERRORS.BAD_REQUEST('port 必须是 1..65535 的整数或 null');
@@ -51,7 +51,7 @@ export class InstanceService {
         const port = reservation.port;
         // Do not allocate from the managed migration trial pool.
         if (!explicit && (port < 30000 || (port >= 40000 && port <= 40099) || this.instances.findByPort(port))) continue;
-        return persist({ ...input, port });
+        return await persist({ ...input, port });
       } finally { await reservation.release(); }
     }
     throw ERRORS.CONFLICT('找不到未分配且可绑定的端口', { code: 'INSTANCE_PORT_UNAVAILABLE' });

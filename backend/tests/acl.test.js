@@ -10,6 +10,10 @@ import { InstanceRepository, AuditRepository, RuntimeRepository, JavaBindingRepo
 import { EventBus } from '../server/events.js';
 import { createApp } from '../server/app.js';
 import { InstanceService } from '../runtime/instance-service.js';
+import { InstanceLocks } from '../runtime/instance-locks.js';
+import { OperationService } from '../runtime/operations.js';
+import { CoreReceiptStore } from '../runtime/core-receipts.js';
+import { randomUUID } from 'node:crypto';
 import { JavaService } from '../runtime/java-service.js';
 
 const MIGRATIONS = fileURLToPath(new URL('../db/migrations/', import.meta.url));
@@ -83,15 +87,18 @@ before(async () => {
     },
   };
 
+  const instanceLocks = new InstanceLocks({ db, ownerPid: process.pid, bootId: 'test' });
+  const operations = new OperationService({ db, bus, audit });
+  const coreReceipts = new CoreReceiptStore({ db, locks: instanceLocks });
   const app = createApp({
     config,
     bus,
-    services: { instances, audit, runtimes, bindings, instanceService, javaService, processManager },
+    services: { instances, audit, runtimes, bindings, instanceService, javaService, processManager, instanceLocks, coreReceipts, operations },
     tokenStore,
     logger: { error() {} },
   });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-  ctx = { dir, db, app, sessions, consoleCalls, base: `http://127.0.0.1:${app.server.address().port}` };
+  ctx = { dir, db, app, operations, sessions, consoleCalls, base: `http://127.0.0.1:${app.server.address().port}` };
 });
 
 after(async () => {
@@ -288,4 +295,27 @@ test('player read and command dispatch follow read, operate and exact instance a
   assert.deepEqual((await roster(a.id, AUTH_SCOPED, { action: 'ban', player: 'Bob', reason: 'fixture only' })).body,
     { accepted: true });
   assert.deepEqual(ctx.consoleCalls, [{ instanceId: a.id, command: 'ban Bob fixture only', actor: 'scoped' }]);
+});
+
+test('cloning and target lookup require an unrestricted administrator even with source access', async () => {
+  const { id } = (await create({ name: 'clone-source', core: 'vanilla', mcVersion: '1.20.4' })).body.instance;
+  const endpoint = ctx.base + '/api/v1/instances/' + id + '/clone';
+  const attemptId = randomUUID();
+  const post = headers => fetch(endpoint, { headers, method: 'POST', body: JSON.stringify({ name: 'copy', attemptId }) });
+  const limited = 'd4'.repeat(32);
+  ctx.sessions.set(limited, { actor: 'restricted', scopes: ['read', 'admin', 'operate'], instanceIds: [id] });
+  const headers = auth(limited);
+  for (const h of [headers, AUTH_SCOPED, AUTH_RO]) assert.equal((await post(h)).status, 403);
+  const response = await json(await post(AUTH_ADMIN));
+  assert.equal(response.status, 202);
+  const op = response.body.operation;
+  await ctx.operations.whenSettled(op.id);
+  const poll = endpoint + '?attemptId=' + attemptId;
+  assert.equal((await fetch(poll, { headers })).status, 403);
+  assert.equal((await fetch(ctx.base + '/api/v1/operations/' + op.id, { headers })).status, 403);
+  assert.equal((await fetch(ctx.base + '/api/v1/operations/' + op.id + '/cancel', { method: 'POST', headers })).status, 403);
+  const completed = (await json(await fetch(poll, { headers: AUTH_ADMIN }))).body.operation;
+  assert.equal(completed.state, 'succeeded');
+  assert.notEqual(completed.result.instanceId, id);
+  assert.equal((await json(await post(AUTH_ADMIN))).body.operation.id, op.id);
 });

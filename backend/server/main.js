@@ -19,6 +19,7 @@ import { createDesktopEulaConsent } from '../runtime/desktop-eula-consent.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { JavaService } from '../runtime/java-service.js';
 import { ProcessManager } from '../runtime/process-manager.js';
+import { recoverClones } from '../runtime/instance-clone.js';
 import { OperationService } from '../runtime/operations.js';
 import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
 import { JavaInstaller } from '../runtime/java-installer.js';
@@ -198,6 +199,7 @@ async function main() {
   operations.reconcileInterruptedLoaderInstalls();
   operations.reconcileInterruptedJavaProvision();
   operations.reconcileInterruptedLibraryDownloads();
+  await recoverClones(db, config.dataDir);
   const managedMigrations = createManagedMigrationOperations({
     db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, dataDir: config.dataDir, migrationService,
   });

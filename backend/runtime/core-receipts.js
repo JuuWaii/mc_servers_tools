@@ -142,6 +142,27 @@ export class CoreReceiptStore {
     return { receiptId, status: 'active' };
   }
 
+  // Only for a brand new, unpublished destination in the clone transaction.
+  cloneVerifiedJar(source, targetId, operationId, ownerToken, receipt, copied) {
+    this.#assertLockProof(source.id, ownerToken, 'storage-write');
+    if (!this.db.isTransaction || receipt.artifactPathRelative !== 'server/server.jar'
+        || receipt.instanceCore !== source.core || receipt.gameVersion !== source.mcVersion
+        || this.getActive(source.id)?.id !== receipt.id || this.getActive(targetId)
+        || !this.db.prepare('SELECT 1 FROM instance_clone WHERE operation_id=? AND source_id=? AND target_id=? AND pending=1')
+          .get(operationId, source.id, targetId)) throw fail('CLONE_CORE_INVALID', '核心凭证已变化');
+    this.#validateCommit({ ...receipt, source: receipt.provider });
+    this.assertActiveMatches(source.id, { provider: receipt.provider, gameVersion: source.mcVersion,
+      artifactSha256: copied.sha256, artifactSize: copied.size });
+    const url = new URL(receipt.artifactSourceUrl);
+    if (url.username || url.password || url.search || url.hash) throw fail('CLONE_CORE_INVALID', '核心来源含附加参数');
+    this.db.prepare(`INSERT INTO instance_core_receipt
+      (id,instance_id,receipt_version,provider,instance_core,game_version,artifact_sha256,artifact_sha1,
+       artifact_size,artifact_path_relative,artifact_source_url,installer_version,install_operation_id,
+       launch_flags_json,status,created_at_ms) VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?,'[]','active',?)`).run(
+      uuidv7(), targetId, receipt.provider, source.core, source.mcVersion, copied.sha256, receipt.artifactSha1,
+      copied.size, receipt.artifactPathRelative, url.href, this.installerVersion, operationId, this.now());
+  }
+
   /** Compare the active receipt with a caller-supplied (already hashed) pair. */
   assertActiveMatches(instanceId, { provider, gameVersion, artifactSha256, artifactSize, artifactPathRelative = 'server/server.jar' } = {}) {
     const receipt = this.getActive(instanceId);

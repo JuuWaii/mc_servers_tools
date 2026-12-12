@@ -82,6 +82,7 @@ export async function writeFileDurable(path, data, { mode = 0o644 } = {}) {
 export async function copyFileDurable(src, dest, {
   mode = 0o600,
   writeChunk = undefined,
+  signal = undefined,
 } = {}) {
   const srcFh = await open(src, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   const srcStat = await srcFh.stat();
@@ -95,7 +96,7 @@ export async function copyFileDurable(src, dest, {
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       mode
     );
-    for await (const chunk of srcFh.createReadStream({ autoClose: false })) {
+    for await (const chunk of srcFh.createReadStream({ autoClose: false, signal })) {
       let offset = 0;
       while (offset < chunk.length) {
         const result = await writeOne(dstFh, chunk, offset, chunk.length - offset);
@@ -122,12 +123,14 @@ export async function copyFileDurable(src, dest, {
     return { sha256: sha256.digest("hex"), size };
   } catch (e) {
     // Do not turn a copy failure into a silent leftover.
-    if (dstFh) await dstFh.close().catch(() => {});
-    dstFh = undefined;
-    try {
-      await rm(dest, { force: true });
-    } catch {
-      e.cleanupWarning = { code: "CLEANUP_FAILED" };
+    if (dstFh) {
+      await dstFh.close().catch(() => {});
+      dstFh = undefined;
+      try {
+        await rm(dest, { force: true });
+      } catch {
+        e.cleanupWarning = { code: "CLEANUP_FAILED" };
+      }
     }
     throw e;
   } finally {

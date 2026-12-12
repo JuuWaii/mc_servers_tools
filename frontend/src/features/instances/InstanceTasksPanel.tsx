@@ -14,6 +14,7 @@ const STATES: Record<InstanceTaskState, string> = {
 };
 
 const KINDS: Record<string, string> = {
+  "instance.clone": "克隆实例",
   "runtime.provision": "配置 Java",
   "sources.core": "安装核心",
   "core.install": "安装核心",
@@ -31,12 +32,16 @@ const KINDS: Record<string, string> = {
 const PHASES: Record<string, string> = {
   queued: "等待执行", running: "执行中", discover: "查找发行包", download: "下载",
   downloading: "下载", "pack-download": "下载整合包", "pack-inspect": "检查整合包",
-  copy: "复制到暂存", preflight: "预检", extract: "解压", activate: "激活", resolve: "解析资源",
+  inspect: "检查源文件", copy: "复制到暂存", preflight: "预检", extract: "解压", activate: "激活", resolve: "解析资源",
   install: "安装", installing: "安装", installed: "安装完成", upgrading: "升级",
   verify: "校验", bind: "绑定", published: "已发布", done: "完成",
 };
 
 const ERROR_LABELS: Record<string, string> = {
+  CLONE_SOURCE_INVALID: "源实例或文件不符合克隆条件",
+  CLONE_INTERRUPTED: "克隆被中断，请重新克隆",
+  CLONE_FAILED: "克隆失败，请检查源文件和磁盘",
+  CLONE_CLEANUP_REQUIRED: "请检查磁盘并重启管理器以清理暂存",
   CHECKSUM_MISMATCH: "文件校验未通过",
   SHA256_MISMATCH: "文件校验未通过",
   NETWORK_ERROR: "网络请求失败",

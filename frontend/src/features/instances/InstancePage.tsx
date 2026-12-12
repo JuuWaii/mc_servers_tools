@@ -12,6 +12,7 @@ import { MigrationPanel } from "../migrations/MigrationPanel";
 import { ArchivePanel } from "../archive/ArchivePanel";
 import { CorePanel } from "../core/CorePanel";
 import { MetricsPanel } from "../metrics/MetricsPanel";
+import { CloneInstance } from "./CloneInstance";
 import { DeleteInstanceDialog } from "./DeleteInstanceDialog";
 import { InstanceTasksPanel } from "./InstanceTasksPanel";
 import type { AsyncState } from "../../app/hooks";
@@ -192,7 +193,7 @@ export function InstancePage({
           <p className="instance-header__id">
             实例 ID：<code>{instance.id}</code>
             <Button variant="ghost" onClick={() => void copy(instance.id, "实例 ID")} title="复制实例 ID">
-              复制
+              复制 ID
             </Button>
           </p>
         </div>
@@ -200,6 +201,7 @@ export function InstancePage({
           <Button onClick={reload} variant="ghost" title="重新读取详情（不会重启实例）">
             <IconRefresh size={14} /> 刷新
           </Button>
+          {meta?.canCloneInstance && <CloneInstance key={instance.id} api={api} instance={instance} />}
           <InstanceActions
             {...{ onOpenCore: () => openSection("overview", "core") }}
             api={api}
