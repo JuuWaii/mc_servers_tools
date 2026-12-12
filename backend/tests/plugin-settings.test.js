@@ -75,23 +75,23 @@ async function fixture(t) {
   }, logger: { error() {}, log() {} } });
   await new Promise((resolve, reject) => app.server.once('error', reject).listen(0, '127.0.0.1', resolve));
   t.after(async () => {
-    try {
-      if (processManager.status(instanceId).running) {
-        try { await processManager.stop(instanceId, { graceful: true, timeoutMs: 12000 }, { actor: 'test-cleanup' }); }
-        catch { if (processManager.status(instanceId).running) await processManager.kill(instanceId, { actor: 'test-cleanup' }); }
-      }
-      assert.equal(processManager.status(instanceId).running, false);
-    } finally {
-      await new Promise((resolve) => app.server.close(resolve));
-      db.close();
-      if (!processManager.status(instanceId).running) fs.rmSync(dir, { recursive: true, force: true });
+    await new Promise(resolve => app.server.close(resolve));
+    // A lost HTTP connection does not cancel the daemon's outstanding request.
+    assert.ok(await waitFor(() => app.activeRequests() === 0), 'fixture HTTP handlers did not drain');
+    if (processManager.status(instanceId).running) {
+      const result = await processManager.stop(instanceId, { timeoutMs: 20000 }, { actor: 'test-cleanup' });
+      if (!result.stopped) assert.ok(await waitFor(() => !processManager.status(instanceId).running), 'fixture still stopping');
     }
+    assert.equal(processManager.status(instanceId).running, false);
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
   const request = async (route, { token = primary, method = 'GET', body, ifMatch } = {}) => {
     const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
     if (ifMatch) headers['if-match'] = ifMatch;
+    const timeout = body?.action === 'stop' ? (body.timeoutMs ?? 15000) + 5000 : 15000;
     const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/v1/instances/${instanceId}${route}`, {
-      method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeout),
     });
     return { status: response.status, payload: await response.json() };
   };
@@ -303,7 +303,13 @@ test('live Purpur and LuckPerms generate the settings consumed by the ordinary A
   assert.equal(fs.readFileSync(file, 'utf8'), original);
   const stopped = await request('/actions', { method: 'POST', body: { action: 'stop', graceful: true, timeoutMs: 20000 } });
   assert.ok(stopped.status === 200 || stopped.status === 202, JSON.stringify(stopped.payload));
+  assert.equal(stopped.payload.result.pid, startedPid);
+  assert.equal(stopped.payload.result.stopped, stopped.status === 200);
+  if (stopped.status === 202) assert.equal(stopped.payload.result.state, 'stopping');
+  else assert.equal(stopped.payload.result.graceful, true);
   assert.ok(await waitFor(() => services.instanceService.getOrThrow(instanceId).state === 'stopped'));
+  const reason = services.instanceService.getOrThrow(instanceId).stateReason;
+  assert.match(reason, /^stop-save-(confirmed|unconfirmed)$/);
   assert.equal(await canConnect(port), false);
   assert.throws(() => process.kill(startedPid, 0), { code: 'ESRCH' });
   const fresh = (await request(settings(component.id))).payload;
@@ -317,7 +323,7 @@ test('live Purpur and LuckPerms generate the settings consumed by the ordinary A
   const aiInput = await pluginSettingsTranslationInput({ services, instanceId, componentId: component.id, file: 'config.yml', ifMatch: result.payload.etag });
   assert.ok(aiInput.fields.some((field) => field.key === 'temporary-add-behaviour' && field.description));
   assert.ok(aiInput.fields.every((field) => !Object.hasOwn(field, 'value')));
-  t.diagnostic(JSON.stringify({ plugin: name, pluginSha, coreSha: pin.localDigest.sha256, javaMajor: runtime.major, generatedBytes: Buffer.byteLength(original), launchReady: true, gracefulStop: true, portReleased: true, originalUneditedSpansPreserved: true }));
+  t.diagnostic(JSON.stringify({ plugin: name, pluginSha, coreSha: pin.localDigest.sha256, javaMajor: runtime.major, generatedBytes: Buffer.byteLength(original), launchReady: true, gracefulStop: true, stopStatus: stopped.status, saveEvidence: reason, portReleased: true, originalUneditedSpansPreserved: true }));
 });
 
 function canConnect(port) {

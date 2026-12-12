@@ -193,7 +193,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | PATCH | `/api/v1/instances/{id}` | operate | 改名/端口（未运行）/描述；`If-Match` |
 | DELETE | `/api/v1/instances/{id}` | admin | 默认仅删除已停实例，需 `?confirm=<name>`；数据默认保留并提示 |
 | GET | `/api/v1/instances/{id}/startup-eligibility` | read + 实例 ACL | 启动候选预检；`notGuarantee:true`，返回 checks 和当前 receipt 摘要，无本机路径，不读 JAR 内容 |
-| POST | `/api/v1/instances/{id}/actions` | operate | `start` 需要 `trustJar:true` 和当前 `coreReceiptId`。支持 `stop`。运行中的实例支持 `restart`，复用启动凭证，在同一实例锁内先确认保存和正常退出再启动。 `save` 与该实例的快照、恢复及自动保存串行，游戏确认后返回 `result.saved:true`。 |
+| POST | `/api/v1/instances/{id}/actions` | operate | `start` 需要 `trustJar:true` 和当前 `coreReceiptId`。支持正常停服 `stop` 和单独的强制结束 `kill`，均限定授权实例。运行中的实例支持 `restart`，复用启动凭证，在同一实例锁内先确认保存和正常退出再启动。 `save` 与该实例的快照、恢复及自动保存串行，游戏确认后返回 `result.saved:true`。 |
 | GET | `/api/v1/instances/{id}/logs` | read | `?limit=1…200` 返回最近日志。指定 `cursor` 时从该序号之后顺序返回，分页使用响应中最后一条记录的 `seq`。 |
 | GET | `/api/v1/instances/{id}/logs/stream` | read | SSE 实时日志（Last-Event-ID） |
 | POST | `/api/v1/instances/{id}/console` | operate | `{command}` 写 stdin，审计；返回 `{accepted:true}`，回显走日志流 |
@@ -385,11 +385,15 @@ interface CoreSaveAdapter {
   quiesce(): Promise<{ evidence: string }>
   release(): Promise<void>
 }
-runtime.stop(instanceId, { graceful: boolean, timeoutMs: number }):
-  Promise<{ stopped: boolean, pid: number | null }>
+runtime.stop(instanceId, { graceful: true, timeoutMs: number }):
+  Promise<{ stopped: boolean, pid: number | null, graceful: boolean,
+            state: "stopping" | "stopped" | "failed", save: "confirmed" | "unconfirmed" }>
 ```
 
 - 回显文本/正则由核心适配器维护，storage 不硬编码 `save-all flush` 等文本。
+- 仅当 `capabilities.actions.stopTracking` 为真才使用短等待。普通 `stop` 可省略参数或传 `graceful:true`，`graceful:false` 返回 400。等待时间 `timeoutMs` 为 1–120000 的整数，默认 15000。重复请求共享对同一进程的一次停服命令，分别等待。超时和客户端断线均不会升级为强制结束。
+- HTTP 202 的 `result.state=stopping` 表示仍在等待。用实例详情或事件确认最终状态。200 表示已结束，只有 `graceful:true` 且 `save:confirmed` 才能确认保存。未收到回执仍可能正常退出。详情中的 `stateReason` 区分 `stop-save-confirmed`、`stop-save-unconfirmed`、`stop-forced` 和 `stop-write-failed`。异常退出或写入失败返回 409。
+- `restart` 最多等待旧进程 60 秒。未确认保存并正常退出时返回 409 和 `details.code=RESTART_STOP_UNCONFIRMED`，即使稍后退出也不会自动启动。独立的 `kill` 校验权限、进程归属和热备互斥后才发送信号，等待退出后报告 `killed`，仍在等待返回 202。不会据此确认保存。
 - `stop` 内部按 `pid + start_token + 所有权` 校验，storage 不得自行 kill。
 - 事件仍走 `/api/v1/events`，`topics=storage` 过滤。
 

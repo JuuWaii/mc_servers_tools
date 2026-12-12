@@ -180,3 +180,40 @@ it("同一个主按钮在运行时为停止，只在运行中提供重启，并�
   await user.click(restart);
   await waitFor(() => expect(api.performAction).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "restart", trustJar: true, coreReceiptId: "receipt-1" }));
 });
+
+describe("正常停服", () => {
+  it.each([
+    [{ state: "stopping", stopped: false }, "正在停服，等待进程退出。可在概览查看进度。"],
+    [{ stopped: true, graceful: true, save: "confirmed" }, "实例已停止，世界保存已确认。"],
+    [{ stopped: true, graceful: true, save: "unconfirmed" }, "实例已停止，未确认世界保存，请查看日志。"],
+    [{ stopped: true, forced: true }, "实例已停止，未确认世界保存，请查看日志。"],
+  ] as const)("按实际结果提示 %o", async (result, expected) => {
+    const api = makeApi(async () => eligibility());
+    api.performAction.mockResolvedValue({ result });
+    const meta = { capabilities: { actions: { stop: true, stopTracking: true } } } as unknown as Meta;
+    const notify = vi.fn(), changed = vi.fn();
+    const user = userEvent.setup();
+    render(<InstanceActions api={api} instance={{ ...instance, state: "running" }} meta={meta}
+      onChanged={changed} onNotify={notify} onOpenBinding={() => {}} />);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    await user.click(screen.getByRole("button", { name: "停止实例" }));
+    expect(api.performAction).toHaveBeenCalledExactlyOnceWith(instance.id, { action: "stop", timeoutMs: 3000 });
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it("旧后端不缩短等待时间，断线后刷新真实状态，不重发", async () => {
+    const api = makeApi(async () => eligibility());
+    api.performAction.mockRejectedValue(new TypeError("network unavailable"));
+    const notify = vi.fn(), changed = vi.fn();
+    const user = userEvent.setup();
+    render(<InstanceActions api={api} instance={{ ...instance, state: "running" }} meta={baseMeta}
+      onChanged={changed} onNotify={notify} onOpenBinding={() => {}} />);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    await user.click(screen.getByRole("button", { name: "停止实例" }));
+    expect(api.performAction).toHaveBeenCalledExactlyOnceWith(instance.id, { action: "stop" });
+    expect(notify).not.toHaveBeenCalled();
+    expect(changed).toHaveBeenCalledOnce();
+    expect(screen.getByText(/停服结果未确认/)).toBeInTheDocument();
+  });
+});

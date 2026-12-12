@@ -181,17 +181,18 @@ export function InstanceActions({
     setBusy(true);
     setError(null);
     try {
-      const result = await api.performAction(instance.id, { action: "stop" });
-      if (result.result?.stopped === false) {
-        onChanged();
-        throw new Error("尚未确认实例进程退出，请查看实例状态。");
-      }
-      onNotify(result.result?.stopped ? "实例已停止。" : "已提交停止请求。");
+      // Older managers can escalate on timeout. Never shorten their deadline.
+      const { result } = await api.performAction(instance.id,
+        capabilities?.stopTracking ? { action: "stop", timeoutMs: 3000 } : { action: "stop" });
+      onNotify(result?.stopped
+        ? result.graceful && result.save === "confirmed" ? "实例已停止，世界保存已确认。" : "实例已停止，未确认世界保存，请查看日志。"
+        : result?.state === "stopping" ? "正在停服，等待进程退出。可在概览查看进度。"
+        : "尚未确认进程退出，请核对实例状态。");
       close();
-      onChanged();
     } catch (caught) {
-      setError(caught);
+      setError(caught instanceof ApiError ? caught : new Error("停服结果未确认，请刷新实例状态并检查日志。"));
     } finally {
+      onChanged();
       setBusy(false);
     }
   }
@@ -201,8 +202,9 @@ export function InstanceActions({
   const componentError = [detailCode, code].find((value): value is string =>
     typeof value === "string" && value.startsWith("COMPONENT_JOURNAL_"));
   const cause = error instanceof ApiError ? error.details?.reason : null;
-  const repair = repairFor(detailCode) ?? repairFor(cause) ?? repairFor(code);
-  const errorHint = code === "FORBIDDEN" ? "当前会话没有操作权限。"
+  const repair = detailCode === "RESTART_STOP_UNCONFIRMED" ? "logs" : repairFor(detailCode) ?? repairFor(cause) ?? repairFor(code);
+  const errorHint = detailCode === "RESTART_STOP_UNCONFIRMED" ? "未启动新进程。请等待旧进程退出，核对保存日志后再手动启动。"
+    : code === "FORBIDDEN" ? "当前会话没有操作权限。"
     : code === "EULA_REQUIRED" || code === "EULA_CONSENT_REQUIRED" ? "请在服务器所在 Mac 上确认本实例的协议。"
     : repair === "properties" ? "请停服后核对端口和监听设置，再重新启动。" : null;
 
@@ -374,7 +376,7 @@ export function InstanceActions({
             <Button variant="secondary" onClick={close} disabled={busy} data-cancel="true">
               取消
             </Button>
-            <Button variant="danger" onClick={() => void stop()} disabled={busy}>
+            <Button variant="danger" onClick={() => void stop()} disabled={busy || !canStop}>
               {busy ? "提交中…" : "停止实例"}
             </Button>
           </>
@@ -383,10 +385,11 @@ export function InstanceActions({
         {error ? (
           <div>
             <ErrorState error={error} compact />
+            {repairs?.logs && <Button onClick={() => { close(); repairs.logs?.(); }}>查看日志</Button>}
             {errorHint ? <p className="inline-note">{errorHint}</p> : null}
           </div>
         ) : (
-          <p className="section-hint">实例会先处理正常停服；进程状态与日志可在本实例查看。</p>
+          <p className="section-hint">{capabilities?.stopTracking ? "服务器将保存世界并退出。等待时间较长时会继续跟踪进程，不会自动强制结束。" : "请在实例概览和日志中核对停服结果。"}</p>
         )}
       </Dialog>
     </>

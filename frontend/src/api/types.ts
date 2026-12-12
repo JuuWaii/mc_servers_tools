@@ -141,7 +141,7 @@ export interface InstanceResponse {
 export interface Capabilities {
   instances: { create: boolean; list: boolean; get: boolean };
   events: { sse: boolean; replay: boolean; topics: boolean };
-  actions?: { start: boolean; stop: boolean; restart?: boolean; save?: boolean; kill: boolean };
+  actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   marketplace?: boolean;
   downloadSources?: boolean;
@@ -311,6 +311,7 @@ export interface LogsPage {
 
 export interface ActionRequest {
   action: "start" | "stop" | "restart" | "kill";
+  timeoutMs?: number;
   /** task43: start 必须绑定当前 active receipt；不发送 EULA 布尔。 */
   coreReceiptId?: string;
   trustJar?: boolean;
@@ -319,7 +320,7 @@ export interface ActionRequest {
 export interface ActionResponse {
   accepted?: boolean;
   operation?: OperationLike;
-  result?: { stopped?: boolean; pid?: number; previousPid?: number; save?: string };
+  result?: { state?: string; graceful?: boolean; forced?: boolean; killed?: boolean; stopped?: boolean; pid?: number; previousPid?: number; save?: string };
   instance?: InstanceDetail;
 }
 

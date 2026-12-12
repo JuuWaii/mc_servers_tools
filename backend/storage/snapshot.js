@@ -466,7 +466,7 @@ export class SnapshotService {
   async stopInstance(instanceId, timeoutMs) {
     if (typeof this.runtime.stop !== 'function') throw STORAGE_ERRORS.STOP_FAILED({ instanceId, reason: 'runtime-stop-unavailable' });
     const res = await this.runtime.stop(instanceId, { graceful: true, timeoutMs });
-    if (!res?.stopped) throw STORAGE_ERRORS.STOP_FAILED({ instanceId, result: res });
+    if (!res?.stopped || res.graceful === false) throw STORAGE_ERRORS.STOP_FAILED({ instanceId, result: res });
     return res;
   }
 

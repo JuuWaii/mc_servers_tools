@@ -92,6 +92,12 @@ export function InstancePage({
   const instance = state.data;
   const check = useStartupCheck(api, instance, meta);
   const [taskRevision, setTaskRevision] = useState("");
+  // Follow a late exit even without a live event stream.
+  useEffect(() => {
+    if (instance?.state !== "stopping" || state.status !== "success") return;
+    const timer = window.setTimeout(reload, 2000);
+    return () => window.clearTimeout(timer);
+  }, [instance?.state, state.status, state.loadedAtMs, reload]);
   const section = focus?.kind;
   useEffect(() => {
     if (!section || section === "log" || section === "task" || !instance) return;
@@ -252,11 +258,19 @@ export function InstancePage({
             <strong>上次进程异常退出</strong>
             {repairs.logs && <Button onClick={repairs.logs}>查看启动日志</Button>}
           </div>}
+          {instance.state === "stopped" && instance.stateReason === "stop-save-confirmed" &&
+            <p className="section-hint" role="status">上次停服已确认世界保存。</p>}
+          {((instance.state === "stopped" && ["stop-save-unconfirmed", "stop-forced"].includes(instance.stateReason ?? "")) ||
+            (running && instance.stateReason === "stop-write-failed")) && <div className="instance-line instance-interrupted" role="status">
+            <strong>{running ? "停服命令发送失败，进程仍在运行" : instance.stateReason === "stop-forced"
+              ? "上次强制结束，未确认世界保存" : "进程已退出，未确认世界保存"}</strong>
+            {repairs.logs && <Button onClick={repairs.logs}>查看停服日志</Button>}
+          </div>}
           {launchable && meta && <LaunchChecklist check={check} instance={instance} meta={meta} repairs={repairs} />}
           {running && meta && <ConnectionLine key={`port-${instance.id}`} api={api} instance={instance} meta={meta}
             copy={text => void copy(text, "本机连接地址")} />}
           {!running && !launchable && <div className="instance-line" role="status">
-            <span>{{ starting: "正在启动，等待服务器就绪", stopping: "正在保存并停止服务器", installing: "正在安装实例",
+            <span>{{ starting: "正在启动，等待服务器就绪", stopping: instance.stateReason === "kill-requested" ? "已请求强制结束，等待进程退出" : "正在保存并停止服务器，请等待进程退出", installing: "正在安装实例",
               restoring: "正在恢复存档", unknown: "暂时无法确认进程状态" }[instance.state as "starting" | "stopping" | "installing" | "restoring" | "unknown"]}</span>
             {repairs.logs && <Button onClick={repairs.logs}>查看日志</Button>}
           </div>}

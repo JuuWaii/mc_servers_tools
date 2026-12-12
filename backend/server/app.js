@@ -452,16 +452,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         return sendJson(res, 200, { action, result }, requestId);
       }
       if (action === 'stop') {
-        const result = await services.processManager.stop(instanceId, body, ctx2);
-        return sendJson(res, 200, { action, result }, requestId);
+        const result = await services.processManager.stop(instanceId, {
+          graceful: body.graceful, gracefulOnly: body.gracefulOnly, timeoutMs: body.timeoutMs,
+        }, ctx2);
+        if (result.state === 'failed') {
+          throw new ApiError('INSTANCE_STOP_FAILED', result.stopped ? '进程已退出，但未能正常停服' : '未确认停服，请检查实例状态',
+            { status: 409, details: result });
+        }
+        return sendJson(res, result.state === 'stopping' ? 202 : 200, { action, result }, requestId);
       }
       if (action === 'save' && services.scheduler) {
         const result = await services.scheduler.saveNow(instanceId, ctx2);
         return sendJson(res, 200, { action, result }, requestId);
       }
       if (action === 'kill') {
-        const result = services.processManager.kill(instanceId, ctx2);
-        return sendJson(res, 200, { action, result }, requestId);
+        const result = await services.processManager.kill(instanceId, ctx2);
+        return sendJson(res, result.state === 'stopping' ? 202 : 200, { action, result }, requestId);
       }
       throw ERRORS.ACTION_UNSUPPORTED(String(action));
     }
@@ -1150,7 +1156,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
     capabilities: {
       instances: { create: true, list: true, get: true },
       events: { sse: true, replay: true, topics: true },
-      actions: { start: true, stop: true, restart: Boolean(services.processManager?.restart), save: Boolean(services.scheduler), kill: true },
+      actions: { start: true, stop: true, stopTracking: true, restart: Boolean(services.processManager?.restart), save: Boolean(services.scheduler), kill: true },
       instanceTasks: Boolean(services.operations?.listForInstance),
       startupEligibility: true,
       portStatus: Boolean(services.processManager?.portStatus),

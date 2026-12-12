@@ -26,6 +26,7 @@ import {
   recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
 } from './generation-launch.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
+import { StopAttempt, stopTimeout } from './stop-attempt.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import {
   acquireInstanceLock,
@@ -654,10 +655,10 @@ export class ProcessManager {
       }
       const replacement = this.memory.reserve(instance, binding);
       try {
-        const stop = await this._stopLocked(instanceId, { gracefulOnly: true }, { actor, requestId });
+        const stop = await this._stopLocked(instanceId, { gracefulOnly: true, timeoutMs: 60000 }, { actor, requestId });
         if (!stop.stopped || !stop.graceful || stop.save !== 'confirmed') {
           throw ERRORS.CONFLICT('未能确认保存和正常退出，重启未继续', {
-            code: 'RESTART_STOP_UNCONFIRMED', stopped: stop.stopped, save: stop.save,
+            code: 'RESTART_STOP_UNCONFIRMED', state: stop.state, stopped: stop.stopped, save: stop.save,
           });
         }
         const result = await this._startLocked(instanceId, input, { actor, requestId, ownerToken });
@@ -849,25 +850,7 @@ export class ProcessManager {
         && binding.resolvedVendor === 'Eclipse Adoptium' && binding.resolvedVersion === '17.0.21+9' && binding.resolvedArch === 'arm64',
     };
     this.children.set(instanceId, processRecord);
-    child.stdin.on('error', (error) => {
-      if (this.children.get(instanceId)?.child === child) {
-        this.bus.publish('process.console_unavailable', { instanceId, code: error.code ?? 'STREAM_ERROR' }, { instanceId });
-      }
-    });
-    const onOutput = (stream, chunk) => {
-      if (this.children.get(instanceId)?.child === child) this.onChunk(instanceId, stream, chunk);
-    };
-    child.stdout.on('data', (chunk) => {
-      const stop = processRecord.desktopStop;
-      if (stop && !stop.saved) {
-        stop.saved = stop.framer.read(chunk).some(({ text, truncated }) => !truncated &&
-          (isServerInfoMessage(text, STOP_SAVE_ACK)
-            || /^\[\d{2}:\d{2}:\d{2} INFO\]: ThreadedAnvilChunkStorage: All dimensions are saved$/.test(text)));
-      }
-      onOutput('stdout', chunk);
-    });
-    child.stderr.on('data', (chunk) => onOutput('stderr', chunk));
-    child.on('exit', (code, signal) => this.onExit(instanceId, code, signal));
+    this.observeChild(instanceId, processRecord);
     this.logBuffer(instanceId).enableDisk(path.join(instance.rootDir, 'logs', 'console.log'));
     this.audit.append({
       instanceId,
@@ -891,107 +874,140 @@ export class ProcessManager {
     return { pid: child.pid, state: 'running', startedAtMs: startedAt, jarSha256 };
   }
 
-  async stop(instanceId, { graceful = true, timeoutMs = 15000, lockOwnerToken = null, gracefulOnly = false } = {}, { actor = 'local-shell', requestId = null } = {}) {
-    if (!this.children.has(instanceId)) {
+  observeChild(instanceId, processRecord) {
+    const { child } = processRecord;
+    child.stdin.on('error', (error) => {
+      if (this.children.get(instanceId)?.child === child) {
+        this.bus.publish('process.console_unavailable', { instanceId, code: error.code ?? 'STREAM_ERROR' }, { instanceId });
+      }
+    });
+    const onOutput = (stream, chunk) => {
+      if (this.children.get(instanceId)?.child === child) this.onChunk(instanceId, stream, chunk);
+    };
+    child.stdout.on('data', (chunk) => {
+      const stop = processRecord.stopAttempt;
+      if (stop && !stop.forced && !stop.saved) {
+        stop.saved = stop.framer.read(chunk).some(({ text, truncated }) => !truncated &&
+          (isServerInfoMessage(text, STOP_SAVE_ACK)
+            || /^\[\d{2}:\d{2}:\d{2} INFO\]: ThreadedAnvilChunkStorage: All dimensions are saved$/.test(text)));
+      }
+      onOutput('stdout', chunk);
+    });
+    child.stderr.on('data', (chunk) => onOutput('stderr', chunk));
+    // 'exit' can precede the last save acknowledgement on stdout. Keep the
+    // old process pinned until its output has drained, including late exits.
+    child.once('close', (code, signal) => {
+      if (this.children.get(instanceId) === processRecord) this.onExit(instanceId, code, signal);
+    });
+  }
+
+  async stop(instanceId, { graceful = true, timeoutMs, lockOwnerToken = null, gracefulOnly = false } = {}, context = {}) {
+    const ms = stopTimeout(timeoutMs);
+    if (graceful !== true || typeof gracefulOnly !== 'boolean') {
+      throw ERRORS.BAD_REQUEST('普通停服只接受正常保存退出，请勿传入 graceful=false');
+    }
+    const rec = this.children.get(instanceId);
+    if (!rec) {
       this.reconcileOrdinaryProcesses(instanceId);
       this.assertNoDetachedProcess(instanceId);
       throw ERRORS.INSTANCE_NOT_RUNNING();
     }
     if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
-    const run = () => this._stopLocked(instanceId, { graceful, timeoutMs, gracefulOnly }, { actor, requestId });
+    // Hold the mutation lock for the request itself. The process lifetime
+    // record and stopping state remain authoritative after each waiter leaves.
+    const run = () => {
+      if (this.children.get(instanceId) !== rec) throw ERRORS.INSTANCE_NOT_RUNNING();
+      return this._requestStopLocked(instanceId, { gracefulOnly }, context);
+    };
+    let attempt;
     if (lockOwnerToken) {
-      // Nested path used by storage restore: exact live token + compatible
-      // operation; never a boolean bypass.
       this.locks.assertOwned(instanceId, lockOwnerToken, { purpose: 'storage-write' });
-      return run();
+      attempt = run();
+    } else {
+      attempt = await this.locks.withLock(instanceId, {
+        purpose: 'stop', waitMs: 2000, operationId: `stop:${instanceId}`,
+      }, run);
     }
-    return this.locks.withLock(instanceId, {
-      purpose: 'stop', waitMs: 2000, operationId: `stop:${instanceId}`,
-    }, run);
+    return attempt.wait(ms);
   }
 
-  async _stopLocked(instanceId, { graceful = true, timeoutMs = 15000, gracefulOnly = false } = {}, { actor = 'local-shell', requestId = null } = {}) {
+  // Restart retains its existing start lock across stop, proof and replacement.
+  _stopLocked(instanceId, { gracefulOnly, timeoutMs }, context) {
+    const ms = stopTimeout(timeoutMs);
+    return this._requestStopLocked(instanceId, { gracefulOnly }, context).wait(ms);
+  }
+
+  _requestStopLocked(instanceId, { gracefulOnly }, { actor = 'local-shell', requestId = null } = {}) {
     const rec = this.requireChildren(instanceId);
     this.assertHotControl(instanceId);
+    if (rec.stopAttempt && (rec.child.exitCode !== null || rec.child.signalCode !== null)) return rec.stopAttempt;
     this.verifyIdentity(instanceId);
     if (gracefulOnly && (!rec.procStartText || readProcStartText(rec.child.pid) !== rec.procStartText)) {
       throw ERRORS.PROCESS_IDENTITY_MISMATCH({ reason: 'shutdown-unverified' });
     }
-    const desktopStop = gracefulOnly ? { saved: false, delivered: false, framer: new LogLineFramer() } : null;
-    if (desktopStop) rec.desktopStop = desktopStop;
-    const outputClosed = gracefulOnly ? waitForChildEvent(rec.child, 'close', timeoutMs) : null;
+    if (rec.stopAttempt) return rec.stopAttempt;
+    const unavailable = () => new ApiError('INSTANCE_STOP_WRITE_FAILED', '未能向游戏发送停服命令，请检查控制台连接和实例状态', { status: 409 });
+    if (!rec.child.stdin?.writable || rec.child.stdin.destroyed) throw unavailable();
+    const attempt = new StopAttempt(rec.child.pid, new LogLineFramer());
+    const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
+    this.instances.setState(instanceId, 'stopping', 'stop-requested', Date.now());
+    rec.stopAttempt = attempt;
     rec.stopping = true;
-    this.instances.setState(instanceId, 'stopping', null, Date.now());
-    this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
-    if (graceful && rec.child.stdin.writable) {
-      try {
-        const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
-        if (generationStop) rec.generationStop = generationStop;
-        rec.child.stdin.write('stop\n', error => {
-          if (generationStop) generationStop.delivered = !error;
-          if (desktopStop) desktopStop.delivered = !error;
-        });
-      } catch {
-        /* ignore */
+    rec.generationStop = generationStop;
+    const written = error => {
+      if (rec.stopAttempt !== attempt || attempt.forced || attempt.outcome) return;
+      if (!error) {
+        attempt.delivered = true;
+        if (generationStop) generationStop.delivered = true;
+        return;
       }
-    }
-    const exited = await waitForExit(rec.child, timeoutMs);
-    if (outputClosed) {
-      const closed = await outputClosed;
-      const stopped = rec.child.exitCode !== null || rec.child.signalCode !== null;
-      const clean = stopped && desktopStop.delivered && rec.child.exitCode === 0 && rec.child.signalCode === null;
-      rec.desktopStop = null;
-      this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { graceful, timeoutMs, stopped }, requestId });
-      return { stopped: stopped && closed, pid: rec.child.pid, graceful: clean && closed, save: clean && desktopStop.saved ? 'confirmed' : 'unconfirmed' };
-    }
-    if (!exited) {
+      if (this.children.get(instanceId) !== rec || rec.child.exitCode !== null || rec.child.signalCode !== null) return;
+      rec.stopAttempt = null;
       rec.generationStop = null;
-      try {
-        rec.child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
-      const term = await waitForExit(rec.child, 5000);
-      if (!term) {
-        try {
-          rec.child.kill('SIGKILL');
-        } catch {
-          /* ignore */
-        }
-        await waitForExit(rec.child, 5000);
-      }
-    }
-    this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { graceful, timeoutMs }, requestId });
-    const stopped = rec.child.exitCode !== null || rec.child.signalCode !== null;
-    return { stopped, pid: rec.child.pid ?? null };
+      rec.stopping = false;
+      attempt.complete({ state: 'failed', stopped: false, pid: attempt.pid, graceful: false, save: 'unconfirmed' });
+      this.instances.setState(instanceId, 'running', 'stop-write-failed', Date.now());
+      this.bus.publish('instance.state', { instanceId, state: 'running', reason: 'stop-write-failed' }, { instanceId });
+    };
+    this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
+    try { rec.child.stdin.write('stop\n', written); }
+    catch (error) { written(error); throw unavailable(); }
+    this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { pid: attempt.pid, graceful: true }, requestId });
+    return attempt;
   }
 
   async kill(instanceId, { actor = 'local-shell', requestId = null, lockOwnerToken = null } = {}) {
-    if (!this.children.has(instanceId)) throw ERRORS.INSTANCE_NOT_RUNNING();
+    const rec = this.requireChildren(instanceId);
     if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
-    const run = () => this._killLocked(instanceId, { actor, requestId });
+    const run = () => {
+      if (this.children.get(instanceId) !== rec) throw ERRORS.INSTANCE_NOT_RUNNING();
+      this.assertHotControl(instanceId);
+      this.verifyIdentity(instanceId);
+      if (rec.stopAttempt?.forced) return rec.stopAttempt;
+      let sent = false;
+      try { sent = rec.child.kill('SIGKILL'); } catch { /* Refusal is not an exit. */ }
+      if (!sent) throw ERRORS.PROCESS_IDENTITY_MISMATCH({ reason: 'kill-failed' });
+      const attempt = rec.stopAttempt ?? new StopAttempt(rec.child.pid, null);
+      attempt.forced = true;
+      rec.stopAttempt = attempt;
+      rec.stopping = true;
+      rec.generationStop = null;
+      this.instances.setState(instanceId, 'stopping', 'kill-requested', Date.now());
+      this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
+      this.audit.append({ instanceId, actor, action: 'instance.kill', detail: { pid: rec.child.pid }, requestId });
+      return attempt;
+    };
+    let attempt;
     if (lockOwnerToken) {
       this.locks.assertOwned(instanceId, lockOwnerToken, { purpose: 'storage-write' });
-      return run();
+      attempt = run();
+    } else {
+      attempt = await this.locks.withLock(instanceId, {
+        purpose: 'stop', waitMs: 2000, operationId: `kill:${instanceId}`,
+      }, run);
     }
-    return this.locks.withLock(instanceId, {
-      purpose: 'stop', waitMs: 2000, operationId: `kill:${instanceId}`,
-    }, run);
-  }
-
-  _killLocked(instanceId, { actor = 'local-shell', requestId = null } = {}) {
-    const rec = this.requireChildren(instanceId);
-    this.assertHotControl(instanceId);
-    this.verifyIdentity(instanceId);
-    rec.stopping = true;
-    rec.generationStop = null;
-    try {
-      rec.child.kill('SIGKILL');
-    } catch (error) {
-      throw ERRORS.PROCESS_IDENTITY_MISMATCH({ reason: 'kill-failed', message: error.message });
-    }
-    this.audit.append({ instanceId, actor, action: 'instance.kill', detail: { pid: rec.child.pid }, requestId });
-    return { killed: true, pid: rec.child.pid ?? null };
+    const result = await attempt.wait(5000);
+    return { ...result, killed: result.stopped && rec.child.signalCode === 'SIGKILL' };
   }
 
   assertHotControl(instanceId, hotOwner = null) {
@@ -1021,6 +1037,7 @@ export class ProcessManager {
     this.assertHotControl(instanceId, hotOwner);
     const current = this.children.get(instanceId);
     if (!current) throw ERRORS.INSTANCE_NOT_RUNNING();
+    if (current.stopping) throw ERRORS.CONFLICT('正在停服，不能发送新命令', { code: 'INSTANCE_STOPPING' });
     if (expectedRec && current !== expectedRec) {
       throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝把 console 命令发给新进程', { status: 409 });
     }
@@ -1238,8 +1255,11 @@ export class ProcessManager {
     this.children.delete(instanceId);
     this.logFramers.delete(`${instanceId}:stdout`);
     this.logFramers.delete(`${instanceId}:stderr`);
-    const state = wasStopping ? 'stopped' : code === 0 ? 'stopped' : 'crashed';
-    const reason = state === 'crashed' ? `exit code ${code}${signal ? ` signal ${signal}` : ''}` : null;
+    const outcome = rec?.stopAttempt?.exitResult(code, signal);
+    const state = outcome ? (outcome.state === 'failed' ? 'crashed' : 'stopped') : code === 0 ? 'stopped' : 'crashed';
+    const reason = state === 'crashed' ? `exit code ${code}${signal ? ` signal ${signal}` : ''}`
+      : outcome?.forced ? 'stop-forced'
+        : outcome ? 'stop-save-' + outcome.save : null;
     const writeState = () => this.instances.setState(instanceId, state, reason, Date.now());
     const exitLine = `process exited code=${code} signal=${signal ?? 'none'} state=${state}`;
     let logged = false;
@@ -1262,6 +1282,7 @@ export class ProcessManager {
           runId: rec.runId, pid: rec.child.pid, startToken: rec.startToken,
         }, writeState, cleanStop);
       } catch {
+        rec.stopAttempt?.complete({ ...outcome, stopped: false, state: 'failed', graceful: false, save: 'unconfirmed' });
         this.bus.publish('process.recovery_required', { instanceId, reason: 'exit_bookkeeping' }, { instanceId });
         return;
       }
@@ -1271,7 +1292,8 @@ export class ProcessManager {
       writeState();
     }
     if (!logged) this.appendLog(instanceId, 'system', exitLine);
-    this.bus.publish('instance.state', { instanceId, state, code, signal }, { instanceId });
+    rec?.stopAttempt?.complete(outcome);
+    this.bus.publish('instance.state', { instanceId, state, code, signal, reason }, { instanceId });
   }
 }
 
@@ -1298,23 +1320,4 @@ function readProcStartText(pid) {
   } catch {
     return null;
   }
-}
-
-function waitForExit(child, timeoutMs) {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-  return waitForChildEvent(child, 'exit', timeoutMs);
-}
-
-function waitForChildEvent(child, event, timeoutMs) {
-  return new Promise(resolve => {
-    const done = () => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    const timer = setTimeout(() => {
-      child.off(event, done);
-      resolve(false);
-    }, timeoutMs);
-    child.once(event, done);
-  });
 }
