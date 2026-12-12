@@ -40,10 +40,13 @@ test('live fixture requires authorization and rejects changed bytes, linked file
 test('an isolated desktop challenge records only the designated fresh instance, without any game or download', {
   skip: process.platform !== 'darwin',
 }, async t => {
+  const app = process.env.MC001_PACKAGE_APP && fs.realpathSync(process.env.MC001_PACKAGE_APP);
+  const main = app ? path.join(app, 'Contents/Resources/backend/server/main.js')
+    : fileURLToPath(new URL('../../backend/server/main.js', import.meta.url));
+  if (app) assert.equal(fs.realpathSync(process.execPath), path.join(app, 'Contents/Resources/runtime/node'));
   const fixture = isolatedEulaFixture('--authorized-fabric-test-eula');
   const { data, nonce } = fixture;
   const token = randomBytes(32).toString('hex');
-  const main = fileURLToPath(new URL('../../backend/server/main.js', import.meta.url));
   const daemon = spawn(process.execPath, [main], { cwd: data, stdio: 'ignore', env: {
     PATH: process.env.PATH, HOME: data, MC001_TOKEN: token, MC001_SHELL_NONCE: nonce, MC001_DATA_DIR: data, MC001_PORT: '0',
   } });

@@ -52,6 +52,22 @@ sh tests/run-portable.sh
 
 [隔离验收](tests/acceptance)含真实服务端和桌面包相关用例。停服导入和核心准备可使用经校验的 Vanilla 1.20.4 和 Paper 1.20.4 build 499。真实开服须在隔离实例上确认 EULA。报告验证结果时说明所测提交、架构、失败或跳过的用例。
 
+### 使用本地应用做串行验收
+
+需要已授权的隔离开服环境。在与应用同一提交的干净检出中准备测试工件，把 `APP` 指向该架构的 `MC-001.app` 绝对路径，保留相邻的 `.manifest.release.json`。每个架构单独执行，避免不同进程争用固定测试端口。
+
+```sh
+MC001_PACKAGE_APP="$APP" MC001_MANAGED_MIGRATION_TEST_APP="$APP" \
+  "$APP/Contents/Resources/runtime/node" --test --test-concurrency=1 tests/acceptance/*.test.mjs
+git status --short
+```
+
+使用包内 Node。进程门禁、受管迁移和隔离 EULA 用例会使用指定包的后端，其余用例按各自入口读取源码或夹具。记录测试总数、跳过原因和对应架构。缺少真实工件的跳过项不能算实服通过。
+
+[Paper 到 Purpur 试服](tests/acceptance/round103-real-purpur-trial.mjs)使用本地 Paper 1.21.4 build 232、Purpur 1.21.4 build 2416 和 Temurin 21。可预置 `.local/acceptance/artifacts/vanilla-1.21.4/server.jar`，脚本先校验 SHA-256 再注入临时目录。缺失时启动器可能自行联网。试服证明写入 `tests/acceptance/evidence/round104-real-purpur-attestation.json`，Git 仅忽略这一份生成文件。用全新检出防止覆盖以往结果。
+
+另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
+
 ## 下载验证
 
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
