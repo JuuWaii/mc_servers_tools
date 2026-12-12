@@ -406,7 +406,7 @@ export function InstancePage({
           </nav>}
           <InstanceTasksPanel key={instance.id} api={api} instanceId={instance.id} instanceName={instance.name}
             taskId={focus?.kind === "task" ? focus.id : undefined}
-            repairs={{ java: repairs.java, core: repairs.core, components: repairs.components,
+            repairs={{ java: repairs.java, core: repairs.core, components: repairs.components, migration: repairs.migration,
               archive: capabilityOf("archive") ? () => onTabChange("archive") : undefined }}
             onOpenTask={id => onTabChange("tasks", id ? { kind: "task", id } : undefined)}
             onOpenLogs={!nativeMenu && meta?.capabilities.logs && focus?.kind === "task" ? () => {

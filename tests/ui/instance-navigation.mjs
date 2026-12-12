@@ -52,6 +52,11 @@ const runningTask = operations.create({ kind: "runtime.provision", instanceId: a
 db.prepare("UPDATE operation SET state='running', progress_json=? WHERE id=?").run(
   JSON.stringify({ phase: "download", bytes: 1048576, total: 4194304 }), runningTask.id,
 );
+const terminal = db.prepare("UPDATE operation SET state='succeeded', progress_json=?, created_at_ms=updated_at_ms-? WHERE id=?");
+const backup = operations.create({ kind: "storage.snapshot.create", instanceId: a.id });
+terminal.run(JSON.stringify({ phase: "hash", done: 12, total: 12 }), 4500, backup.id);
+const clone = operations.create({ kind: "instance.clone", instanceId: a.id });
+terminal.run(JSON.stringify({ phase: "verify", done: 20, total: 20 }), 66000, clone.id);
 const peerTask = operations.create({ kind: "storage.restore", instanceId: b.id });
 db.prepare("UPDATE operation SET state='failed',error_json=? WHERE id=?").run(JSON.stringify({ code: "FIXTURE_CHECKSUM" }), firstTask.id);
 const logs = new Map([[a.id, new LogBuffer({ capacity: 300 })], [b.id, new LogBuffer()]]);
@@ -231,17 +236,32 @@ try {
   await until(() => click("查看任务"), "open tasks from players");
   await until(() => evaluate(`(() => {
     const rows = document.querySelectorAll(".instance-task-row");
-    return rows.length === 2 && [...rows].every(row => row.querySelector("time[datetime]") &&
+    return rows.length === 4 && [...rows].every(row => row.querySelector("time[datetime]") &&
        row.querySelector(".instance-task-row__object").textContent === "Navigation A") &&
        [...rows].some(row => row.textContent.includes("FIXTURE_CHECKSUM")) &&
        [...rows].some(row => row.textContent.includes("1.0 MiB / 4.0 MiB"));
   })()`), "message rows show instance, timestamp, error and byte progress");
+  const summaries = await evaluate(`[...document.querySelectorAll(".instance-task-row__summary")].map(row => row.textContent)`);
+  assert.ok(summaries.some(summary => summary.includes("备份已创建") && summary.includes("4 秒")), JSON.stringify(summaries));
+  assert.ok(summaries.some(summary => summary.includes("副本已创建") && summary.includes("1 分 6 秒")), JSON.stringify(summaries));
+  assert.ok(summaries.every(summary => !/hash|校验|12 \/ 12|20 \/ 20/.test(summary) || summary.includes("FIXTURE_CHECKSUM")));
   await checkHeader(1024, false);
   await checkHeader(1280, false);
   if (process.env.MC001_TASKS_DESKTOP_SCREENSHOT) {
     const { data } = await send("Page.captureScreenshot", { format: "png" });
     writeFileSync(process.env.MC001_TASKS_DESKTOP_SCREENSHOT, Buffer.from(data, "base64"));
   }
+  await until(() => click("创建备份"), "open successful backup detail");
+  await until(() => focused("instance-task-detail-title"), "focus backup detail");
+  const backupDetails = await evaluate('document.querySelector("#instance-task-detail").innerText');
+  assert.match(backupDetails, /备份已创建/);
+  assert.match(backupDetails, /4 秒/);
+  assert.doesNotMatch(backupDetails, /hash|12 \/ 12|阶段|进度/);
+  if (process.env.MC001_TASK_DETAIL_SCREENSHOT) {
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_TASK_DETAIL_SCREENSHOT, Buffer.from(data, "base64"));
+  }
+  await until(() => click("关闭详情"), "return from backup detail");
   const filter = value => evaluate(`(() => {
     const select = document.querySelector("#panel-tasks select");
     select.value = ${q(value)};
@@ -251,7 +271,7 @@ try {
   await filter("failed");
   await until(() => evaluate('document.querySelectorAll(".instance-task-row").length === 1'), "failed tasks filter");
   await filter("");
-  await until(() => evaluate('document.querySelectorAll(".instance-task-row").length === 2'), "restored all tasks filter");
+  await until(() => evaluate('document.querySelectorAll(".instance-task-row").length === 4'), "restored all tasks filter");
   await until(() => click("安装组件"), "open first instance task");
   await until(() => focused("instance-task-detail-title"), "task heading focus");
   assert.ok(await text("FIXTURE_CHECKSUM"));
@@ -288,7 +308,7 @@ try {
   await evaluate('document.getElementById("tab-console").focus()');
   await key("End", 35);
   await until(() => evaluate('document.activeElement.id === "tab-tasks" && document.activeElement.getAttribute("aria-selected") === "true"'), "End selects last enabled tab");
-  await until(() => evaluate(`[...document.querySelectorAll(".instance-task-row")].length === 2 &&
+  await until(() => evaluate(`[...document.querySelectorAll(".instance-task-row")].length === 4 &&
     [...document.querySelectorAll(".instance-task-row")].every(row =>
     row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right <= 375)`), "compact task rows fit a narrow viewport");
   if (process.env.MC001_INSTANCE_HEADER_NARROW_SCREENSHOT) {
@@ -297,7 +317,7 @@ try {
     writeFileSync(process.env.MC001_INSTANCE_HEADER_NARROW_SCREENSHOT, Buffer.from(data, "base64"));
   }
   if (process.env.MC001_TASKS_NARROW_SCREENSHOT) {
-    await evaluate('document.getElementById("instance-task-list-title").scrollIntoView({ block: "center" })');
+    await evaluate('document.getElementById("instance-task-list-title").scrollIntoView({ block: "start" })');
     const { data } = await send("Page.captureScreenshot", { format: "png" });
     writeFileSync(process.env.MC001_TASKS_NARROW_SCREENSHOT, Buffer.from(data, "base64"));
   }
@@ -337,7 +357,7 @@ try {
   await evaluate(`location.hash = ${q(`#/instance/${b.id}/tasks`)}`);
   await until(() => text("恢复备份"), "switch to peer instance task history");
   assert.equal(await text("FIXTURE_CHECKSUM"), false);
-  console.log(JSON.stringify({ browser, viewport: 375, headerLayouts, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", commands: true, pauseResume: true, stoppedPeer: true, messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
+  console.log(JSON.stringify({ browser, viewport: 375, headerLayouts, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", commands: true, pauseResume: true, stoppedPeer: true, messageRows: true, terminalReceipts: true, taskStateFilter: true, narrowDetailKeyboard: true }));
 } finally {
   socket?.close();
   try {

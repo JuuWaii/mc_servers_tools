@@ -13,28 +13,30 @@ export const STATES: Record<InstanceTaskState, string> = {
   cancelled: "已取消",
 };
 
-const KINDS: Record<string, string> = {
-  "instance.clone": "克隆实例",
-  "runtime.provision": "配置 Java",
-  "sources.core": "安装核心",
-  "core.install": "安装核心",
-  "core.installer.download": "下载核心安装器",
-  "core.installer.install": "运行核心安装器",
-  "components.install": "安装组件",
-  "components.upgrade": "升级组件",
-  "components.remove": "移除组件",
-  "storage.snapshot.create": "创建备份",
-  "storage.restore": "恢复备份",
-  "migration.publish": "发布迁移",
-  "migration.rollback-published": "回滚已发布迁移",
+const TASKS: Record<string, { name: string; success: string }> = {
+  "instance.clone": { name: "克隆实例", success: "副本已创建" },
+  "runtime.provision": { name: "配置 Java", success: "此实例的 Java 绑定已保存" },
+  "sources.core": { name: "安装核心", success: "服务端核心已安装" },
+  "core.install": { name: "安装核心", success: "服务端核心已安装" },
+  "core.installer.download": { name: "下载核心安装器", success: "核心安装器已下载" },
+  "core.installer.install": { name: "运行核心安装器", success: "服务端核心已安装" },
+  "components.install": { name: "安装组件", success: "组件已安装" },
+  "components.upgrade": { name: "升级组件", success: "组件已升级" },
+  "components.remove": { name: "移除组件", success: "组件已移除" },
+  "storage.snapshot.create": { name: "创建备份", success: "备份已创建" },
+  "storage.restore": { name: "恢复备份", success: "已从备份恢复" },
+  "migration.publish": { name: "发布迁移", success: "迁移结果已发布" },
+  "migration.rollback-published": { name: "回退迁移", success: "已回退本次迁移" },
 };
 
 const PHASES: Record<string, string> = {
-  queued: "等待执行", running: "执行中", discover: "查找发行包", download: "下载",
-  downloading: "下载", "pack-download": "下载整合包", "pack-inspect": "检查整合包",
-  inspect: "检查源文件", copy: "复制到暂存", preflight: "预检", extract: "解压", activate: "激活", resolve: "解析资源",
-  install: "安装", installing: "安装", installed: "安装完成", upgrading: "升级",
-  verify: "校验", bind: "绑定", published: "已发布", done: "完成",
+  discover: "查找发行包", download: "下载", downloading: "下载", "pack-download": "下载整合包",
+  "pack-inspect": "检查整合包", inspect: "检查源文件", preflight: "检查运行条件",
+  quiesce: "等待世界保存", copy: "复制文件", hash: "计算文件校验值", verify: "校验文件",
+  extract: "解压", resolve: "查找资源", activate: "准备启用", bind: "保存 Java 绑定",
+  install: "安装", installing: "安装", upgrading: "升级组件",
+  "verify-rollback": "核对回退条件", "stage-candidate": "准备迁移文件", trial: "试运行",
+  done: "正在收尾", installed: "正在收尾", published: "正在收尾", "rolled-back": "正在收尾",
 };
 
 const ERROR_LABELS: Record<string, string> = {
@@ -64,36 +66,92 @@ const taskTimeFormat = new Intl.DateTimeFormat(undefined, {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
 
-function taskProgress(task: InstanceTask) {
-  if (task.transfer) {
-    return task.transfer.totalBytes === null
-      ? formatBytes(task.transfer.bytes)
-      : [formatBytes(task.transfer.bytes), formatBytes(task.transfer.totalBytes)].join(" / ");
-  }
-  return task.progress ? [task.progress.done, task.progress.total].join(" / ") : null;
-}
-
-export function TaskSummary({ task }: { task: InstanceTask }) {
-  if (task.state === "failed") return <span className="instance-task-row__failure">
-    {task.errorCode && ERROR_LABELS[task.errorCode] ? <span>{ERROR_LABELS[task.errorCode]} · </span> : null}
-    {task.errorCode ? <code>{task.errorCode}</code> : "查看详情"}
-  </span>;
-  if (task.state === "queued" || task.state === "cancelled") return null;
-  const progress = task.state === "running" ? taskProgress(task) : null;
-  const phase = task.phase && task.phase !== "running" && task.phase !== "done" ? PHASES[task.phase] ?? task.phase : null;
-  return phase || progress ? <>{[phase, progress].filter(Boolean).join(" · ")}</> : null;
-}
-
-export function taskName(task: InstanceTask) {
-  return KINDS[task.kind] ?? task.kind;
-}
-
 function isPending(task: InstanceTask | null) {
   return task?.state === "queued" || task?.state === "running";
 }
 
+function taskPhase(task: InstanceTask) {
+  return task.phase && Object.hasOwn(PHASES, task.phase) ? PHASES[task.phase] : "正在处理";
+}
+
+function taskProgress(task: InstanceTask) {
+  if (task.state !== "running") return null;
+  const { progress, transfer, phase, kind } = task;
+  if (transfer && (phase === "download" || phase === "downloading" || phase === "pack-download")) {
+    return transfer.totalBytes === null
+      ? formatBytes(transfer.bytes)
+      : [formatBytes(transfer.bytes), formatBytes(transfer.totalBytes)].join(" / ");
+  }
+  // Operation progress is merged by the API. Only label file counts for
+  // phases that write their own counts, since later phases may inherit them.
+  const countedFiles = (phase === "hash" && kind === "storage.snapshot.create") ||
+    (phase === "copy" && ["instance.clone", "storage.snapshot.create", "storage.restore"].includes(kind));
+  return countedFiles && progress ? `${progress.done} / ${progress.total} 个文件` : null;
+}
+
+function taskDefinition(task: InstanceTask) {
+  return Object.hasOwn(TASKS, task.kind) ? TASKS[task.kind] : undefined;
+}
+
+function taskElapsed(task: InstanceTask) {
+  const { createdAtMs, updatedAtMs } = task;
+  if (isPending(task) || !Number.isSafeInteger(createdAtMs) || !Number.isSafeInteger(updatedAtMs) ||
+    createdAtMs <= 0 || updatedAtMs < createdAtMs) return null;
+  const seconds = Math.floor((updatedAtMs - createdAtMs) / 1000);
+  if (seconds < 1) return "不足 1 秒";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  if (hours) return minutes ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  if (minutes) return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`;
+  return `${rest} 秒`;
+}
+
+function taskMessage(task: InstanceTask) {
+  switch (task.state) {
+    case "queued": return "等待执行";
+    case "running": return [taskPhase(task), taskProgress(task)].filter(Boolean).join(" · ");
+    case "succeeded": return taskDefinition(task)?.success ?? "操作已完成";
+    case "cancelled": return "操作已取消";
+    case "failed": return (task.errorCode && ERROR_LABELS[task.errorCode]) || "任务执行失败";
+  }
+}
+
+export function TaskSummary({ task }: { task: InstanceTask }) {
+  const elapsed = taskElapsed(task);
+  return <>
+    {task.state === "failed" ? <span className="instance-task-row__failure">
+      {taskMessage(task)}{task.errorCode ? <> · <code>{task.errorCode}</code></> : null}
+    </span> : taskMessage(task)}
+    {elapsed ? <span className="instance-task-row__elapsed"> · 用时 {elapsed}</span> : null}
+  </>;
+}
+
+export function taskName(task: InstanceTask) {
+  return taskDefinition(task)?.name ?? "其他任务";
+}
+
+type TaskDestination = "java" | "core" | "components" | "archive" | "migration";
+
+function taskDestination(task: InstanceTask): TaskDestination | null {
+  if (task.kind === "runtime.provision") return "java";
+  if (task.kind.startsWith("components.")) return "components";
+  if (task.kind.startsWith("storage.")) return "archive";
+  if (task.kind.startsWith("core.") || task.kind === "sources.core") return "core";
+  if (task.kind.startsWith("migration.")) return "migration";
+  return null;
+}
+
+const destinationLabels: Record<TaskDestination, { visit: string; repair: string }> = {
+  java: { visit: "查看 Java 绑定", repair: "重新检查 Java" },
+  core: { visit: "查看核心", repair: "检查核心" },
+  components: { visit: "查看组件", repair: "检查组件" },
+  archive: { visit: "查看存档", repair: "查看存档" },
+  migration: { visit: "查看迁移", repair: "检查迁移" },
+};
+
 export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOpenTask, onOpenLogs, repairs }: {
-  repairs?: Partial<Record<"java" | "core" | "components" | "archive", () => void>>;
+  repairs?: Partial<Record<TaskDestination, () => void>>;
   api: ApiClient;
   instanceId: string;
   instanceName: string;
@@ -121,11 +179,10 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
   const focusedTask = useRef<string | undefined>(undefined);
   const items = page.data?.items.filter(task => task.instanceId === instanceId) ?? [];
   const selected = detail.data?.id === taskId && detail.data?.instanceId === instanceId ? detail.data : null;
-  const repair = selected?.state !== "failed" ? null
-    : selected.kind === "runtime.provision" ? "java"
-    : selected.kind.startsWith("components.") ? "components"
-    : selected.kind.startsWith("storage.") ? "archive"
-    : selected.kind.startsWith("core.") || selected.kind === "sources.core" ? "core" : null;
+  const destination = selected?.state === "succeeded" || selected?.state === "failed"
+    ? taskDestination(selected) : null;
+  const elapsed = selected && taskElapsed(selected);
+  const progress = selected && taskProgress(selected);
 
   useEffect(() => {
     if (!taskId) {
@@ -144,9 +201,9 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
       {taskId ? (
         <section className="binding-card" id="instance-task-detail" aria-labelledby="instance-task-detail-title">
           <h2 id="instance-task-detail-title" className="section-title" tabIndex={-1} ref={heading}>任务详情</h2>
-          {selected?.errorCode && ERROR_LABELS[selected.errorCode] && <p className="inline-note" role="status">
-            {ERROR_LABELS[selected.errorCode]}
-          </p>}
+          {selected && !isPending(selected) ? <p className="inline-note" role="status">
+            {taskMessage(selected)}
+          </p> : null}
           {detail.status === "loading" && !selected ? <Spinner label="正在读取任务详情" /> : null}
           {detail.status === "error" ? <ErrorState error={detail.error} onRetry={reloadDetail} compact /> : null}
           {selected ? (
@@ -154,18 +211,22 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
               <div className="fact"><dt>类型</dt><dd>{taskName(selected)}</dd></div>
               <div className="fact"><dt>对象</dt><dd>{instanceName}</dd></div>
               <div className="fact"><dt>状态</dt><dd>{STATES[selected.state]}</dd></div>
-              {selected.phase ? <div className="fact"><dt>阶段</dt><dd>{PHASES[selected.phase] ?? selected.phase}</dd></div> : null}
-              {selected.progress || selected.transfer ? <div className="fact"><dt>进度</dt><dd>{taskProgress(selected)}</dd></div> : null}
-              {selected.errorCode ? <div className="fact"><dt>错误码</dt><dd className="mono">{selected.errorCode}</dd></div> : null}
+              {selected.state === "running" ? <div className="fact"><dt>当前阶段</dt><dd>{taskPhase(selected)}</dd></div> : null}
+              {progress ? <div className="fact"><dt>进度</dt><dd>{progress}</dd></div> : null}
+              {elapsed ? <div className="fact"><dt>记录用时（含等待）</dt><dd>{elapsed}</dd></div> : null}
               <div className="fact"><dt>创建时间</dt><dd>{new Date(selected.createdAtMs).toLocaleString()}</dd></div>
-              <div className="fact"><dt>更新时间</dt><dd>{new Date(selected.updatedAtMs).toLocaleString()}</dd></div>
+              <div className="fact"><dt>{isPending(selected) ? "更新时间" : "结束记录时间"}</dt><dd>{new Date(selected.updatedAtMs).toLocaleString()}</dd></div>
             </dl>
           ) : null}
-          {selected && <details className="task-reference"><summary>任务编号</summary><code className="instance-task-id">{selected.id}</code></details>}
+          {selected && <details className="task-reference">
+            <summary>{selected.state === "failed" && selected.errorCode ? "任务编号与错误码" : "任务编号"}</summary>
+            <p><code className="instance-task-id">{selected.id}</code></p>
+            {selected.state === "failed" && selected.errorCode ? <p><code>{selected.errorCode}</code></p> : null}
+          </details>}
           <div className="instance-section-links">
             <Button variant="ghost" onClick={() => onOpenTask()}>关闭详情</Button>
-            {repair && repairs?.[repair] && <Button onClick={repairs[repair]}>
-              {{ java: "重新检查 Java", core: "检查核心", components: "检查组件", archive: "查看存档" }[repair]}
+            {destination && repairs?.[destination] && <Button onClick={repairs[destination]}>
+              {destinationLabels[destination][selected?.state === "failed" ? "repair" : "visit"]}
             </Button>}
             {selected && onOpenLogs ? <Button variant="secondary" onClick={onOpenLogs}>查看本实例日志</Button> : null}
           </div>
