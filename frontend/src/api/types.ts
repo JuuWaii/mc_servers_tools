@@ -823,6 +823,37 @@ export interface BackupHistoryQuery {
   limit?: number;
 }
 
+export type RestoreBlocker = "permission" | "stop" | "pending" | "target" | "backup" | "incompatible" | "space" | "space-unknown";
+export interface RestoreReviewWorld {
+  name: string | null;
+  worldVersion: string | null;
+  dataVersion: number | null;
+  gameVersion: string | null;
+  core: { type: string | null; version: string | null; loader: string | null; loaderVersion: string | null };
+}
+export interface RestoreDifference {
+  field: string;
+  kind: string | null;
+  source: string | number | null;
+  target: string | number | null;
+}
+export interface RestoreSpace {
+  requiredBytes: number;
+  availableBytes: number;
+}
+export interface RestoreReview {
+  backupId: string;
+  source: RestoreReviewWorld & { createdAtMs: number | null; importedAtMs: number | null; sizeBytes: number | null; fileCount: number | null };
+  target: RestoreReviewWorld & { worldId: string; present: boolean | null; protectBeforeRestore: boolean | null };
+  differences: RestoreDifference[];
+  warnings: RestoreDifference[];
+  blockers: RestoreBlocker[];
+  space: { stage: RestoreSpace; protection: RestoreSpace | null; shared: boolean; enough: boolean } | null;
+  mustStop: boolean;
+  canRestore: boolean;
+  revision: string | null;
+}
+
 export interface BackupRecord {
   id: string;
   instanceId?: string;

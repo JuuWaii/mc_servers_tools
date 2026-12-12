@@ -7,6 +7,7 @@ import { ApiError } from "../../api/errors";
 import { Banner, Button, EmptyState, ErrorState, Spinner, formatBytes, formatRelative } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
 import { SchedulesPanel } from "../schedules/SchedulesPanel";
+import { RestoreBackupDialog } from "./RestoreBackupDialog";
 import { useBackupHistory } from "./useBackupHistory";
 
 const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
@@ -197,6 +198,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   const [savingBackup, setSavingBackup] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [restore, setRestore] = useState<BackupRecord | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<ArchiveBackup | null>(null);
   const [deleteConflict, setDeleteConflict] = useState<BackupDeleteProtectionReason | "unknown" | null>(null);
   const [deleteError, setDeleteError] = useState<unknown>(null);
@@ -273,7 +275,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     backups.refresh();
   }
 
-  async function poll(id: string, label: string): Promise<"succeeded" | "failed" | "cancelled" | "unknown"> {
+  async function poll(id: string, label: string, reportError: (error: unknown) => void = setError): Promise<"succeeded" | "failed" | "cancelled" | "unknown"> {
     for (let i = 0; i < 60; i += 1) {
       await new Promise((r) => setTimeout(r, 750));
       if (!active.current) return "unknown";
@@ -281,20 +283,20 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
       try {
         p = await api.getOperation(id);
       } catch (caught) {
-        setError(new Error(`${label}状态未知：查询 Operation ${id} 失败（${(caught as Error)?.message ?? "unknown"}）；不会把超时当成功。`));
+        reportError(new Error(`${label}状态未知：查询 Operation ${id} 失败（${(caught as Error)?.message ?? "unknown"}）；不会把超时当成功。`));
         return "unknown";
       }
       if (!active.current) return "unknown";
       setOp(p.operation);
       if (TERMINAL_OPERATION_STATES.has(p.operation.state)) {
         if (p.operation.state === "succeeded") notify(`${label}完成（后端 Operation 成功）`);
-        else if (p.operation.state === "failed") setError(new Error(`${label}失败：${p.operation.error?.message ?? "unknown"}`));
+        else if (p.operation.state === "failed") reportError(new Error(`${label}失败：${p.operation.error?.message ?? "unknown"}`));
         else notify(`${label}已取消（后端 Operation 终态 cancelled）`);
         return p.operation.state as "succeeded" | "failed" | "cancelled";
       }
       // queued / running / 其它非终态：继续轮询，绝不提前展示成功。
     }
-    setError(new Error(`${label}仍在进行或状态未知（Operation ${id}）；不会把轮询窗口结束当成成功。`));
+    reportError(new Error(`${label}仍在进行或状态未知（Operation ${id}）；不会把轮询窗口结束当成成功。`));
     return "unknown";
   }
   async function create() {
@@ -314,16 +316,29 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     }
     finally { setBusy(false); }
   }
-  async function doRestore() {
-    if (!restore || busy || restoreBlocked) return;
-    setBusy(true); setError(null);
+  async function doRestore(revision: string) {
+    if (!restore || busy || restoreBlocked || !stopped) return;
+    setBusy(true); setRestoreError(null);
     try {
-      const r = await api.restoreBackup(instance.id, restore.id);
+      const r = await api.restoreBackup(instance.id, restore.id, revision);
       if (active.current) onRestoreChange?.();
       setOp(r.operation);
-      const result = await poll(r.operation.id, "恢复");
+      const result = await poll(r.operation.id, "恢复", () => {
+        setRestoreError("恢复未完成。请在任务中核对结果，再重新检查恢复方案。");
+      });
       if (result === "succeeded") { setRestore(null); refreshBackups(); reloadWorlds(); }
-    } catch (e) { setError(e); } finally { setBusy(false); if (active.current) onRestoreChange?.(); }
+    } catch (failure) {
+      const code = failure instanceof ApiError ? failure.code : null;
+      const message = code === "STORAGE_RESTORE_REVIEW_CHANGED" || code === "STORAGE_RESTORE_VERSION_INCOMPATIBLE"
+        ? "世界或版本已变化，请重新检查恢复方案。"
+        : code === "STORAGE_RESTORE_RECOVERY_REQUIRED" ? "上次恢复尚未确认，请到实例概览检查。"
+        : code === "INSTANCE_RUNNING" ? "请确认实例已停止，再重新检查。"
+        : "无法开始恢复。请检查实例状态，再重新检查恢复方案。";
+      setRestoreError(message);
+    } finally {
+      setBusy(false);
+      if (active.current) onRestoreChange?.();
+    }
   }
 
   async function runAction(action: () => Promise<void>) {
@@ -520,7 +535,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                         <Button variant="ghost" disabled={!ready || busy} onClick={() => void download(b)}>
                           {savingBackup === b.id ? "正在保存备份…" : "下载备份"}
                         </Button>
-                        <Button variant="ghost" disabled={restoreBlocked || !ready || !stopped || busy} disabledReason={!stopped ? "恢复前需要停服" : undefined} onClick={() => setRestore(b)}>恢复…</Button>
+                        <Button variant="ghost" disabled={!ready || busy} onClick={() => { setRestoreError(null); setRestore(b); }}>恢复…</Button>
                         <Button variant="ghost" disabled={!ready || busy} onClick={() => openDelete(b)}>
                           {protection ? "查看保护原因" : "删除…"}
                         </Button>
@@ -550,11 +565,9 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
         </section>
       {error ? <ErrorState error={error} compact /> : null}
       <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} />
-      <Dialog open={restore !== null} title="恢复备份" destructive description="请先停止实例。正式恢复会校验哈希、空间和版本，并在替换世界前备份当前状态。版本或核心不兼容的备份不能在这里覆盖原世界。"
-        onClose={() => setRestore(null)}
-        footer={<><Button variant="secondary" onClick={() => setRestore(null)} data-cancel="true" disabled={busy}>取消</Button><Button variant="danger" onClick={() => void doRestore()} disabled={restoreBlocked || busy || !stopped}>{busy ? "恢复中…" : "确认恢复"}</Button></>}>
-        <p className="section-hint">恢复备份 {restore?.id.slice(0, 12)}… 到实例 {instance.name}。</p>
-      </Dialog>
+      {restore ? <RestoreBackupDialog key={restore.id} api={api} instance={instance} backupId={restore.id}
+        blocked={restoreBlocked} busy={busy} error={restoreError} onResetError={() => setRestoreError(null)}
+        onClose={() => setRestore(null)} onConfirm={doRestore} /> : null}
       <Dialog open={deleting !== null} title={blockedBy ? "备份删除保护" : "删除备份"} destructive
         description={blockedBy ? undefined : "删除后将无法从这份备份恢复。"}
         onClose={() => { if (!busy) setDeleting(null); }}

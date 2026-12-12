@@ -68,11 +68,11 @@ export class SnapshotService {
     return instance;
   }
 
-  layoutFor(instanceId) {
+  layoutFor(instanceId, { create = true } = {}) {
     const instance = this.instance(instanceId);
     const backupsDir = this.backupsRoot ? path.join(this.backupsRoot, instanceId) : null;
     const layout = instanceLayout(instance.rootDir, { backupsDir });
-    ensureLayout(layout);
+    if (create) ensureLayout(layout);
     return { instance, layout };
   }
 
@@ -510,42 +510,43 @@ export class SnapshotService {
     };
   }
 
+  async readStoredMeta(instanceId, snapshotId) {
+    const { layout } = this.layoutFor(instanceId, { create: false });
+    const dir = snapshotDir(layout, snapshotId);
+    const base = path.resolve(this.backupsRoot ?? layout.root);
+    const baseInfo = await fsp.lstat(base);
+    if (!baseInfo.isDirectory() || baseInfo.isSymbolicLink()) throw new Error('unsafe snapshot root');
+    const canonicalBase = await fsp.realpath(base);
+    const expectedDir = path.join(canonicalBase, path.relative(base, dir));
+    const dirInfo = await fsp.lstat(dir);
+    if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink() || await fsp.realpath(dir) !== expectedDir) throw new Error('unsafe snapshot directory');
+    const file = path.join(dir, META_FILE);
+    const before = await fsp.lstat(file);
+    const maxBytes = 64 * 1024;
+    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) throw new Error('unsafe snapshot metadata file');
+    const handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const pinned = await handle.stat();
+      if (!pinned.isFile() || pinned.nlink !== 1 || pinned.dev !== before.dev || pinned.ino !== before.ino || pinned.size !== before.size) throw new Error('snapshot metadata identity changed');
+      const bytes = Buffer.alloc(pinned.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      const after = await handle.stat();
+      if (offset !== pinned.size || after.size !== pinned.size || after.mtimeMs !== pinned.mtimeMs) throw new Error('snapshot metadata changed');
+      return { meta: JSON.parse(bytes.subarray(0, offset).toString('utf8')), dir: expectedDir };
+    } finally {
+      await handle.close();
+    }
+  }
+
   async historyFieldsFor(instanceId, row) {
     try {
-      // Unlike layoutFor(), history never creates directories. Backups may be
-      // on a configured external volume; only a real child of that root is read.
-      const instance = this.instance(instanceId);
-      const backupsDir = this.backupsRoot ? path.join(this.backupsRoot, instanceId) : null;
-      const layout = instanceLayout(instance.rootDir, { backupsDir });
-      const dir = snapshotDir(layout, row.id);
-      const base = path.resolve(this.backupsRoot ?? layout.root);
-      const baseInfo = await fsp.lstat(base);
-      if (!baseInfo.isDirectory() || baseInfo.isSymbolicLink()) throw new Error('unsafe history root');
-      const canonicalBase = await fsp.realpath(base);
-      const expectedDir = path.join(canonicalBase, path.relative(base, dir));
-      const dirInfo = await fsp.lstat(dir);
-      if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink() || await fsp.realpath(dir) !== expectedDir) throw new Error('unsafe history directory');
-      const file = path.join(dir, META_FILE);
-      const before = await fsp.lstat(file);
-      const maxBytes = 64 * 1024;
-      if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) throw new Error('unsafe history file');
-      const handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-      try {
-        const pinned = await handle.stat();
-        if (!pinned.isFile() || pinned.nlink !== 1 || pinned.dev !== before.dev || pinned.ino !== before.ino || pinned.size !== before.size) throw new Error('history identity changed');
-        const bytes = Buffer.alloc(pinned.size + 1);
-        let offset = 0;
-        while (offset < bytes.length) {
-          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-        }
-        const after = await handle.stat();
-        if (offset !== pinned.size || after.size !== pinned.size || after.mtimeMs !== pinned.mtimeMs) throw new Error('history bytes changed');
-        return this.historyFieldsFromMeta(row, JSON.parse(bytes.subarray(0, offset).toString('utf8')));
-      } finally {
-        await handle.close();
-      }
+      const { meta } = await this.readStoredMeta(instanceId, row.id);
+      return this.historyFieldsFromMeta(row, meta);
     } catch {
       return { world: null, worldCapture: 'legacy-missing', metadataSchema: null };
     }

@@ -281,6 +281,10 @@ export async function handle(ctx) {
         limit: url.searchParams.get('limit') ?? 100,
       }));
     }
+    if (action === 'restore' && req.method === 'GET' && rest.length === 5) {
+      const review = await service.reviewRestore(instanceId, resourceId, { canOperate: session.scopes.includes('operate') });
+      return send(res, 200, { review });
+    }
     if (action === 'restore' && req.method === 'POST') {
       const body = await readBody();
       return handleRestore({ ctx, res, services, service, instanceId, snapshotId: resourceId, body, sync, send });
@@ -326,8 +330,13 @@ async function handleRestore({ ctx, res, services, service, instanceId, snapshot
   if (mode !== 'production' && mode !== 'sandbox') {
     throw ERRORS.BAD_REQUEST('mode 必须为 production 或 sandbox');
   }
+  if (body.expectedRevision !== undefined &&
+      (mode !== 'production' || typeof body.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(body.expectedRevision))) {
+    throw ERRORS.BAD_REQUEST('恢复预检标识无效');
+  }
   const options = {
     snapshotId,
+    expectedRevision: body.expectedRevision,
     mode,
     confirmVersionChange: body.confirmVersionChange === true,
     preRestoreSnapshot: mode === 'production',

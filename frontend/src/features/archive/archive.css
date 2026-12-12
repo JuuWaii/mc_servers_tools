@@ -1,0 +1,47 @@
+.archive-review__comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.archive-review__comparison section,
+.archive-review__space {
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.archive-review__comparison h3,
+.archive-review__space h3 {
+  margin: 0 0 var(--space-2);
+}
+
+.archive-review__comparison dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.archive-review__comparison dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.archive-review__space p,
+.archive-review__differences {
+  margin: 0;
+}
+
+.archive-review__space,
+.archive-review__differences {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+@media (max-width: 540px) {
+  .archive-review__comparison {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

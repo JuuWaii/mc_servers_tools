@@ -26,6 +26,10 @@ export const STORAGE_ERRORS = {
     new ApiError('STORAGE_SNAPSHOT_DELETE_CAS_FAILED', '快照删除状态已被并发改变，拒绝覆盖', { status: 409, details }),
   RESTORE_VERSION_INCOMPATIBLE: (details) =>
     new ApiError('STORAGE_RESTORE_VERSION_INCOMPATIBLE', '快照版本与当前实例不兼容；需要沙箱试恢复并显式确认', { status: 409, details }),
+  RESTORE_TARGET_UNAVAILABLE: () =>
+    new ApiError('STORAGE_RESTORE_TARGET_UNAVAILABLE', '无法确认目标世界，请核对实例中的世界后重试。', { status: 409 }),
+  RESTORE_REVIEW_CHANGED: () =>
+    new ApiError('STORAGE_RESTORE_REVIEW_CHANGED', '备份或目标世界已变化，请重新检查恢复方案。', { status: 409 }),
   RESTORE_FAILED: (msg, details) => new ApiError('STORAGE_RESTORE_FAILED', msg || '恢复失败，原世界已保持/回滚', { status: 500, details }),
   RESTORE_INTERRUPTED: () =>
     new ApiError('STORAGE_RESTORE_INTERRUPTED', '恢复在发布前中断，原世界目录已保留，可重新恢复。', { status: 409 }),

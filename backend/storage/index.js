@@ -145,6 +145,10 @@ export class StorageService {
     return this.snapshots.remove(instanceId, snapshotId, options);
   }
 
+  reviewRestore(instanceId, snapshotId, options) {
+    return this.restores.review(instanceId, snapshotId, options);
+  }
+
   preflightRestore(instanceId, options = {}) {
     return this.restores.preflight(instanceId, options);
   }

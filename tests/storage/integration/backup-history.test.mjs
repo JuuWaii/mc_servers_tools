@@ -112,6 +112,14 @@ test('R4 备份历史：多实例/多世界 manual snapshot 的 summary、histor
   const page2 = await httpJson(base, token, 'GET', `/api/v1/instances/${instA.id}/backups?limit=2&cursor=${encodeURIComponent(page1.body.nextCursor)}`);
   assert.equal(page2.status, 200);
   assert.equal(page2.body.items.length, 1);
+  assert.equal(page2.body.nextCursor, null);
+  const exact = await httpJson(base, token, 'GET', `/api/v1/instances/${instA.id}/backups?limit=2&category=manual&worldId=${worldMain.id}`);
+  assert.equal(exact.body.items.length, 2);
+  assert.equal(exact.body.nextCursor, null);
+  assert.ok(exact.body.items.every(row => row.category === 'manual'));
+  const unknown = await httpJson(base, token, 'GET', `/api/v1/instances/${instA.id}/backups?category=unknown`);
+  assert.deepEqual(unknown.body, { items: [], nextCursor: null });
+  assert.equal((await httpJson(base, token, 'GET', `/api/v1/instances/${instA.id}/backups?category=invalid`)).status, 400);
   const allIds = [...page1.body.items, ...page2.body.items].map((s) => s.id);
   assert.equal(new Set(allIds).size, 3);
   assert.deepEqual(new Set(allIds), new Set([aSnap1.id, aSnap2.id, aSnap3.id]));
@@ -154,4 +162,56 @@ test('R4 备份历史：多实例/多世界 manual snapshot 的 summary、histor
   assert.deepEqual(detail.world, sample.world);
   assert.equal(sample.world.relPath, 'world');
   assert.equal(sample.world.levelName !== undefined, true);
+});
+
+
+test('import origin and world filters are applied before pagination and preserve the latest backup', async (t) => {
+  const env = bootTestBackend('backup-import-category');
+  t.after(() => closeApp(env));
+  const { base, token } = await startApp(env);
+  const instance = await createInstance(base, token, { name: 'Archive origin', mcVersion: '1.21.4', core: 'paper' });
+  const route = `/api/v1/instances/${instance.id}`;
+  const root = instance.isolation.rootDir;
+  fs.writeFileSync(path.join(root, 'server.properties'), 'level-name=world\n');
+  makeWorld(path.join(root, 'world'), { levelName: 'Primary', regionCount: 1, dimRegionCount: 0 });
+  makeWorld(path.join(root, 'other'), { levelName: 'Secondary', regionCount: 1, dimRegionCount: 0 });
+  const { body: { items } } = await httpJson(base, token, 'GET', `${route}/worlds`);
+  const world = items.find(item => item.relPath === 'world');
+  const other = items.find(item => item.relPath === 'other');
+  const source = await createSnapshot(base, token, instance.id, { worldId: world.id });
+  const auth = { authorization: `Bearer ${token}` };
+  const exported = await fetch(`${base}${route}/backups/${source.id}/download`, { headers: auth });
+  assert.equal(exported.status, 200);
+  const bytes = Buffer.from(await exported.arrayBuffer());
+  const imported = [];
+  for (const target of [world, other, world]) {
+    const result = await fetch(`${base}${route}/backups/import?worldId=${target.id}`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/gzip' }, body: bytes,
+    });
+    const payload = await result.json();
+    assert.equal(result.status, 201, JSON.stringify(payload));
+    imported.push(payload.snapshot);
+    await createSnapshot(base, token, instance.id, { worldId: target.id });
+  }
+  const filter = `${route}/backups?limit=1&category=imported&worldId=${world.id}`;
+  const first = await httpJson(base, token, 'GET', filter);
+  assert.equal(first.body.items[0].id, imported[2].id);
+  assert.equal(first.body.items[0].category, 'imported');
+  assert.equal(first.body.items[0].deleteProtection, null);
+  assert.ok(first.body.nextCursor);
+  const last = await httpJson(base, token, 'GET', `${filter}&cursor=${encodeURIComponent(first.body.nextCursor)}`);
+  assert.equal(last.body.items[0].id, imported[0].id);
+  assert.equal(last.body.nextCursor, null);
+  const detail = await httpJson(base, token, 'GET', `${route}/backups/${imported[1].id}`);
+  assert.equal(detail.body.snapshot.category, 'imported');
+  const review = await httpJson(base, token, 'GET', `${route}/backups/${imported[1].id}/restore`);
+  assert.equal(review.body.review.source.createdAtMs, source.createdAtMs);
+  assert.equal(review.body.review.source.importedAtMs, imported[1].createdAtMs);
+  assert.equal(review.body.review.source.name, 'Primary');
+  assert.equal(review.body.review.target.name, 'Secondary');
+  fs.renameSync(path.join(root, 'other'), path.join(root, '.detached-world'));
+  const current = await httpJson(base, token, 'GET', `${route}/worlds`);
+  assert.equal(current.body.items.find(item => item.id === other.id).present, false);
+  const history = await httpJson(base, token, 'GET', `${route}/backups?category=imported&worldId=${other.id}`);
+  assert.deepEqual(history.body.items.map(item => item.id), [imported[1].id]);
 });

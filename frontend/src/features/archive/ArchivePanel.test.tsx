@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ArchivePanel } from "./ArchivePanel";
 import type { ApiClient } from "../../api/client";
-import type { InstanceDetail, Meta } from "../../api/types";
+import type { InstanceDetail, Meta, RestoreReview } from "../../api/types";
 import { ApiError } from "../../api/errors";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -387,5 +387,66 @@ describe("ArchivePanel target and history scope", () => {
     await act(() => resolveOld({ items: [{ ...row, id: "old-late", world: { levelName: "过期结果" } }], nextCursor: "another" }));
     expect(screen.queryByText("过期结果")).toBeNull();
     expect(screen.queryByRole("button", { name: "加载更多备份" })).toBeNull();
+  });
+});
+
+describe("ArchivePanel restore review", () => {
+  const core = { type: "paper", version: null, loader: null, loaderVersion: null };
+  const world = { worldVersion: "1.21.4", gameVersion: "1.21.4", dataVersion: 4189, core };
+  const recorded: RestoreReview = {
+    backupId: "snapshot-new-123456",
+    source: { ...world, name: "捕获时的世界", createdAtMs: 1700000000000, importedAtMs: null, sizeBytes: 1572864, fileCount: 3 },
+    target: { ...world, worldId: "w-old", name: "当前目标世界", present: true, protectBeforeRestore: true },
+    warnings: [], differences: [], blockers: [],
+    space: { stage: { availableBytes: 1200000000, requiredBytes: 250000000 }, protection: null, shared: true, enough: true },
+    mustStop: false, canRestore: true, revision: "a".repeat(64),
+  };
+
+  it("shows the source, live target, and protection and requires a fresh review after a submission conflict", async () => {
+    const api = Object.assign(makeApi(), {
+      reviewBackupRestore: vi.fn().mockResolvedValue({ review: recorded }),
+    });
+    api.restoreBackup.mockRejectedValue(new ApiError({ code: "STORAGE_RESTORE_REVIEW_CHANGED", status: 409, message: "review changed" }));
+    render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "恢复…" }))[0]!);
+    const dialog = screen.getByRole("dialog");
+    const submit = within(dialog).getByRole("button", { name: "确认恢复" });
+    expect(submit).toBeDisabled();
+    expect(await within(dialog).findByText("捕获时的世界")).toBeVisible();
+    expect(within(dialog).getByText("当前目标世界")).toBeVisible();
+    expect(within(dialog).getByText("替换前自动备份")).toBeVisible();
+    expect(within(dialog).getByText(/需要约.*当前可用/)).toBeVisible();
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    expect(api.restoreBackup).toHaveBeenCalledExactlyOnceWith(instance.id, recorded.backupId, recorded.revision);
+    expect(await within(dialog).findByText("世界或版本已变化，请重新检查恢复方案。")).toBeVisible();
+    expect(submit).toBeDisabled();
+    api.reviewBackupRestore.mockResolvedValue({ review: {
+      ...recorded, canRestore: false, revision: null, blockers: ["incompatible"],
+      differences: [{ field: "gameVersion", kind: null, source: "1.20.4", target: "1.21.4" }],
+    } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新检查" }));
+    expect(await within(dialog).findByText("备份与目标版本不兼容")).toBeVisible();
+    expect(within(dialog).getByRole("list", { name: "版本差异" })).toHaveTextContent("备份 1.20.4 / 目标 1.21.4");
+    expect(submit).toBeDisabled();
+  });
+
+  it("discards a pending review when switching instances and preserves the new instance's recovery block", async () => {
+    let resolvePrevious: (result: { review: RestoreReview }) => void = () => {};
+    const api = Object.assign(makeApi(), {
+      reviewBackupRestore: vi.fn().mockImplementationOnce(() => new Promise(resolve => { resolvePrevious = resolve; }))
+        .mockResolvedValueOnce({ review: { ...recorded, canRestore: false, revision: null, blockers: ["pending"], source: { ...recorded.source, name: "新实例的备份" } } }),
+    });
+    const props = { api, meta, instance, onNotify: () => {} };
+    const view = render(<ArchivePanel {...props} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "恢复…" }))[0]!);
+    expect(screen.getByRole("button", { name: "确认恢复" })).toBeDisabled();
+    view.rerender(<ArchivePanel {...props} instance={{ ...instance, id: "inst-other" }} restoreBlocked />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "恢复…" }))[0]!);
+    expect(await screen.findByText("新实例的备份")).toBeVisible();
+    await act(() => resolvePrevious({ review: recorded }));
+    expect(screen.queryByText("捕获时的世界")).toBeNull();
+    expect(screen.getByText("上次恢复尚未确认")).toBeVisible();
+    expect(screen.getByRole("button", { name: "确认恢复" })).toBeDisabled();
   });
 });

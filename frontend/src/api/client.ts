@@ -76,6 +76,7 @@ import type {
   WorldRecord,
   BackupRecord,
   BackupHistoryQuery,
+  RestoreReview,
   BackupVerifyResult,
   LogsPage,
   ActionRequest,
@@ -516,9 +517,12 @@ export class ApiClient {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/backups`, { method: "POST", body: JSON.stringify(body) });
   }
 
-  /** R4 恢复 → 202 operation（需实例 stopped，后端校验）。 */
-  restoreBackup(instanceId: string, backupId: string): Promise<{ operation: OperationRecord }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", body: JSON.stringify({ preRestoreSnapshot: true }) });
+  reviewBackupRestore(instanceId: string, backupId: string): Promise<{ review: RestoreReview }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "GET" }, true);
+  }
+
+  restoreBackup(instanceId: string, backupId: string, expectedRevision?: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", body: JSON.stringify({ preRestoreSnapshot: true, expectedRevision }) });
   }
 
   deleteBackup(instanceId: string, backupId: string): Promise<{ deleted: boolean }> {
