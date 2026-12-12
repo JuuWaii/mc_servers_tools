@@ -73,9 +73,14 @@ git status --short
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
 
 ```sh
-node --test tests/ui/library-download-watch.test.mjs tests/sources/node/{core-library,http,retry}.test.mjs backend/tests/java-provisioner.test.js
+node --test --test-concurrency=1 tests/ui/{library-download-watch,marketplace-watch}.test.mjs tests/sources/node/{core-library,http,retry,verified-transfer,import,marketplace}.test.mjs backend/tests/{java-provisioner,marketplace-recovery}.test.js
+npm --prefix frontend test -- src/features/marketplace src/features/library/CoreLibraryPanel.test.tsx
 node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs
 ```
+
+[传输策略](backend/sources/verified-transfer.mjs)只重连单个 GET。内置来源有预期摘要的文件与整合包内的受信文件共用 Java 的重连预算。单文件最多请求 24 次，连续 3 次未将可续传前缀的最高记录增加至少 1 MiB 即停止。忽略 Range 的响应从零写入，重叠字节不增加预算。校验失败立即结束。显式 `retries` 限定首次以外的重试次数，自定义源外层下载保持为零。导入开始写入后仍受提交保护，重连不会重放创建实例或安装请求。
+
+在获准联网的 Mac 上可用 `MC001_MARKETPLACE_TEST_APP="$APP" "$APP/Contents/Resources/runtime/node" tests/ui/marketplace-live.mjs` 验证实包市场。它用隔离 Chrome 与临时后台安装插件、模组和整合包，按原提交查询，同步核对弹窗、目标、文件哈希和清理。每项等待受理最多 30 秒，无进展 10 分钟或总时长 90 分钟时结束，任务明确失败则立即报告。不会启动游戏。
 
 需要联网验证时，在 Mac 上先完成前端构建，准备 Chrome 和含 `playwright-core` 的独立项目，再运行下面的命令。脚本用临时数据根下载真实 Vanilla、Purpur 和 Java 17，检查全局下载不会新建实例或绑定 Java，随后新建测试实例验证复用。不会开服。
 

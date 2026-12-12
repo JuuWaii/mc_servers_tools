@@ -98,7 +98,7 @@ describe("Modrinth marketplace", () => {
     const user = userEvent.setup();
     const api = setup(`market-test-retry-${retryable}`);
     api.importMarketplacePack.mockResolvedValueOnce({
-      operation: { id: "failed-op", kind: "import.commit", state: "failed", error: { code: "DOWNLOAD_FAILED" } }, retryable,
+      operation: { id: "failed-op", kind: "import.commit", state: "failed", error: { code: "ECONNRESET", message: "https://example.invalid/secret/path" } }, retryable,
     });
     await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
     await user.click(await screen.findByRole("button", { name: /查看安装计划/ }));
@@ -106,6 +106,9 @@ describe("Modrinth marketplace", () => {
     await user.click(screen.getByRole("checkbox", { name: /导入为上述新实例/ }));
     await user.click(screen.getByRole("button", { name: "确认下载并创建实例" }));
     await screen.findByText("安装失败。");
+    expect(screen.getByText(/下载连接中断/)).toBeVisible();
+    expect(screen.queryByText(/secret/)).toBeNull();
+    expect(Boolean(screen.queryByText(/请先核对实例列表/))).toBe(!retryable);
     const retry = screen.queryByRole("button", { name: "重新发起安装" });
     if (retryable) {
       await user.click(retry!);

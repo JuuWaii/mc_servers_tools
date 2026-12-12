@@ -10,6 +10,7 @@ import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, form
 import type { MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
 import { canRetry, installedInstance, matchingAttempt, useMarketplaceInstalls } from "./useMarketplaceInstalls";
 import type { InstallAttempt, InstallIntent, MarketplaceInstalls } from "./useMarketplaceInstalls";
+import { installFailure, installProgress } from "./installProgress";
 import { CustomSourcesPanel } from "./CustomSourcesPanel";
 import type { CustomSourceMarketTarget } from "./CustomSourcesPanel";
 import "./marketplace.css";
@@ -439,7 +440,7 @@ function InstallResult({ attempt, installs, onOpen, onRetry }: {
         ? target ? pack ? "新实例已创建。" : "组件已安装。" : "安装已完成，结果缺少新实例 ID。"
         : operation?.state === "failed" || operation?.state === "cancelled"
           ? attempt.settling ? "正在清理已中断的安装。" : operation.state === "failed" ? "安装失败。" : "安装已取消。"
-          : `安装进行中 · ${operation?.progress?.phase ?? operation?.state ?? "等待中"}`;
+          : `安装进行中 · ${installProgress(operation)}`;
       break;
   }
   const stale = operation?.error?.code === "MARKETPLACE_PLAN_STALE";
@@ -448,7 +449,9 @@ function InstallResult({ attempt, installs, onOpen, onRetry }: {
     <>
       <div role="status" className="inline-note marketplace-install-status">
         <p>{message}</p>
-        {operation?.error?.message && !attempt.settling ? <p className="field-hint">{operation.error.message}</p> : null}
+        {operation?.state === "failed" && !attempt.settling && !stale ? <p className="field-hint">{installFailure(operation.error?.code)}</p> : null}
+        {operation?.state === "failed" && !attempt.settling && !attempt.retryable && !stale ?
+          <p className="field-hint">请先核对{pack ? "实例列表" : "已安装组件"}，避免重复安装。</p> : null}
         {operation ? <p className="field-hint">任务 ID <span className="mono">{operation.id}</span></p> : null}
         {target && pack ? <p>打开实例，配置 Java 并准备核心，然后进行首次启动检查。</p> : null}
         {stale ? <p>官方版本校验已变化。请重新搜索并审查版本。</p> : null}

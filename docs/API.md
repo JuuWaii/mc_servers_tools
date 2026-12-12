@@ -189,6 +189,14 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 
 带市场键的任务也受原会话与当前目标授权约束。其他会话无法通过通用任务详情、取消接口、实例任务列表或单项详情发现这些任务。市场进度由任务查询接口提供。
 
+| 任务与 `progress.phase` | 进度单位 |
+|---|---|
+| `import.commit` 的 `pack-download` | `bytes` 是整合包已下载字节，`total` 是整包字节数。 |
+| `import.commit` 的 `download` | `done/total` 是已完成文件数和总文件数。`bytes` 只计当前文件，`fileTotalBytes` 为当前文件大小，未知时省略。 |
+| `components.install` 的 `downloading` | `bytes`、`done` 均为当前组件已下载字节，`total` 为该组件字节数。 |
+
+可选 `attempt` 从 1 开始，表示当前文件的连接次数。上游不接受续传时字节数可回落。总量缺失或为零时只展示已完成量。以任务终态核对结果，下载完毕仍需校验及提交。网络中断用 `ECONNRESET`、`NETWORK_ERROR` 等错误码表示，超时为 `TIMEOUT`，哈希或长度不一致为 `HASH_MISMATCH` 或 `SIZE_MISMATCH`。
+
 ### 实例管理与控制台
 
 | 方法 | 路径 | 权限 | 说明 |

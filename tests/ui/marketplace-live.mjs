@@ -1,5 +1,6 @@
 // Live Modrinth acceptance. Uses an isolated loopback daemon and a private
 // Chrome profile. Creates stopped fixtures and never requests launch or EULA.
+import { watchMarketplace } from "./marketplace-watch.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -28,6 +29,7 @@ const stopped = child => !child || child.exitCode !== null || child.signalCode !
 let backend, chrome, socket;
 
 async function until(fn, label, timeout = 30_000) {
+  if (!("passed" in report)) report.stage = label;
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await fn();
@@ -67,16 +69,16 @@ try {
   });
   for (const stream of [backend.stdout, backend.stderr]) stream.on("data", chunk => { backendLog = (backendLog + chunk).slice(-6000); });
   const port = await until(() => {
-    if (stopped(backend)) throw new Error(`Backend exited: ${backendLog}`);
+    if (stopped(backend)) throw Object.assign(new Error(), { code: "BACKEND_EXITED" });
     return backendLog.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
   }, "isolated backend");
   const base = `http://127.0.0.1:${port}`;
   async function api(path, body, expected = body ? 201 : 200) {
     const res = await fetch(`${base}/api/v1${path}`, {
-      headers: auth, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+      headers: auth, redirect: "error", signal: AbortSignal.timeout(10_000), ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
     });
     const payload = await res.json();
-    assert.equal(res.status, expected, JSON.stringify(payload));
+    if (res.status !== expected) throw Object.assign(new Error(), { code: "HTTP_" + res.status, status: res.status });
     return payload;
   }
   const paper = (await api("/instances", { name: "Marketplace Paper Fixture", core: "paper", mcVersion: "1.21.4", port: await unusedPort() })).instance;
@@ -105,6 +107,7 @@ try {
   let nextId = 1;
   const pending = new Map();
   const actionRequests = [];
+  const installs = [];
   const externalBrowserRequests = [];
   function send(method, params = {}) {
     const id = nextId++;
@@ -129,7 +132,12 @@ try {
     const { request, requestId } = message.params;
     if (request.url.startsWith(`${base}/`) || request.url === "about:blank") {
       const requestUrl = new URL(request.url);
-      if (request.method === "POST" && requestUrl.pathname.startsWith("/api/")) actionRequests.push(requestUrl.pathname);
+      if (request.method === "POST" && requestUrl.pathname.startsWith("/api/")) {
+        actionRequests.push(requestUrl.pathname);
+        if (requestUrl.pathname.endsWith("/pack-import") || requestUrl.pathname.endsWith("/components")) {
+          installs.push(Object.entries(request.headers).find(([name]) => name.toLowerCase() === "idempotency-key")?.[1]);
+        }
+      }
       void send("Fetch.continueRequest", { requestId }).catch(() => {});
     } else {
       externalBrowserRequests.push(new URL(request.url).origin);
@@ -168,6 +176,34 @@ try {
     (await click("会话令牌"), false), "disposable token prompt");
   await until(() => click("使用此令牌"), "authenticate disposable session");
   await until(() => text("搜索 Modrinth"), "marketplace mounted");
+  async function checkInstall(index, instanceId = null) {
+    await until(() => installs.length > index, "observe installation submission", 10_000);
+    const key = installs[index];
+    assert.ok(typeof key === "string" && /^[a-zA-Z0-9_-]{16,128}$/.test(key));
+    report.stage = instanceId ? "component installation" : "pack import";
+    const op = await watchMarketplace({
+      instanceId,
+      read: async () => {
+        assert.equal(installs.length, index + 1);
+        try {
+          return (await api("/sources/marketplace/install-attempts/" + key)).operation;
+        } catch (error) {
+          if (error.status === 404 && await text("提交请求返回错误。")) throw new Error("installation rejected");
+          throw error;
+        }
+      },
+      note: value => {
+        report.lastTransfer = value;
+        console.error(JSON.stringify(value));
+      },
+    });
+    const message = instanceId ? "组件已安装。" : "新实例已创建。";
+    await until(() => runJs(`(() => {
+      const status = document.querySelector('[role="dialog"] .marketplace-install-status');
+      return status?.querySelector(".mono")?.textContent === ${encode(op.id)} && status.innerText.includes(${encode(message)});
+    })()`), "matching installation receipt in dialog");
+    return op;
+  }
   const formSelect = ".page form select";
   const searchBox = 'input[placeholder="输入资源名称，或留空浏览"]';
   const reviewCheck = '[role="dialog"] input[type="checkbox"]';
@@ -200,7 +236,7 @@ try {
     assert.equal(await click(submit), false);
     assert.ok(await runJs(`document.querySelector(${encode(reviewCheck)}).click(); true`));
     await until(() => click(submit), `confirm ${title}`);
-    await until(() => text("组件已安装。"), `install ${title}`, 75_000);
+    await checkInstall(instance.id === paper.id ? 0 : 1, instance.id);
     const { components } = await api(`/instances/${instance.id}/components`);
     const [component] = components;
     assert.equal(components.length, 1);
@@ -211,7 +247,7 @@ try {
     assert.equal(digest("sha256", bytes), component.sha256);
     assert.equal(component.artifact.hashes.sha512, plan["SHA-512"]);
     assert.equal(component.artifact.url, plan["官方下载地址"]);
-    report.tests.push({ kind, title, version: component.version, sha512: plan["SHA-512"], deployed: component.path });
+    report.tests.push({ kind, title, version: component.version, sha512: plan["SHA-512"] });
     assert.ok(await click("关闭", '[role="dialog"] button'));
   }
 
@@ -222,17 +258,23 @@ try {
   assert.equal(await click("确认下载并创建实例"), false);
   assert.ok(await runJs(`document.querySelector(${encode(reviewCheck)}).click(); true`));
   await until(() => click("确认下载并创建实例"), "confirm exact pack import");
-  await until(() => text("新实例已创建。"), "pack import completed", 150_000);
+  const receipt = await checkInstall(2);
   await until(() => click("打开新实例"), "open terminal pack instance");
   const { items } = await api("/instances");
   assert.equal(items.length, 3);
   const imported = items.find(item => item.name === "Imported Marketplace Pack Fixture");
+  assert.ok(imported?.id && receipt.result?.instanceId === imported.id);
   assert.equal(imported?.state, "stopped");
   assert.equal(imported?.mcVersion, "1.21.4");
   await until(() => runJs(`location.hash.includes(${encode(imported.id)})`), "open exact new instance");
   const importedRoot = join(dataDir, "instances", imported.id);
   const manifest = JSON.parse(await readFile(join(importedRoot, ".mc-import.json"), "utf8"));
   assert.ok(manifest.files?.length > 0);
+  for (const file of manifest.files) {
+    assert.equal(digest("sha256", await readFile(join(importedRoot, file.path))), file.sha256);
+  }
+  assert.deepEqual(await readdir(join(dataDir, "instances", ".staging")), []);
+  assert.deepEqual(await readdir(join(dataDir, "cache", "downloads")), []);
   assert.equal(digest("sha512", await readFile(manifest.source.path)), pack["SHA-512"]);
   assert.equal(await readFile(join(importedRoot, "eula.txt"), "utf8"), "eula=false\n");
   assert.equal(existsSync(join(importedRoot, ".mc-core.json")), false);
@@ -256,7 +298,7 @@ try {
   report.passed = true;
 } catch (error) {
   report.passed = false;
-  report.error = String(error.stack ?? error).replaceAll(token, "<redacted>");
+  report.error = /^[A-Z][A-Z0-9_]{0,95}$/.test(error.code ?? "") ? error.code : "ACCEPTANCE_FAILED";
   process.exitCode = 1;
 } finally {
   socket?.close();
