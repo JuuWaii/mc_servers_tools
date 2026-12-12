@@ -137,7 +137,7 @@ if (owned?.pid === daemon.pid && owned.node === spawnStage.node &&
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
     }).trim();
     const entry = path.resolve(path.dirname(owned.node), "../backend/server/main.js");
-    daemonArgsOk = args === `${owned.node} --max-semi-space-size=4 ${entry}`;
+    daemonArgsOk = args === `${owned.node} --max-semi-space-size=4 --optimize-for-size ${entry}`;
   } catch { /* Report only the check result. */ }
 }
 const token = fs.readFileSync(path.join(dataB, "runtime/session-token"), "utf8").trim();

@@ -391,6 +391,29 @@ export async function fetchText(rawUrl, {
   return { text: buf.toString("utf8").trim(), finalUrl, chain };
 }
 
+// Rehash exactly the verified prefix. A short read can be retried, but EOF
+// before the boundary or a changing file invalidates this resume attempt.
+async function hashPrefix(fh, before, digests, signal) {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let position = 0;
+  while (position < before.size) {
+    throwIfSourceAborted(signal);
+    const length = Math.min(buffer.length, before.size - position);
+    const { bytesRead } = await fh.read(buffer, 0, length, position);
+    throwIfSourceAborted(signal);
+    if (!bytesRead) throw new SourcePolicyError("PARTIAL_INVALID", "download prefix truncated");
+    const chunk = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+    for (const digest of digests) digest.update(chunk);
+    position += bytesRead;
+  }
+  const after = await fh.stat();
+  throwIfSourceAborted(signal);
+  if (after.size !== before.size || after.nlink !== 1 ||
+      after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
+    throw new SourcePolicyError("PARTIAL_INVALID", "download prefix changed");
+  }
+}
+
 /**
  * Download to a temp file with streaming hashes, enforce size, verify expected
  * hashes, then atomically rename to `dest`. Never executes the file.
@@ -505,10 +528,7 @@ export async function downloadVerified(rawUrl, {
       throw new SourcePolicyError("PARTIAL_INVALID", "invalid download prefix");
     }
     if (append) {
-      for await (const chunk of fh.createReadStream({ autoClose: false })) {
-        throwIfSourceAborted(signal);
-        for (const d of Object.values(digests)) d.update(chunk);
-      }
+      await hashPrefix(fh, partial, Object.values(digests), signal);
     } else {
       await fh.truncate(0);
     }
@@ -546,6 +566,9 @@ export async function downloadVerified(rawUrl, {
           expected: want, observed: observed[algo], url: finalUrl,
         });
       }
+    }
+    if (append && (await fh.stat()).size !== bytes) {
+      throw new SourcePolicyError("PARTIAL_INVALID", "resumed file size changed");
     }
     await fh.chmod(mode);
     await fh.sync();
