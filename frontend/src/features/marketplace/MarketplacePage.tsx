@@ -4,6 +4,7 @@ import type { ApiClient } from "../../api/client";
 import type { ComponentPlan, InstanceSummary, SourceSearchResult } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
+import { IconArchive, IconSearch } from "../../components/icons";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 import type { MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
@@ -61,6 +62,8 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
   const [instanceId, setInstanceId] = useState("");
   const [gameVersion, setGameVersion] = useState("");
   const [loader, setLoader] = useState<MarketplacePackLoader | "">("");
+  const [verifyRelease, setVerifyRelease] = useState(false);
+  const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState<MarketplaceSearch | null>(null);
   const [choice, setChoice] = useState<Choice | null>(null);
@@ -79,6 +82,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
   const trigger = useRef<HTMLButtonElement | null>(null);
   const scrollTop = useRef(0);
   const selectedInstance = instances.find(instance => instance.id === instanceId);
+  const targetMissing = Boolean(instanceId && !selectedInstance);
   const browsePack = kind === "modpack" && !instanceId;
   const browseVersion = gameVersion.trim();
   const invalidVersion = browsePack && browseVersion.length > 0 && !GAME_VERSION.test(browseVersion);
@@ -103,13 +107,33 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
     if (!available || !search) return null;
     return { search, response: await api.searchMarketplace(search) };
   }, [api, available, search]);
-  const result = state.data?.search === search ? state.data?.response : null;
+  const response = state.data?.search === search ? state.data?.response : null;
+  const result = response && response.kind === search?.kind
+    && (response.target?.id ?? "") === instanceId
+    && (!selectedInstance || (response.target?.gameVersion === selectedInstance.mcVersion
+      && response.target?.core === (typeof selectedInstance.core === "string" ? selectedInstance.core : selectedInstance.core.type)))
+    && !targetMissing ? response : null;
+  const nextOffset = result?.nextOffset !== undefined
+    ? result.nextOffset
+    : result && !search?.verifyRelease && result.offset + result.limit <= 1000 && result.offset + result.limit < result.totalHits
+      ? result.offset + result.limit : null;
+  const canContinue = Boolean(result && nextOffset != null && Number.isSafeInteger(nextOffset) && nextOffset > result.offset && nextOffset <= 1000);
+  const previousOffset = previousOffsets.at(-1);
+  const searchUnavailable = (kind !== "modpack" && !selectedInstance) || targetMissing || invalidVersion;
+
+  function clearSearch() {
+    setSearch(null);
+    setChoice(null);
+    setPreviousOffsets([]);
+  }
 
   function requestSearch(event: FormEvent) {
     event.preventDefault();
-    if ((kind !== "modpack" && !instanceId) || invalidVersion) return;
+    if (searchUnavailable) return;
+    clearSearch();
     setSearch({
       kind, q: query.trim(), instanceId: instanceId || undefined,
+      ...(kind !== "modpack" && verifyRelease ? { verifyRelease: true } : {}),
       ...(browsePack && browseVersion ? { gameVersion: browseVersion } : {}),
       ...(browsePack && loader ? { loader } : {}),
     });
@@ -122,15 +146,15 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
       <header className="page__header">
         <div>
           <h1 className="page__title" id="marketplace-title" ref={heading} tabIndex={-1}>资源市场</h1>
-          <p className="page__subtitle">查找适合你的 Minecraft 服务端的资源。</p>
+
         </div>
-      </header>
-      <div className="custom-sources__actions" role="group" aria-label="市场来源">
-        <button type="button" className={`btn btn--${sourceMode === "official" ? "primary" : "secondary"}`}
+      <div className="marketplace-modes" role="group" aria-label="市场来源">
+        <button type="button" className="marketplace-mode"
           aria-pressed={sourceMode === "official"} onClick={() => setSourceMode("official")}>Modrinth</button>
-        <button type="button" className={`btn btn--${sourceMode === "custom" ? "primary" : "secondary"}`}
+        <button type="button" className="marketplace-mode"
           aria-pressed={sourceMode === "custom"} onClick={() => { setSourceMode("custom"); setCustomOpened(true); }}>自定义来源</button>
       </div>
+      </header>
       {customOpened ? <div hidden={sourceMode !== "custom"}>
         <CustomSourcesPanel api={api} target={customTarget} active={active && sourceMode === "custom"}
           instances={instances} onInstalled={onInstalled} onOpen={onOpen} />
@@ -151,11 +175,19 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           </ul>
         </section>
       ) : null}
-      <form onSubmit={requestSearch} className="form">
+      <form onSubmit={requestSearch} className="marketplace-search form">
+        <div className="marketplace-searchbar">
+          <label className="marketplace-query">
+            <IconSearch size={18} />
+            <span className="sr-only">搜索名称</span>
+            <input value={query} maxLength={120} onChange={event => { setQuery(event.target.value); clearSearch(); }} placeholder="输入资源名称，或留空浏览" />
+          </label>
+          <Button type="submit" variant="primary" disabled={searchUnavailable}>搜索 Modrinth</Button>
+        </div>
         <div className="marketplace-filters">
           <label className="field">
             <span className="field__label">资源类型</span>
-            <select className="field__input" value={kind} onChange={event => { setKind(event.target.value as MarketplaceKind); setSearch(null); }}>
+            <select className="field__input" value={kind} onChange={event => { setKind(event.target.value as MarketplaceKind); clearSearch(); }}>
               <optgroup label="新建实例"><option value="modpack">整合包</option></optgroup>
               <optgroup label="安装到已有实例">
                 <option value="mod">模组</option>
@@ -165,7 +197,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           </label>
           <label className="field">
             <span className="field__label">{kind === "modpack" ? "按实例兼容性筛选" : "安装目标实例"}</span>
-            <select className="field__input" value={instanceId} onChange={event => { setInstanceId(event.target.value); setSearch(null); }}>
+            <select className="field__input" value={targetMissing ? "" : instanceId} onChange={event => { setInstanceId(event.target.value); clearSearch(); }}>
               <option value="">{kind === "modpack" ? "全部 Minecraft 版本" : "选择实例"}</option>
               {instances.map(instance => <option key={instance.id} value={instance.id}>{instance.name} · {instance.mcVersion} · {instancePlatform(instance)}</option>)}
             </select>
@@ -174,13 +206,13 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
             <>
               <label className="field">
                 <span className="field__label">Minecraft 版本（选填）</span>
-                <input className="field__input" value={gameVersion} onChange={event => { setGameVersion(event.target.value); setSearch(null); }}
+                <input className="field__input" value={gameVersion} onChange={event => { setGameVersion(event.target.value); clearSearch(); }}
                   placeholder="不限，如 1.21.4" maxLength={20} aria-invalid={invalidVersion || undefined}
                   aria-describedby={invalidVersion ? "marketplace-mcversion-hint" : undefined} />
               </label>
               <label className="field">
                 <span className="field__label">加载器</span>
-                <select className="field__input" value={loader} onChange={event => { setLoader(event.target.value as MarketplacePackLoader | ""); setSearch(null); }}>
+                <select className="field__input" value={loader} onChange={event => { setLoader(event.target.value as MarketplacePackLoader | ""); clearSearch(); }}>
                   <option value="">不限</option>
                   <option value="fabric">Fabric</option>
                   <option value="forge">Forge</option>
@@ -189,10 +221,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
               </label>
             </>
           ) : null}
-          <label className="field marketplace-query">
-            <span className="field__label">搜索名称</span>
-            <input className="field__input" value={query} maxLength={120} onChange={event => setQuery(event.target.value)} placeholder="输入资源名称，或留空浏览" />
-          </label>
+
         </div>
         <p className="field-hint">
           {selectedInstance
@@ -201,20 +230,34 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           {kind === "modpack" ? " 整合包导入为独立新实例。" : " 安装时目标实例须已停止。"}
         </p>
         {invalidVersion ? <p className="form-error" id="marketplace-mcversion-hint">Minecraft 版本格式如 1.21.4。</p> : null}
-        <div className="table-actions">
-          <Button type="submit" variant="primary" disabled={(kind !== "modpack" && !instanceId) || invalidVersion}>搜索 Modrinth</Button>
-        </div>
+        {kind !== "modpack" ? <label className="checkline marketplace-verify">
+          <input type="checkbox" checked={verifyRelease} onChange={event => { setVerifyRelease(event.target.checked); clearSearch(); }} />
+          核对兼容发行文件
+        </label> : null}
       </form>
+      {!search && !installs.attempts.length ? (
+        <div className="marketplace-idle">
+          <IconArchive size={36} />
+          <h2>查找服务端资源</h2>
+          <p>{kind === "modpack" ? "选择兼容版本，或直接搜索整合包。" : "选择已有实例，再搜索适用的模组或插件。"}</p>
+        </div>
+      ) : null}
+      {search && state.status === "success" && response && !result ? <Banner tone="warning">目标实例有变更，请重新搜索。</Banner> : null}
       {search && state.status === "loading" ? <Spinner label="正在查询 Modrinth" /> : null}
       {search && state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
       {result && search && state.status === "success" ? (
         <>
           {result.incompatibility ? <Banner tone="warning">{result.incompatibility}</Banner> : null}
-          {!result.incompatibility && result.results.length === 0 ? <EmptyState title="没有匹配的服务端资源" description="试试其他名称或筛选条件。" /> : null}
+          {result.incomplete ? <Banner tone="warning">部分发行文件暂时无法核对。可重试本页或继续浏览。 <Button onClick={reload}>重试本页</Button></Banner> : null}
+          {!result.incompatibility && result.results.length === 0 ? <EmptyState
+            title={canContinue ? "本页没有符合条件的资源" : "没有匹配的服务端资源"}
+            description={canContinue ? "下一页仍可能有匹配项。" : "试试其他名称或筛选条件。"} /> : null}
           {result.results.length > 0 ? (
             <>
               <p className="section-hint marketplace-result-summary" role="status">
-                {KIND_LABEL[result.kind]} · Modrinth {search.q ? `· “${search.q}” ` : ""}· 显示第 {result.offset + 1}–{result.offset + result.results.length} 项，共 {result.totalHits} 项
+                {KIND_LABEL[result.kind]}{search.q ? ` · “${search.q}”` : ""} · {search.verifyRelease
+                  ? `本页 ${result.results.length} 个兼容结果`
+                  : `显示第 ${result.offset + 1}–${result.offset + result.results.length} 项，共 ${result.totalHits} 项`}
               </p>
               <div className="table-wrap marketplace-results">
                 <table className="table" role="table">
@@ -241,25 +284,33 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
                   ))}</tbody>
                 </table>
               </div>
-              <div className="table-actions">
-                <Button disabled={result.offset === 0} onClick={() => setSearch({ ...search, offset: Math.max(0, result.offset - result.limit) })}>上一页</Button>
-                <Button disabled={result.offset + result.limit >= Math.min(result.totalHits, 1020)}
-                  onClick={() => setSearch({ ...search, offset: result.offset + result.limit })}>下一页</Button>
-              </div>
             </>
           ) : null}
+          {previousOffset != null || canContinue ? <nav className="marketplace-pages" aria-label="搜索结果翻页">
+            <Button disabled={previousOffset == null} onClick={() => {
+              setPreviousOffsets(previous => previous.slice(0, -1));
+              setSearch({ ...search, offset: previousOffset });
+            }}>上一页</Button>
+            <span>第 {previousOffsets.length + 1} 页</span>
+            <Button disabled={!canContinue} onClick={() => {
+              if (nextOffset == null || !canContinue) return;
+              setPreviousOffsets(previous => [...previous, result.offset]);
+              setSearch({ ...search, offset: nextOffset });
+            }}>下一页</Button>
+          </nav> : null}
         </>
       ) : null}
-      {choice ? <MarketplaceReview api={api} visible={active && sourceMode === "official"} choice={choice} onClose={closeReview} installs={installs} onOpen={onOpen} /> : null}
+      {choice && result ? <MarketplaceReview api={api} visible={active && sourceMode === "official"} choice={choice} targetReady={kind === "modpack" || selectedInstance?.state === "stopped"} onClose={closeReview} installs={installs} onOpen={onOpen} /> : null}
       </div>
     </section>
   );
 }
 
-function MarketplaceReview({ api, visible, choice, onClose, installs, onOpen }: {
+function MarketplaceReview({ api, visible, choice, targetReady, onClose, installs, onOpen }: {
   api: ApiClient;
   visible: boolean;
   choice: Choice;
+  targetReady: boolean;
   onClose: () => void;
   installs: MarketplaceInstalls;
   onOpen: (id: string, tab: "overview" | "components") => void;
@@ -292,7 +343,7 @@ function MarketplaceReview({ api, visible, choice, onClose, installs, onOpen }: 
     (request.loader && details.plan.loader !== request.loader)
   );
   const allowed = details?.mode === "pack" ? details.plan.canImport && !filterMismatch && name.trim().length > 0
-    : details?.mode === "component" && search.canInstall && details.plan.installable;
+    : details?.mode === "component" && targetReady && search.canInstall && details.plan.installable;
   let intent: InstallIntent | undefined;
   if (details && projectId === item.id && versionId && SHA512.test(sha512)) {
     const common = { versionId, expectedSha512: sha512, confirm: true as const };
