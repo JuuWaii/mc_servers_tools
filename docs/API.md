@@ -14,7 +14,7 @@
 | DSH 面板 | DSH 侧边栏 | 同一 token/会话机制，经用户明确配置的后端地址；不复用旧内部 API |
 
 - 配对返回会话的授权信息和有效期。后续请求可用 `GET /api/v1/meta` 检查可用能力。
-- 权限三级：`read`（查看/订阅）、`operate`（启停/配置/存档/组件）、`admin`（用户、运行时安装、删除实例、远程监听）。
+- 会话可组合以下权限。`read`（查看/订阅）、`operate`（启停/配置/存档/组件）、`admin`（用户、运行时安装、删除实例、远程监听）。
 - 只读 token 不得用于写接口；控制台 stdin 需 `operate` 且写审计。
 - Token/配对码**不得**出现在 URL、日志、错误体或 Git；服务端对 `Authorization`、密码、token 字段脱敏。
 - **SSE 客户端必须用 `fetch` + `ReadableStream` 并在 `Authorization: Bearer` 头携带会话**；禁止 `EventSource` 把 token 放 URL/query（浏览器不会给 EventSource 加自定义头，这是硬规则，前端实现按此）。
@@ -97,20 +97,20 @@
 ### Operation
 
 ```json
-{ "id":"op_...", "kind":"instance.start|instance.stop|runtime.install|backup.create|backup.restore|import.apply",
-  "instanceId":"…", "state":"running|succeeded|failed|cancelled", "progress":{"phase":"download","done":12,"total":40,"bytes":0},
-  "steps":[{"name":"precheck","state":"succeeded"}], "error":null, "createdAtMs":0, "updatedAtMs":0, "cancellable":true }
+{ "id":"01912345-1234-7000-8000-000000000001", "kind":"runtime.library.install",
+  "instanceId":null, "state":"running", "progress":{"phase":"download","done":12582912,"total":136452381,"bytes":12582912,"attempt":2},
+  "error":null, "createdAtMs":1723000000000, "updatedAtMs":1723000005000, "cancellable":true }
 ```
 
-### 访问控制与传输安全（M1 baseline）
+### 访问控制与传输安全
 
-- 实例级 ACL 中央校验：list 按 `session.instanceIds` 过滤；get/preflight/java-binding 对他实例返回 403 `INSTANCE_FORBIDDEN`；scoped/read-only 不得写。
+- 实例级 ACL 中央校验：list 按 `session.instanceIds` 过滤；get/preflight/java-binding 对他实例返回 403 `INSTANCE_FORBIDDEN`；限定实例的会话只能在已获授权的范围内执行对应操作。只读会话不可写。
 - `/api/v1/meta` 需要 `read`；
 - 配置读写限于实例内的 `server.properties`、`config/**`、`plugins/**` 和 `mods/**`。`eula.txt` 返回 403，越界的 `level-name` 返回 400。读取按敏感键脱敏。保存使用响应正文中的 `etag` 作为 `If-Match`，缺失或过期均返回 412。成功后返回 `restartRequired: true`。
 - 存档默认提供停服备份、校验和恢复。设置 `MC001_BACKUPS_ENABLED=0` 可关闭备份和快照计划，保存操作和保存计划仍可用。
-- 存档启用时显式设置 `MC001_ALLOW_HOT_BACKUPS=1`，可为 macOS arm64 上经固定 Mojang 工件启动、绑定 Temurin 17.0.21+9 的 Vanilla 1.20.4 实例显式请求 `mode: "hot"`。全局 `GET /storage/capabilities` 返回 `storage.hotBackup`。单实例可用性由 `GET /storage/instances/{id}/capabilities` 的 `hotBackup` 布尔值给出。未启用时显式热备请求返回 501，启用后不符合条件的实例返回 409 `STORAGE_QUIESCE_UNSUPPORTED`。正常热备须经 `save-on` 回显才发布。 [R4 验收](MC-001_R4_HOT_RESTORE.md)
+- 存档启用时显式设置 `MC001_ALLOW_HOT_BACKUPS=1`，可为 macOS arm64 上经固定 Mojang 工件启动、绑定 Temurin 17.0.21+9 的 Vanilla 1.20.4 实例显式请求 `mode: "hot"`。全局 `GET /storage/capabilities` 返回 `storage.hotBackup`。单实例可用性由 `GET /storage/instances/{id}/capabilities` 的 `hotBackup` 布尔值给出。未启用时显式热备请求返回 501，启用后不符合条件的实例返回 409 `STORAGE_QUIESCE_UNSUPPORTED`。正常热备须经 `save-on` 回显才发布。
 - 远程（显式 opt-in）：默认 `remote=false`，`/api/v1/auth/pair` 返回 501；`MC001_REMOTE=1` + `MC001_REMOTE_ORIGINS` 白名单启用一次性配对码（5min）→ 12h session（DB 仅存 hash）→ revoke；CORS preflight 仅白名单；TLS 由反代终止，daemon 不自行监听公网。
-Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管安装。先绑定 Java 25，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。详情见 [运行适配](MC-001_FORGE_FAMILY.md)。
+Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管安装。先绑定 Java 25，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。
 
 受管发布使用 `POST /api/v1/instances/{id}/migrations/publish`。需要实例范围的 `read` 和 `operate` 权限。当前范围为 macOS arm64，源实例必须是已停止、已初始化主世界的 Vanilla 1.21.3–1.21.5，且已记录本地 EULA 同意。目标为同版本或更高版本的 Purpur 1.21.4 / 1.21.5。
 
@@ -137,7 +137,7 @@ Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管�
 
 - SSE 每会话/全局连接上限默认为 2/32，超限返回 429 `SSE_CONNECTION_LIMIT`。全局事件流对慢连接使用最多 100 条的等待队列，溢出发送 `stream.dropped`。实例级过滤生效，限定实例的会话无法读取全局审计事件。
 - 认证失败按 IP 限流（默认 20/min → 429 `AUTH_RATE_LIMITED`），**只对已提交但无效的凭据计数**；缺失 `Authorization` 仅为 401 不计数；任何成功认证立即清零该 IP 的失败窗口，避免未登录页面探针锁死合法会话。Host/Origin/体积/超时限制 + `nosniff`/`X-Frame-Options: DENY`/`Referrer-Policy`。
-- `/app` 静态资源：realpath 边界、mime 白名单、CSP `default-src 'self'`、index no-cache、hash 资源 immutable；静态壳免 Bearer，`/api/v1/*` 必须 Bearer。
+- `/app` 静态资源：realpath 边界、mime 白名单、CSP `default-src 'self'`、index no-cache、hash 资源 immutable；静态壳免 Bearer。会话建立入口及业务请求的区别见下文。
 
 ### Event（SSE）
 
@@ -189,6 +189,12 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 
 带市场键的任务也受原会话与当前目标授权约束。其他会话无法通过通用任务详情、取消接口、实例任务列表或单项详情发现这些任务。市场进度由任务查询接口提供。
 
+### 实例管理与控制台
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/v1/instances/{id}/clone` | 不限实例范围的 read + operate + admin | 停服后提交 `{name,port:null,copyWorld:false,attemptId}`，自动选端口，默认新世界。返回源实例的 `202 {operation}`。同一源和 UUID 重发须保持参数不变。 |
+| GET | `/api/v1/instances/{id}/clone?attemptId=…` | 同上 | 按请求 UUID 查询原任务。成功的 `operation.result.instanceId` 指向副本。[克隆范围与恢复](INSTANCE_CLONE.md) |
 | GET | `/api/v1/instances/{id}/port-status` | read + 实例 ACL | `configuredPort` 是实例配置，`listenPort` 是当前已核实归属的监听端口或 `null`。 `listener` 为 `owned`、`free`、`occupied-or-unavailable` 或 `unconfigured`。 |
 | PATCH | `/api/v1/instances/{id}` | read + operate + 实例 ACL | 仅修改显示名称，正文 `{"name":"新名称"}`。将实例详情的 `nameEtag` 原样放入 `If-Match`，缺失或过期返回 412。改名时与其他未删除实例重名返回 409，按 NFC 归一化、去首尾空白并忽略大小写。返回更新后的 `{instance}`。端口另走服务器属性。 |
 | DELETE | `/api/v1/instances/{id}` | admin | 默认仅删除已停实例，需 `?confirm=<name>`；数据默认保留并提示 |
@@ -245,7 +251,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 
 已审查的来源、目标或资源有变化时，任务报告 `CUSTOM_SOURCE_REVIEW_STALE`。可按任务的 `retryable` 状态重新预检。
 
-### Java 运行时（R10）
+### Java 运行时
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -263,7 +269,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | GET | `/api/v1/instances/{id}/java-binding/provision` | read + 实例授权 | 返回所需 Java 主版本（由官方游戏元数据决定时为 `null`）、macOS 本机架构、实例版本和绑定的修订值，以及当前会话是否可以确认。 |
 | POST | `/api/v1/instances/{id}/java-binding/provision` | admin + 实例授权 | 提交 `{confirm:true,revision}` 获得 `runtime.provision` Operation。发现、校验并安装官方 Temurin 后绑定本实例，或复用同一已验证归档。绑定在下次启动生效。 |
 
-Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
+`GET /api/v1/instances/{id}/java-binding/provision` 的 `activeOperationId` 可找回当前配置任务。Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
 
 ### 核心缓存
 
@@ -287,27 +293,43 @@ Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `
 
 Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。桌面壳取得并核对文件身份后调用 Finder。HTTP 只返回相对位置，常规浏览器不提供 Finder 操作。
 
+### 跟踪下载和安装
+
+1. 全局库分别使用 `core.library.download` 和 `runtime.library.install`，`instanceId` 为 `null`。实例内官方 Java 使用 `runtime.provision`，普通核心使用 `core.install`。收到 202 后，请保存任务 ID，查询同一任务并核对类型及实例。全局库任务不通过公共事件流广播。
+2. 全局提交响应丢失时，重新 GET 对应的 `/sources/core-library` 或 `/runtimes/library`。其中的 `operationId` 表示当前全局活动任务，可能来自另一窗口。若没有活动任务，请按版本和校验值核对库中记录。已知 ID 时以原任务结果为准。避免自动重发安装请求。
+3. `progress.phase=download` 时查看 `bytes` 或 `done`，单位为字节。`total` 缺失或为零表示未知。可选 `attempt` 从 1 开始，表示连接次数。服务器忽略 Range 时可能重新从零接收。字节齐全后仍需完成校验和提交。仅 `succeeded` 表示成功，全局核心和 Java 的结果分别提供 `result.sha256` 和 `result.runtimeId`。
+4. 0.2.0 中这两类全局下载及对应的普通实例下载使用 60 秒正文空闲超时。官方 Java 每净增加至少 1 MiB 可重置连续停滞计数，连续三次无足够进展或累计 24 次尝试后停止重连。网络、超时、空间及校验失败分别检查 `JAVA_DOWNLOAD_NETWORK`、`JAVA_DOWNLOAD_TIMEOUT`、`JAVA_DISK_FULL` 和 `JAVA_ADOPTIUM_CHECKSUM_MISMATCH`。核心缓存校验失败使用 `CORE_LIBRARY_CHECKSUM_FAILED`。断点仅在同一次运行中的下载内复用。
+
 ### 操作/任务
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/operations/{opId}` | read | 状态/进度/步骤/错误；按 operation 所属 instance 做 ACL，不能凭已知 opId 越权 |
-| POST | `/api/v1/operations/{opId}/cancel` | operate | 同上 ACL；可取消阶段取消，不可取消阶段返回 `OPERATION_NOT_CANCELLABLE` |
+| GET | `/api/v1/operations/{opId}` | read | 返回 `{operation}`。按所属实例授权。无实例任务另需 admin，全局库任务要求不限实例范围，克隆需完整克隆权限。 |
+| POST | `/api/v1/operations/{opId}/cancel` | operate | 核对实例授权。全局库另需不限实例范围的 admin，实例 Java 配置另需 admin，克隆需完整克隆权限。提交阶段返回 `OPERATION_COMMITTING`，其他不可取消任务返回 `OPERATION_NOT_CANCELLABLE`。 |
 | GET | `/api/v1/instances/{id}/operations` | read + 实例授权 | 按创建时间倒序列出该实例的任务，支持 `limit`（1–50）、`state` 和 `cursor`。响应为 `{items,nextCursor}`。 |
 | GET | `/api/v1/instances/{id}/operations/{opId}` | read + 实例授权 | 返回 `{operation}`。按实例 ID 与任务 ID 同时核对，名称、状态、阶段、进度、时间和错误码为公开字段。 |
 
 `capabilities.instanceTasks` 表示实例任务查询可用。任务行展示实例、状态、阶段、进度或错误码及更新时间。下载阶段可附加 `transfer`。其中 `bytes` 和 `totalBytes` 分别表示已下载字节与总字节，总量未知时返回 `null`。任务页的日志入口打开同实例控制台。控制台的行号定位基于当前日志缓冲，记录已滚动淘汰时显示查找结果。
 
-### 存档/备份（storage 提供域实现，契约在此约定）
+### 世界、存档和计划
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/instances/{id}/backups` | read | 分页索引（时间/大小/版本/hash/种类） |
+| GET | `/api/v1/instances/{id}/worlds` | read | 列出可选世界及警告，操作前核对世界 ID。 |
+| GET | `/api/v1/instances/{id}/backups` | read | 按 `worldId`、`category` 筛选，使用 `limit` 和 `cursor` 分页。 |
+| GET | `/api/v1/instances/{id}/backups/{backupId}/download` | read | 返回 MC-001 的 `.tar.gz`，媒体类型 `application/gzip`。桌面选择保存位置，浏览器走文件下载。 |
+| POST | `/api/v1/instances/{id}/backups/import?worldId=…` | operate | 正文为 MC-001 导出的归档，发送 `Content-Type: application/gzip`。成功返回 `201 {snapshot}`，覆盖世界另行确认。 |
+| GET | `/api/v1/instances/{id}/backups/{backupId}/restore` | read | 检查 `review` 的目标、差异、空间、`blockers` 和 `canRestore`。可恢复时将 `review.revision` 作为覆盖请求的 `expectedRevision`。 |
+| GET / POST | `/api/v1/instances/{id}/schedules` | read / operate | 查询计划，或用 `{kind,rrule,timezone,enabled,snapshotOptions}` 创建保存（`save`）或备份（`snapshot`）计划。 |
+| PATCH / DELETE | `/api/v1/instances/{id}/schedules/{scheduleId}` | operate | 调整计划、暂停或删除，暂停使用 `{enabled:false}`。 |
+| POST | `/api/v1/instances/{id}/retention/preview`、`/retention/apply` | operate | 在同一实例路径下先预览再应用保留规则，返回 `{retention}`。 |
 | GET | `/api/v1/storage/instances/{id}/capabilities` | read | 当前实例能力 `{hotBackup: boolean}` |
 | POST | `/api/v1/instances/{id}/backups` | operate | 手动快照 → HTTP 202 `{operation}`。停服可省略 `mode` 或使用 `"stopped"`，符合条件的运行中实例可显式使用 `"hot"` |
 | GET | `/api/v1/instances/{instanceId}/backups/{backupId}` | read | 详情 + 清单摘要 |
 | DELETE | `/api/v1/instances/{instanceId}/backups/{backupId}` | operate | 在锁内重新检查保护后删除，受保护时返回 409 STORAGE_SNAPSHOT_PROTECTED |
 | POST | `/api/v1/instances/{instanceId}/backups/{backupId}/restore` | operate | 默认 `mode:"production"`，须先显式停服，先备份当前状态并校验哈希及空间，→ `202` Operation。不兼容返回 `409 STORAGE_RESTORE_VERSION_INCOMPATIBLE`，`confirmVersionChange:true` 也不能覆盖原世界。`mode:"sandbox"` 可经明确确认将不兼容数据复制到隔离目录，只返回测试结果，不替换原世界。其它 mode 返回 400 |
+
+恢复预检后源或目标变化会返回 `409 STORAGE_RESTORE_REVIEW_CHANGED`，请重新核对。`STORAGE_RESTORE_RECOVERY_REQUIRED` 表示世界状态待确认。请保留世界和暂存目录，查询任务结果。`startup-eligibility` 的 `STORAGE_RESTORE_CLEAR` 未通过时禁止开服和克隆。
 
 备份列表和详情包含 `deleteProtection`。`null` 表示当前无保护，仍需检查快照可用状态和删除响应。保护原因 `pre-restore` 表示恢复前保全，`referenced-by-restore` 表示已有恢复作业引用，`latest` 表示同一世界最新的可用快照。删除时重新计算，并在保护错误的 `details.reason` 中返回相同原因。
 
@@ -362,8 +384,9 @@ Vite dev server 代理 `target=http://127.0.0.1:31000`，并在代理层注入 `
 
 ### 静态托管 `/app`
 
-- 后端同源托管 `frontend/dist`，`index.html` 用 `Cache-Control: no-cache`，带 hash 的 JS/CSS 用 `immutable, max-age=31536000`；`Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self'`；`X-Content-Type-Options: nosniff`。
-- 静态资源可免 Bearer（只是 UI 壳），**所有 `/api/v1/*` 必须 Bearer**；壳只对 `http://127.0.0.1:<port>`/`http://localhost:<port>` 同源请求注入 Authorization，绝不注入其他源。
+- 后端同源托管 `frontend/dist`。`index.html` 使用 `no-cache`，带哈希的资源使用一年不可变缓存。静态页面保留 CSP 和 `nosniff`。
+- 仅 `/app/assets/` 下的 JS、CSS 根据 `Accept-Encoding` 协商预压缩 gzip 或原文件，响应带 `Vary: Accept-Encoding, Origin`。HEAD 与 GET 返回对应表示的长度，HEAD 无正文。两种表示均不可接受时返回 406。请求原资源路径，禁止直接访问压缩副本。
+- 静态壳、`/health` 和一次性配对码兑换无需现有会话。业务接口须携带相应授权，避免向其他来源转发凭据。API、会话和下载文件不参与静态压缩。
 
 ## 9. 内部模块契约（sources / storage / runtime）
 

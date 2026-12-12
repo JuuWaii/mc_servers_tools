@@ -32,6 +32,14 @@ echo "$test_data"
 MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 ```
 
+## 0.2.0 升级验证
+
+先阅读[停服、离线备份与退回](README.md#从旧版升级或退回)。用独立临时目录运行测试，每套服务独占数据根和端口。不要移除仍在使用的数据库、锁、令牌或世界目录。Mac 的「退出界面」会保留后台，`GET /api/v1/meta` 反映当前后台版本。若版本不同，先在原控制台完整停服，再切换应用。
+
+- 按 `backend/core/config.js`、`backend/package.json` 和锁文件核对版本。桌面构建号由 [bundle-version.mjs](desktop/shell/bundle-version.mjs) 生成。旧后台接续测试使用 `node desktop/shell/attachment-smoke.mjs NEW.app OLD_RESOURCES_OR_CHECKOUT`，传入同一旧版本的后端和已构建前端目录所在的上级目录。
+- 先在旧版创建合成实例和备份，停服并退出后台后复制完整测试目录。用新版打开原路径，验证 0034 克隆记录、0035 世界恢复记录和 0036 名称修订迁移，核对实例 ID、目录、绑定、备份和权限。模拟退回需先停新版，另存升级后数据，将升级前的完整副本还原到原路径，再开匹配的旧版。
+- 配置草稿位于前端当前会话内存，按实例和文件区分。切换会话、刷新或删除实例后检查隔离。并发测试应验证旧 `If-Match` 被拒绝及原文件中的敏感值、注释和换行保持不变。
+
 ## 选择验证范围
 
 ```sh
@@ -44,11 +52,30 @@ sh tests/run-portable.sh
 
 [隔离验收](tests/acceptance)含真实服务端和桌面包相关用例。停服导入和核心准备可使用经校验的 Vanilla 1.20.4 和 Paper 1.20.4 build 499。真实开服须在隔离实例上确认 EULA。报告验证结果时说明所测提交、架构、失败或跳过的用例。
 
+## 下载验证
+
+先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
+
+```sh
+node --test tests/ui/library-download-watch.test.mjs tests/sources/node/{core-library,http,retry}.test.mjs backend/tests/java-provisioner.test.js
+node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs
+```
+
+需要联网验证时，在 Mac 上先完成前端构建，准备 Chrome 和含 `playwright-core` 的独立项目，再运行下面的命令。脚本用临时数据根下载真实 Vanilla、Purpur 和 Java 17，检查全局下载不会新建实例或绑定 Java，随后新建测试实例验证复用。不会开服。
+
+```sh
+node tests/ui/global-library-downloads.mjs "$PLAYWRIGHT_PROJECT" "$(mktemp -d)"
+```
+
+`checks.ndjson` 记录任务 ID、阶段、字节、连接次数和耗时。脚本对单个任务设置 90 分钟总时限和 10 分钟无进展上限。页面跟踪实际任务状态，传输层另设空闲超时。遇到失败先看错误码和最后一次进度，避免无意再发起实网下载。
+
 ## 打包与许可
 
 [GitHub Actions 工作流](.github/workflows/macos-installers.yml) 在推送到 main 或手动运行时调用[安装镜像脚本](desktop/shell/build_dmg.sh)。每个架构的产物包含 DMG 和 `SHA256SUMS`。
 
-在独立检出中构建。先安装依赖并完成前端生产构建，再用与[版本清单](desktop/shell/node-versions.json)一致的官方 arm64 Node 运行：
+如设置 `MC001_NODE_ARCHIVE_DIR`，请放入清单指定的原始 Node 归档。构建会复制后验证 SHA-256，缺失、链接或摘要不符均会失败。未指定目录时，镜像脚本从官方地址下载并进行相同校验。
+
+在独立检出中构建。先安装依赖并完成前端生产构建，再用与[版本清单](desktop/shell/node-versions.json)一致的官方 arm64 Node 执行以下命令。
 
 ```sh
 canonical_file="$(mktemp)"
@@ -57,7 +84,7 @@ MC001_RELEASE=1 MC001_CANONICAL_FILE="$canonical_file" bash desktop/shell/build_
 rm -f "$canonical_file"
 ```
 
-arm64 应用输出为 `desktop/shell/.build/MC-001.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE；浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
+arm64 应用输出为 `desktop/shell/.build/MC-001.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE。浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
 
 ## 实例首启与运行状态
 
