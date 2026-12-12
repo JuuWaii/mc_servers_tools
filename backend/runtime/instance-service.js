@@ -24,7 +24,8 @@ export class InstanceService {
   /**
    * @param {{db: import('node:sqlite').DatabaseSync, instances: import('../db/repositories.js').InstanceRepository, audit: import('../db/repositories.js').AuditRepository, bus: {publish: Function}, dataDir: string}} deps
    */
-  constructor({ instances, audit, bus, dataDir, bindings = null }) {
+  constructor({ instances, audit, bus, dataDir, bindings = null, saveRestriction = null }) {
+    this.saveRestriction = saveRestriction;
     this.instances = instances;
     this.audit = audit;
     this.bus = bus;
@@ -289,6 +290,7 @@ export class InstanceService {
   }
 
   view(instance) {
+    const saveRestriction = this.saveRestriction?.(instance);
     const binding = this.bindings?.activeForInstance(instance.id) ?? null;
     const proc = this.instances.db
       ? this.instances.db.prepare('SELECT pid, started_at_ms FROM instance_process WHERE instance_id = ?').get(instance.id)
@@ -300,6 +302,7 @@ export class InstanceService {
       state: instance.state,
       stateReason: instance.stateReason ?? null,
       mcVersion: instance.mcVersion,
+      ...(saveRestriction ? { saveRestriction } : {}),
       core: {
         type: instance.core,
         version: instance.coreVersion ?? null,

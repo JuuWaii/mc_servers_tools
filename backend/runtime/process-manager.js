@@ -26,7 +26,10 @@ import {
   recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
 } from './generation-launch.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
-import { SaveConfirmation, isSaveReady, saveFormatFor } from './save-confirmation.js';
+import {
+  FOLIA_SHUTDOWN, FoliaShutdownConfirmation, SaveConfirmation,
+  hasFoliaShutdownReceipt, isSaveReady, saveFormatFor,
+} from './save-confirmation.js';
 import { StopAttempt, stopTimeout } from './stop-attempt.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import {
@@ -954,9 +957,9 @@ export class ProcessManager {
     const unavailable = () => new ApiError('INSTANCE_STOP_WRITE_FAILED', '未能向游戏发送停服命令，请检查控制台连接和实例状态', { status: 409 });
     if (!rec.child.stdin?.writable || rec.child.stdin.destroyed) throw unavailable();
     const attempt = new StopAttempt(rec.child.pid, rec.saveFormat ? null : new LogLineFramer());
-    if (rec.saveFormat && rec.saveReady) {
-      attempt.flush = new SaveConfirmation(rec.saveFormat, this.logFramers.get(instanceId + ':stdout')?.hasPendingLine);
-    }
+    const pending = this.logFramers.get(instanceId + ':stdout')?.hasPendingLine;
+    if (rec.saveFormat === FOLIA_SHUTDOWN) attempt.saveProof = new FoliaShutdownConfirmation(pending);
+    else if (rec.saveFormat && rec.saveReady) attempt.saveProof = new SaveConfirmation(rec.saveFormat, pending);
     const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
     this.instances.setState(instanceId, 'stopping', 'stop-requested', Date.now());
     rec.stopAttempt = attempt;
@@ -978,7 +981,7 @@ export class ProcessManager {
       this.bus.publish('instance.state', { instanceId, state: 'running', reason: 'stop-write-failed' }, { instanceId });
     };
     this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
-    try { rec.child.stdin.write((attempt.flush?.commands ?? '') + 'stop\n', written); }
+    try { rec.child.stdin.write((attempt.saveProof?.commands ?? '') + 'stop\n', written); }
     catch (error) { written(error); throw unavailable(); }
     this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { pid: attempt.pid, graceful: true }, requestId });
     return attempt;
@@ -1023,6 +1026,14 @@ export class ProcessManager {
     if (owner && owner !== hotOwner) {
       throw new ApiError('STORAGE_HOT_BUSY', '实例正在热备，暂时无法进行控制台或进程操作', { status: 409 });
     }
+  }
+
+  saveRestriction(instance) {
+    if (!instance) return null;
+    const active = this.children.get(instance.id);
+    if (active) return active.saveFormat === FOLIA_SHUTDOWN ? FOLIA_SHUTDOWN : null;
+    if (instance.core !== 'folia' || instance.mcVersion !== '1.21.4') return null;
+    return hasFoliaShutdownReceipt(instance, this.coreReceipts?.getActive(instance.id)) ? FOLIA_SHUTDOWN : null;
   }
 
   hotBackupsEnabled() {
@@ -1179,7 +1190,7 @@ export class ProcessManager {
   async #confirmedSave(instanceId, rec, timeoutMs, signal) {
     const missing = { matched: false, timedOut: false, output: '' };
     const input = this.#consoleInput(instanceId, { expectedRec: rec });
-    if (!rec.saveReady || rec.manualFlush) return missing;
+    if (rec.saveFormat === FOLIA_SHUTDOWN || !rec.saveReady || rec.manualFlush) return missing;
     const proof = new SaveConfirmation(rec.saveFormat, this.logFramers.get(instanceId + ':stdout')?.hasPendingLine);
     const deadline = Date.now() + timeoutMs;
     let written = false;
@@ -1272,8 +1283,8 @@ export class ProcessManager {
     if (lines.length === 0) return;
     if (stream === 'stdout' && record?.saveFormat) {
       const stop = record.stopAttempt;
-      const proof = stop ? (!stop.forced && stop.flush) : record.manualFlush;
-      if (!record.saveReady && !record.stopping) {
+      const proof = stop ? (!stop.forced && stop.saveProof) : record.manualFlush;
+      if (record.saveFormat !== FOLIA_SHUTDOWN && !record.saveReady && !record.stopping) {
         record.saveReady = lines.some(line => !line.truncated && isSaveReady(record.saveFormat, line.text));
       }
       if (proof) {

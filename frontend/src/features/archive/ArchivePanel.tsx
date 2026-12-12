@@ -232,8 +232,10 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   }, [deleteConflict]);
   const stopped = instance.state === "stopped";
   const running = instance.state === "running";
-  const canSave = meta?.capabilities.actions?.save === true && running;
-  const canQueryHot = backupsEnabled && running;
+  const shutdownOnly = instance.saveRestriction === "folia-shutdown-only";
+  const saveHint = "Folia 1.21.4 #6 不支持手动或定时保存。请正常停服，确认世界保存后再备份。";
+  const canSave = meta?.capabilities.actions?.save === true && running && !shutdownOnly;
+  const canQueryHot = backupsEnabled && running && !shutdownOnly;
   const [hotCapability] = useAsync(async () => {
     const instanceId = instance.id;
     if (!canQueryHot) return { instanceId, hotBackup: false };
@@ -458,6 +460,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     <section className="archive-section">
       <h2>存档操作</h2>
       <p className="field-hint">当前环境未启用备份。</p>
+      {shutdownOnly ? <p className="field-hint">{saveHint}</p> : null}
       {meta?.capabilities.actions?.save ? <Button disabled={!canSave || busy} onClick={() => void saveNow()}>立即保存</Button> : null}
       {error ? <ErrorState error={error} compact /> : null}
     </section>
@@ -471,7 +474,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
         <header className="archive-section__header">
           <div>
             <h2 id="archive-actions">存档操作</h2>
-            <p className="field-hint">{stopped ? "服务器已停止，可以备份当前世界。" : hot
+            <p className="field-hint">{shutdownOnly ? saveHint : stopped ? "服务器已停止，可以备份当前世界。" : hot
               ? "服务器运行中，可以创建在线备份。" : "可在游戏运行时保存。请停服后再创建备份。"}</p>
           </div>
         </header>
@@ -490,7 +493,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
         </fieldset> : null}
         <div className="archive-actions">
           <Button variant="primary" onClick={() => void create()} disabled={!canCreate || busy}>{hot ? "创建在线备份" : "创建停服备份"}</Button>
-          {meta?.capabilities.actions?.save ? <Button onClick={() => void saveNow()} disabled={!canSave || busy} title="请求服务器把当前游戏进度写入世界">立即保存</Button> : null}
+          {meta?.capabilities.actions?.save ? <Button onClick={() => void saveNow()} disabled={!canSave || busy} title={shutdownOnly ? saveHint : "请求服务器把当前游戏进度写入世界"}>立即保存</Button> : null}
         </div>
         <details className="archive-details">
           <summary>导入备份文件</summary>

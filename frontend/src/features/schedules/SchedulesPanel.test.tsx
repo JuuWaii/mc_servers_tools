@@ -8,14 +8,14 @@ const meta = { capabilities: { backups: true, schedules: { save: true, snapshot:
 const instance = { id: "a" } as InstanceDetail;
 const worlds = [{ id: "world-a", relPath: "world", levelName: "主世界" }, { id: "world-b", relPath: "resource", levelName: "资源岛" }];
 
-function setup(items: ScheduleRecord[] = [], visibleWorlds = worlds) {
+function setup(items: ScheduleRecord[] = [], visibleWorlds = worlds, game = instance) {
   const listSchedules = vi.fn().mockResolvedValue({ items });
   const updateSchedule = vi.fn().mockResolvedValue({});
   const createSchedule = vi.fn().mockResolvedValue({});
   const deleteSchedule = vi.fn().mockResolvedValue({});
   const onNotify = vi.fn();
   const api = { listSchedules, updateSchedule, createSchedule, deleteSchedule } as unknown as ApiClient;
-  render(<SchedulesPanel api={api} instance={instance} meta={meta} worlds={visibleWorlds} onNotify={onNotify} />);
+  render(<SchedulesPanel api={api} instance={game} meta={meta} worlds={visibleWorlds} onNotify={onNotify} />);
   return { updateSchedule, createSchedule, deleteSchedule, onNotify };
 }
 
@@ -27,6 +27,33 @@ const existing: ScheduleRecord = {
 };
 
 describe("SchedulesPanel archive workflows", () => {
+  it("keeps old Folia saves visible and pausable while only offering backup plans", async () => {
+    const item: ScheduleRecord = { ...existing, kind: "save", snapshotOptions: null,
+      lastResult: { state: "skipped", reason: "save-unsupported" } };
+    const { updateSchedule } = setup([item], worlds, { ...instance, saveRestriction: "folia-shutdown-only" });
+    expect(await screen.findByText(/已跳过 · 当前核心不支持定时保存/)).toBeVisible();
+    expect(screen.getByText(/正常停服并确认保存/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "编辑计划" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(updateSchedule).toHaveBeenCalledWith("a", "plan", { enabled: false });
+    await waitFor(() => expect(screen.getByRole("button", { name: "新建计划" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "新建计划" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByLabelText("计划类型")).toHaveValue("snapshot");
+    expect(within(dialog).queryByRole("option", { name: "自动保存" })).toBeNull();
+    expect(within(dialog).getByLabelText("保留方式")).toBeEnabled();
+  });
+
+  it("allows deletion but not reactivation of an unsupported paused save", async () => {
+    const { deleteSchedule } = setup([{ ...existing, kind: "save", snapshotOptions: null, enabled: false }], worlds,
+      { ...instance, saveRestriction: "folia-shutdown-only" });
+    expect(await screen.findByRole("button", { name: "启用" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "删除计划…" }));
+    expect(deleteSchedule).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认删除计划" }));
+    await waitFor(() => expect(deleteSchedule).toHaveBeenCalledExactlyOnceWith("a", "plan"));
+  });
+
   it("requires a world for a new multi-world backup plan and sends the explicit selection and retention", async () => {
     const { createSchedule } = setup();
     fireEvent.click(screen.getByRole("button", { name: "新建计划" }));

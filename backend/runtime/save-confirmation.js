@@ -1,9 +1,23 @@
 import { randomBytes } from 'node:crypto';
 import { managedLoaderSpec } from './managed-loader-spec.js';
 
+// Folia 1.21.4 build 6 has no save-all command. Never infer this
+// restriction or its shutdown protocol from a family or version alone.
+const FOLIA_SHA256 = 'dcf2333211c1468c8eddc482bc8549600818cc661a709124a79c752f8fa2ac3a';
+export const FOLIA_SHUTDOWN = 'folia-shutdown-only';
+
+export function hasFoliaShutdownReceipt(instance, receipt) {
+  return instance.core === 'folia' && instance.mcVersion === '1.21.4'
+    && receipt?.provider === 'folia' && receipt.gameVersion === instance.mcVersion
+    && receipt.artifactSha256 === FOLIA_SHA256;
+}
+
 // Called only after launch verification. A flush receipt does not attest a
 // consistent online snapshot. Its separate SHA and runtime gates still apply.
 export function saveFormatFor(instance, verified) {
+  if (hasFoliaShutdownReceipt(instance, verified.receipt) && verified.jarSha256 === 'sha256:' + FOLIA_SHA256) {
+    return FOLIA_SHUTDOWN;
+  }
   if (instance.mcVersion !== '26.3' || verified.receipt.gameVersion !== instance.mcVersion) return null;
   const source = verified.receipt.provider;
   if (source === 'mojang' && instance.core === 'vanilla' && !verified.loader && !instance.loader) return 'vanilla';
@@ -72,5 +86,40 @@ export class SaveConfirmation {
       this.#receipt = text;
       this.#stage = 'confirmed';
     } else this.#stage = 'failed';
+  }
+}
+
+const FOLIA_STEPS = [
+  'Scheduler halted',
+  'Saved all worlds',
+  'Saved all player data',
+  'Waiting for I/O tasks to complete...',
+  'All I/O tasks to complete',
+];
+const REGION_MESSAGE = /^\[\d{2}:\d{2}:\d{2} INFO\]: \[RegionShutdownThread\] (.+)$/;
+
+// Observe only the stop request's live stdout. Folia's separate region
+// shutdown thread finishes world and player writes before draining I/O.
+export class FoliaShutdownConfirmation {
+  #step = 0;
+  #discard;
+
+  constructor(pendingLine = false) {
+    this.#discard = pendingLine;
+  }
+
+  get confirmed() { return this.#step === FOLIA_STEPS.length; }
+
+  observe({ text, truncated }) {
+    if (this.#discard) { this.#discard = false; return; }
+    if (this.#step < 0) return;
+    const message = REGION_MESSAGE.exec(text)?.[1];
+    if (truncated || /^\[\d{2}:\d{2}:\d{2} (?:ERROR|FATAL)\]:/.test(text)
+        || ((message || /^\[\d{2}:\d{2}:\d{2} WARN\]:/.test(text)) && FAILED.test(text))) {
+      this.#step = -1;
+      return;
+    }
+    const step = FOLIA_STEPS.indexOf(message);
+    if (step !== -1) this.#step = step === this.#step ? step + 1 : -1;
   }
 }

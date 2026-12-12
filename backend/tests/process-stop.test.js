@@ -34,7 +34,8 @@ const worker = `
     if (line !== 'stop') return;
     console.log('stop received');
     setTimeout(() => {
-      console.log(message);
+      if (message.startsWith('stderr:')) console.error(message.slice(7));
+      else console.log(message);
       process.exitCode = Number(exit);
       process.stdin.destroy();
     }, 250);
@@ -42,7 +43,7 @@ const worker = `
   console.log('waiting');
 `;
 
-async function fixture(t, { message = ack, exit = 0, reply = '' } = {}) {
+async function fixture(t, { message = ack, exit = 0, reply = '', game = { core: 'vanilla', mcVersion: '1.20.4' } } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-stop-fixture-'));
   const db = openDatabase(path.join(dataDir, 'data', 'fixture.sqlite'), migrations);
   const bus = new EventBus({ bufferSize: 100 });
@@ -50,10 +51,11 @@ async function fixture(t, { message = ack, exit = 0, reply = '' } = {}) {
   const audit = new AuditRepository(db);
   const bindings = new JavaBindingRepository(db);
   const locks = new InstanceLocks({ db });
-  const instanceService = new InstanceService({ dataDir, instances, bindings, audit, bus });
   const manager = new ProcessManager({ db, instances, audit, bindings, bus, dataDir, locks,
     memory: { reserve() { return {}; }, release() {} } });
-  const { id } = instanceService.create({ name: 'Test child', core: 'vanilla', mcVersion: '1.20.4' });
+  const instanceService = new InstanceService({ dataDir, instances, bindings, audit, bus,
+    saveRestriction: instance => manager.saveRestriction(instance) });
+  const { id } = instanceService.create({ name: 'Test child', ...game });
   const child = spawn(process.execPath, ['-e', worker, message, String(exit), reply], {
     cwd: dataDir, env: { HOME: dataDir }, stdio: 'pipe',
   });
@@ -373,4 +375,99 @@ test('older vanilla keeps its single flush and shutdown evidence without sending
   assert.equal((await scheduler.runSave(id, 1000)).state, 'succeeded');
   assert.equal((await request({ action: 'stop', timeoutMs: 2000 })).result.save, 'confirmed');
   assert.deepEqual(writes.mock.calls.map(call => call.arguments[0]), ['save-all flush\n', 'save-all flush\n', 'stop\n']);
+});
+
+const foliaGame = { core: 'folia', mcVersion: '1.21.4' };
+const foliaHash = 'dcf2333211c1468c8eddc482bc8549600818cc661a709124a79c752f8fa2ac3a';
+const foliaReceipt = { provider: 'folia', gameVersion: '1.21.4', artifactSha256: foliaHash };
+const foliaLines = [
+  'Scheduler halted', 'Saved all worlds', 'Saved all player data',
+  'Waiting for I/O tasks to complete...', 'All I/O tasks to complete',
+].map(step => '[01:16:00 INFO]: [RegionShutdownThread] ' + step);
+const foliaEnd = foliaLines.join('\n');
+
+function pinFolia({ manager, rec, id }) {
+  manager.coreReceipts = { getActive: key => key === id ? foliaReceipt : null };
+  rec.saveFormat = saveFormatFor(foliaGame, { receipt: foliaReceipt, jarSha256: 'sha256:' + foliaHash });
+  assert.equal(rec.saveFormat, 'folia-shutdown-only');
+}
+
+test('Folia shutdown proof is pinned to the official build and verified bytes', () => {
+  const verified = { receipt: foliaReceipt, jarSha256: 'sha256:' + foliaHash };
+  for (const game of [ { ...foliaGame, core: 'paper' }, { ...foliaGame, mcVersion: '1.21.3' } ]) {
+    assert.equal(saveFormatFor(game, verified), null);
+  }
+  for (const change of [{ artifactSha256: '1'.repeat(64) }, { provider: 'purpur' }, { gameVersion: '1.21.5' }]) {
+    assert.equal(saveFormatFor(foliaGame, { ...verified, receipt: { ...foliaReceipt, ...change } }), null);
+  }
+  assert.equal(saveFormatFor(foliaGame, { ...verified, jarSha256: 'sha256:' + '2'.repeat(64) }), null);
+});
+
+test('Folia restart requires ordered shutdown evidence on the exiting child and writes only stop', async t => {
+  const ctx = await fixture(t, { game: foliaGame, message: foliaEnd });
+  pinFolia(ctx);
+  const { child, manager, id } = ctx;
+  const writes = t.mock.method(child.stdin, 'write');
+  manager._resolveLaunchInputs = async () => ({ binding: {} });
+  const launch = t.mock.method(manager, '_startLocked', async () => {
+    assert.equal(child.exitCode, 0);
+    return { pid: 12345 };
+  });
+  assert.equal((await manager.restart(id)).save, 'confirmed');
+  assert.equal(launch.mock.callCount(), 1);
+  assert.deepEqual(writes.mock.calls.map(call => call.arguments[0]), ['stop\n']);
+});
+
+for (const [reason, message, exit = 0] of [
+  ['old output followed by generic acknowledgement', ack],
+  ['stderr', 'stderr:' + foliaEnd],
+  ['missing final drain', foliaLines.slice(0, 4).join('\n')],
+  ['player message', foliaEnd.replace('[RegionShutdownThread] Saved all worlds', '<Steve> [RegionShutdownThread] Saved all worlds')],
+  ['out of order', [0, 2, 1, 3, 4].map(i => foliaLines[i]).join('\n')],
+  ['failed write', foliaEnd + '\n[01:16:01 ERROR]: Failed to save chunk'],
+  ['nonzero exit', foliaEnd, 1],
+]) {
+  test('Folia cannot restart on ' + reason, async t => {
+    const ctx = await fixture(t, { game: foliaGame, message, exit });
+    pinFolia(ctx);
+    const { manager, id, child } = ctx;
+    child.stdout.emit('data', Buffer.from(foliaEnd + '\n'));
+    manager._resolveLaunchInputs = async () => ({ binding: {} });
+    t.mock.method(manager, '_startLocked', () => assert.fail('unexpected restart'));
+    await assert.rejects(manager.restart(id), e => e.details?.code === 'RESTART_STOP_UNCONFIRMED' && e.details.save === 'unconfirmed');
+  });
+}
+
+test('Folia skips existing saves without stdin, allows pause/delete and preserves stopped backup plans', async t => {
+  const ctx = await fixture(t, { game: foliaGame, message: foliaEnd });
+  const { scheduler, id, manager, child, db, request } = ctx;
+  const rrule = 'FREQ=MINUTELY;INTERVAL=15';
+  const plan = scheduler.create(id, { kind: 'save', rrule });
+  pinFolia(ctx);
+  const writes = t.mock.method(child.stdin, 'write');
+  assert.equal((await request()).instance.saveRestriction, 'folia-shutdown-only');
+  const manual = await request({ action: 'save' });
+  assert.equal(manual.status, 409);
+  assert.equal(manual.error.details.code, 'SAVE_UNSUPPORTED');
+  assert.match(manual.error.message, /正常停服/);
+  const unsupported = e => e.details?.code === 'SAVE_UNSUPPORTED';
+  assert.throws(() => scheduler.create(id, { kind: 'save', rrule }), unsupported);
+  await scheduler.runOne(db.prepare('SELECT * FROM instance_schedule WHERE id = ?').get(plan.id));
+  const [item] = scheduler.list(id);
+  assert.equal(item.lastResult.state, 'skipped');
+  assert.equal(item.lastResult.reason, 'save-unsupported');
+  assert.equal(item.history[0].reason, 'save-unsupported');
+  assert.equal(scheduler.update(id, plan.id, { enabled: false }).enabled, false);
+  assert.throws(() => scheduler.update(id, plan.id, { enabled: true }), unsupported);
+  scheduler.remove(id, plan.id);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(manager.canHotBackup(id), false);
+  assert.equal((await request({ action: 'stop' })).result.save, 'confirmed');
+  assert.equal((await request()).instance.saveRestriction, 'folia-shutdown-only');
+  assert.throws(() => scheduler.create(id, { rrule }), unsupported);
+  const backup = scheduler.create(id, { kind: 'snapshot', rrule, snapshotOptions: { mode: 'stopped', retention: { keepLast: 3 } } });
+  assert.equal(backup.snapshotOptions.retention.keepLast, 3);
+  manager.coreReceipts.getActive = () => ({ ...foliaReceipt, artifactSha256: '0'.repeat(64) });
+  assert.equal((await request()).instance.saveRestriction, undefined);
+  assert.equal(scheduler.create(id, { rrule }).kind, 'save');
 });

@@ -424,6 +424,7 @@ runtime.stop(instanceId, { graceful: true, timeoutMs: number }):
 - 回显文本/正则由核心适配器维护，storage 不硬编码 `save-all flush` 等文本。
 - 仅当 `capabilities.actions.stopTracking` 为真才使用短等待。普通 `stop` 可省略参数或传 `graceful:true`，`graceful:false` 返回 400。等待时间 `timeoutMs` 为 1–120000 的整数，默认 15000。重复请求共享对同一进程的一次停服命令，分别等待。超时和客户端断线均不会升级为强制结束。
 - HTTP 202 的 `result.state=stopping` 表示仍在等待。用实例详情或事件确认最终状态。200 表示已结束，只有 `graceful:true` 且 `save:confirmed` 才能确认保存。未收到回执仍可能正常退出。详情中的 `stateReason` 区分 `stop-save-confirmed`、`stop-save-unconfirmed`、`stop-forced` 和 `stop-write-failed`。异常退出或写入失败返回 409。
+- 官方 Folia 1.21.4 #6 按构建 SHA-256 识别，实例返回可选字段 `saveRestriction: "folia-shutdown-only"`。停服只发送 `stop`，同一进程的标准输出须按顺序确认调度器停止、世界保存、玩家数据保存、等待和完成 I/O，再正常退出。手动保存、新建或重新启用保存计划返回 409 和 `details.code=SAVE_UNSUPPORTED`。已有保存计划到期记录 `skipped` 和 `save-unsupported`，仍可暂停或删除。停服备份和保留策略不受影响。
 - 已核验的 Vanilla 26.3、Forge 66.1.8 和 NeoForge 26.3.0.109 在就绪后，手动保存、计划保存及普通停服均向同一进程依次发送带一次性标记的 `function`、`save-all flush`，停服时再接 `stop`。只接受同一进程标准输出中按序出现的标记、保存开始和完成三条完整回执。停服还须正常退出。服务器尚未就绪时只发送停服命令，保存状态仍为未确认。手动保存无法确认时返回 409 和 `details.code=SAVE_CONFIRM_UNAVAILABLE`。在线快照仍受独立的核心摘要及 Java 版本限制。
 - `restart` 最多等待旧进程 60 秒。未确认保存并正常退出时返回 409 和 `details.code=RESTART_STOP_UNCONFIRMED`，即使稍后退出也不会自动启动。独立的 `kill` 校验权限、进程归属和热备互斥后才发送信号，等待退出后报告 `killed`，仍在等待返回 202。不会据此确认保存。
 - `stop` 内部按 `pid + start_token + 所有权` 校验，storage 不得自行 kill。

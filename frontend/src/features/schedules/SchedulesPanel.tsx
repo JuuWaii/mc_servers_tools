@@ -21,6 +21,7 @@ function displayTime(milliseconds: number | null | undefined, timezone: string) 
 }
 
 function runLabel(run: ScheduleRun) {
+  if (run.state === "skipped" && run.reason === "save-unsupported") return "已跳过 · 当前核心不支持定时保存";
   if (run.state === "succeeded") {
     const consistency = run.consistency === "quiesced" ? " · 在线备份" : run.consistency === "stopped" ? " · 停服备份" : "";
     return `成功${consistency}${run.retentionSkipped ? ` · 有 ${run.retentionSkipped} 份旧备份待清理` : ""}`;
@@ -89,9 +90,10 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   worlds?: WorldRecord[];
 }) {
   const cap = meta?.capabilities.schedules;
-  const canSave = cap?.save === true;
+  const shutdownOnly = instance.saveRestriction === "folia-shutdown-only";
+  const canSave = cap?.save === true && !shutdownOnly;
   const canBackup = cap?.snapshot === true && meta?.capabilities.backups === true;
-  const enabled = canSave || canBackup;
+  const enabled = cap?.save === true || canBackup;
   const [list, reload] = useVisibleRead(signal => api.listSchedules(instance.id, signal), [api, instance.id],
     { enabled, interval: 30_000 });
   const [editor, setEditor] = useState<ScheduleRecord | "new" | null>(null);
@@ -124,10 +126,12 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
     <header className="archive-section__header">
       <div>
         <h2 id="archive-schedules">自动保存和备份</h2>
-        <p className="field-hint">{canSave && canBackup ? "定时保存游戏进度，或为指定世界定期创建备份。"
+        <p className="field-hint">{shutdownOnly
+          ? "Folia 1.21.4 #6 不支持定时保存，已有保存计划将跳过。请正常停服并确认保存后再备份。"
+          : canSave && canBackup ? "定时保存游戏进度，或为指定世界定期创建备份。"
           : canSave ? "服务器运行时定时保存游戏进度。" : "为指定世界定期创建可恢复备份。"}</p>
       </div>
-      <Button variant="primary" disabled={busy} onClick={() => setEditor("new")}>新建计划</Button>
+      <Button variant="primary" disabled={busy || (!canSave && !canBackup)} onClick={() => setEditor("new")}>新建计划</Button>
     </header>
     {error && !deleting ? <ErrorState error={error} compact /> : null}
     {list.status === "loading" && !list.data ? <Spinner label="读取计划" /> : null}
@@ -135,6 +139,7 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
     {list.status === "success" && !list.data?.items.length ? <EmptyState title="暂无定时计划" /> : null}
     {list.data?.items.length ? <div className="archive-history-list">
       {list.data.items.map(item => {
+        const blocked = shutdownOnly && item.kind === "save";
         const target = worlds.find(world => world.id === item.snapshotOptions?.worldId);
         const targetLabel = target ? worldOption(target) : item.snapshotOptions?.worldId ? "目标世界当前缺失" : item.snapshotOptions?.worldRelPath ?? "主世界";
         return <article className="archive-record" key={item.id}>
@@ -142,7 +147,7 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
             <h3>{planName(item.kind)}{item.kind === "snapshot" ? ` · ${targetLabel}` : ""}</h3>
             <p className="archive-record__data"><span>{frequencySummary(item.rrule)}</span><span>{item.timezone}</span>{item.kind === "snapshot" ? <span>{retentionLabel(item.snapshotOptions)}</span> : null}</p>
             <dl className="archive-plan-facts">
-              <dt>下次执行</dt><dd>{item.enabled ? displayTime(item.nextRunAtMs, item.timezone) : "已暂停"}</dd>
+              <dt>下次执行</dt><dd>{!item.enabled ? "已暂停" : blocked ? "当前核心不支持，将跳过" : displayTime(item.nextRunAtMs, item.timezone)}</dd>
               <dt>上次结果</dt><dd>{item.lastResult ? `${runLabel(item.lastResult)} · ${displayTime(item.lastRunAtMs, item.timezone)}` : "暂无执行记录"}</dd>
             </dl>
             {item.history?.length ? <details className="archive-details">
@@ -151,8 +156,8 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
             </details> : null}
           </div>
           <div className="archive-record__actions">
-            <Button disabled={busy} onClick={() => setEditor(item)}>编辑计划</Button>
-            <Button disabled={busy} onClick={() => void change(item)}>{item.enabled ? "暂停" : "启用"}</Button>
+            <Button disabled={busy || blocked} onClick={() => setEditor(item)}>编辑计划</Button>
+            <Button disabled={busy || (blocked && !item.enabled)} onClick={() => void change(item)}>{item.enabled ? "暂停" : "启用"}</Button>
             <Button variant="ghost" disabled={busy} onClick={() => { setError(null); setDeleting(item); }}>删除计划…</Button>
           </div>
         </article>;

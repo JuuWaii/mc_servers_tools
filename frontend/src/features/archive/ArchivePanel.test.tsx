@@ -53,6 +53,20 @@ function makeApi(operationStates: string[] = ["succeeded"]) {
 }
 
 describe("ArchivePanel historical snapshot UX", () => {
+  it("explains the Folia shutdown requirement and leaves stopped backup available", async () => {
+    const api = makeApi();
+    const options = { ...meta, capabilities: { ...meta.capabilities, actions: { save: true } } } as Meta;
+    const game: InstanceDetail = { ...instance, state: "running", saveRestriction: "folia-shutdown-only" };
+    const { rerender } = render(<ArchivePanel api={api} meta={options} instance={game} onNotify={() => {}} />);
+    expect(await screen.findByText(/Folia 1.21.4 #6 不支持手动或定时保存/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "立即保存" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "创建停服备份" })).toBeDisabled();
+    expect(api.getInstanceStorageCapabilities).not.toHaveBeenCalled();
+    rerender(<ArchivePanel api={api} meta={options} instance={{ ...game, state: "stopped" }} onNotify={() => {}} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "创建停服备份" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "立即保存" })).toBeDisabled();
+  });
+
   it("shows historical world/core and uses manifest.totalBytes (legacy sizeBytes fallback)", async () => {
     const api = makeApi();
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);

@@ -182,7 +182,6 @@ async function main() {
   const audit = new AuditRepository(db);
   const runtimes = new RuntimeRepository(db);
   const bindings = new JavaBindingRepository(db);
-  const instanceService = new InstanceService({ instances, audit, bus, dataDir: config.dataDir, bindings });
   const javaRoots = (process.env.MC001_JAVA_ROOTS ?? '')
     .split(':')
     .map((p) => p.trim())
@@ -217,6 +216,8 @@ async function main() {
   const javaInstaller = new JavaInstaller({ dataDir: config.dataDir, runtimes, audit, bus, operations, archiveRoots: jdkArchiveRoots });
   const javaProvisioner = new JavaProvisioner({ javaService, javaInstaller, operations, locks: instanceLocks });
   const processManager = new ProcessManager({ db, instances, bindings, audit, bus, dataDir: config.dataDir, allowHotBackups: config.backupsEnabled && config.allowHotBackups, locks: instanceLocks, coreReceipts });
+  const instanceService = new InstanceService({ instances, audit, bus, dataDir: config.dataDir, bindings,
+    saveRestriction: instance => processManager.saveRestriction(instance) });
   processManager.reconcileOrdinaryProcesses();
   let runtimeServices = null;
   const storageProvider = async () => {

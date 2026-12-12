@@ -223,12 +223,19 @@ export class SchedulerService {
     });
   }
 
+  assertSaveSupported(instance) {
+    if (this.processManager.saveRestriction?.(instance)) {
+      throw ERRORS.CONFLICT('Folia 1.21.4 #6 不支持手动或定时保存。请正常停服，确认世界保存后再备份。', { code: 'SAVE_UNSUPPORTED' });
+    }
+  }
+
   create(instanceId, input, { actor = 'local-shell', requestId = null } = {}) {
     const instance = this.instances.get(instanceId);
     if (!instance || instance.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
     const kind = input.kind ?? 'save';
     if (!['save', 'snapshot'].includes(kind)) throw ERRORS.BAD_REQUEST('kind 仅支持 save/snapshot');
     if (kind === 'snapshot' && !this.snapshotsEnabled) throw ERRORS.NOT_IMPLEMENTED('当前未启用备份计划');
+    if (kind === 'save') this.assertSaveSupported(instance);
     if (kind === 'save' && input.retention) throw ERRORS.BAD_REQUEST('save 调度不能带 retention（retention 归快照）');
     const snapshotOptions = snapshotOptionsFor(kind, input.snapshotOptions);
     const rule = parseRrule(input.rrule);
@@ -263,6 +270,7 @@ export class SchedulerService {
     const current = this.get(id);
     if (current.instanceId !== instanceId) throw ERRORS.NOT_FOUND('调度不存在');
     const enabled = input.enabled === undefined ? current.enabled : input.enabled !== false;
+    if (current.kind === 'save' && enabled) this.assertSaveSupported(this.instances.get(instanceId));
     const rrule = input.rrule ?? current.rrule;
     const timezone = input.timezone ? assertTimezone(input.timezone) : current.timezone;
     const rule = parseRrule(rrule);
@@ -361,11 +369,13 @@ export class SchedulerService {
   async saveNow(instanceId, { actor, requestId }) {
     const instance = this.instances.get(instanceId);
     if (!instance || instance.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
+    this.assertSaveSupported(instance);
     if (this.maintenance?.isBusy(instanceId)) {
       throw ERRORS.CONFLICT('实例有存档操作正在执行', { code: 'SAVE_STORAGE_BUSY' });
     }
     const result = await this.withMaintenanceLock(instanceId, { purpose: 'save', operationId: `manual-save:${instanceId}`, waitMs: 0 },
       () => this.runSave(instanceId, 10_000));
+    if (result.reason === 'save-unsupported') this.assertSaveSupported(this.instances.get(instanceId));
     if (result.reason === 'stopped') throw ERRORS.INSTANCE_NOT_RUNNING();
     if (result.state === 'skipped') throw ERRORS.CONFLICT('实例有存档操作正在执行', { code: 'SAVE_STORAGE_BUSY' });
     if (result.state !== 'succeeded') throw ERRORS.CONFLICT('游戏没有确认本次保存', { code: 'SAVE_CONFIRM_UNAVAILABLE' });
@@ -375,6 +385,7 @@ export class SchedulerService {
 
   async runSave(instanceId, timeoutMs = 60_000) {
     const instance = this.instances.get(instanceId);
+    if (this.processManager.saveRestriction?.(instance)) return { state: 'skipped', reason: 'save-unsupported' };
     if (!instance || instance.state !== 'running') return { state: 'skipped', reason: 'stopped' };
     const storage = await this.storageProvider();
     if (storage?.isBusy) {
@@ -427,7 +438,7 @@ export class SchedulerService {
 }
 
 function runSummary(run) {
-  const reason = /^(?:stopped|plan-updated|hot-unavailable|instance-busy|storage-unavailable|storage-busy(?::[a-z,]+)?|save-confirm-timeout|save-confirm-missing)$/;
+  const reason = /^(?:stopped|plan-updated|hot-unavailable|instance-busy|storage-unavailable|storage-busy(?::[a-z,]+)?|save-confirm-timeout|save-confirm-missing|save-unsupported)$/;
   return {
     state: run.state,
     reason: typeof run.reason === 'string' && reason.test(run.reason) ? run.reason : null,
