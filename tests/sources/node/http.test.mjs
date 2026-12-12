@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -156,4 +159,43 @@ test("downloadVerified deletes partial on hash mismatch", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("verified streaming bodies outlive the header deadline while bytes arrive", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mc-streaming-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const body = Buffer.from("slow but steady");
+  let aborted = false;
+  // Mock the HTTPS socket, not requestImpl: the pinned transport's timer must
+  // also be disarmed after headers. Time is scaled down for this regression.
+  t.mock.method(https, "request", (options, respond) => {
+    assert.equal(options.timeout, 100);
+    const request = new EventEmitter();
+    const stream = Readable.from((async function* () {
+      for (const byte of body) {
+        await delay(30);
+        yield Buffer.from([byte]);
+      }
+    })());
+    stream.statusCode = 200;
+    stream.headers = { "content-length": String(body.length) };
+    stream.once("close", () => request.emit("close"));
+    request.setTimeout = ms => assert.equal(ms, 0);
+    request.destroy = err => {
+      aborted = true;
+      stream.destroy(err);
+      request.emit("error", err);
+    };
+    request.end = () => queueMicrotask(() => respond(stream));
+    return request;
+  });
+  const dest = join(dir, "verified.bin");
+  const result = await downloadVerified("https://piston-data.mojang.com/test.jar", {
+    dest, allowedHosts: MOJANG_HOSTS, resolver: publicResolver,
+    size: body.length, hashes: { sha256: createHash("sha256").update(body).digest("hex") },
+    timeoutMs: 100, idleTimeoutMs: 150,
+  });
+  assert.equal(aborted, false);
+  assert.equal(result.size, body.length);
+  assert.deepEqual(await readFile(dest), body);
 });

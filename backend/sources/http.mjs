@@ -143,6 +143,7 @@ function createTimeout(signal, timeoutMs) {
   }
   return {
     signal: controller.signal,
+    clearDeadline() { clearTimeout(timer); },
     dispose() {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -163,6 +164,7 @@ export async function pinnedHttpsRequest(rawUrl, {
   userAgent = USER_AGENT,
   method = "GET",
   body = undefined,
+  streamingBody = false,
 } = {}) {
   if (!allowedHosts || allowedHosts.length === 0) {
     throw new SourcePolicyError("NO_ALLOWLIST", "allowedHosts is required");
@@ -172,7 +174,7 @@ export async function pinnedHttpsRequest(rawUrl, {
   const addresses = await resolvePublicAddresses(v.host, resolver);
   const chosen = pickAddress(addresses);
   const family = isIP(chosen.address);
-  const { signal: combined, dispose } = createTimeout(signal, timeoutMs);
+  const { signal: combined, dispose, clearDeadline } = createTimeout(signal, timeoutMs);
   if (combined.aborted) {
     dispose();
     throw combined.reason;
@@ -203,6 +205,12 @@ export async function pinnedHttpsRequest(rawUrl, {
         },
       },
       (res) => {
+        // For large verified downloads only, the consumer starts a renewable
+        // inactivity timer on the final body. Keep redirect and header limits.
+        if (streamingBody && (res.statusCode === 200 || res.statusCode === 206)) {
+          clearDeadline();
+          req.setTimeout(0);
+        }
         resolve({ status: res.statusCode, headers: res.headers, stream: res, url: rawUrl });
       }
     );
@@ -238,6 +246,7 @@ export async function safeGet(rawUrl, {
   headers = {},
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRedirects = MAX_REDIRECTS,
+  streamingBody = false,
   signal = undefined,
   resolver = dnsLookup,
   requestImpl = pinnedHttpsRequest,
@@ -249,6 +258,7 @@ export async function safeGet(rawUrl, {
   const chain = [];
   let current = rawUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    signal?.throwIfAborted();
     const v = validateUrl(current, allowedHosts);
     if (!v.ok) {
       throw new SourcePolicyError("URL_NOT_ALLOWED", v.problems.join("; "), {
@@ -256,9 +266,10 @@ export async function safeGet(rawUrl, {
       });
     }
     await resolvePublicAddresses(v.host, resolver);
+    signal?.throwIfAborted();
     chain.push(current);
     const res = await requestImpl(current, {
-      allowedHosts, headers, timeoutMs, signal, resolver, userAgent,
+      allowedHosts, headers, timeoutMs, signal, resolver, userAgent, streamingBody,
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = headerValue(res.headers, "location");
@@ -375,12 +386,17 @@ export async function downloadVerified(rawUrl, {
   requestImpl,
   onProgress = undefined,
   userAgent = USER_AGENT,
+  idleTimeoutMs = undefined,
   partialPath = undefined,
   keepPartial = false,
   resumeFrom = null,
   headers = {},
 } = {}) {
   if (!dest) throw new SourcePolicyError("BAD_ARGUMENT", "dest is required");
+  if (idleTimeoutMs !== undefined && (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2147483647)) {
+    throw new SourcePolicyError("BAD_ARGUMENT", "invalid idleTimeoutMs");
+  }
+  signal?.throwIfAborted();
   const expected = {};
   for (const algo of ["sha256", "sha512", "sha1", "md5"]) {
     if (hashes[algo]) expected[algo] = String(hashes[algo]).toLowerCase();
@@ -398,33 +414,29 @@ export async function downloadVerified(rawUrl, {
   }
   const requestHeaders = { ...headers };
   if (start > 0) requestHeaders.range = `bytes=${start}-`;
-  let response;
-  try {
-    response = await safeGet(rawUrl, {
-      allowedHosts, timeoutMs, signal, resolver, requestImpl, userAgent,
-      headers: requestHeaders,
-    });
-  } catch (e) {
-    throw e;
-  }
-  let { status, headers: responseHeaders, stream, finalUrl, chain } = response;
+  const response = await safeGet(rawUrl, {
+    allowedHosts, timeoutMs, signal, resolver, requestImpl, userAgent,
+    headers: requestHeaders, streamingBody: idleTimeoutMs !== undefined,
+  });
+  const { status, headers: responseHeaders, stream, finalUrl, chain } = response;
   let append = start > 0;
   if (append && status === 200) {
     // Server ignored Range: restart from byte 0 and truncate the partial.
     append = false;
     start = 0;
   } else if (append && status !== 206) {
-    stream?.resume?.();
+    stream?.destroy?.();
     throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
   } else if (!append && status !== 200) {
-    stream?.resume?.();
+    stream?.destroy?.();
     throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
   }
   if (append) {
     const cr = headerValue(responseHeaders, "content-range");
     const m = cr && /^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(cr));
-    if (!m || Number(m[1]) !== start) {
-      stream?.resume?.();
+    if (!m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) + 1 !== Number(m[3])
+        || (expected.size !== undefined && Number(m[3]) !== expected.size)) {
+      stream?.destroy?.();
       throw new SourcePolicyError("RANGE_INVALID", `invalid Content-Range: ${cr}`);
     }
   }
@@ -436,7 +448,7 @@ export async function downloadVerified(rawUrl, {
         stream?.destroy?.();
         throw new SourcePolicyError("RESPONSE_TOO_LARGE", `content-length ${start + n} > ${maxBytes}`);
       }
-      if (!append && expected.size !== undefined && n !== expected.size) {
+      if (expected.size !== undefined && start + n !== expected.size) {
         stream?.destroy?.();
         throw new SourcePolicyError("SIZE_MISMATCH", `content-length ${n} != expected ${expected.size}`);
       }
@@ -451,26 +463,43 @@ export async function downloadVerified(rawUrl, {
   };
   let bytes = start;
   let fh;
+  let idleTimer;
+  let idleError;
+  const interrupt = () => stream.destroy?.();
   try {
+    signal?.addEventListener("abort", interrupt, { once: true });
+    signal?.throwIfAborted();
     if (append) {
       for await (const chunk of createReadStream(tmp)) {
+        signal?.throwIfAborted();
         for (const d of Object.values(digests)) d.update(chunk);
       }
       fh = await open(tmp, fsConstants.O_WRONLY | fsConstants.O_APPEND);
     } else {
       fh = await open(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600);
     }
+    if (idleTimeoutMs !== undefined) {
+      idleTimer = setTimeout(() => {
+        idleError = new SourcePolicyError("TIMEOUT", "download stalled");
+        interrupt();
+      }, idleTimeoutMs);
+    }
     for await (const chunk of stream) {
-      if (signal?.aborted) throw new SourcePolicyError("CANCELED", "download canceled");
+      signal?.throwIfAborted();
+      if (!chunk.length) continue;
+      idleTimer?.refresh();
       bytes += chunk.length;
       if (bytes > maxBytes) throw new SourcePolicyError("RESPONSE_TOO_LARGE", `body exceeds ${maxBytes}`);
       if (expected.size !== undefined && bytes > expected.size) {
         throw new SourcePolicyError("SIZE_MISMATCH", `body exceeds expected ${expected.size}`);
       }
       for (const d of Object.values(digests)) d.update(chunk);
-      await fh.write(chunk);
+      await fh.writeFile(chunk);
       if (onProgress) onProgress(bytes, expected.size);
     }
+    clearTimeout(idleTimer);
+    if (idleError) throw idleError;
+    signal?.throwIfAborted();
     if (expected.size !== undefined && bytes !== expected.size) {
       throw new SourcePolicyError("SIZE_MISMATCH", `size ${bytes} != expected ${expected.size}`);
     }
@@ -488,19 +517,25 @@ export async function downloadVerified(rawUrl, {
     await fh.sync();
     await fh.close();
     fh = undefined;
+    signal?.throwIfAborted();
     await rename(tmp, dest);
     return {
       ok: true, url: rawUrl, finalUrl, chain, dest, size: bytes, hashes: observed,
       resumedFrom: start, verifiedAt: new Date().toISOString(),
     };
-  } catch (e) {
+  } catch (error) {
+    const e = idleError ?? error;
+    interrupt();
     if (fh) await fh.close().catch(() => {});
-    if (keepPartial && bytes > 0) {
+    if (keepPartial && bytes > 0 && !signal?.aborted) {
       e.partialPath = tmp;
       e.partialBytes = bytes;
     } else {
       await rm(tmp, { force: true }).catch(() => {});
     }
     throw e;
+  } finally {
+    clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", interrupt);
   }
 }

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -319,7 +320,7 @@ test('installer rollback includes binding rows and retry reuses one verified run
 });
 
 test('live Adoptium origin discovers, downloads, verifies and binds macOS Java for Forge without launching Minecraft', {
-  skip: !LIVE || platform !== 'darwin', timeout: 360_000,
+  skip: !LIVE || platform !== 'darwin', timeout: 90 * 60_000,
 }, async t => {
   const f = await setup(t);
   const peer = f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id);
@@ -399,4 +400,129 @@ test('cancelling a global Java download leaves the library and instances untouch
   assert.equal(f.bindings.activeForInstance(f.a.id), null);
   assert.equal(f.bindings.activeForInstance(f.b.id), null);
   assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+});
+
+// Exercise the ordinary API, job persistence and installer. Only the HTTPS
+// transport and native test JDK payload are synthetic.
+function archiveTransport(bytes, reply) {
+  const transport = makeTransport({ archive: bytes });
+  const metadata = transport.requestImpl;
+  const ranges = [];
+  transport.requestImpl = async (url, options) => {
+    if (url !== ASSET_URL) return metadata(url, options);
+    ranges.push(options.headers.range ?? null);
+    return reply(ranges.length, options);
+  };
+  return { transport, ranges };
+}
+
+function responseBytes(bytes, status = 200, headers = {}) {
+  return { status, headers: { 'content-length': String(bytes.length), ...headers }, stream: Readable.from([bytes]) };
+}
+
+function interrupted(bytes) {
+  return { status: 200, headers: {}, stream: Readable.from((async function* () {
+    yield bytes;
+    await delay(35);
+    throw Object.assign(new Error('synthetic signed URL must stay private'), { code: 'ECONNRESET' });
+  })()) };
+}
+
+async function installTestArchive(f, bytes, global) {
+  if (!global) return (await f.start()).value.operation;
+  const expectedSha256 = createHash('sha256').update(bytes).digest('hex');
+  const result = await f.request('/runtimes/library', {
+    method: 'POST', body: { major: 25, architecture, confirm: true, expectedSha256 },
+  });
+  assert.equal(result.status, 202);
+  return result.value.operation;
+}
+
+function assertDownloadCleanup(f) {
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
+  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+}
+
+test('interrupted Java downloads resume verified bytes or safely restart when Range is refused', { skip: platform !== 'darwin' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-resume-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = await buildArchive(root);
+  const cut = Math.floor(bytes.length / 2);
+  for (const behavior of ['resume', 'ignore', 'reject', 'invalid-range']) {
+    await t.test(behavior, async sub => {
+      const global = behavior === 'ignore' || behavior === 'reject';
+      const { transport, ranges } = archiveTransport(bytes, attempt => {
+        if (attempt === 1) return interrupted(bytes.subarray(0, cut));
+        if (attempt === 3 || behavior === 'ignore') return responseBytes(bytes);
+        if (behavior === 'reject') return responseBytes(Buffer.alloc(0), 416);
+        const total = behavior === 'invalid-range' ? bytes.length + 1 : bytes.length;
+        return responseBytes(bytes.subarray(cut), 206, { 'content-range': `bytes ${cut}-${bytes.length - 1}/${total}` });
+      });
+      const f = await setup(sub, transport);
+      const result = await f.settled(await installTestArchive(f, bytes, global));
+      assert.equal(result.state, 'succeeded', JSON.stringify(result.error));
+      const fullRetry = ['reject', 'invalid-range'].includes(behavior);
+      assert.deepEqual(ranges, [null, `bytes=${cut}-`, ...(fullRetry ? [null] : [])]);
+      const [runtime] = f.runtimes.list();
+      assert.equal(runtime.sha256, createHash('sha256').update(bytes).digest('hex'));
+      assert.equal(f.bindings.activeForInstance(f.a.id)?.runtimeId, global ? undefined : runtime.id);
+      assertDownloadCleanup(f);
+    });
+  }
+});
+
+test('Java transfer failures have bounded retries, distinct sanitized errors and no installed files', { skip: platform !== 'darwin' }, async t => {
+  const bytes = Buffer.from('expected bytes');
+  const unsafe = 'https://example.invalid/release?ticket=fixture-private';
+  for (const [kind, code, attempts] of [
+    ['idle', 'JAVA_DOWNLOAD_TIMEOUT', 3],
+    ['disconnect', 'JAVA_DOWNLOAD_NETWORK', 3],
+    ['corrupt', 'JAVA_ADOPTIUM_CHECKSUM_MISMATCH', 2],
+    ['space', 'JAVA_DISK_FULL', 1],
+    ['denied', 'JAVA_DOWNLOAD_NETWORK', 1],
+  ]) {
+    await t.test(kind, async sub => {
+      const { transport, ranges } = archiveTransport(bytes, attempt => {
+        if (kind === 'idle') return { status: 200, headers: {}, stream: new PassThrough() };
+        if (kind === 'denied') return responseBytes(Buffer.alloc(0), 403);
+        if (kind === 'corrupt') {
+          if (attempt === 1) return interrupted(bytes.subarray(0, 3));
+          return responseBytes(Buffer.alloc(bytes.length - 3), 206,
+            { 'content-range': `bytes 3-${bytes.length - 1}/${bytes.length}` });
+        }
+        throw Object.assign(new Error(unsafe), { code: kind === 'space' ? 'ENOSPC' : 'ECONNRESET' });
+      });
+      const f = await setup(sub, transport, { idleTimeoutMs: 100 });
+      const result = await f.settled(await installTestArchive(f, bytes, kind === 'idle'));
+      assert.equal(result.state, 'failed');
+      assert.equal(result.error.code, code, JSON.stringify(result.error));
+      assert.equal(ranges.length, attempts);
+      assert.doesNotMatch(JSON.stringify(result), /ticket=|example\.invalid|fixture-private/);
+      assert.deepEqual(f.runtimes.list(), []);
+      assert.equal(f.bindings.activeForInstance(f.a.id), null);
+      assertDownloadCleanup(f);
+    });
+  }
+});
+
+test('cancel closes a stalled Java body with partial bytes and never retries', { skip: platform !== 'darwin' }, async t => {
+  const bytes = Buffer.from('cancel at partial');
+  const stream = new PassThrough();
+  const { promise, resolve } = Promise.withResolvers();
+  const { transport, ranges } = archiveTransport(bytes, () => {
+    stream.write(bytes.subarray(0, 5));
+    resolve();
+    return { status: 200, headers: {}, stream };
+  });
+  const f = await setup(t, transport);
+  const op = await installTestArchive(f, bytes, false);
+  await promise;
+  await delay(35);
+  assert.equal((await f.request('/operations/' + op.id + '/cancel', { method: 'POST' })).status, 200);
+  const result = await f.settled(op);
+  assert.equal(result.state, 'cancelled');
+  assert.equal(result.error.code, 'CANCELLED');
+  assert.equal(stream.destroyed, true);
+  assert.deepEqual(ranges, [null]);
+  assertDownloadCleanup(f);
 });

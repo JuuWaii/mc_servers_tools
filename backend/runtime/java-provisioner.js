@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { ApiError, ERRORS } from '../core/errors.js';
 import { SOURCE_CATALOG, allowedHostsFor } from '../sources/catalog.mjs';
@@ -17,7 +18,38 @@ const API = SOURCE_CATALOG.adoptium.endpoints.api;
 const SHA256 = /^[a-f0-9]{64}$/i;
 const GIB = 1024 * 1024 * 1024;
 const MAX_PACKAGE_BYTES = GIB / 2;
-const DOWNLOAD_TIMEOUT_MS = 300_000;
+const METADATA_TIMEOUT_MS = 120_000;
+const IDLE_TIMEOUT_MS = 60_000;
+const MAX_ATTEMPTS = 3;
+const TRANSIENT = new Set(['NETWORK_ERROR', 'DNS_FAILED', 'ECONNRESET', 'EPIPE', 'ENETUNREACH',
+  'EHOSTUNREACH', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN', 'ETIMEDOUT', 'TIMEOUT']);
+
+function transient(error) {
+  const status = error.detail?.status;
+  return TRANSIENT.has(error.code) || (error.code === 'HTTP_ERROR' && (status === 408 || status === 429 || status >= 500));
+}
+
+// Never persist the transport error text or a signed redirect URL in a task.
+function publicFailure(error, signal, fallback = null) {
+  if (signal?.aborted) {
+    if (signal.reason?.name !== 'TimeoutError') return provisionError('CANCELLED', 'Java 下载已取消。');
+    error = signal.reason;
+  }
+  if (error instanceof ApiError) return error;
+  if (['ENOSPC', 'EDQUOT'].includes(error.code)) {
+    return provisionError('JAVA_DISK_FULL', '磁盘空间不足。请释放空间后重试 Java 安装。', 507);
+  }
+  if (['TIMEOUT', 'ETIMEDOUT'].includes(error.code) || error.name === 'TimeoutError') {
+    return provisionError('JAVA_DOWNLOAD_TIMEOUT', '等待 Java 下载响应或数据超时。请检查网络后重试。', 504);
+  }
+  if (['HASH_MISMATCH', 'SIZE_MISMATCH', 'RESPONSE_TOO_LARGE', 'RANGE_INVALID'].includes(error.code)) {
+    return provisionError('JAVA_ADOPTIUM_CHECKSUM_MISMATCH', 'Java 发行包大小或 SHA-256 校验失败，已丢弃下载文件。', 502);
+  }
+  if (transient(error) || error.code === 'HTTP_ERROR') {
+    return provisionError('JAVA_DOWNLOAD_NETWORK', '无法连接官方 Java 下载服务或下载已中断。请检查网络后重试。', 502);
+  }
+  return fallback ?? provisionError('JAVA_PROVISION_FAILED', '无法完成 Java 安装。请检查安装目录和权限后重试。', 502);
+}
 const ARCHITECTURES = { arm64: 'aarch64', x86_64: 'x64' };
 const LIBRARY_MAJORS = [8, 11, 17, 21, 25];
 
@@ -99,7 +131,7 @@ function sameBuild(probe, asset, plan) {
 
 export class JavaProvisioner {
   constructor({ javaService, javaInstaller, operations, locks, platform = process.platform,
-    architecture = nativeJavaArch(), transport = {} }) {
+    architecture = nativeJavaArch(), transport = {}, idleTimeoutMs = IDLE_TIMEOUT_MS }) {
     this.java = javaService;
     this.installer = javaInstaller;
     this.operations = operations;
@@ -107,6 +139,7 @@ export class JavaProvisioner {
     this.platform = platform;
     this.architecture = architecture;
     this.transport = transport;
+    this.idleTimeoutMs = idleTimeoutMs;
     this.active = new Map();
     this.closing = false;
     this.libraryActive = null;
@@ -156,11 +189,7 @@ export class JavaProvisioner {
       try {
         return await this.provision(plan, op.id, { ...context, actor, requestId });
       } catch (error) {
-        if (context.signal.aborted || error instanceof ApiError) throw error;
-        if (error.code === 'HASH_MISMATCH' || error.code === 'SIZE_MISMATCH') {
-          throw provisionError('JAVA_ADOPTIUM_CHECKSUM_MISMATCH', '下载的 Java 发行包未通过大小或 SHA-256 校验。', 502);
-        }
-        throw provisionError('JAVA_PROVISION_FAILED', '无法完成 Java 下载或安装。请检查连接和磁盘后重试。', 502);
+        throw publicFailure(error, context.signal);
       } finally {
         this.active.delete(instanceId);
       }
@@ -188,8 +217,7 @@ export class JavaProvisioner {
       const asset = await discover(major, architecture, signal, this.transport);
       return { provider: 'Eclipse Adoptium', major, architecture, ...asset };
     } catch (error) {
-      if (error instanceof ApiError) throw error;
-      throw provisionError('JAVA_LIBRARY_METADATA_UNAVAILABLE', '暂时无法核对 Adoptium 发行包，请重试。', 502);
+      throw publicFailure(error, signal, provisionError('JAVA_LIBRARY_METADATA_UNAVAILABLE', '暂时无法核对 Adoptium 发行包，请重试。', 502));
     }
   }
 
@@ -205,15 +233,15 @@ export class JavaProvisioner {
     this.operations.start(op, async ({ signal, progress, beginCommit }) => {
       let staging;
       try {
-        const networkSignal = AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
+        const metadataSignal = AbortSignal.any([signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]);
         progress({ phase: 'discover' });
-        const asset = await this.libraryPlan(input, networkSignal);
+        const asset = await this.libraryPlan(input, metadataSignal);
         if (asset.sha256 !== input.expectedSha256) throw provisionError('JAVA_LIBRARY_PLAN_CHANGED', '发行包校验值已变化，请重新核对。', 412);
         const plan = { requiredMajor: input.major, architecture: input.architecture };
         let runtime = this.findInstalled(asset, plan);
         if (!runtime) {
           let archivePath;
-          ({ staging, archivePath } = await this.downloadAsset(asset, networkSignal, progress));
+          ({ staging, archivePath } = await this.downloadAsset(asset, signal, progress));
           try {
             runtime = await this.installer.install({
               archivePath, sha256: asset.sha256, expectedMajor: plan.requiredMajor,
@@ -235,11 +263,7 @@ export class JavaProvisioner {
         if (!signal.aborted && error.code === 'JAVA_PROBE_FAILED' && input.architecture !== this.architecture) {
           throw provisionError('JAVA_LIBRARY_ARCH_NOT_RUNNABLE', '此 Mac 无法运行所选架构的 Java。请选择本机架构，或先确认系统支持运行该架构。', 422);
         }
-        if (signal.aborted || error instanceof ApiError) throw error;
-        if (['HASH_MISMATCH', 'SIZE_MISMATCH'].includes(error.code)) {
-          throw provisionError('JAVA_ADOPTIUM_CHECKSUM_MISMATCH', '下载的 Java 发行包未通过大小或 SHA-256 校验。', 502);
-        }
-        throw provisionError('JAVA_PROVISION_FAILED', '无法完成 Java 下载或安装。请检查连接和磁盘后重试。', 502);
+        throw publicFailure(error, signal);
       } finally {
         try { if (staging) await rm(staging, { recursive: true, force: true }); }
         finally { this.libraryActive = null; }
@@ -248,7 +272,7 @@ export class JavaProvisioner {
     return op;
   }
 
-  async downloadAsset(asset, networkSignal, progress) {
+  async downloadAsset(asset, signal, progress) {
     for (const dir of [this.installer.root, path.dirname(this.downloadRoot), this.downloadRoot]) {
       await mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       if (!(await lstat(dir)).isDirectory()) throw ERRORS.PATH_ESCAPE();
@@ -256,19 +280,48 @@ export class JavaProvisioner {
     const staging = await mkdtemp(path.join(this.downloadRoot, 'download-'));
     const archivePath = path.join(staging, asset.fileName);
     try {
-      progress({ phase: 'download', done: 0, total: asset.size, bytes: 0 });
-      let reportedBytes = 0;
-      await downloadVerified(asset.url, {
-        ...this.transport, dest: archivePath, allowedHosts: ASSET_HOSTS, hashes: { sha256: asset.sha256 },
-        size: asset.size, maxBytes: MAX_PACKAGE_BYTES, timeoutMs: DOWNLOAD_TIMEOUT_MS,
-        mode: 0o600, signal: networkSignal,
-        onProgress: bytes => {
-          if (bytes - reportedBytes >= 4 * 1024 * 1024 || bytes === asset.size) {
-            progress({ phase: 'download', done: bytes, total: asset.size, bytes });
-            reportedBytes = bytes;
-          }
-        },
-      });
+      // Keep partial bytes only in this operation's private staging directory.
+      // Every attempt starts at the reviewed GitHub URL and rechecks redirects.
+      const partialPath = path.join(staging, '.partial');
+      let resumeFrom = null;
+      for (let attempt = 1; ; attempt++) {
+        signal.throwIfAborted();
+        let reportedBytes = resumeFrom?.bytes ?? 0;
+        let reportedAt = Date.now();
+        const report = bytes => {
+          progress({ phase: 'download', done: bytes, total: asset.size, bytes, attempt });
+          reportedAt = Date.now();
+          reportedBytes = bytes;
+        };
+        report(reportedBytes);
+        try {
+          await downloadVerified(asset.url, {
+            resolver: this.transport.resolver, requestImpl: this.transport.requestImpl,
+            dest: archivePath, allowedHosts: ASSET_HOSTS, hashes: { sha256: asset.sha256 },
+            size: asset.size, maxBytes: MAX_PACKAGE_BYTES, idleTimeoutMs: this.idleTimeoutMs,
+            mode: 0o600, signal, partialPath, resumeFrom, keepPartial: true,
+            onProgress: bytes => {
+              if (bytes < reportedBytes || bytes - reportedBytes >= 4 * 1024 * 1024
+                  || Date.now() - reportedAt >= 2000 || bytes === asset.size) report(bytes);
+            },
+          });
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          const reset = resumeFrom && (error.code === 'RANGE_INVALID'
+            || (error.code === 'HTTP_ERROR' && error.detail?.status === 416));
+          if (attempt >= MAX_ATTEMPTS || (!reset && !transient(error))) throw error;
+          const partial = await lstat(partialPath).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return null;
+          });
+          if (partial && !partial.isFile()) throw ERRORS.PATH_ESCAPE();
+          resumeFrom = !reset && partial?.size > 0 && partial.size < asset.size
+            ? { path: partialPath, bytes: partial.size } : null;
+          if (!resumeFrom) await rm(partialPath, { force: true });
+          await delay(250 * attempt, undefined, { signal });
+        }
+      }
       return { staging, archivePath };
     } catch (error) {
       await rm(staging, { recursive: true, force: true });
@@ -278,12 +331,12 @@ export class JavaProvisioner {
 
   async provision(plan, operationId, { signal, progress, beginCommit, actor, requestId }) {
     signal.throwIfAborted();
-    const networkSignal = AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
+    const metadataSignal = AbortSignal.any([signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]);
     progress({ phase: 'discover' });
     if (plan.requiredMajor === null) {
       let major;
       try {
-        major = await getJavaMajor(plan.gameVersion, { ...this.transport, signal: networkSignal });
+        major = await getJavaMajor(plan.gameVersion, { ...this.transport, signal: metadataSignal });
       } catch (error) {
         if (error.code !== 'VERSION_NOT_FOUND') throw error;
       }
@@ -292,13 +345,13 @@ export class JavaProvisioner {
       }
       plan = { ...plan, requiredMajor: major };
     }
-    const asset = await discover(plan.requiredMajor, plan.architecture, networkSignal, this.transport);
+    const asset = await discover(plan.requiredMajor, plan.architecture, metadataSignal, this.transport);
     this.assertCurrent(plan);
     let staging;
     try {
       let archivePath = null;
       if (!this.findInstalled(asset, plan)) {
-        ({ staging, archivePath } = await this.downloadAsset(asset, networkSignal, progress));
+        ({ staging, archivePath } = await this.downloadAsset(asset, signal, progress));
       }
 
       return await this.locks.withLock(plan.instanceId, { purpose: 'java-binding', operationId, signal }, async ({ ownerToken }) => {
