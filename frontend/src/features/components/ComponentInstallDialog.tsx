@@ -110,7 +110,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         effective = { source: "local", path: localPath.trim(), kind: component.kind ?? undefined, trustConfirmed: true };
       } else {
         const projectIdOrSlug = component.project?.id ?? component.project?.slug;
-        if (!projectIdOrSlug) { setPlanError(new Error("组件缺少 Modrinth project id/slug，不能升级；不会按文件名猜测。")); return; }
+        if (!projectIdOrSlug) { setPlanError(new Error("此组件未关联 Modrinth 项目，无法确认可升级的版本。")); return; }
         effective = { source: "modrinth", projectIdOrSlug, kind: component.kind ?? undefined };
       }
     }
@@ -165,8 +165,8 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   }
 
   async function submit() {
-    if (!plan || !reviewedPlan || installing) return;
-    if (!stopped) { setNotice("实例不是 stopped：组件变更会被后端拒绝；本界面不做热更新。"); return; }
+    if (!plan || !reviewedPlan || installing || meta?.canOperateInstances === false) return;
+    if (!stopped) { setNotice("请先停服再更改组件。"); return; }
     if (!reviewedInputMatches(reviewedPlan)) {
       setNotice("计划生成后输入/实例/组件已变化；已使旧计划失效，请重新生成计划，旧计划不会升级。");
       setPlan(null);
@@ -176,13 +176,13 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     let body: Record<string, unknown>;
     if (reviewedPlan.source === "local") {
       if (!reviewedPlan.path || reviewedPlan.trust !== true) {
-        setNotice("本地升级计划缺少冻结的 path/trust，拒绝提交。");
+        setNotice("请重新选择本地文件并确认信任来源。");
         return;
       }
       body = { ...(upgrading ? {} : { source: "local" }), path: reviewedPlan.path, kind: reviewedPlan.kind ?? undefined, trustConfirmed: true };
     } else {
       if (!reviewedPlan.versionId) {
-        setNotice("升级计划未冻结明确 versionId，拒绝提交；不会按文件名或 UI 猜测版本。");
+        setNotice("未能确定组件版本，请重新选择版本。");
         return;
       }
       body = upgrading ? { versionId: reviewedPlan.versionId } : {
@@ -213,17 +213,17 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         setOperation(polled.operation);
         terminal = polled.operation.state;
         if (terminal === "succeeded") {
-          onInstalled(upgrading ? "组件升级完成（后端 Operation 成功）；未执行 JAR。" : "组件安装完成（后端 Operation 成功）；本界面不执行 JAR。");
+          onInstalled(upgrading ? "组件升级完成，下次开服时生效。" : "组件安装完成，下次开服时生效。");
           close();
           return;
         }
         if (terminal === "failed" || terminal === "cancelled") {
-          setNotice(`${upgrading ? "升级" : "安装"}${terminal === "failed" ? "失败" : "已取消"}：${polled.operation.error?.message ?? `后端 Operation ${terminal}`}`);
+          setNotice(`${upgrading ? "升级" : "安装"}${terminal === "failed" ? "失败" : "已取消"}：${polled.operation.error?.message ?? "请查看实例任务"}`);
           return;
         }
         // queued/running/unknown nonterminal: continue, never present success early.
       }
-      setNotice(`${upgrading ? "升级" : "安装"}状态未知：Operation 仍在排队/运行或轮询窗口结束；不会把未知当成功。`);
+      setNotice(`${upgrading ? "升级" : "安装"}仍待确认，请在本实例的「任务」中查看进度。`);
     } catch (error) {
       if (epochAtStart === epoch.current) setPlanError(error);
     } finally {
@@ -247,24 +247,24 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           <Button
             variant="primary"
             onClick={() => void submit()}
-            disabled={!plan?.installable || !reviewedPlan || !reviewedInputMatches(reviewedPlan) || !stopped || installing || (upgrading && !canUpgrade)}
-            disabledReason={!stopped ? "实例不是 stopped，需先停服" : !plan?.installable ? `${upgrading ? "升级" : "安装"}计划不可行（见 blockers）` : (upgrading && !canUpgrade ? "components.upgrade=false" : undefined)}
+            disabled={meta?.canOperateInstances === false || !plan?.installable || !reviewedPlan || !reviewedInputMatches(reviewedPlan) || !stopped || installing || (upgrading && !canUpgrade)}
+            disabledReason={!stopped ? "请先停服" : !plan?.installable ? `${upgrading ? "升级" : "安装"}前请完成检查` : (upgrading && !canUpgrade ? "当前会话无法升级" : undefined)}
           >
-            {installing ? (upgrading ? "升级中…" : "安装中…") : (upgrading ? "升级（202 Operation）" : "安装（202 Operation）")}
+            {installing ? (upgrading ? "升级中…" : "安装中…") : (upgrading ? "确认升级" : "确认安装")}
           </Button>
         </>
       }
     >
       {!upgrading && !canSearch ? (
-        <Banner tone="warning">后端能力矩阵 components.install=false；当前版本不提供安装。</Banner>
+        <Banner tone="warning">当前管理器不支持安装组件。</Banner>
       ) : (
         <div className="form">
           {upgrading ? (
             <div className="form">
               <Banner tone="info">
-                仅升级当前组件 {component?.file ?? component?.fileName ?? component?.id}；计划固定同项目/本地路径，但后端会重新解析 versionId 或重读本地文件并下载/hash 校验；UI 不宣称文件字节不可变。
+                仅升级当前组件 {component?.file ?? component?.fileName ?? component?.id}。提交时将重新读取并校验所选文件。
               </Banner>
-              {!canUpgrade ? <Banner tone="warning">后端能力矩阵 components.upgrade=false；当前版本不提供升级。</Banner> : null}
+              {!canUpgrade ? <Banner tone="warning">当前管理器不支持升级组件。</Banner> : null}
               {component?.source === "local" ? (
                 <>
                   <label className="field">
@@ -273,7 +273,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                   </label>
                   <label className="checkline">
                     <input type="checkbox" checked={trustLocal} disabled={installing} onChange={(e) => { setTrustLocal(e.target.checked); clearReview(); }} />
-                    <span>我确认信任该本地 JAR 的来源（不会执行 JAR；不勾选不能生成计划/升级）。</span>
+                    <span>我确认信任该本地 JAR 的来源。</span>
                   </label>
                   <Button variant="secondary" disabled={!trustLocal || !localPath.trim() || planning || !canUpgrade} onClick={() => void makePlan({ source: "local", path: localPath.trim(), kind: component.kind ?? undefined, trustConfirmed: true })}>
                     生成升级计划
@@ -381,17 +381,16 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
               ) : null}
               {plan.dependencies ? (
                 <p className="field-hint">
-                  依赖：必需 {plan.dependencies.required?.length ?? 0}、缺失 {plan.dependencies.missing?.length ?? 0}、不兼容 {plan.dependencies.incompatible?.length ?? 0}；自动装依赖={plan.dependencies.autoInstall === true ? "是" : "否（需你手动处理缺失依赖，再重新 plan）"}。
+                  依赖：必需 {plan.dependencies.required?.length ?? 0}、缺失 {plan.dependencies.missing?.length ?? 0}、不兼容 {plan.dependencies.incompatible?.length ?? 0}；{plan.dependencies.autoInstall ? "会自动安装依赖。" : "如缺少依赖，请先安装后重新检查。"}
                 </p>
               ) : null}
-              {!stopped ? <Banner tone="warning">实例不是 stopped：安装会被后端拒绝（INSTANCE_MUST_BE_STOPPED），请先停服。</Banner> : null}
-              {plan.installable && stopped ? <Banner tone="info">计划可行；点击「{upgrading ? "升级" : "安装"}」会创建 202 Operation，进度来自后端轮询，不执行 JAR。</Banner> : null}
+              {!stopped ? <Banner tone="warning">请先停服再安装组件。</Banner> : null}
+              {plan.installable && stopped ? <Banner tone="info">检查通过。请确认文件来源，下次开服时将加载组件。</Banner> : null}
             </div>
           ) : null}
           {operation ? (
             <p className="inline-note" role="status">
-              Operation {operation.id}：{operation.state}
-              {operation.progress?.phase ? ` · ${operation.progress.phase}` : ""}
+              任务{({ running: "进行中", queued: "排队中", succeeded: "已完成", failed: "失败", cancelled: "已取消" } as Record<string, string>)[operation.state] ?? "等待更新"}
               {operation.progress?.total ? ` ${operation.progress.done ?? 0}/${operation.progress.total}` : ""}
             </p>
           ) : null}

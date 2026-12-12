@@ -37,14 +37,14 @@ describe("ComponentsPanel rollback artifact/deployed identity", () => {
     const user = userEvent.setup();
     const api = makeApi();
     render(<ComponentsPanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    expect(await screen.findByText(/部署文件 · artifact v5\.5\.71-bukkit/)).toBeInTheDocument();
+    expect(await screen.findByText(/当前版本 v5\.5\.71-bukkit/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "回滚" }));
     await waitFor(() => expect(api.componentAction).toHaveBeenCalledWith("inst-1", V2.id, "rollback"));
-    const banner = await screen.findByText(/已回滚：artifact 版本/);
-    expect(banner.parentElement).toHaveTextContent("artifact 版本 v5.5.53-bukkit");
-    expect(banner.parentElement).toHaveTextContent("部署文件名保持 LuckPerms-Bukkit-5.5.71.jar");
-    expect(banner.parentElement).toHaveTextContent("文件名本身不代表 artifact 版本");
-    await waitFor(() => expect(screen.getByText(/部署文件 · artifact v5\.5\.53-bukkit/)).toBeInTheDocument());
+    const banner = await screen.findByText(/已回滚到版本/);
+    expect(banner.parentElement).toHaveTextContent("已回滚到版本 v5.5.53-bukkit");
+    expect(banner.parentElement).toHaveTextContent("文件名保持 LuckPerms-Bukkit-5.5.71.jar");
+    expect(banner.parentElement).toHaveTextContent("请以版本记录为准");
+    await waitFor(() => expect(screen.getByText(/当前版本 v5\.5\.53-bukkit/)).toBeInTheDocument());
     expect(screen.getAllByText("v5.5.53-bukkit").length).toBeGreaterThan(0);
     expect(screen.getAllByText("LuckPerms-Bukkit-5.5.71.jar").length).toBeGreaterThan(0);
   });
@@ -63,8 +63,8 @@ describe("ComponentsPanel rollback artifact/deployed identity", () => {
     await user.click(await screen.findByRole("button", { name: "回滚" }));
     rerender(<ComponentsPanel api={api} meta={meta} instance={instanceB} onNotify={() => {}} />);
     resolveAction({ component: V1_ROLLED_BACK, restartRequired: false });
-    await waitFor(() => expect(screen.queryByText(/已回滚：artifact 版本/)).not.toBeInTheDocument());
-    expect(screen.queryByText(/artifact 版本 v5\.5\.53-bukkit/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/已回滚到版本/)).not.toBeInTheDocument());
+    expect(screen.queryByText(/已回滚到版本 v5\.5\.53-bukkit/)).not.toBeInTheDocument();
   });
 
   it("does not infer artifact version from deployed filename when version is unknown", async () => {
@@ -76,10 +76,10 @@ describe("ComponentsPanel rollback artifact/deployed identity", () => {
     } as unknown as ApiClient;
     render(<ComponentsPanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
     await user.click(await screen.findByRole("button", { name: "回滚" }));
-    const banner = await screen.findByText(/已回滚：artifact 版本/);
+    const banner = await screen.findByText(/已回滚到版本/);
     expect(banner.parentElement).toHaveTextContent("未知（不从文件名推断）");
-    expect(banner.parentElement).toHaveTextContent("部署文件名保持 Mystery-2.jar");
-    expect(banner.parentElement).not.toHaveTextContent("artifact 版本 2.jar");
+    expect(banner.parentElement).toHaveTextContent("文件名保持 Mystery-2.jar");
+    expect(banner.parentElement).not.toHaveTextContent("已回滚到版本 2.jar");
   });
 
   it("accepts an explicit artifactVersion/deployedFileName DTO without inferring from filename", async () => {
@@ -90,7 +90,7 @@ describe("ComponentsPanel rollback artifact/deployed identity", () => {
       componentAction: vi.fn(async () => ({ component: explicit, restartRequired: false })),
     } as unknown as ApiClient;
     render(<ComponentsPanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    expect(await screen.findByText(/部署文件 · artifact v5\.5\.53-bukkit/)).toBeInTheDocument();
+    expect(await screen.findByText(/当前版本 v5\.5\.53-bukkit/)).toBeInTheDocument();
     expect(screen.getAllByText("LuckPerms-Bukkit-5.5.71.jar").length).toBeGreaterThan(0);
   });
 });

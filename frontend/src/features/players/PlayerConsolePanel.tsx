@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import { describeApiError } from "../../api/errors";
 import type { InstanceDetail, Meta } from "../../api/types";
+import { Dialog } from "../../components/dialog";
 import { Button } from "../../components/primitives";
 import { ConsolePanel } from "../console/ConsolePanel";
 import type { PlayerAction, PlayerRoster } from "./player-types";
@@ -34,7 +35,14 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  const [confirm, setConfirm] = useState(false);
+  const running = instance.state === "running";
   useEffect(() => {
+    setConfirm(false);
+    setRoster(null);
+    setPollError(null);
+    setActionError(null);
+    if (!running) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
@@ -55,16 +63,17 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [api, instance.id]);
+  }, [api, instance.id, running, instance.isolation?.startedAtMs]);
 
-  const canOperate = roster?.canOperate === true;
-  const running = instance.state === "running" || roster?.players != null;
+  const canOperate = running && meta?.canOperateInstances !== false && roster?.canOperate === true
+    && roster.reason !== "hot-backup" && roster.reason !== "not-running";
   const names = roster?.players ?? [];
   const validPlayer = /^[A-Za-z0-9_]{1,16}$/.test(target);
   const hasReason = action === "ban" || action === "kick";
 
   async function changePlayer() {
     if (!validPlayer || !canOperate || !running || submitting) return;
+    setConfirm(false);
     setSubmitting(true);
     setActionError(null);
     try {
@@ -84,8 +93,10 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
     <section aria-labelledby="online-players-title" className="players-panel">
       <div className="players-panel__head">
         <h2 id="online-players-title" tabIndex={-1} className="section-title">在线玩家</h2>
-        <span className="chip">{roster?.online == null ? "人数未知" : `${roster.online} / ${roster.max}`}</span>
+        {running ? <span className="chip">{roster?.online == null ? "人数未知" : `${roster.online} / ${roster.max}`}</span>
+          : <span className="section-hint">开服后可查看玩家和发送命令。</span>}
       </div>
+      {running && <>
       {pollError ? <p className="inline-note" role="alert">{describeApiError(pollError).title}</p> : null}
       {roster?.reason ? <p className="section-hint" role="status">{REASON_LABELS[roster.reason]}</p> : null}
       {!roster && !pollError ? <p className="section-hint" role="status">正在读取玩家列表</p> : null}
@@ -97,7 +108,7 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
             : <span className="chip">{name}</span>}
         </li>)}
       </ul> : null}
-      {canOperate ? <form className="players-panel__form" aria-label="玩家管理" onSubmit={(event) => { event.preventDefault(); void changePlayer(); }}>
+      {canOperate ? <form className="players-panel__form" aria-label="玩家管理" onSubmit={(event) => { event.preventDefault(); if (validPlayer && !submitting) setConfirm(true); }}>
         <label className="field">
           <span className="field__label">玩家名</span>
           <input className="field__input" value={target} onChange={(event) => setTarget(event.target.value.trim())} maxLength={16}
@@ -121,6 +132,14 @@ export function PlayerConsolePanel({ api, instance, meta, onNotify, logSequence,
         </Button>
       </form> : roster ? <p className="section-hint">当前会话只有读取权限。</p> : null}
       {actionError ? <p className="inline-note" role="alert">{describeApiError(actionError).title}：{describeApiError(actionError).detail}</p> : null}
+      <Dialog open={confirm && canOperate} destructive title="确认玩家操作" onClose={() => setConfirm(false)}
+        footer={<><Button data-cancel="true" onClick={() => setConfirm(false)}>取消</Button>
+          <Button variant="danger" onClick={() => void changePlayer()} disabled={submitting || !validPlayer}>确认{LABELS[action]}</Button></>}>
+        <p>在「{instance.name}」对 <strong>{target}</strong> 执行「{LABELS[action]}」？</p>
+        {action === "op" && <p>此玩家将获得服务器管理员权限。</p>}
+        {hasReason && reason.trim() && <p>原因　{reason}</p>}
+      </Dialog>
+      </>}
     </section>
     <ConsolePanel api={api} meta={meta} instance={instance} onNotify={onNotify} canOperate={canOperate} players={names}
       logSequence={logSequence} onLocateLog={onLocateLog} />

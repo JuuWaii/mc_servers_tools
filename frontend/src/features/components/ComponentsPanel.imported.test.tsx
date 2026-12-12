@@ -21,10 +21,10 @@ describe("ComponentsPanel imported mod read-only history", () => {
   it("shows manifest-only imported entries with no IDs or write actions", async () => {
     const api = makeApi({ imported: { status: "manifest-only", readOnly: true, managed: false, archiveSha256: "b".repeat(64), entries: [entry] } });
     render(<ComponentsPanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    expect(await screen.findByText(/导入的 Mod（只读历史）/)).toBeInTheDocument();
+    expect(await screen.findByText(/导入时的模组 · 1/)).toBeInTheDocument();
     expect(await screen.findByText("mods/lithium.jar")).toBeInTheDocument();
-    expect(screen.getByText(/manifest-only/)).toBeInTheDocument();
-    expect(screen.getByText(/不是当前可用组件状态/)).toBeInTheDocument();
+    expect(screen.getByText("只读")).toBeInTheDocument();
+    expect(screen.getByText(/仅显示导入时的文件记录/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /回滚|启用|禁用|升级/ })).not.toBeInTheDocument();
     expect(api.getImportedComponentInventory).toHaveBeenCalledWith("inst-1");
   });
@@ -32,7 +32,8 @@ describe("ComponentsPanel imported mod read-only history", () => {
   it("renders absence and unavailable states without files", async () => {
     const absent = makeApi({ imported: { status: "absent", readOnly: true, managed: false, archiveSha256: null, entries: [] } });
     const { unmount } = render(<ComponentsPanel api={absent} meta={meta} instance={instance} onNotify={() => {}} />);
-    expect(await screen.findByText(/没有导入清单/)).toBeInTheDocument();
+    await screen.findByText("尚未安装组件");
+    expect(screen.queryByText(/导入时的模组|没有导入清单/)).toBeNull();
     unmount();
     const unavailable = makeApi({ imported: { status: "unavailable", readOnly: true, managed: false, archiveSha256: null, entries: [] } });
     render(<ComponentsPanel api={unavailable} meta={meta} instance={instance} onNotify={() => {}} />);
@@ -54,7 +55,8 @@ describe("ComponentsPanel imported mod read-only history", () => {
     const api = makeApi(null, [managed]);
     api.getImportedComponentInventory.mockRejectedValueOnce(new ApiError({ code: "NOT_FOUND", message: "not implemented", status: 404 }));
     render(<ComponentsPanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    expect(await screen.findByText(/当前后端未提供导入清单接口/)).toBeInTheDocument();
+    await screen.findByText("managed.jar");
+    expect(screen.queryByText(/导入时的模组|未提供导入清单/)).toBeNull();
     expect(screen.getByText("managed.jar")).toBeInTheDocument();
     // Existing managed actions remain present; imported items never add actions.
     expect(screen.getByRole("button", { name: "回滚" })).toBeInTheDocument();

@@ -27,3 +27,30 @@
   margin: 0;
   padding: 0.35rem 0;
 }
+
+.players-panel { margin: 0; padding-block-end: var(--space-3); border-bottom: 1px solid var(--color-divider); }
+.players-panel__form .field { min-width: 0; flex: 1 1 12rem; }
+.players-panel__form .field:nth-child(2) { flex: 0 1 8rem; }
+.players-panel .chip-list { max-height: 7rem; overflow: auto; margin: 0; }
+.instance-workspace .console { gap: var(--space-2); min-width: 0; }
+.instance-workspace .console .section-title { margin-block: var(--space-2) 0; }
+.instance-workspace .console__toolbar { gap: var(--space-2); }
+.instance-workspace .console__log {
+  height: clamp(12rem, 40dvh, 32rem);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.instance-workspace .console__input input { min-width: 0; height: 34px; }
+.instance-workspace .console__hint { margin: var(--space-1) 0 0; }
+.instance-workspace .command-bar {
+  padding-block: var(--space-1);
+  scroll-margin-bottom: 4rem;
+}
+.command-completions { max-height: 7rem; overflow: auto; }
+.command-review { display: block; overflow-wrap: anywhere; }
+@container (max-width: 34rem) {
+  .instance-workspace .players-panel__form .field { flex: 1 1 100%; }
+  .instance-workspace .players-panel__form .field:nth-child(2) { flex: 1 1 45%; }
+  .instance-workspace .console__toolbar .console__spacer { display: none; }
+  .instance-workspace .console__log { height: clamp(10rem, 36dvh, 20rem); }
+}

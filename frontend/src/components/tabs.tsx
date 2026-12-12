@@ -1,4 +1,4 @@
-// 可访问页签：roving tabindex + 方向键/Home/End；未实现页签禁用并说明原因（能力矩阵）。
+// 可访问页签：roving tabindex + 方向键/Home/End；不可用页签禁用并说明原因。
 import { useRef } from "react";
 import type { KeyboardEvent } from "react";
 
@@ -66,7 +66,7 @@ export function Tabs({
             }}
           >
             {item.label}
-            {item.disabled ? <span className="tab__badge">未实现</span> : null}
+            {item.disabled ? <span className="tab__badge">不可用</span> : null}
           </button>
         );
       })}

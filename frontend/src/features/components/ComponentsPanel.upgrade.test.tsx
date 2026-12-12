@@ -76,10 +76,10 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     render(<ComponentsPanel api={api} meta={meta(true)} instance={instance} onNotify={onNotify} />);
     await openAndPlan(user, api);
     expect(api.planComponent).toHaveBeenCalledWith("inst-1", { source: "modrinth", projectIdOrSlug: "Vebnzrzj", kind: "plugin" });
-    await user.click(screen.getByRole("button", { name: "升级（202 Operation）" }));
+    await user.click(screen.getByRole("button", { name: "确认升级" }));
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledWith("inst-1", baseComponent.id, { versionId: "b0mk8uS6" }));
     expect(onNotify).not.toHaveBeenCalledWith(expect.stringContaining("升级完成"));
-    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("组件升级完成（后端 Operation 成功）；未执行 JAR。"), { timeout: 5000 });
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("组件升级完成，下次开服时生效。"), { timeout: 5000 });
     expect(api.getOperation).toHaveBeenCalledTimes(3);
   });
 
@@ -96,9 +96,9 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     await user.click(screen.getByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: "生成升级计划" }));
     await waitFor(() => expect(api.planComponent).toHaveBeenCalledWith("inst-1", { source: "local", path: "data/imports/new.jar", kind: "plugin", trustConfirmed: true }));
-    await user.click(screen.getByRole("button", { name: "升级（202 Operation）" }));
+    await user.click(screen.getByRole("button", { name: "确认升级" }));
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledWith("inst-1", local.id, { path: "data/imports/new.jar", kind: "plugin", trustConfirmed: true }));
-    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("组件升级完成（后端 Operation 成功）；未执行 JAR。"));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("组件升级完成，下次开服时生效。"));
   });
 
   it("invalidates a reviewed local plan immediately when path/trust changes; no upgrade", async () => {
@@ -115,7 +115,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     await screen.findByText(/升级计划：可升级/);
     fireEvent.change(pathInput, { target: { value: "data/imports/changed-after-plan.jar" } });
     expect(screen.queryByText(/升级计划：可升级/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "升级（202 Operation）" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "确认升级" })).toBeDisabled();
     expect(api.upgradeComponent).not.toHaveBeenCalled();
   });
 
@@ -146,7 +146,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     const onNotify = vi.fn();
     const { rerender } = render(<ComponentsPanel api={api} meta={meta(true)} instance={instance} onNotify={onNotify} />);
     await openAndPlan(user, api);
-    await user.click(screen.getByRole("button", { name: "升级（202 Operation）" }));
+    await user.click(screen.getByRole("button", { name: "确认升级" }));
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledTimes(1));
     rerender(<ComponentsPanel api={api} meta={meta(true)} instance={instanceB} onNotify={onNotify} />);
     resolve202({ operation: { id: "op-upgrade", kind: "components.upgrade", state: "queued", error: null } });
@@ -164,7 +164,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     const instanceB = { ...instance, id: "inst-2" } as unknown as InstanceDetail;
     const { rerender } = render(<ComponentsPanel api={api} meta={meta(true)} instance={instance} onNotify={onNotify} />);
     await openAndPlan(user, api);
-    await user.click(screen.getByRole("button", { name: "升级（202 Operation）" }));
+    await user.click(screen.getByRole("button", { name: "确认升级" }));
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(1), { timeout: 3000 });
     rerender(<ComponentsPanel api={api} meta={meta(true)} instance={instanceB} onNotify={onNotify} />);

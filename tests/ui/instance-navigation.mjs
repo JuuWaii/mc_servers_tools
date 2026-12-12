@@ -42,6 +42,11 @@ const instanceService = new InstanceService({ instances, audit, bus, dataDir: te
 const operations = new OperationService({ db, bus, audit });
 const a = instanceService.create({ name: "Navigation A", core: "vanilla", mcVersion: "1.21.4", port: 35601 });
 const b = instanceService.create({ name: "Navigation B", core: "paper", mcVersion: "1.21.4", port: 35602 });
+// Only A is running. The stopped peer must expose historical logs without
+// requesting or showing a live roster.
+instances.setState(a.id, "running", null, Date.now());
+const sent = [];
+const rosterRequests = [];
 const firstTask = operations.create({ kind: "components.install", instanceId: a.id });
 const runningTask = operations.create({ kind: "runtime.provision", instanceId: a.id });
 db.prepare("UPDATE operation SET state='running', progress_json=? WHERE id=?").run(
@@ -56,7 +61,12 @@ logs.get(b.id).append("stdout", "PEER_ONLY_LOG");
 const token = randomBytes(32).toString("hex");
 const processManager = {
   logBuffer: id => logs.get(id),
-  playerRoster: id => ({ sampledAtMs: Date.now(), online: 1, max: 4, players: [id === a.id ? "Alice" : "Bob"], reason: null }),
+  playerRoster: id => {
+    rosterRequests.push(id);
+    return { sampledAtMs: Date.now(), online: 1, max: 4, players: [id === a.id ? "Alice" : "Bob"], reason: null };
+  },
+  writeConsole(id, command) { sent.push({ id, command }); return { accepted: true }; },
+  portStatus: () => ({ listener: "free", listenPort: null, configuredPort: 35601 }),
 };
 const { server } = createApp({
   bus, tokenStore: new SessionStore({ db, staticToken: token }),
@@ -144,6 +154,41 @@ try {
   await until(() => text("Alice"), "current roster");
   assert.equal(await text("Bob"), false);
 
+  const command = 'input[aria-label="控制台命令"]';
+  await until(() => fill(command, "say 你好"), "enter command");
+  await evaluate(`document.querySelector('${command}').focus()`);
+  await key("Enter", 13);
+  await until(() => sent.length === 1 && evaluate(`document.querySelector('${command}').value === ""`), "submit once");
+  assert.deepEqual(sent, [{ id: a.id, command: "say 你好" }]);
+  await key("ArrowUp", 38);
+  await until(() => evaluate(`document.querySelector('${command}').value === "say 你好"`), "recall last command");
+  await key("ArrowDown", 40);
+  await fill(command, "kick Al");
+  await key("Tab", 9);
+  await until(() => evaluate(`document.querySelector('${command}').value === "kick Alice "`), "complete current player");
+  await key("Enter", 13);
+  await until(() => text("确认执行命令"), "confirm sensitive command");
+  await key("Escape", 27);
+  assert.equal(sent.length, 1);
+  await until(() => click("暂停跟随"), "pause tail");
+  const line = logs.get(a.id).append("stdout", "new while paused");
+  bus.publish("log.line", line, { instanceId: a.id });
+  await until(() => text("1 条新日志"), "count paused SSE updates");
+  assert.equal(await text("new while paused"), false);
+  await until(() => click("回到底部 · 1 条新日志"), "resume tail");
+  await until(() => text("new while paused"), "show paused updates");
+  await until(() => evaluate('(() => {const log=document.querySelector("[role=log]");return log && log.scrollTop+log.clientHeight>=log.scrollHeight-2})()'), "return to newest line");
+  await until(() => click("Alice"), "choose current player");
+  await until(() => click("授予 OP"), "review player change");
+  await until(() => text("确认玩家操作"), "show target before action");
+  await key("Escape", 27);
+  assert.equal(sent.length, 1);
+  if (process.env.MC001_TERMINAL_SCREENSHOT) {
+    await send("Emulation.setDeviceMetricsOverride", { mobile: false, width: 1120, height: 940, deviceScaleFactor: 1 });
+    await evaluate('document.querySelector(".console__input")?.scrollIntoView({block:"nearest"})');
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_TERMINAL_SCREENSHOT, Buffer.from(data, "base64"));
+  }
   await until(() => click("查看任务"), "open tasks from players");
   await until(() => evaluate(`(() => {
     const rows = document.querySelectorAll(".instance-task-row");
@@ -171,6 +216,7 @@ try {
   await until(() => focused("instance-task-detail-title"), "task heading focus");
   assert.ok(await text("FIXTURE_CHECKSUM"));
   assert.equal(await text("恢复备份"), false);
+  assert.ok(await text("检查组件"));
   assert.ok(await evaluate(`location.hash.endsWith(${q(firstTask.id)})`));
   await evaluate(`location.hash = ${q(`#/instance/${a.id}/tasks/${peerTask.id}`)}`);
   await until(() => evaluate('Boolean(document.querySelector("#panel-tasks [role=alert]"))'), "reject peer task deep link");
@@ -225,12 +271,23 @@ try {
   await evaluate('document.getElementById("tab-tasks").focus()');
   await key("ArrowRight", 39);
   await until(() => evaluate('document.activeElement.id === "tab-overview" && document.activeElement.getAttribute("aria-selected") === "true"'), "right arrow wraps to overview");
-  await until(() => click("核心安装"), "jump to core section");
-  await until(() => focused("instance-core-title"), "core heading focus");
+  await until(() => evaluate('document.getElementById("instance-core-title")?.focus() || document.activeElement?.id === "instance-core-title"'), "core summary keyboard focus");
+  await key("Enter", 13);
+  await until(() => evaluate('document.getElementById("instance-core-title")?.closest("details")?.open'), "open core by keyboard");
+  await evaluate(`location.hash = ${q(`#/instance/${b.id}/overview`)}`);
+  await until(() => evaluate('document.querySelector("#instance-title")?.textContent === "Navigation B"'), "stopped peer overview");
+  await evaluate('document.getElementById("tab-overview").focus()');
+  await key("ArrowRight", 39);
+  await until(() => text("开服后可查看玩家和发送命令"), "stopped peer player empty state");
+  await until(() => text("PEER_ONLY_LOG"), "peer history");
+  assert.equal(await text("A historical marker"), false);
+  assert.equal(await text("Alice"), false);
+  assert.equal(rosterRequests.includes(b.id), false);
+  assert.equal(await evaluate(`!!document.querySelector('${command}')`), false);
   await evaluate(`location.hash = ${q(`#/instance/${b.id}/tasks`)}`);
   await until(() => text("恢复备份"), "switch to peer instance task history");
   assert.equal(await text("FIXTURE_CHECKSUM"), false);
-  console.log(JSON.stringify({ browser, viewport: 375, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
+  console.log(JSON.stringify({ browser, viewport: 375, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", commands: true, pauseResume: true, stoppedPeer: true, messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
 } finally {
   socket?.close();
   try {

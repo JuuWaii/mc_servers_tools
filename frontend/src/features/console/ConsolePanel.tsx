@@ -1,15 +1,15 @@
 // 终端/日志页：真实日志历史 + SSE 日志流 + 标准输入（需运行中 + operate）。
 // 显示连接状态与丢弃计数；断线只影响视图；不显示假日志、假百分比。
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, LogLine, LogsPage, Meta } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { SseClient } from "../../api/sse";
 import type { SseStatus } from "../../api/sse";
-import { describeApiError } from "../../api/errors";
+import { CommandBar } from "./CommandBar";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
-import { IconRefresh, IconTerminal } from "../../components/icons";
-import { completeCommand, getCommandCompletion } from "./command-completion";
+import { IconRefresh } from "../../components/icons";
+
 
 const MAX_LINES = 2000;
 const STATUS_LABEL: Record<SseStatus, string> = {
@@ -57,15 +57,9 @@ export function ConsolePanel({
   const [streamDropped, setStreamDropped] = useState(0);
   const [streamStatus, setStreamStatus] = useState<SseStatus>("idle");
   const [streamError, setStreamError] = useState<string | null>(null);
-  const [follow, setFollow] = useState(true);
+  const [paused, setPaused] = useState<LogLine[] | null>(null);
+  const [hiddenThrough, setHiddenThrough] = useState(0);
   const [level, setLevel] = useState<string>("all");
-  const [command, setCommand] = useState("");
-  const [completion, setCompletion] = useState<ReturnType<typeof getCommandCompletion> | null>(null);
-  const [choice, setChoice] = useState(0);
-  const commandInput = useRef<HTMLInputElement>(null);
-  const pendingCaret = useRef<number | null>(null);
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<unknown>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const logTitleRef = useRef<HTMLHeadingElement>(null);
   const locatedLineRef = useRef<HTMLDivElement>(null);
@@ -83,6 +77,8 @@ export function ConsolePanel({
 
   useEffect(() => {
     const headers = api.authHeaders();
+    let batch: LogLine[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const client = new SseClient({
       url: `/api/v1/instances/${encodeURIComponent(instance.id)}/logs/stream?fromSeq=${lastSeq > 0 ? lastSeq : 0}`,
       headers,
@@ -104,35 +100,45 @@ export function ConsolePanel({
           if (typeof parsed.line !== "string" || typeof parsed.seq !== "number" || typeof parsed.tsMs !== "number") return;
           const line: LogLine = { seq: parsed.seq, tsMs: parsed.tsMs, line: parsed.line,
             level: logLevel({ ...parsed, line: parsed.line }) };
-          setLiveLines((current) => [...current, line].slice(-MAX_LINES));
+          if (batch.length === MAX_LINES) batch.shift();
+          batch.push(line);
+          timer ??= setTimeout(() => {
+            const incoming = batch;
+            batch = [];
+            timer = undefined;
+            setLiveLines(current => [...current, ...incoming].slice(-MAX_LINES));
+          }, 80);
         } catch {
           /* 非日志事件忽略 */
         }
       },
     });
     client.start();
-    return () => client.stop();
+    return () => { client.stop(); clearTimeout(timer); };
     // lastSeq 只用于首次 fromSeq；连接建立后由 SSE 自己维护 Last-Event-ID。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instance.id, api]);
 
-  const lines = useMemo(() => {
+  const mergedLines = useMemo(() => {
     const seen = new Set<number>();
     const merged: LogLine[] = [];
     for (const line of [...historyLines, ...liveLines]) {
-      if (seen.has(line.seq)) continue;
+      if (line.seq <= hiddenThrough || seen.has(line.seq)) continue;
       seen.add(line.seq);
       merged.push(line);
     }
     merged.sort((a, b) => a.seq - b.seq);
-    return merged.filter((line) => level === "all" || logLevel(line) === level);
-  }, [historyLines, liveLines, level]);
-
-  useEffect(() => {
-    if (!follow || focused) return;
+    return merged.slice(-MAX_LINES);
+  }, [historyLines, liveLines, hiddenThrough]);
+  const lines = useMemo(() => (paused ?? mergedLines).filter(line => level === "all" || logLevel(line) === level),
+    [paused, mergedLines, level]);
+  const latest = lines.at(-1)?.seq;
+  const waiting = paused ? mergedLines.filter(line => line.seq > (paused.at(-1)?.seq ?? 0)).length : 0;
+  useLayoutEffect(() => {
+    if (paused || focused) return;
     const node = logRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [lines.length, follow, focused]);
+  }, [latest, lines.length, paused, focused, level]);
 
   useEffect(() => {
     setSequenceInput(logSequence === undefined ? "" : String(logSequence));
@@ -148,66 +154,6 @@ export function ConsolePanel({
 
   const running = instance.state === "running";
   const canConsole = canOperate && Boolean(meta?.capabilities.console) && running;
-
-  useLayoutEffect(() => {
-    if (pendingCaret.current === null) return;
-    const caret = pendingCaret.current;
-    pendingCaret.current = null;
-    commandInput.current?.focus();
-    commandInput.current?.setSelectionRange(caret, caret);
-  });
-
-  function applyCompletion(selected: string, selection: ReturnType<typeof getCommandCompletion>) {
-    const result = completeCommand(command, selection, selected);
-    pendingCaret.current = result.caret;
-    setCommand(result.value);
-    setCompletion(null);
-  }
-
-  function handleCommandKey(event: KeyboardEvent<HTMLInputElement>) {
-    if (completion && (event.key === "Escape" || event.key === "ArrowDown" || event.key === "ArrowUp")) {
-      event.preventDefault();
-      if (event.key === "Escape") setCompletion(null);
-      else setChoice((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + completion.options.length) % completion.options.length);
-      return;
-    }
-    if (event.shiftKey || (event.key !== "Tab" && event.key !== "Enter")) return;
-    if (completion) {
-      event.preventDefault();
-      const selected = completion.options[choice];
-      if (selected) applyCompletion(selected, completion);
-      return;
-    }
-    if (event.key !== "Tab") return;
-    const next = getCommandCompletion(command, event.currentTarget.selectionStart ?? command.length, players);
-    if (next.options.length === 0) return;
-    event.preventDefault();
-    const [candidate] = next.options;
-    if (next.options.length === 1 && candidate) {
-      applyCompletion(candidate, next);
-    } else {
-      setCompletion(next);
-      setChoice(0);
-    }
-  }
-
-  async function sendCommand() {
-    const text = command.trim();
-    if (!text || sending) return;
-    setSending(true);
-    setSendError(null);
-    try {
-      const result = await api.sendConsole(instance.id, text.replace(/^\//, ""));
-      if (result?.accepted === false) throw new Error("后端未接受该命令");
-      setCommand("");
-      setCompletion(null);
-      onNotify("命令已提交；回显来自服务端日志流（不做本地假回显）。");
-    } catch (caught) {
-      setSendError(caught);
-    } finally {
-      setSending(false);
-    }
-  }
 
   return (
     <div className="console">
@@ -230,7 +176,7 @@ export function ConsolePanel({
               onChange={event => { setSequenceInput(event.target.value); setSequenceError(false); }} aria-invalid={sequenceError || undefined} />
           </label>
           <Button variant="secondary" type="submit">跳转到行</Button>
-          {focused ? <Button variant="ghost" onClick={() => onLocateLog()}>返回实时日志</Button> : null}
+          {focused ? <Button variant="ghost" onClick={() => { setPaused(null); onLocateLog(); }}>返回实时日志</Button> : null}
           {sequenceError ? <p className="inline-note" role="alert">请输入大于 0 的日志行号。</p> : null}
         </form>
       ) : null}
@@ -248,16 +194,16 @@ export function ConsolePanel({
             <option value="debug">debug</option>
           </select>
         </label>
-        <span className="console__meta">已丢弃 {dropped} 行</span>
-        <span className="console__meta">{streamDropped > 0 ? `本连接跳过 ${streamDropped} 行 · ` : ""}缓存 {lines.length} / {MAX_LINES}</span>
+        {dropped > 0 && <span className="console__meta">已淘汰 {dropped} 行旧日志</span>}
+        {streamDropped > 0 && <span className="console__meta">连接跳过 {streamDropped} 行</span>}
         <span className="console__spacer" />
-        <Button variant="ghost" onClick={() => setFollow((value) => !value)}>
-          {follow ? "暂停跟随" : "恢复跟随"}
+        <Button variant="ghost" onClick={() => setPaused(paused ? null : mergedLines)}>
+          {paused ? "回到底部" : "暂停跟随"}{waiting ? ` · ${waiting} 条新日志` : ""}
         </Button>
-        <Button variant="ghost" onClick={reloadHistory} title="重新读取历史日志">
+        <Button variant="ghost" onClick={() => { setPaused(null); setHiddenThrough(0); reloadHistory(); }} title="重新读取历史日志">
           <IconRefresh size={14} /> 刷新历史
         </Button>
-        <Button variant="ghost" onClick={() => setLiveLines([])} title="仅清空本页视图，不影响服务器日志">
+        <Button variant="ghost" onClick={() => { setPaused(null); setHiddenThrough(lastSeq); }} title="仅清空本页视图，不影响服务器日志">
           清空视图
         </Button>
       </div>
@@ -271,9 +217,13 @@ export function ConsolePanel({
         <p className="inline-note" role="status">当前日志缓冲没有第 {logSequence} 行。</p>
       ) : null}
 
-      <div className="console__log" ref={logRef} role="log" aria-label="实例日志" aria-live={focused ? "off" : "polite"}>
+      <div className="console__log" ref={logRef} role="log" aria-label="实例日志" aria-live={focused || paused ? "off" : "polite"} tabIndex={0}
+        onScroll={e => {
+          const node = e.currentTarget;
+          if (!focused && !paused && node.scrollHeight - node.scrollTop - node.clientHeight > 32) setPaused(mergedLines);
+        }}>
         {!focused && lines.length === 0 && history.status !== "loading" ? (
-          <EmptyState title="暂无日志" description="后端真实返回空日志。启动实例后，服务端 stdout/stderr 会经日志流展示在这里。" />
+          <EmptyState title="暂无日志" description="当前视图没有匹配的日志。可切换级别或刷新历史。" />
         ) : null}
         {(focused ? locatedPage?.items ?? [] : lines).map((line) => (
           <div key={line.seq} className={`logline logline--${logLevel(line)}`}
@@ -288,55 +238,9 @@ export function ConsolePanel({
         ))}
       </div>
 
-      <form
-        className="console__input"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void sendCommand();
-        }}
-      >
-        <span className="console__prompt" aria-hidden="true">
-          <IconTerminal size={14} />
-        </span>
-        <input
-          ref={commandInput}
-          value={command}
-          onChange={(event) => { setCommand(event.target.value); setCompletion(null); }}
-          onKeyDown={handleCommandKey}
-          autoComplete="off"
-          spellCheck={false}
-          role="combobox"
-          aria-expanded={Boolean(completion)}
-          aria-autocomplete="list"
-          aria-controls={completion ? "minecraft-console-completions" : undefined}
-          aria-activedescendant={completion ? `minecraft-console-choice-${choice}` : undefined}
-          placeholder={
-            canConsole
-              ? "输入 Minecraft 命令，按 Tab 补全"
-              : running
-                ? "当前会话无控制台写权限，或后端未开放"
-                : "实例未运行：无法发送控制台命令"
-          }
-          disabled={!canConsole || sending}
-          aria-label="控制台命令"
-        />
-        <Button variant="secondary" type="submit" disabled={!canConsole || sending || command.trim().length === 0}>
-          {sending ? "发送中…" : "发送"}
-        </Button>
-      </form>
-      {completion ? <ul id="minecraft-console-completions" className="command-completions" role="listbox" aria-label="命令补全">
-        {completion.options.map((option, index) => <li key={option} id={`minecraft-console-choice-${index}`} role="option" aria-selected={index === choice}>
-          <Button variant={index === choice ? "secondary" : "ghost"} onClick={() => applyCompletion(option, completion)}>{option}</Button>
-        </li>)}
-      </ul> : null}
-      {sendError ? (
-        <p className="inline-note" role="alert">
-          {describeApiError(sendError).title}：{describeApiError(sendError).detail}
-        </p>
-      ) : null}
-      <p className="console__hint">
-        日志来自后端环缓冲与 SSE；丢弃计数为后端真实值。控制台输入需要运行中实例与 operate 权限，命令会写入审计。
-      </p>
+      {canConsole ? <CommandBar key={`${instance.id}-${instance.isolation?.startedAtMs}`} api={api}
+        instanceId={instance.id} instanceName={instance.name} canSend={canConsole} players={players} onNotify={onNotify} />
+        : running ? <p className="console__hint">当前会话无法发送控制台命令。</p> : null}
     </div>
   );
 }

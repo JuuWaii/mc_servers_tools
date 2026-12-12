@@ -75,7 +75,9 @@ export function ComponentsPanel({
   }, [busyId]);
   const capability = meta?.capabilities.components;
   const listEnabled = capability?.list === true;
-  const lifecycleEnabled = capability?.lifecycle === true;
+  const operate = meta?.canOperateInstances !== false;
+  const lifecycleEnabled = operate && capability?.lifecycle === true;
+  const imported = currentImportHistory?.imported;
   const stopped = instance.state === "stopped";
   const response = state.data?.instanceId === instance.id ? state.data.response : null;
   const components = response?.components ?? [];
@@ -83,14 +85,14 @@ export function ComponentsPanel({
   const settingComponent = settingsTarget?.instanceId === instance.id && capability?.settings === true
     ? components.find(component => component.id === settingsTarget.componentId && !component.removalPending) : undefined;
   const currentRemoveTarget = removeTarget?.instanceId === instance.id ? removeTarget.component : null;
-  const upgradeCapability = capability?.upgrade === true;
+  const upgradeCapability = operate && capability?.upgrade === true;
 
   function upgradeReadiness(component: ComponentRecord): { ok: boolean; reason?: string } {
-    if (!stopped) return { ok: false, reason: "升级要求实例 stopped" };
-    if (!upgradeCapability) return { ok: false, reason: "后端能力矩阵 components.upgrade=false" };
+    if (!stopped) return { ok: false, reason: "请先停止实例再升级" };
+    if (!upgradeCapability) return { ok: false, reason: "当前会话无法升级组件" };
     if (component.source === "local") return { ok: true };
     if (component.source === "modrinth" && (component.project?.id || component.project?.slug)) return { ok: true };
-    return { ok: false, reason: "仅支持 local 或带 project id 的 Modrinth 组件升级" };
+    return { ok: false, reason: "仅可升级本地组件或已关联项目的 Modrinth 组件" };
   }
 
   if (!listEnabled) {
@@ -99,15 +101,15 @@ export function ComponentsPanel({
         title="组件列表不可用"
         detail={
           meta
-            ? `后端能力矩阵 components.list=${String(capability?.list)}。未声明的能力不会显示可用列表。`
-            : "能力矩阵尚未加载。"
+            ? "当前管理器不支持查看组件。"
+            : "正在检查组件管理功能。"
         }
       />
     );
   }
 
   async function act(component: ComponentRecord, action: ActionKind) {
-    if (busyId) return;
+    if (!stopped || busyId || !lifecycleEnabled || pendingRemoval) return;
     const epoch = ++actionEpoch.current;
     const instanceIdAtStart = instance.id;
     const componentIdAtStart = component.id;
@@ -127,7 +129,7 @@ export function ComponentsPanel({
           deployedFileName: deployedFileNameOf(result.component),
         });
       }
-      onNotify(`${label}组件 ${deployedFileNameOf(result.component)}（变更由后端真实记录）`);
+      onNotify(`${label}组件 ${deployedFileNameOf(result.component)}`);
       reload();
     } catch (caught) {
       if (epoch === actionEpoch.current && instanceIdRef.current === instanceIdAtStart) setError(caught);
@@ -137,7 +139,7 @@ export function ComponentsPanel({
   }
 
   async function submitRemoval() {
-    if (!stopped || busyId || !currentRemoveTarget?.removalRevision) return;
+    if (!operate || !stopped || busyId || !currentRemoveTarget?.removalRevision) return;
     const target = currentRemoveTarget;
     const instanceId = instance.id;
     const epoch = ++actionEpoch.current;
@@ -161,21 +163,22 @@ export function ComponentsPanel({
   }
 
   return (
-    <div className="components">
+    <div className="components instance-components">
+      <h2 className="section-title">已安装组件{response ? ` · ${components.length}` : ""}</h2>
       <div className="components__toolbar">
         <span className="section-hint">
-          组件变更要求实例已停止。回滚会恢复 artifact 版本并保留部署文件名。
+          {!operate ? "当前会话仅可查看组件。" : !stopped ? "停服后可安装或更改组件。" : "组件变更将在下次开服时生效。"}
         </span>
         <div className="table-actions">
           <Button
             variant="primary"
             onClick={() => setInstallOpen(true)}
-            disabled={capability?.install !== true || Boolean(pendingRemoval)}
-            disabledReason={pendingRemoval ? "请先完成待处理的组件移除" : meta ? "后端能力矩阵 components.install=false" : "能力矩阵未加载"}
+            disabled={!operate || capability?.install !== true || Boolean(pendingRemoval)}
+            disabledReason={pendingRemoval ? "请先完成待处理的组件移除" : !operate ? "没有操作权限" : "当前管理器不支持安装组件"}
           >
             安装组件
           </Button>
-          <Button variant="ghost" onClick={reload} title="重新读取组件列表">
+          <Button variant="ghost" onClick={() => { reload(); reloadImported(); }} title="重新读取组件列表">
             <IconRefresh size={14} /> 刷新
           </Button>
         </div>
@@ -186,8 +189,8 @@ export function ComponentsPanel({
       {error ? <ErrorState error={error} compact /> : null}
       {rollbackNotice && rollbackNotice.instanceId === instance.id ? (
         <Banner tone="info">
-          已回滚：artifact 版本 <strong>{rollbackNotice.artifactVersion ?? "未知（不从文件名推断）"}</strong>；部署文件名保持 <strong>{rollbackNotice.deployedFileName}</strong>。
-          这是后端保留当前部署文件的预期结果（artifact 版本与部署文件名可不同）；文件名本身不代表 artifact 版本。
+          已回滚到版本 <strong>{rollbackNotice.artifactVersion ?? "未知（不从文件名推断）"}</strong>，文件名保持 <strong>{rollbackNotice.deployedFileName}</strong>。
+          请以版本记录为准，文件名可能含有旧版本号。
         </Banner>
       ) : null}
 
@@ -195,23 +198,18 @@ export function ComponentsPanel({
       {state.status === "success" && response && components.length === 0 ? (
         <EmptyState
           title="尚未安装组件"
-          description="可从目录搜索或使用导入收件箱安装组件。"
+          description={instance.core?.type === "vanilla" ? "原版核心不支持模组或插件。" : operate ? "选择「安装组件」查找兼容版本，或使用可信的本地文件。" : undefined}
         />
       ) : null}
 
       {components.length > 0 ? (
         <div className="table-wrap">
-          <table className="table">
+          <table className="table component-list">
             <caption className="sr-only">实例组件</caption>
             <thead>
               <tr>
                 <th scope="col">组件</th>
-                <th scope="col">类型</th>
-                <th scope="col">artifact 版本</th>
-                <th scope="col">来源</th>
-                <th scope="col">SHA-256</th>
                 <th scope="col">状态</th>
-                <th scope="col">安装时间</th>
                 <th scope="col">操作</th>
               </tr>
             </thead>
@@ -220,17 +218,18 @@ export function ComponentsPanel({
                 <tr key={component.id}>
                   <td>
                     <span className="cell-strong">{deployedFileNameOf(component)}</span>
-                    <span className="cell-sub">部署文件 · artifact {artifactVersionOf(component) ?? "—"}</span>
-                    <span className="cell-sub mono">{component.id}</span>
-                  </td>
-                  <td>{component.type ?? "—"}</td>
-                  <td>{artifactVersionOf(component) ?? "—"}</td>
-                  <td>{component.source ?? "—"}</td>
-                  <td className="mono" title={component.sha256 ?? undefined}>
-                    {component.sha256 ? `${component.sha256.slice(0, 12)}…` : "—"}
+                    <span className="cell-sub">当前版本 {artifactVersionOf(component) ?? "未知"}</span>
+                    <span className="cell-sub">
+                      {(component.kind ?? component.type) === "plugin" ? "插件" : (component.kind ?? component.type) === "mod" ? "模组" : "组件"}
+                      {" · "}{component.source === "local" ? "本地文件" : component.source === "modrinth" ? "Modrinth" : component.source ?? "未知来源"}
+                      {" · "}{formatRelative(component.installedAtMs)}
+                    </span>
+                    <details className="component-file-info"><summary>文件信息</summary>
+                      <div>组件编号 <code>{component.id}</code></div>
+                      {component.sha256 && <div>SHA-256 <code>{component.sha256}</code></div>}
+                    </details>
                   </td>
                   <td>{component.removalPending ? "待完成移除" : component.enabled === false ? "已禁用" : "已启用"}</td>
-                  <td>{formatRelative(component.installedAtMs)}</td>
                   <td>
                     <div className="table-actions">
                       {meta?.canInspectDownloadResources ? <ResourceFileActions key={`${instance.id}:${component.id}`}
@@ -243,9 +242,9 @@ export function ComponentsPanel({
                         disabled={!stopped || !lifecycleEnabled || Boolean(busyId || pendingRemoval)}
                         disabledReason={
                           !lifecycleEnabled
-                            ? "后端能力矩阵 components.lifecycle=false"
+                            ? "当前会话无法更改组件"
                             : !stopped
-                              ? "实例不是 stopped，组件变更会被后端拒绝"
+                              ? "停服后可更改组件"
                               : undefined
                         }
                         onClick={() => void act(component, component.enabled === false ? "enable" : "disable")}
@@ -255,7 +254,7 @@ export function ComponentsPanel({
                       <Button
                         variant="ghost"
                         disabled={!stopped || !lifecycleEnabled || Boolean(busyId || pendingRemoval)}
-                        disabledReason={!stopped ? "实例不是 stopped" : !lifecycleEnabled ? "能力未声明" : undefined}
+                        disabledReason={!stopped ? "请先停服" : !lifecycleEnabled ? "当前会话无法回滚组件" : undefined}
                         onClick={() => void act(component, "rollback")}
                       >
                         回滚
@@ -279,7 +278,7 @@ export function ComponentsPanel({
                       {capability?.remove === true && component.removalRevision ? (
                         <Button
                           variant="ghost"
-                          disabled={!stopped || Boolean(busyId) || Boolean(pendingRemoval && pendingRemoval.id !== component.id)}
+                          disabled={!operate || !stopped || Boolean(busyId) || Boolean(pendingRemoval && pendingRemoval.id !== component.id)}
                           disabledReason={!stopped ? "请先停止实例" : undefined}
                           onClick={() => setRemoveTarget({ instanceId: instance.id, component })}
                         >
@@ -297,33 +296,17 @@ export function ComponentsPanel({
 
       {response?.restartRequired ? (
         <p className="inline-note" role="status">
-          后端标记 restartRequired=true：组件文件已变更，需要重启实例生效。
+          组件文件已更新，下次启动时生效。
         </p>
       ) : null}
       {error ? <p className="inline-note">{describeApiError(error).hint ?? describeApiError(error).detail}</p> : null}
-      <section className="ai-pane" aria-label="导入的 Mod 只读历史">
-        <div className="components__toolbar">
-          <h2 className="section-title">导入的 Mod（只读历史）</h2>
-          <Button variant="ghost" onClick={reloadImported}>刷新导入清单</Button>
-        </div>
-        <p className="field-hint">
-          来自实例 `.mc-import.json` 的只读历史清单；仅表示导入时记录，不声明文件当前存在、启用或可用。
-          这里没有组件 ID 或任何 enable/disable/rollback/upgrade 操作；不会写入 component index。
-        </p>
-        {importedState.status === "loading" ? <Spinner label="读取导入历史" /> : null}
-        {importedState.status === "error" ? <ErrorState error={importedState.error} compact onRetry={reloadImported} /> : null}
-        {importedState.status === "success" && currentImportHistory?.imported === null ? (
-          <p className="section-hint">当前后端未提供导入清单接口；已管理的组件列表不受影响。</p>
-        ) : null}
-        {importedState.status === "success" && currentImportHistory?.imported ? (() => {
-          const imported = currentImportHistory.imported;
-          if (imported.status === "absent") return <p className="section-hint">没有导入清单（未发现 `.mc-import.json`）。</p>;
-          if (imported.status === "unavailable") return <Banner tone="warning">导入清单不可安全读取；未显示任何文件，也不会尝试读取 JAR/包原文。</Banner>;
-          return (
-            <>
-              <Banner tone="info">仅历史清单（manifest-only）：readOnly={String(imported.readOnly)}、managed={String(imported.managed)}；不是当前可用组件状态。</Banner>
-              {imported.archiveSha256 ? <p className="field-hint">archive sha256：<span className="mono">{imported.archiveSha256.slice(0, 20)}…</span></p> : null}
-              {imported.entries.length === 0 ? <p className="section-hint">清单中没有可展示的 `mods/*.jar` 记录。</p> : (
+      {importedState.status === "error" ? <ErrorState error={importedState.error} compact onRetry={reloadImported} /> : null}
+      {imported?.status === "unavailable" && <Banner tone="warning">导入清单不可安全读取，已隐藏文件列表。</Banner>}
+      {imported?.status === "manifest-only" && imported.entries.length > 0 && (
+        <details className="instance-fold component-imports">
+          <summary>导入时的模组 · {imported.entries.length}<span>只读</span></summary>
+          <p className="field-hint">仅显示导入时的文件记录，当前文件和启用状态可能已变化。</p>
+          {imported.archiveSha256 && <p className="field-hint">导入包 SHA-256 <code>{imported.archiveSha256}</code></p>}
                 <div className="table-wrap">
                   <table className="table"><thead><tr><th scope="col">相对路径</th><th scope="col">大小</th><th scope="col">SHA-256</th><th scope="col">类型</th>{meta?.canInspectDownloadResources ? <th scope="col">文件</th> : null}</tr></thead>
                     <tbody>{imported.entries.map((entry) => (
@@ -334,11 +317,8 @@ export function ComponentsPanel({
                     ))}</tbody>
                   </table>
                 </div>
-              )}
-            </>
-          );
-        })() : null}
-      </section>
+        </details>
+      )}
       <Dialog
         open={currentRemoveTarget !== null}
         title="移除组件"
@@ -347,7 +327,7 @@ export function ComponentsPanel({
         destructive
         footer={<>
           <Button variant="secondary" data-cancel="true" disabled={Boolean(busyId)} onClick={closeRemove}>取消</Button>
-          <Button variant="danger" disabled={!stopped || Boolean(busyId)} onClick={() => void submitRemoval()}>
+          <Button variant="danger" disabled={!operate || !stopped || Boolean(busyId)} onClick={() => void submitRemoval()}>
             {busyId ? "移除中…" : "确认移除"}
           </Button>
         </>}

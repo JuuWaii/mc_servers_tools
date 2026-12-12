@@ -51,6 +51,12 @@ const ERROR_LABELS: Record<string, string> = {
   STORAGE_QUIESCE_UNSUPPORTED: "当前无法在线一致性备份",
   STORAGE_SNAPSHOT_PROTECTED: "备份受保护",
   INSTALLER_INTERRUPTED: "安装器运行已中断",
+  JAVA_DOWNLOAD_TIMEOUT: "Java 下载超时，请检查网络后重试",
+  JAVA_DOWNLOAD_NETWORK: "Java 下载中断，请检查网络后重试",
+  JAVA_ADOPTIUM_CHECKSUM_MISMATCH: "发行包校验失败，请重新下载",
+  JAVA_DISK_FULL: "请释放磁盘空间后重试",
+  DISK_SPACE_INSUFFICIENT: "磁盘空间不足",
+  JAVA_PROVISION_TARGET_CHANGED: "版本或绑定已变化，请重新选择 Java",
   JAVA_PROVISION_INTERRUPTED: "Java 配置已中断",
 };
 
@@ -86,7 +92,8 @@ function isPending(task: InstanceTask | null) {
   return task?.state === "queued" || task?.state === "running";
 }
 
-export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOpenTask, onOpenLogs }: {
+export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOpenTask, onOpenLogs, repairs }: {
+  repairs?: Partial<Record<"java" | "core" | "components" | "archive", () => void>>;
   api: ApiClient;
   instanceId: string;
   instanceName: string;
@@ -109,6 +116,11 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
   const focusedTask = useRef<string | undefined>(undefined);
   const items = page.data?.items.filter(task => task.instanceId === instanceId) ?? [];
   const selected = detail.data?.id === taskId && detail.data?.instanceId === instanceId ? detail.data : null;
+  const repair = selected?.state !== "failed" ? null
+    : selected.kind === "runtime.provision" ? "java"
+    : selected.kind.startsWith("components.") ? "components"
+    : selected.kind.startsWith("storage.") ? "archive"
+    : selected.kind.startsWith("core.") || selected.kind === "sources.core" ? "core" : null;
   const shouldRefreshDetail = isPending(selected);
   const shouldRefreshPage = !cursor || items.some(isPending);
 
@@ -141,7 +153,9 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
       {taskId ? (
         <section className="binding-card" id="instance-task-detail" aria-labelledby="instance-task-detail-title">
           <h2 id="instance-task-detail-title" className="section-title" tabIndex={-1} ref={heading}>任务详情</h2>
-          <p className="mono instance-task-id">{taskId}</p>
+          {selected?.errorCode && ERROR_LABELS[selected.errorCode] && <p className="inline-note" role="status">
+            {ERROR_LABELS[selected.errorCode]}
+          </p>}
           {detail.status === "loading" && !selected ? <Spinner label="正在读取任务详情" /> : null}
           {detail.status === "error" ? <ErrorState error={detail.error} onRetry={reloadDetail} compact /> : null}
           {selected ? (
@@ -156,8 +170,12 @@ export function InstanceTasksPanel({ api, instanceId, instanceName, taskId, onOp
               <div className="fact"><dt>更新时间</dt><dd>{new Date(selected.updatedAtMs).toLocaleString()}</dd></div>
             </dl>
           ) : null}
+          {selected && <details className="task-reference"><summary>任务编号</summary><code className="instance-task-id">{selected.id}</code></details>}
           <div className="instance-section-links">
             <Button variant="ghost" onClick={() => onOpenTask()}>关闭详情</Button>
+            {repair && repairs?.[repair] && <Button onClick={repairs[repair]}>
+              {{ java: "重新检查 Java", core: "检查核心", components: "检查组件", archive: "查看存档" }[repair]}
+            </Button>}
             {selected && onOpenLogs ? <Button variant="secondary" onClick={onOpenLogs}>查看本实例日志</Button> : null}
           </div>
         </section>
