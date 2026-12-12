@@ -210,6 +210,15 @@ try {
     await page.getByLabel("会话令牌", { exact: true }).fill(token);
     await page.getByRole("button", { name: "使用此令牌", exact: true }).click();
     const dialog = page.getByRole("dialog");
+    const cached = page.getByRole("region", { name: "已下载核心", exact: true });
+    const hash = cached.getByText(coreSha, { exact: true });
+    await hash.waitFor({ state: "attached" });
+    assert.equal(await hash.isVisible(), false);
+    await cached.getByText("文件校验", { exact: true }).click();
+    await hash.waitFor({ state: "visible" });
+    await cached.getByRole("button", { name: "重新校验", exact: true }).click();
+    await cached.getByText("校验通过", { exact: true }).waitFor();
+    await cached.screenshot({ path: path.join(evidence, "cached-core-verification.png") });
     await page.getByRole("button", { name: "文件管理", exact: true }).click();
     await dialog.getByText("可在本机桌面应用中用 Finder 显示文件。").waitFor();
     assert.equal(await dialog.getByRole("button", { name: "在 Finder 显示" }).count(), 0);
@@ -229,7 +238,7 @@ try {
     await page.getByText("暂无已下载核心").waitFor();
     assert.equal(fs.existsSync(path.join(cacheRoot, coreSha, "blob")), false);
     assert.equal(sha(fs.readFileSync(deployed)), coreSha);
-    note("browser-cache", { annotation: true, cancel: true, remove: true, independentCorePreserved: true });
+    note("browser-cache", { checksumDisclosure: true, reverified: true, annotation: true, cancel: true, remove: true, independentCorePreserved: true });
 
     await page.goto(base + "/app/#/library/sources/" + a.id);
     const row = page.getByText(componentName, { exact: true });

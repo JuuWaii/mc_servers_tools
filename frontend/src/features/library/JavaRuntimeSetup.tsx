@@ -113,10 +113,10 @@ export function JavaRuntimeSetup({ api, reload }: { api: ApiClient; reload: () =
   const phase = operation?.progress?.phase;
   const installBusy = submitting || operationActive;
   return (
-    <div>
-      <details>
+    <div className="library-disclosures">
+      <details className="library-details">
         <summary>登记本机 Java</summary>
-        <form onSubmit={(event) => { event.preventDefault(); if (consent && javaPath.trim() && !importing) void importJava(); }}>
+        <form className="form" onSubmit={(event) => { event.preventDefault(); if (consent && javaPath.trim() && !importing) void importJava(); }}>
           <label className="field">
             <span className="field__label">Java 可执行文件的绝对路径</span>
             <input className="field__input mono" required value={javaPath} placeholder="/usr/bin/java"
@@ -131,9 +131,9 @@ export function JavaRuntimeSetup({ api, reload }: { api: ApiClient; reload: () =
           {importError ? <ErrorState error={importError} compact /> : null}
         </form>
       </details>
-      <details>
+      <details className="library-details">
         <summary>从本地归档安装托管 Java</summary>
-        <form onSubmit={(event) => { event.preventDefault(); if (!installBusy) void installJava(); }}>
+        <form className="form" onSubmit={(event) => { event.preventDefault(); if (!installBusy) void installJava(); }}>
           <label className="field">
             <span className="field__label">受控下载目录内的 .tar.gz 或 .tgz 绝对路径</span>
             <input className="field__input mono" required value={archivePath} disabled={installBusy} onChange={(event) => setArchivePath(event.target.value)} />

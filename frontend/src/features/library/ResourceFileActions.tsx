@@ -99,7 +99,7 @@ function ResourceDialog({ api, resource, onRemoved, close }: {
     </> : <Button onClick={closeDialog} disabled={busy}>关闭</Button>}>
     {state.status === "loading" && !item ? <Spinner label="读取文件记录" /> : null}
     {state.status === "error" && !item ? <ErrorState error={state.error} onRetry={reload} compact /> : null}
-    {item ? <>
+    {item ? <div className="form" style={{ overflowWrap: "anywhere" }}>
       <p><strong>{item.annotation.title || item.name}</strong></p>
       <p>{item.owner} · {item.location}</p>
       {confirm ? <p>{item.cacheRemoval
@@ -122,7 +122,7 @@ function ResourceDialog({ api, resource, onRemoved, close }: {
           {item.cacheRemoval ? "移除缓存文件…" : "移除实例组件…"}
         </Button> : reason ? <p className="field-hint">{reason}</p> : null}
       </>}
-    </> : null}
+    </div> : null}
     {status ? <p role="status">{status}</p> : null}
     {error ? <ErrorState error={error} compact /> : null}
   </Dialog>;

@@ -79,6 +79,7 @@ try {
   await page.getByRole('button', { name: '会话令牌', exact: true }).click();
   await page.getByLabel('会话令牌', { exact: true }).fill(token);
   await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
+  await page.getByRole('button', { name: '读取官方版本' }).click();
   await page.locator('#library-core-version').selectOption('1.20.4', { timeout: 30000 });
   await page.getByRole('button', { name: '核对核心构建' }).click();
   await page.getByRole('button', { name: '确认下载核心' }).click({ timeout: 30000 });
@@ -97,6 +98,7 @@ try {
 
   stage = 'Purpur exact build UI';
   await page.locator('#library-core').selectOption('purpur');
+  await page.getByRole('button', { name: '读取官方版本' }).click();
   await page.locator('#library-core-version').selectOption('1.21.4', { timeout: 30000 });
   const buildSelect = page.getByRole('combobox', { name: /官方构建/ });
   await buildSelect.waitFor({ timeout: 30000 });

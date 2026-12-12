@@ -26,8 +26,8 @@ function draftOf(settings: AiProviderStatus): Draft {
 export function AiSettingsPanel({ api, onChanged }: { api: ApiClient; onChanged: () => void }) {
   const [state, refresh] = useAsync(() => api.getAiSettings(), [api]);
   return (
-    <section aria-labelledby="ai-settings-title" className="form">
-      <h2 className="section-title" id="ai-settings-title">AI</h2>
+    <section aria-labelledby="ai-settings-title" className="settings-panel">
+      <h2 className="section-title" id="ai-settings-title" tabIndex={-1}>AI 翻译</h2>
       {state.status === "loading" ? <Spinner label="正在读取 AI 设置" /> : null}
       {state.status === "error" && state.error instanceof ApiError && state.error.status === 403 ? (
         <Banner tone="info">请在这台电脑的控制台用本机管理员会话管理 AI 设置。</Banner>
@@ -119,10 +119,14 @@ function AiSettingsForm({ api, initial, onChanged, reload }: { api: ApiClient; i
 
   return (
     <form className="form" autoComplete="off" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-      <p className="field-hint">启用后可在插件设置中单独授权自动汉化。停用后仍可查看原文和缓存译文。</p>
-      <fieldset className="fieldset" disabled={submitting}>
-        <legend className="fieldset__legend">翻译提供方</legend>
-        <label className="checkline"><input type="checkbox" checked={draft.enabled} onChange={event => change("enabled", event.target.checked)} />启用 AI 翻译</label>
+      <fieldset className="settings-provider" disabled={submitting}>
+        <legend className="sr-only">翻译服务设置</legend>
+        <div className="settings-row">
+          <label className="checkline"><input type="checkbox" checked={draft.enabled} onChange={event => change("enabled", event.target.checked)} />启用 AI 翻译</label>
+          <span className="settings-status" data-ready={saved.enabled && saved.ready}>
+            {submitting ? "处理中…" : dirty ? "有未保存修改" : !saved.enabled ? "已停用" : saved.ready ? "已配置" : "待配置"}
+          </span>
+        </div>
         <label className="field"><span className="field__label">提供方</span>
           <select className="field__input" value={draft.provider} onChange={event => chooseProvider(event.target.value as AiProviderChoice)}>
             <option value="ollama">本机 Ollama</option>
@@ -137,12 +141,12 @@ function AiSettingsForm({ api, initial, onChanged, reload }: { api: ApiClient; i
               <p className="field-hint"><span className="mono">{DEEPSEEK.baseURL} · {DEEPSEEK.model}</span></p>
             ) : (
               <>
-                <label className="field"><span className="field__label">API 基础地址</span>
+                <label className="field settings-provider__endpoint"><span className="field__label">API 基础地址</span>
                   <input className="field__input mono" type="url" required value={draft.baseURL} onChange={event => change("baseURL", event.target.value)}
                     placeholder={draft.provider === "ollama" ? DEFAULT_OLLAMA : "https://api.example.com/v1"} />
                 </label>
-                <p className="field-hint">填写 API 基础地址，例如以 /v1 结尾。更换地址后请为新服务填写所需的 API 密钥。</p>
-                <label className="field"><span className="field__label">模型</span>
+
+                <label className="field settings-provider__model"><span className="field__label">模型</span>
                   <input className="field__input mono" required value={draft.model} onChange={event => change("model", event.target.value)} />
                 </label>
               </>
@@ -170,7 +174,11 @@ function AiSettingsForm({ api, initial, onChanged, reload }: { api: ApiClient; i
           </p>
         )}
       </fieldset>
-      <div className="row">
+      <div className="settings-privacy">
+        <strong>授权与隐私</strong>
+        <p className="field-hint">自动汉化需在各插件中单独授权。翻译时会将待译文本发给所选服务。停用后仍可查看原文和缓存译文。</p>
+      </div>
+      <div className="settings-actions">
         <Button variant="primary" type="submit" disabled={!dirty || stale || submitting}>保存 AI 设置</Button>
         <Button variant="secondary" disabled={dirty || stale || submitting || !saved.ready} onClick={() => setTesting(true)}>测试连接</Button>
       </div>
@@ -184,7 +192,7 @@ function AiSettingsForm({ api, initial, onChanged, reload }: { api: ApiClient; i
           </div>
         </div>
       ) : null}
-      {message ? <Banner tone="success">{message}</Banner> : null}
+      {message ? <Banner tone="success" role="status">{message}</Banner> : null}
       {error ? <ErrorState error={error} onRetry={stale ? reload : undefined} compact /> : null}
     </form>
   );

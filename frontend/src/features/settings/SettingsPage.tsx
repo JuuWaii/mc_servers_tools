@@ -1,19 +1,24 @@
-// 设置：主题、安全与生命周期语义、后端信息。token 不落 localStorage 的原则写在这里。
 import type { Meta } from "../../api/types";
 import type { ApiClient } from "../../api/client";
 import type { ThemeChoice } from "../../app/theme";
-import { Banner, Button } from "../../components/primitives";
-import { IconCheck, IconMoon, IconSun } from "../../components/icons";
+import { Button } from "../../components/primitives";
+import { IconMonitor, IconMoon, IconSun } from "../../components/icons";
 import { AiSettingsPanel } from "./AiSettingsPanel";
+import "./settings.css";
 
-export function SettingsPage({
-  api,
-  meta,
-  themeChoice,
-  onThemeChange,
-  auth,
-  onAiSettingsChanged,
-}: {
+const sections = [
+  { id: "appearance-title", label: "外观" },
+  { id: "ai-settings-title", label: "AI 翻译" },
+  { id: "connection-title", label: "连接与认证" },
+] as const;
+
+const themes = [
+  { value: "system", label: "跟随系统", icon: IconMonitor },
+  { value: "light", label: "亮色", icon: IconSun },
+  { value: "dark", label: "暗色", icon: IconMoon },
+] as const;
+
+export function SettingsPage({ api, meta, themeChoice, onThemeChange, auth, onAiSettingsChanged }: {
   api: ApiClient;
   meta: Meta | null;
   themeChoice: ThemeChoice;
@@ -22,120 +27,61 @@ export function SettingsPage({
   onAiSettingsChanged: () => void;
 }) {
   return (
-    <section className="page" aria-labelledby="settings-title">
-      <header className="page__header">
-        <div>
-          <h1 id="settings-title" className="page__title">
-            设置
-          </h1>
-          <p className="page__subtitle">外观、会话与安全边界说明。</p>
-        </div>
+    <section className="page settings-page" aria-labelledby="settings-title">
+      <header className="page__header settings-header">
+        <h1 id="settings-title" className="page__title">设置</h1>
+        <nav className="settings-nav" aria-label="设置分区">
+          {sections.map(({ id, label }) => <Button key={id} variant="ghost"
+            onClick={() => document.getElementById(id)?.focus()}>{label}</Button>)}
+        </nav>
       </header>
 
-      <h2 className="section-title">外观</h2>
-      <fieldset className="fieldset">
-        <legend className="fieldset__legend">主题</legend>
-        <div className="segmented" role="radiogroup" aria-label="主题">
-          {(
-            [
-              { value: "system", label: "跟随系统" },
-              { value: "light", label: "亮色", icon: <IconSun size={14} /> },
-              { value: "dark", label: "暗色", icon: <IconMoon size={14} /> },
-            ] as const
-          ).map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="radio"
-              aria-checked={themeChoice === option.value}
-              className={themeChoice === option.value ? "segmented__item segmented__item--active" : "segmented__item"}
-              onClick={() => onThemeChange(option.value)}
-            >
-              {"icon" in option ? option.icon : null}
-              {option.label}
-            </button>
-          ))}
+      <section className="settings-panel" aria-labelledby="appearance-title">
+        <div className="settings-row">
+          <div>
+            <h2 className="section-title" id="appearance-title" tabIndex={-1}>外观</h2>
+            <p className="section-hint">选择此设备上的控制台主题。</p>
+          </div>
+          <div className="segmented settings-theme" role="radiogroup" aria-label="主题">
+            {themes.map(({ value, label, icon: Icon }) => <label key={value}
+              className={themeChoice === value ? "segmented__item segmented__item--active" : "segmented__item"}>
+              <input className="sr-only" type="radio" name="settings-theme" value={value} checked={themeChoice === value}
+                onChange={() => onThemeChange(value)} />
+              <Icon size={14} /> {label}
+            </label>)}
+          </div>
         </div>
-        <p className="field-hint">对比度按 WCAG 复算（tests/ui/check-contrast.mjs，52 项），焦点环在亮暗主题均 ≥3:1。</p>
-      </fieldset>
+      </section>
 
       <AiSettingsPanel api={api} onChanged={onAiSettingsChanged} />
 
-      <h2 className="section-title">连接与认证</h2>
-      <dl className="facts-grid">
-        <div className="fact">
-          <dt>当前地址</dt>
-          <dd className="mono">{typeof window !== "undefined" ? window.location.origin : "—"}</dd>
+      <section className="settings-panel" aria-labelledby="connection-title">
+        <h2 className="section-title" id="connection-title" tabIndex={-1}>连接与认证</h2>
+        <div className="settings-row">
+          <div className="settings-session">
+            <strong>{auth.hasToken ? "会话令牌已载入" : "使用当前连接的身份"}</strong>
+            <p className="section-hint">浏览器可使用配对码或会话令牌。远程配对需要管理员启用 HTTPS。</p>
+          </div>
+          <div className="settings-actions">
+            <Button onClick={auth.onOpenToken}>输入 / 更换会话令牌</Button>
+            {auth.hasToken ? <Button variant="ghost" onClick={auth.onClearToken}>清除内存中的令牌</Button> : null}
+          </div>
         </div>
-        <div className="fact">
-          <dt>认证方式</dt>
-          <dd>{auth.hasToken ? "本页内存中的会话令牌（Bearer）" : "由桌面壳或本机联调代理在请求层注入；也可在本页输入"}</dd>
-        </div>
-        <div className="fact">
-          <dt>令牌存储</dt>
-          <dd>仅内存；不写 localStorage/sessionStorage/URL，刷新后需重新提供</dd>
-        </div>
-      </dl>
-      <div className="gate-card__actions">
-        <Button variant="secondary" onClick={auth.onOpenToken}>
-          输入 / 更换会话令牌
-        </Button>
-        {auth.hasToken ? (
-          <Button variant="ghost" onClick={auth.onClearToken}>
-            清除内存中的令牌
-          </Button>
-        ) : null}
-      </div>
-
-      <h2 className="section-title">会话与令牌</h2>
-      <ul className="plain-list">
-        <li>
-          <IconCheck size={14} /> 本前端不在 JS 中保存 token，也不写入 localStorage/sessionStorage/URL。
-        </li>
-        <li>
-          <IconCheck size={14} /> 本机联调由 Vite 代理注入 Authorization；桌面壳由 WKUserScript 仅对后端同源请求注入，导航到外部地址/新窗口不会携带令牌。
-        </li>
-        <li>
-          <IconCheck size={14} /> 后端默认仅监听本机。远程面板需要管理员配置 HTTPS 并启用配对。
-        </li>
-      </ul>
-
-      <h2 className="section-title">生命周期</h2>
-      <Banner tone="info">
-        关闭本窗口/浏览器页面只会断开界面与事件订阅，不会停止守护进程，也不会停止任何 Minecraft 实例。「停止服务」是独立的管理动作，需要二次确认与审计。
-      </Banner>
-
-      <h2 className="section-title">信任边界</h2>
-      <Banner tone="warning">
-        实例隔离是逻辑/进程/数据隔离，不是恶意 mod 的 OS 级沙箱：第三方 JAR 与应用同用户权限运行，仍可能访问其它文件。需要更强隔离时应另行配置低权限用户/容器/VM 并承担相应开销。
-      </Banner>
-
-      <h2 className="section-title">后端信息</h2>
-      <dl className="facts-grid">
-        <div className="fact">
-          <dt>版本</dt>
-          <dd>{meta?.version ?? "—"}</dd>
-        </div>
-        <div className="fact">
-          <dt>Node</dt>
-          <dd>{meta?.node ?? "—"}</dd>
-        </div>
-        <div className="fact">
-          <dt>SQLite</dt>
-          <dd>{meta?.sqlite ?? "—"}</dd>
-        </div>
-        <div className="fact">
-          <dt>数据目录</dt>
-          <dd className="mono">{meta?.dataDir ?? "—"}</dd>
-        </div>
-        <div className="fact">
-          <dt>事件环缓冲</dt>
-          <dd>{meta ? `${meta.events.bufferSize} 条` : "—"}</dd>
-        </div>
-      </dl>
-      <p className="page__footnote">
-        未实现能力以 /api/v1/meta.capabilities 为准；本界面不为未实现功能显示假的已支持状态。
-      </p>
+        <details className="settings-details">
+          <summary>连接详情</summary>
+          <dl className="settings-definition">
+            <div><dt>当前地址</dt><dd className="mono">{window.location.origin}</dd></div>
+            <div><dt>服务版本</dt><dd>{meta?.version ?? "—"}</dd></div>
+            <div><dt>运行环境</dt><dd>Node {meta?.node ?? "—"} · SQLite {meta?.sqlite ?? "—"}</dd></div>
+            {meta?.dataDir ? <div><dt>数据目录</dt><dd className="mono">{meta.dataDir}</dd></div> : null}
+          </dl>
+        </details>
+      </section>
+      <details className="settings-details settings-usage">
+        <summary>服务运行与第三方组件</summary>
+        <p>关闭控制台后，正在运行的服务器会继续运行。请在实例页停止对应服务器。</p>
+        <p>第三方组件继承运行服务器的用户权限。安装前请核对来源和发布者。</p>
+      </details>
     </section>
   );
 }

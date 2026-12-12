@@ -39,6 +39,7 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
   reloadInstances?: () => void;
 }) {
   const [type, setType] = useState<CoreType>("vanilla");
+  const [catalogSource, setCatalogSource] = useState<CoreSource | null>(null);
   const [version, setVersion] = useState("");
   const [instanceId, setInstanceId] = useState("");
   const [more, setMore] = useState<InstanceListResponse>();
@@ -46,7 +47,7 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
   const [moreError, setMoreError] = useState<unknown>(null);
   const selectedCore = CORES.find(core => core.id === type) ?? CORES[0]!;
   const source: CoreSource = type === "vanilla" ? "mojang" : type;
-  const [versions, retryVersions] = useAsync(() => api.listCoreVersions(source), [api, source]);
+  const [versions, retryVersions] = useAsync(() => catalogSource === source ? api.listCoreVersions(source) : Promise.resolve(null), [api, source, catalogSource]);
   const advertised = versions.data?.source === source ? versions.data.versions : [];
   const firstPage = instances?.data?.items ?? [];
   const firstIds = new Set(firstPage.map(item => item.id));
@@ -74,12 +75,13 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
 
   return (
     <div className="library-panels">
-      <section className="binding-card" aria-labelledby="library-core-picker">
-        <h2 id="library-core-picker" className="section-title">选择核心和 Minecraft 版本</h2>
+      <section className="library-section" aria-labelledby="library-core-picker">
+        <h2 id="library-core-picker" className="section-title">获取服务端核心</h2>
         <div className="ai-plan-form">
           <label className="field" htmlFor="library-core"><span className="field__label">服务端核心</span>
             <select id="library-core" className="field__input" value={type} onChange={event => {
               setType(event.target.value as CoreType);
+              setCatalogSource(null);
               setVersion("");
               setInstanceId("");
             }}>
@@ -99,14 +101,17 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
           </label>
         </div>
         <p className="section-hint">{selectedCore.detail} <a href={selectedCore.url} target="_blank" rel="noreferrer">{selectedCore.name} 官方页面</a></p>
-        {versions.status === "loading" ? <Spinner label="正在读取官方版本" /> : null}
-        {versions.status === "error" ? <ErrorState error={versions.error} onRetry={retryVersions} compact /> : null}
-        {advertised.length ? <p className="field-hint">官方目录列出 {advertised.length} 个 Minecraft 版本。安装前会按实例重新检查构建及 Java 要求。</p> : null}
+        {catalogSource !== source ? <div>
+          <Button onClick={() => setCatalogSource(source)}>读取官方版本</Button>
+        </div> : null}
+        {catalogSource === source && versions.status === "loading" ? <Spinner label="正在读取官方版本" /> : null}
+        {catalogSource === source && versions.status === "error" ? <ErrorState error={versions.error} onRetry={retryVersions} compact /> : null}
+        {catalogSource === source && versions.status === "success" && !advertised.length ? <p className="field-hint">官方目录暂未列出可用版本。</p> : null}
       </section>
 
       {meta?.canDownloadCore ? <CoreLibraryDownload api={api} source={source} version={version} manage={meta.canInspectDownloadResources} /> : null}
 
-      <section className="binding-card" aria-labelledby="library-core-target">
+      <section className="library-section" aria-labelledby="library-core-target">
         <h2 id="library-core-target" className="section-title">匹配的实例</h2>
         {instances?.status === "loading" && !instances.data ? <Spinner label="读取实例" /> : null}
         {instances?.status === "error" ? <ErrorState error={instances.error} onRetry={reloadInstances} compact /> : null}

@@ -40,7 +40,7 @@ async function ready(user: ReturnType<typeof userEvent.setup>, api: ReturnType<t
   render(<LibraryPage section="imports" api={api} meta={meta} onNotify={() => {}} />);
   await user.type(screen.getByPlaceholderText("pack.mrpack"), "pack.mrpack");
   await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
-  await screen.findByText(/已预检 · 仅计划/);
+  await screen.findByText(/已完成预检/);
 }
 
 describe("LibraryPage import commit (exact contract gate)", () => {
@@ -48,7 +48,7 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     const user = userEvent.setup();
     const api = makeApi(inspected(capability));
     await ready(user, api);
-    expect(screen.getByText(/创建新实例（仅 selection\/manifest）/)).toBeInTheDocument();
+    expect(screen.getByText(/^确认导入$/)).toBeInTheDocument();
     const button = screen.getByRole("button", { name: "确认创建新实例" });
     expect(button).toBeDisabled();
     await user.click(screen.getByRole("checkbox", { name: /我确认用该预检计划/ }));
@@ -60,9 +60,9 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     expect(typeof body.name).toBe("string");
     expect(Number.isInteger(body.port)).toBe(true);
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(3), { timeout: 5000 });
-    expect(await screen.findByText(successId)).toBeInTheDocument();
-    expect(screen.getByText(/已创建新实例：/)).toBeInTheDocument();
-    expect(screen.getByText(/未安装 core\/Java/)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "打开实例" })).toHaveAttribute("href", `#/instance/${successId}/overview`);
+    expect(screen.getByText(/已创建新实例。/)).toBeInTheDocument();
+    expect(screen.getByText(/仍需安装核心、绑定 Java/)).toBeInTheDocument();
     expect(screen.queryByText(/已安装 core|EULA 已安装|已启动/)).not.toBeInTheDocument();
   });
 
@@ -71,7 +71,7 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     const api = makeApi(inspected(undefined));
     await ready(user, api);
     expect(screen.queryByRole("button", { name: "确认创建新实例" })).not.toBeInTheDocument();
-    expect(screen.getByText(/后端未声明可提交的新实例契约/)).toBeInTheDocument();
+    expect(screen.getByText(/当前会话仅可预检/)).toBeInTheDocument();
     expect(api.commitImport).not.toHaveBeenCalled();
   });
 
@@ -82,7 +82,7 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     const api = makeApi(blocked);
     await ready(user, api);
     expect(screen.queryByRole("button", { name: "确认创建新实例" })).not.toBeInTheDocument();
-    expect(screen.getByText(/当前预检计划不可提交/)).toBeInTheDocument();
+    expect(screen.getByText(/当前计划无法提交/)).toBeInTheDocument();
     expect(api.commitImport).not.toHaveBeenCalled();
   });
 
@@ -104,8 +104,8 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     await user.click(confirm);
     const button = screen.getByRole("button", { name: "确认创建新实例" });
     expect(button).toBeDisabled();
-    expect(screen.getByText(/没有可识别的 game\.minecraft/)).toBeInTheDocument();
-    expect(screen.getByText(/不声明可启动或 ready/)).toBeInTheDocument();
+    expect(screen.getByText(/未能识别游戏版本/)).toBeInTheDocument();
+    expect(screen.getByText(/所选核心用于实例登记/)).toBeInTheDocument();
     const versionInput = screen.getByPlaceholderText("1.21.4");
     await user.type(versionInput, "1.21.4.1");
     expect(button).toBeDisabled();
@@ -124,10 +124,10 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     await ready(user, api);
     await user.click(screen.getByRole("checkbox", { name: /我确认用该预检计划/ }));
     await user.click(screen.getByRole("button", { name: "确认创建新实例" }));
-    const resume = await screen.findByRole("button", { name: /继续查询现有 Operation/ }, { timeout: 4000 });
+    const resume = await screen.findByRole("button", { name: /继续查询导入任务/ }, { timeout: 4000 });
     expect(api.commitImport).toHaveBeenCalledTimes(1);
     await user.click(resume);
-    expect(await screen.findByText(successId)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "打开实例" })).toBeInTheDocument();
     expect(api.commitImport).toHaveBeenCalledTimes(1);
     expect(api.getOperation.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
@@ -139,7 +139,7 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     await user.click(screen.getByRole("checkbox", { name: /我确认用该预检计划/ }));
     await user.click(screen.getByRole("button", { name: "确认创建新实例" }));
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText(/没有返回 sanitized instanceId/)).toBeInTheDocument();
+    expect(await screen.findByText(/任务完成，暂时无法确认新实例/)).toBeInTheDocument();
     expect(screen.queryByText(/已创建新实例/)).not.toBeInTheDocument();
   });
 });

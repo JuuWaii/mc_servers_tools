@@ -48,6 +48,10 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
   const closeManagement = useCallback(() => setManagement(false), []);
   const deepKind = target?.kind;
   const deepId = target?.instanceId;
+  function clearSearch() {
+    setSearch(null);
+    closeReview();
+  }
   useEffect(() => {
     if (!deepKind) return;
     setKind(deepKind);
@@ -59,13 +63,14 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
   const [results, retrySearch] = useAsync(async () => search ? {
     search, response: await api.searchCustomSource(search.sourceId, search.input),
   } : null, [api, search]);
-  const result = results.data?.search === search ? results.data?.response : null;
+  const response = results.data?.search === search ? results.data?.response : null;
   const sources = catalog.data?.sources.filter(source => source.enabled && source.kinds.includes(kind)) ?? [];
   const selected = sources.find(source => source.id === sourceId) ?? sources[0];
   const pack = kind === "modpack";
   const version = gameVersion.trim();
   const validVersion = !pack || !version || /^\d+\.\d+(?:\.\d+)?$/.test(version);
   const accessibleTarget = instances.some(instance => instance.id === instanceId);
+  const result = selected?.id === search?.sourceId && (pack || accessibleTarget) ? response : null;
 
   function submitSearch(event: FormEvent) {
     event.preventDefault();
@@ -78,7 +83,7 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
   }
 
   function sourcesChanged() {
-    setSearch(null);
+    clearSearch();
     reload();
   }
 
@@ -92,12 +97,12 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
         <p>使用管理员登记的公开 HTTPS 清单，按资源类型和目标实例筛选。</p>
         {catalog.data.canManage ? <Button onClick={() => setManagement(true)}>管理自定义来源</Button> : null}
       </header>
-      <form onSubmit={submitSearch} className="form">
+      <form onSubmit={submitSearch} className="form marketplace-search">
         <div className="marketplace-filters">
           <label className="field">
             <span className="field__label">自定义资源类型</span>
             <select className="field__input" value={kind} onChange={event => {
-              setKind(event.target.value as CustomSourceKind); setSearch(null);
+              setKind(event.target.value as CustomSourceKind); clearSearch();
             }}>
               {kinds.map(value => <option key={value} value={value}>{labels[value]}</option>)}
             </select>
@@ -105,7 +110,7 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
           <label className="field">
             <span className="field__label">自定义来源</span>
             <select className="field__input" disabled={sources.length === 0} value={selected?.id ?? ""} onChange={event => {
-              setSourceId(event.target.value); setSearch(null);
+              setSourceId(event.target.value); clearSearch();
             }}>
               {!sources.length ? <option value="">此类资源暂无来源</option> : null}
               {sources.map(source => <option key={source.id} value={source.id}>{source.name} · {source.host}</option>)}
@@ -115,11 +120,11 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
             <label className="field">
               <span className="field__label">Minecraft 版本（选填）</span>
               <input className="field__input" value={gameVersion} maxLength={24} placeholder="不限，如 1.21.4"
-                aria-invalid={!validVersion || undefined} onChange={event => { setGameVersion(event.target.value); setSearch(null); }} />
+                aria-invalid={!validVersion || undefined} onChange={event => { setGameVersion(event.target.value); clearSearch(); }} />
             </label>
             <label className="field">
               <span className="field__label">加载器（选填）</span>
-              <select className="field__input" value={loader} onChange={event => { setLoader(event.target.value as CustomSourceLoader | ""); setSearch(null); }}>
+              <select className="field__input" value={loader} onChange={event => { setLoader(event.target.value as CustomSourceLoader | ""); clearSearch(); }}>
                 <option value="">全部加载器</option>
                 {loaders.map(value => <option key={value} value={value}>{value}</option>)}
               </select>
@@ -127,7 +132,7 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
           </> : <label className="field">
             <span className="field__label">自定义安装目标</span>
             <select className="field__input" value={accessibleTarget ? instanceId : ""} onChange={event => {
-              setInstanceId(event.target.value); setSearch(null);
+              setInstanceId(event.target.value); clearSearch();
             }}>
               <option value="">选择实例</option>
               {instances.map(instance => (
@@ -137,7 +142,7 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
           </label>}
           <label className="field">
             <span className="field__label">搜索自定义资源</span>
-            <input className="field__input" value={query} maxLength={100} onChange={event => setQuery(event.target.value)} placeholder="名称、ID 或版本" />
+            <input className="field__input" value={query} maxLength={100} onChange={event => { setQuery(event.target.value); clearSearch(); }} placeholder="名称、ID 或版本" />
           </label>
         </div>
         <div className="custom-sources__actions">
@@ -166,7 +171,7 @@ export function CustomSourcesPanel({ api, target, active, instances, onInstalled
       {active && management && catalog.data.canManage ? (
         <SourceManagement api={api} sources={catalog.data.sources} onChanged={sourcesChanged} onClose={closeManagement} />
       ) : null}
-      {review ? <InstallReview key={`${review.sourceId}:${review.selection.entryId}:${review.selection.instanceId ?? ""}`}
+      {review && result ? <InstallReview key={`${review.sourceId}:${review.selection.entryId}:${review.selection.instanceId ?? ""}`}
         api={api} review={review} active={active} onClose={closeReview} onInstalled={onInstalled} onOpen={onOpen} /> : null}
     </section>
   );

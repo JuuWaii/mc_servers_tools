@@ -22,7 +22,7 @@ const SECTION_DETAIL: Record<LibrarySection, string> = {
   runtimes: "下载、登记和管理供实例绑定的 Java 运行时。",
   cores: "选择核心版本和构建，下载到共享缓存，也可前往匹配实例准备核心。",
   sources: "查看程序使用的下载来源，以及当前实例已记录的文件与校验信息。",
-  imports: "整合包 ZIP/目录/mrpack 导入向导：预检、暂存安装、校验、原子生效、取消/回滚。未信任脚本不静默执行。",
+  imports: "从整合包或服务器目录创建实例。先预检，再确认导入。",
   licenses: "查看应用附带的声明、第三方许可证和使用条款。",
 };
 
@@ -63,7 +63,7 @@ function LibraryFrame({ section, actions, children }: { section: LibrarySection;
   }, [section]);
 
   return (
-    <section className="page" aria-labelledby="library-title">
+    <section className="page library-page" aria-labelledby="library-title">
       <header className="page__header">
         <div>
           <h1 id="library-title" className="page__title" ref={title} tabIndex={-1}>
@@ -89,9 +89,17 @@ function LibraryRuntimes({ api, meta, onNotify }: { api: ApiClient; meta: Meta |
   return <LibraryFrame section="runtimes" actions={<Button variant="ghost" onClick={reload} title="重新读取运行时列表">
     <IconRefresh size={14} /> 刷新
   </Button>}>
-    {runtimes.data?.canDownload ? <JavaLibraryDownload api={api} reload={reload} /> : null}
-    {runtimes.data?.canManage ? <JavaRuntimeSetup api={api} reload={reload} /> : null}
-    <RuntimeTable api={api} state={runtimes} meta={meta} reload={reload} onNotify={onNotify} />
+    <div className="library-panels">
+      {runtimes.data?.canDownload ? <JavaLibraryDownload api={api} reload={reload} /> : null}
+      <section className="library-section" aria-labelledby="registered-java-title">
+        <h2 className="section-title" id="registered-java-title">已登记的 Java</h2>
+        <RuntimeTable api={api} state={runtimes} meta={meta} reload={reload} onNotify={onNotify} />
+      </section>
+      {runtimes.data?.canManage ? <section className="library-section" aria-labelledby="java-maintenance-title">
+        <h2 className="section-title" id="java-maintenance-title">维护本机 Java</h2>
+        <JavaRuntimeSetup api={api} reload={reload} />
+      </section> : null}
+    </div>
   </LibraryFrame>;
 }
 
@@ -316,32 +324,35 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
   const parsedPort = parsePort(commitPort);
 
   return (
-    <div className="form">
-      <Banner tone="info">
-        {hasNativePicker
-          ? "选择任意可读的整合包目录可暂存并预检；确认前不会创建实例。也可从导入收件箱选择。"
-          : "浏览器可使用服务器导入收件箱。要选择电脑上的任意目录，请在 macOS 桌面应用打开此页，或将整合包交给服务器管理员放入导入收件箱。"}
-      </Banner>
-      <div className="table-actions">
-        {hasNativePicker ? <Button variant="primary" onClick={() => void chooseDirectory()} disabled={pickingDirectory || inspecting || committing}>
-          {pickingDirectory ? "等待目录选择或预检…" : "选择目录…"}
-        </Button> : null}
+    <div className="library-panels import-flow">
+      {hasNativePicker ? <section className="library-section" aria-labelledby="native-import-title">
+        <h2 className="section-title" id="native-import-title">从本机选择目录</h2>
+        <p className="section-hint">选择目录后先检查内容。确认前只生成预检计划。</p>
+        <Button variant="primary" onClick={() => void chooseDirectory()} disabled={pickingDirectory || inspecting || committing}>
+          {pickingDirectory ? "正在选择或预检…" : "选择目录…"}
+        </Button>
+      </section> : null}
+      <section className="library-section" aria-labelledby="inbox-import-title">
+      <div className="library-section__heading">
+        <h2 className="section-title" id="inbox-import-title">导入收件箱</h2>
         <Button variant="ghost" onClick={() => void loadInbox()} disabled={inboxLoading}>{inboxLoading ? "读取收件箱…" : "加载收件箱列表"}</Button>
       </div>
+      <p className="section-hint">选取管理员放入收件箱的整合包，也可直接输入包名。</p>
+      {!hasNativePicker ? <p className="field-hint">本机目录可在 macOS 桌面应用打开此页后选择。</p> : null}
       {inboxLoading ? <Spinner label="读取导入收件箱" /> : null}
       {inboxError instanceof ApiError && inboxError.status === 403 ? (
-        <Banner tone="warning">读取收件箱需要 operate 权限；未显示任何收件箱名称。</Banner>
+        <Banner tone="warning">需要实例操作权限才能读取收件箱。</Banner>
       ) : inboxError instanceof ApiError && inboxError.status === 404 ? (
-        <Banner tone="warning">当前后端没有收件箱列表 API（旧后端 404）；请手动输入收件箱内 literal 名称，不使用任意路径。仅预检仍会由后端校验该名称。</Banner>
+        <Banner tone="warning">收件箱列表不可用。可直接输入收件箱内的包名进行预检。</Banner>
       ) : inboxError ? (
         <ErrorState error={inboxError} compact />
       ) : null}
       {inbox ? (
         <div>
-          <p className="field-hint">收件箱短名单（literal names，{inbox.count} 项{inbox.truncated ? "，已截断" : ""}{inbox.skippedUnsafe > 0 ? `，跳过不安全项 ${inbox.skippedUnsafe}` : ""}）；点击名称填入下方，仍需点击“仅预检”。</p>
+          <p className="field-hint">收件箱 · {inbox.count} 项{inbox.truncated ? "（部分显示）" : ""}{inbox.skippedUnsafe > 0 ? ` · 已跳过不安全项 ${inbox.skippedUnsafe}` : ""}</p>
           {inbox.items.length === 0 ? <p className="section-hint">导入收件箱为空。</p> : (
-            <div className="table-actions" role="list" aria-label="导入收件箱名称">
-              {inbox.items.map(name => <span className="table-actions" key={name}>
+            <div className="library-file-list" role="list" aria-label="导入收件箱名称">
+              {inbox.items.map(name => <span className="library-file-row" role="listitem" key={name}>
                 <Button variant="secondary" onClick={() => updatePath(name)} disabled={pickingDirectory}>{name}</Button>
                 {manageFiles && /\.(?:mrpack|zip|jar)$/i.test(name) ? <ResourceFileActions api={api} resource={{ kind: "inbox-file", id: name }} /> : null}
               </span>)}
@@ -350,45 +361,47 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
         </div>
       ) : null}
       <label className="field">
-        <span className="field__label">导入包名称（请先放到后端导入收件箱）</span>
+        <span className="field__label">导入包名称</span>
         <input className="field__input mono" value={path} disabled={pickingDirectory} onChange={(event) => updatePath(event.target.value)} maxLength={128} placeholder="pack.mrpack" spellCheck={false} aria-invalid={path.trim().length > 0 && !validInboxName(path)} />
       </label>
-      {path.trim().length > 0 && !validInboxName(path) ? <p className="form-error" role="alert">名称必须是收件箱内单个 literal 名称（不含 /、\\、.、.. 或首尾空格）。</p> : null}
+      {path.trim().length > 0 && !validInboxName(path) ? <p className="form-error" role="alert">请填写收件箱中的单个包名，避免路径和首尾空格。</p> : null}
       <div className="table-actions">
         <Button variant="primary" onClick={() => void inspect()} disabled={!path.trim() || !validInboxName(path) || inspecting || pickingDirectory}>{inspecting ? "预检中…" : "仅预检（不安装）"}</Button>
         {result ? <Button variant="secondary" onClick={() => updatePath(path)} disabled={inspecting}>清除结果</Button> : null}
       </div>
+      </section>
       {inspecting ? <Spinner label="正在预检导入包" /> : null}
       {error ? (
         <div>
           <ErrorState error={error} compact />
-          {permissionDenied ? <Banner tone="warning">需要 operate 权限；本次没有安装、写入或执行任何文件。</Banner> : null}
+          {permissionDenied ? <Banner tone="warning">需要实例操作权限才能预检。</Banner> : null}
           {pathDenied ? <Banner tone="warning">路径不在后端允许的导入收件箱内。</Banner> : null}
-          {routeUnavailable ? <Banner tone="warning">当前后端未提供 imports/inspect 路由；未显示假计划。</Banner> : null}
+          {routeUnavailable ? <Banner tone="warning">此版本暂不提供导入预检。</Banner> : null}
         </div>
       ) : null}
       {result ? (
-        <section className="ai-pane" aria-label="导入预检结果">
-          <Banner tone="success">
-            {typeof plan?.fileCount === "number" ? "已预检 · 尚未创建实例。" : "已预检 · 仅计划，未安装/未写入。"}planId <span className="mono">{result.planId.slice(0, 16)}…</span>
-            {result.expiresAt ? ` · expires ${result.expiresAt}` : ""}
-          </Banner>
+        <section className="library-section" aria-label="导入预检结果">
+          <h2 className="section-title">预检结果</h2>
+          <p role="status">已完成预检。</p>
           <dl className="facts-grid">
             <div className="fact"><dt>格式</dt><dd>{typeof plan?.format === "string" ? plan.format : "未提供"}</dd></div>
             <div className="fact"><dt>文件记录</dt><dd>{files ?? "未提供"}</dd></div>
-            <div className="fact"><dt>blockers</dt><dd>{blockers ?? "未提供"}</dd></div>
-            <div className="fact"><dt>warnings</dt><dd>{warnings ?? "未提供"}</dd></div>
+            <div className="fact"><dt>阻止导入的问题</dt><dd>{blockers ?? "未提供"}</dd></div>
+            <div className="fact"><dt>提醒</dt><dd>{warnings ?? "未提供"}</dd></div>
           </dl>
           {Array.isArray(plan?.blockerCodes) && plan.blockerCodes.length ? (
             <p className="field-hint">阻断原因：{plan.blockerCodes.join("、")}</p>
           ) : null}
-          <ImportSetupSummary setup={result.setup ?? null} />
+          <details className="library-details">
+            <summary>计划与校验详情</summary>
+            <p className="field-hint">计划 <span className="mono">{result.planId}</span>{result.expiresAt ? ` · 有效期至 ${result.expiresAt}` : ""}</p>
+            <ImportSetupSummary setup={result.setup ?? null} />
+          </details>
           {canCommitNewInstance && planEligibleForCommit ? (
-            <section className="ai-pane" aria-label="创建新实例（导入计划提交）">
-              <h2 className="section-title">创建新实例（仅 selection/manifest）</h2>
+            <section className="library-section library-import-confirm" aria-label="创建新实例（导入计划提交）">
+              <h2 className="section-title">确认导入</h2>
               <Banner tone="warning">
-                只会创建新实例并写入导入 selection/manifest；不安装 core/Java、不复制 EULA、不启动，不覆盖任何已有实例。
-                name 不唯一，最终身份只用后端 sanitized result.instanceId。listen port 默认随机，可修改；冲突由后端拒绝。
+                导入会新建独立实例。创建后仍需安装核心、绑定 Java，并在首次启动前接受 EULA。
               </Banner>
               <label className="field">
                 <span className="field__label">新实例名称（1–80 字符）</span>
@@ -397,20 +410,20 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
               {needsExplicitVersion ? (
                 <div>
                   <Banner tone="warning">
-                    该导入包没有可识别的 game.minecraft。必须输入你已测试的 Minecraft 版本（形如 1.21 / 1.21.4）；不会自动选择最新版本。
+                    未能识别游戏版本。请填写与整合包匹配的 Minecraft 版本。
                   </Banner>
                   <label className="field">
                     <span className="field__label">Minecraft 版本（必填，按实际来源填写）</span>
                     <input className="field__input mono" value={explicitMcVersion} onChange={(e) => setExplicitMcVersion(e.target.value)} disabled={commitStarted || committing} placeholder="1.21.4" inputMode="numeric" />
                   </label>
-                  {!explicitVersionValid && explicitMcVersion.trim() ? <p className="form-error" role="alert">版本需形如 1.21 或 1.21.4；不会自动补全或选择最新。</p> : null}
+                  {!explicitVersionValid && explicitMcVersion.trim() ? <p className="form-error" role="alert">请填写类似 1.21 或 1.21.4 的版本。</p> : null}
                   <label className="field">
-                    <span className="field__label">核心（可选；目录无可信 loader 时保守默认 Vanilla）</span>
+                    <span className="field__label">核心（可选）</span>
                     <select className="field__input" value={explicitCore} onChange={(e) => setExplicitCore(e.target.value)} disabled={commitStarted || committing}>
                       {["vanilla", "paper", "purpur", "folia", "fabric", "forge", "neoforge"].map((core) => <option key={core} value={core}>{core}</option>)}
                     </select>
                   </label>
-                  <p className="field-hint">可选核心仅写入实例元数据；后端不校验目录内容与 core 的兼容性，不安装/校验 core，也不声明可启动或 ready。未知目录保守默认 Vanilla。</p>
+                  <p className="field-hint">所选核心用于实例登记。请根据导入包的内容选择。</p>
                 </div>
               ) : null}
               <label className="field">
@@ -419,26 +432,26 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
               </label>
               <label className="checkline">
                 <input type="checkbox" checked={commitConfirmed} onChange={(e) => setCommitConfirmed(e.target.checked)} disabled={commitStarted || committing} />
-                <span>我确认用该预检计划和上述 name/port 创建**新实例**；不覆盖已有实例。</span>
+                <span>我确认用该预检计划创建独立的新实例。</span>
               </label>
               <Button variant="danger" onClick={() => void commitImport()} disabled={pickingDirectory || !commitConfirmed || committing || commitStarted || !isValidName(commitName) || parsedPort === undefined || !versionSatisfied}>
-                {committing ? "创建中…" : commitStarted ? "已提交，等待 Operation" : "确认创建新实例"}
+                {committing ? "创建中…" : commitStarted ? "已提交，等待完成" : "确认创建新实例"}
               </Button>
               {parsedPort === undefined ? <p className="form-error">端口必须是 1–65535 的整数，或留空。</p> : null}
-              {commitOp ? <p className="inline-note" role="status">Operation {commitOp.id.slice(0, 12)}…：{commitOp.state}{commitOp.progress?.phase ? ` · ${commitOp.progress.phase}` : ""}</p> : null}
+              {commitOp ? <p className="inline-note" role="status">{({ queued: "等待创建", running: "正在创建", succeeded: "创建步骤已完成", failed: "创建失败", cancelled: "创建已取消" } as Record<string, string>)[commitOp.state] ?? "正在核对导入状态"}</p> : null}
               {commitStarted && commitOp && !createdInstanceId && commitOp.state !== "failed" && commitOp.state !== "cancelled" ? (
-                <Button variant="secondary" onClick={() => void resumeImportOperation()} disabled={committing}>{committing ? "查询中…" : "继续查询现有 Operation（不重新提交）"}</Button>
+                <Button variant="secondary" onClick={() => void resumeImportOperation()} disabled={committing}>{committing ? "查询中…" : "继续查询导入任务（不重新提交）"}</Button>
               ) : null}
               {commitError ? <ErrorState error={commitError} compact /> : null}
-              {commitResultMissing ? <Banner tone="warning">Operation 已 succeeded，但既有 API 没有返回 sanitized instanceId；不猜实例，请人工刷新实例列表/核对。没有声明 core/Java/EULA 已安装。</Banner> : null}
+              {commitResultMissing ? <Banner tone="warning">Operation 已 succeeded，但既有 API 任务完成，暂时无法确认新实例；不猜实例，请人工刷新实例列表/核对。没有声明 core/Java/EULA 已安装。</Banner> : null}
               {createdInstanceId ? <Banner tone="success">
-                已创建新实例：<span className="mono">{createdInstanceId}</span>（仅 selection/manifest；未安装 core/Java、未复制 EULA、未启动）。{" "}
+                已创建新实例。{" "}
+                <a href={routeToHash({ kind: "instance", id: createdInstanceId, tab: "overview" })}>打开实例</a>{" "}
                 <a href={routeToHash({ kind: "library", section: "sources", instanceId: createdInstanceId })}>查看导入文件记录</a>
               </Banner> : null}
             </section>
           ) : null}
-          {!canCommitNewInstance ? <Banner tone="warning">后端未声明可提交的新实例契约（meta.commitNewInstance contract/version/enabled/target/instanceIdAccepted 必须精确匹配）；只展示预检，不提供创建/安装按钮。</Banner> : !planEligibleForCommit ? <Banner tone="warning">当前预检计划不可提交（status={String(plan?.status ?? "unknown")}，blockers={blockers ?? "未知"}）；不提供创建按钮。</Banner> : null}
-          <p className="field-hint">预检成功不代表 receipt、ready、已安装、Java/core 就绪或可启动；创建成功后也不声明这些状态。</p>
+          {!canCommitNewInstance ? <Banner tone="warning">当前会话仅可预检。请使用具备导入权限的会话创建实例。</Banner> : !planEligibleForCommit ? <Banner tone="warning">当前计划无法提交。请检查预检结果并解决阻止导入的问题。</Banner> : null}
         </section>
       ) : null}
     </div>
@@ -446,20 +459,15 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
 }
 
 function ImportSetupSummary({ setup }: { setup: ImportSetupEnvelope | null }) {
-  if (!setup || setup.schema !== 'mc001.import-setup-envelope/v1' || !setup.installation || !setup.selection || !setup.inventory) return <p className="section-hint">后端未返回可识别的准备状态；receipt、inventory、ready 状态未知，不推断为未安装。</p>;
+  if (!setup || setup.schema !== 'mc001.import-setup-envelope/v1' || !setup.installation || !setup.selection || !setup.inventory) return <p className="section-hint">暂无可识别的准备状态。</p>;
   return (
     <div>
-      <h2 className="section-title">安装前置状态（只读）</h2>
-      <p className="field-hint" role="note">
-        setup 只是预检元数据：phase={setup.phase} · installation={setup.installation.status} · receiptPresent=null · receiptStateObserved=false ·
-        inventory={setup.inventory.status} · persisted=false · claims.ready=false · claims.started=false。
-        receiptPresent=null 不等于 false/未安装；不提供 advanced setup/commit 按钮。
-      </p>
+      <p className="field-hint">准备状态 {setup.installation.status} · 内容清单 {setup.inventory.status}</p>
       <dl className="facts-grid">
         <div className="fact"><dt>选择核心</dt><dd>{setup.selection.core ?? "未提供"}</dd></div>
         <div className="fact"><dt>Minecraft</dt><dd>{setup.selection.mcVersion ?? "未提供"}</dd></div>
-        <div className="fact"><dt>loader</dt><dd>{[setup.selection.loader, setup.selection.loaderVersion].filter(Boolean).join(" ") || "未提供"}</dd></div>
-        <div className="fact"><dt>targetKind</dt><dd>{setup.installation.targetKind}</dd></div>
+        <div className="fact"><dt>加载器</dt><dd>{[setup.selection.loader, setup.selection.loaderVersion].filter(Boolean).join(" ") || "未提供"}</dd></div>
+        <div className="fact"><dt>目标类型</dt><dd>{setup.installation.targetKind}</dd></div>
       </dl>
       {setup.confirmations?.length ? (
         <ul className="plan__warnings">
@@ -530,17 +538,7 @@ function RuntimeTable({
     );
   }
   if (state.status === "error") {
-    const declared = meta?.capabilities.runtimes ?? false;
-    return (
-      <div>
-        <ErrorState error={state.error} onRetry={reload} />
-        {declared ? (
-          <p className="inline-note" role="status">
-            注意：后端 meta.capabilities.runtimes=true，但该接口当前返回错误。已按真实错误显示，未伪造列表。
-          </p>
-        ) : null}
-      </div>
-    );
+    return <ErrorState error={state.error} onRetry={reload} />;
   }
   const items = state.data?.items ?? [];
   if (items.length === 0) {
@@ -554,16 +552,12 @@ function RuntimeTable({
   return (
     <div className="table-wrap">
       {changeError ? <ErrorState error={changeError} compact /> : null}
-      <table className="table">
+      <table className="table library-runtime-table">
         <caption className="sr-only">已登记的 Java 运行时</caption>
         <thead>
           <tr>
-            <th scope="col">厂商 / 版本</th>
-            <th scope="col">架构</th>
-            <th scope="col">来源</th>
-            <th scope="col">校验</th>
-            <th scope="col">状态</th>
-            <th scope="col">引用</th>
+            <th scope="col">发行版</th>
+            <th scope="col">状态与引用</th>
             <th scope="col">操作</th>
           </tr>
         </thead>
@@ -574,19 +568,23 @@ function RuntimeTable({
                 <span className="cell-strong">
                   {runtime.vendor} {runtime.version}
                 </span>
-                {runtime.build ? <span className="cell-sub">build {runtime.build}</span> : null}
-                <span className="cell-sub mono">{runtime.id}</span>
+                <span className="cell-sub">{runtime.arch}{runtime.rosetta ? " · Rosetta" : ""} · {runtime.kind === "managed" ? "托管" :
+                  runtime.kind === "user" ? "本机登记" : runtime.kind === "system_detected" ? "系统" : runtime.source ?? runtime.sourceKind ?? "来源未知"}</span>
+                <details className="library-details">
+                  <summary>文件与校验</summary>
+                  <span className="cell-sub mono">{runtime.absPath}</span>
+                  <span className="cell-sub">{runtime.verifiedAtMs != null || runtime.verified ? "已校验" : "未校验"}</span>
+                  {runtime.build ? <span className="cell-sub">构建 {runtime.build}</span> : null}
+                  {runtime.sha256 ? <span className="cell-sub mono">SHA-256 {runtime.sha256}</span> : null}
+                  <span className="cell-sub mono">{runtime.id}</span>
+                </details>
               </td>
-              <td>{runtime.arch}{runtime.rosetta ? <span className="cell-sub">Rosetta</span> : null}</td>
-              <td>{runtime.kind === "managed" ? "托管" : runtime.kind === "user" ? "用户所有" :
-                runtime.kind === "system_detected" ? "系统" : runtime.source ?? runtime.sourceKind ?? "未提供"}</td>
-              <td title={runtime.sha256 ?? undefined}>{runtime.verifiedAtMs != null || runtime.verified ? "已校验" : "未校验"}</td>
               <td>
                 {runtime.needsRebind ? "需重新登记并绑定" : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
                   runtime.state ? RUNTIME_STATES[runtime.state] : "未提供"}
                 {runtime.pinnedByUser || runtime.pinned ? <span className="cell-sub">已锁定</span> : null}
+                <span className="cell-sub">引用 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>
               </td>
-              <td>{runtime.refCount ?? "未提供"}{runtime.activeRefCount !== undefined ? <span className="cell-sub">当前 {runtime.activeRefCount}</span> : null}</td>
               <td>
                 {meta?.canInspectDownloadResources && state.data?.canDownload ? (
                   <ResourceFileActions api={api} resource={{ kind: "runtime", id: runtime.id }} />

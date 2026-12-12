@@ -68,8 +68,8 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
 
   return (
     <div className="download-sources">
-      <section aria-labelledby="download-files-title" className="download-sources__section">
-        <h2 className="section-title" id="download-files-title">实例文件与校验记录</h2>
+      <section aria-labelledby="download-files-title" className="download-sources__section library-section">
+        <h2 className="section-title" id="download-files-title">已下载的实例文件</h2>
         {instances.length === 0 ? (
           <EmptyState title="没有可查看的实例" description="此会话有权访问的实例会显示在这里。" />
         ) : (
@@ -95,7 +95,7 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
               <EmptyState title="没有文件记录" description="安装核心、组件或导入归档后，有回执的文件会在这里显示。" />
             ) : (
               <>
-                <p className="field-hint">校验状态来自安装或导入时的记录。</p>
+
                 <ul className="download-sources__records">
                   {files.records.map((record, index) => (
                     <li key={`${record.kind}-${record.name}-${record.hashes.sha256}-${index}`}>
@@ -110,7 +110,7 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
           </>
         ) : null}
       </section>
-      <section className="download-sources__section" aria-labelledby="download-source-title">
+      <section className="download-sources__section library-section" aria-labelledby="download-source-title">
         <h2 className="section-title" id="download-source-title">下载来源</h2>
         {meta.capabilities.marketplace ? <p className="field-hint">搜索整合包、模组或插件可前往<a href={routeToHash({ kind: "marketplace" })}>资源市场</a>。</p> : null}
         <ul className="download-sources__catalog">
@@ -119,7 +119,9 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
               <strong>{source.name}</strong>
               <span>{source.official ? "官方发布源" : "社区发布平台"}</span>
               <span>{source.kinds.map(kind => SOURCE_KIND[kind] ?? kind).join(" · ")}</span>
-              <span>发布方可能提供 {source.hashAlgos.map(hashLabel).join(" / ")}</span>
+              <details className="library-details"><summary>校验算法</summary>
+                <span>{source.hashAlgos.map(hashLabel).join(" / ") || "未提供"}</span>
+              </details>
             </li>
           ))}
         </ul>
@@ -140,7 +142,7 @@ function RecordDetails({ record, sourceNames, api, instanceId, manage, onRemoved
     <details className="download-record">
       <summary>
         <strong>{record.name}</strong>
-        <span>{ARTIFACT_KIND[record.kind]} · {VERIFICATION[record.verification]}</span>
+        <span>{ARTIFACT_KIND[record.kind]} · {source} · {VERIFICATION[record.verification]}</span>
       </summary>
       <dl className="facts-grid">
         <div className="fact"><dt>来源</dt><dd>{source}{record.host ? ` · ${record.host}` : ""}</dd></div>

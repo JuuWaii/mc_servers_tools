@@ -253,3 +253,30 @@ describe("Modrinth marketplace", () => {
     await waitFor(() => expect(plan).toHaveFocus());
   });
 });
+
+it("uses verified server offsets on empty and incomplete pages and remembers the actual previous offset", async () => {
+  const user = userEvent.setup();
+  const { searchMarketplace } = setup();
+  searchMarketplace.mockImplementation(async ({ kind, offset = 0 }) => ({
+    kind, source: "modrinth", target, canInstall: true, incompatibility: null,
+    results: offset === 37 ? [item] : [], offset, limit: 20, totalHits: 500,
+    nextOffset: offset === 0 ? 37 : null, incomplete: offset === 0,
+  }));
+  await user.selectOptions(screen.getByLabelText("资源类型"), "plugin");
+  await user.selectOptions(screen.getByLabelText("安装目标实例"), ID);
+  await user.click(screen.getByLabelText("核对兼容发行文件"));
+  expect(searchMarketplace).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  expect(await screen.findByText("本页没有符合条件的资源")).toBeVisible();
+  expect(screen.getByRole("button", { name: "重试本页" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText(item.title);
+  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 37, verifyRelease: true }));
+  expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "上一页" }));
+  expect(await screen.findByText("本页没有符合条件的资源")).toBeVisible();
+  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }));
+  await user.selectOptions(screen.getByLabelText("资源类型"), "mod");
+  expect(screen.queryByRole("button", { name: "下一页" })).toBeNull();
+  expect(searchMarketplace).toHaveBeenCalledTimes(3);
+});

@@ -1,0 +1,51 @@
+.settings-page { max-width: 980px; }
+.settings-header { align-items: center; flex-wrap: wrap; }
+.settings-nav, .settings-actions, .settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.settings-row { justify-content: space-between; gap: var(--space-3); }
+.settings-row > *, .settings-panel .field, .settings-panel .field__input { min-width: 0; }
+.settings-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: clamp(12px, 2vw, 20px);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+.settings-panel .section-title { margin: 0; }
+.settings-theme { flex-wrap: wrap; }
+.settings-theme label { cursor: pointer; }
+.settings-theme label:has(:focus-visible) { outline: var(--focus-ring); }
+
+.settings-status { color: var(--color-text-secondary); font-size: var(--text-sm); }
+.settings-status[data-ready="true"] { color: var(--color-success); }
+.settings-provider {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.settings-provider > :not(.settings-provider__endpoint, .settings-provider__model) { grid-column: 1 / -1; }
+.settings-provider > .btn { justify-self: start; }
+.settings-privacy { padding: 10px 12px; border-radius: var(--radius-md); background: var(--color-surface-subtle); }
+.settings-privacy strong { display: block; margin-bottom: 2px; }
+.settings-details summary { cursor: pointer; color: var(--color-accent); padding-block: 6px; }
+.settings-details > p { color: var(--color-text-secondary); margin-top: 4px; }
+.settings-definition { display: grid; gap: var(--space-2); }
+.settings-definition div { display: grid; grid-template-columns: minmax(80px, 1fr) minmax(0, 4fr); gap: 8px; }
+.settings-definition dt { color: var(--color-text-muted); }
+.settings-definition dd { min-width: 0; }
+.settings-usage { padding-inline: var(--space-2); }
+
+@media (max-width: 560px) {
+  .settings-nav .btn { padding-inline: 8px; font-size: var(--text-sm); }
+  .settings-provider { grid-template-columns: minmax(0, 1fr); }
+}
