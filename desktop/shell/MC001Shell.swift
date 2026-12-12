@@ -287,6 +287,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var daemon: Process?
     private var daemonOwned = false
     private var verifiedDaemon: DaemonIdentity?
+    private var attachedVersionLabel: String?
     private var stopInProgress = false
     private var eulaInProgress = false
     private var directoryPickerInProgress = false
@@ -311,7 +312,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             if !isSmoke {
                 let alert = NSAlert()
                 alert.messageText = "MC-001 已在运行"
-                alert.informativeText = "同一数据目录只允许一个控制台实例。请使用已打开的窗口；如需强制停止，请先在原窗口「停止服务并退出」。"
+                alert.informativeText = "请使用已打开的控制台。如需切换版本，请在原窗口选择「停止服务并退出」，等服务正常退出后再打开。"
                 alert.runModal()
             }
             exit(7)
@@ -381,13 +382,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func requestStopAndQuit() {
-        guard !stopInProgress, !eulaInProgress else { return }
+        guard !stopInProgress, !eulaInProgress, verifiedDaemon != nil else { return }
         let alert = NSAlert()
         alert.messageText = "停止服务并退出？"
         alert.informativeText = "先收尾后台任务，再向此应用管理的服务器发送保存停服指令。确认后台退出后关闭界面。"
-        alert.addButton(withTitle: "停止并退出")
         alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn { stopAndQuit() }
+        alert.addButton(withTitle: "停止并退出")
+        if alert.runModal() == .alertSecondButtonReturn { stopAndQuit() }
     }
 
     private func stopAndQuit() {
@@ -647,17 +648,22 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return readPrivateJSON(daemonJsonPath) as? [String: Any]
     }
 
+    private func daemonLockMatches(_ pid: pid_t) -> Bool {
+        guard let marker = readPrivateJSON(runtimeDir + "/daemon.lock") as? [String: Any] else { return false }
+        return marker["pid"] as? Int == Int(pid)
+    }
+
     /// A corrupt/unreadable daemon.lock that exists is treated as owning the dataDir;
     /// only a strictly readable lock with a dead PID permits spawning a new daemon.
     private func daemonLockOwnsLiveProcess() -> Bool {
         let lockPath = runtimeDir + "/daemon.lock"
         var st = stat()
         if lstat(lockPath, &st) != 0 { return errno != ENOENT }
-        guard let obj = readPrivateJSON(lockPath) as? [String: Any], let pid = obj["pid"] as? Int, pid > 0 else {
+        guard let obj = readPrivateJSON(lockPath) as? [String: Any], let pid = obj["pid"] as? Int, (1...Int(Int32.max)).contains(pid) else {
             return true
         }
         let r = kill(pid_t(pid), 0)
-        return r == 0 || errno == EPERM
+        return r == 0 || errno != ESRCH
     }
 
     private func waitForSpawnedDaemonIdentity(pid: pid_t, expectedNonce: String, budgetSeconds: Int, completion: @escaping (Bool) -> Void) {
@@ -789,7 +795,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             }
             return false
         }
-        guard let pid = identity["pid"] as? Int, let savedPort = identity["port"] as? Int, pid > 0,
+        guard let pid = identity["pid"] as? Int, let savedPort = identity["port"] as? Int,
+              (1...Int(Int32.max)).contains(pid), (1...65535).contains(savedPort),
               let savedNonce = identity["nonce"] as? String, !savedNonce.isEmpty,
               let savedLstart = identity["lstart"] as? String, !savedLstart.isEmpty else {
             emit(["stage": "attach", "ok": false, "reason": "malformed daemon identity"])
@@ -826,6 +833,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             finish(code: 8)
             return true
         }
+        guard daemonLockMatches(pid_t(pid)) else {
+            emit(["stage": "attach", "ok": false, "reason": "daemon lock does not confirm live owner"])
+            finish(code: 8)
+            return true
+        }
         // Identity is live (pid/lstart). Do not spawn a second daemon while health is
         // temporarily unavailable: bounded total deadline, then fail closed.
         waitForHealth(port: savedPort, expectedNonce: savedNonce, budgetSeconds: 10) { ok, health in
@@ -836,15 +848,69 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             }
             daemonPort = savedPort
             self.daemonOwned = false
-            self.verifiedDaemon = DaemonIdentity(pid: pid_t(pid), nonce: savedNonce, start: savedLstart)
-            emit(["stage": "attach", "ok": true, "pid": pid, "port": savedPort, "identity": self.healthSummary(health)])
-            self.readToken(budgetSeconds: 5) { tokenOk in
-                guard tokenOk else { self.finish(code: 3); return }
-                emit(["stage": "daemon-health", "ok": true, "attached": true, "port": savedPort, "identity": self.healthSummary(health)])
-                self.loadUI()
-            }
+            let owner = DaemonIdentity(pid: pid_t(pid), nonce: savedNonce, start: savedLstart)
+            self.reviewAttachment(owner, health: health)
         }
         return true
+    }
+
+    private func reviewAttachment(_ owner: DaemonIdentity, health: [String: Any]) {
+        let versionPattern = #"^[0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3}$"#
+        guard let bundled = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              let running = health["version"] as? String,
+              [bundled, running].allSatisfy({ $0.range(of: versionPattern, options: .regularExpression) != nil }) else {
+            emit(["stage": "attach", "ok": false, "reason": "version unavailable"])
+            finish(code: 8)
+            return
+        }
+        var requestStop = false
+        if running != bundled {
+            let alert = NSAlert()
+            alert.messageText = "后台仍在运行 MC-001 \(running)"
+            alert.informativeText = """
+                当前打开的应用是 \(bundled)。继续使用会连接到 \(running) 的界面，正在运行的服务器会继续运行。
+
+                要切换到 \(bundled)，请先通知玩家离线，再选择「停止服务并退出」。确认保存和停服完成后，重新打开这个应用。
+                """
+            alert.addButton(withTitle: "继续使用 \(running)")
+            alert.addButton(withTitle: "停止服务并退出…")
+            alert.addButton(withTitle: "退出界面")
+            emit(["stage": "version-mismatch", "bundled": bundled, "running": running])
+            // The noninteractive smoke exercises only the default, non-destructive choice.
+            let choice = isSmoke ? NSApplication.ModalResponse.alertFirstButtonReturn : alert.runModal()
+            switch choice {
+            case .alertFirstButtonReturn: break
+            case .alertSecondButtonReturn: requestStop = true
+            default:
+                finish(code: 0)
+                return
+            }
+            attachedVersionLabel = "正在使用 \(running) · 应用 \(bundled)"
+        }
+
+        // The owner can change while the native choice is open. Re-check before
+        // supplying a session to WebKit or enabling any desktop action.
+        let confirmStop = requestStop
+        readToken(budgetSeconds: 5) { tokenOk in
+            guard tokenOk else { self.finish(code: 3); return }
+            self.waitForHealth(port: daemonPort, expectedNonce: owner.nonce, budgetSeconds: 3) { ok, current in
+                guard ok, current["version"] as? String == running, self.daemonLockMatches(owner.pid),
+                      let saved = self.readDaemonIdentity(),
+                      saved["port"] as? Int == daemonPort, saved["pid"] as? Int == Int(owner.pid),
+                      saved["nonce"] as? String == owner.nonce, saved["lstart"] as? String == owner.start,
+                      let start = try? self.runPS(["ps", "-p", String(owner.pid), "-o", "lstart="])
+                        .trimmingCharacters(in: .whitespacesAndNewlines), start == owner.start else {
+                    emit(["stage": "attach", "ok": false, "reason": "daemon changed before attachment"])
+                    self.finish(code: 8)
+                    return
+                }
+                self.verifiedDaemon = owner
+                emit(["stage": "attach", "ok": true, "pid": owner.pid, "port": daemonPort, "identity": self.healthSummary(current)])
+                emit(["stage": "daemon-health", "ok": true, "attached": true, "port": daemonPort, "identity": self.healthSummary(current)])
+                self.loadUI()
+                if confirmStop { self.requestStopAndQuit() }
+            }
+        }
     }
 
     private func runPS(_ args: [String]) throws -> String {
@@ -1216,7 +1282,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             backing: .buffered,
             defer: false
         )
-        window.title = "MC-001 控制台"
+        window.title = attachedVersionLabel.map { "MC-001 控制台 · \($0)" } ?? "MC-001 控制台"
         window.isReleasedWhenClosed = false
         window.contentView = web
         window.center()
@@ -1353,7 +1419,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         try await invoke("overview", 1, "overview")
         try await until("first launch available") {
             try await evaluate("""
-                const button = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '启动（本机）');
+                const button = [...document.querySelectorAll('.instance-header__actions button')].find(button => button.textContent.trim() === '启动');
                 if (!button || button.disabled) return false;
                 button.click();
                 return true;
@@ -1392,7 +1458,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
         func clickPicker() async throws {
             _ = try await evaluate("""
-                const button = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '选择目录…');
+                const button = [...document.querySelectorAll('[aria-labelledby="native-import-title"] button')].find(button => button.textContent.trim() === '选择目录…');
                 if (!button || button.disabled) throw Error('picker unavailable');
                 button.click();
                 return true;
@@ -1426,7 +1492,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             [...pane.querySelectorAll('button')].find(button => button.textContent.trim() === '确认创建新实例').click();
             return true;
             """)
-        try await wait("return document.body.innerText.includes('已创建新实例：');", "confirmed import")
+        try await wait("""
+            const link = document.querySelector('.library-import-confirm a[href^="#/instance/"]');
+            if (!link || link.textContent.trim() !== '打开实例') return false;
+            const response = await fetch('/api/v1/instances');
+            const {items} = await response.json();
+            return response.ok && items.length === 1 && link.hash === '#/instance/' + items[0].id + '/overview';
+            """, "confirmed import")
         try check(true, "native panel and WebView committed selected directory")
     }
 
@@ -1444,7 +1516,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             try await js("""
                 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
                 for (let i = 0; i < 120; i++) {
-                  const button = [...document.querySelectorAll('button')].find(el => el.textContent.trim() === '下载备份' && !el.disabled);
+                  const button = [...document.querySelectorAll('#panel-archive button')].find(el => el.textContent.trim() === '下载备份' && !el.disabled);
                   if (button) { button.click(); break; }
                   if (i === 119) throw Error('backup action unavailable');
                   await wait(100);
@@ -1670,6 +1742,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             emit(["stage": "smoke-cleanup", "owned": daemonOwned, "keepDaemon": smokeKeepDaemon])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(code) }
         } else {
+            if code == 8 || code == 3 {
+                let alert = NSAlert()
+                alert.messageText = "无法确认后台身份或版本"
+                alert.informativeText = "请在原控制台检查服务状态。如果后台正在启动，请稍后重新打开应用。切换版本前请先在原控制台正常停止服务。"
+                alert.runModal()
+            }
             exit(code)
         }
     }

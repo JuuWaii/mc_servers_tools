@@ -17,7 +17,7 @@ build_dir="$shell_dir/.build"
 app="$build_dir/$app_name"
 shell_bin="$build_dir/$shell_name"
 output_dir="$build_dir/installers/$arch"
-for output in "$app" "$shell_bin" "$output_dir"; do
+for output in "$app" "$app.manifest.json" "$app.manifest.release.json" "$shell_bin" "$output_dir"; do
   if [ -e "$output" ] || [ -L "$output" ]; then
     printf 'Installer build needs a fresh destination: %s\n' "$output" >&2
     exit 2
@@ -39,31 +39,14 @@ cleanup() {
 trap cleanup EXIT
 
 pins="$shell_dir/node-versions.json"
-read_pin() {
-  /usr/bin/plutil -extract "$1" raw -o - "$pins"
-}
-
-fetch_node() {
-  local catalog_key archive checksum
-  case "$1" in
-    arm64) catalog_key=darwin-arm64 ;;
-    x86_64) catalog_key=darwin-x64 ;;
-    *) return 2 ;;
-  esac
-  archive="$(read_pin "$catalog_key.tar")" || return
-  checksum="$(read_pin "$catalog_key.tarSha256")" || return
-  curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
-    --location --retry 3 --max-time 180 --output "$scratch/$archive" "$(read_pin sourceBase)$archive" || return
-  (cd "$scratch" && printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -) >&2 || return
-  printf '%s\n' "$scratch/$archive"
-}
+source "$shell_dir/node-archive.sh"
 
 host_arch="$(uname -m)"
 if [ "$arch" = arm64 ] && [ "$host_arch" != arm64 ]; then
   printf 'The arm64 bundle requires an Apple Silicon build host.\n' >&2
   exit 2
 fi
-host_archive="$(fetch_node "$host_arch")"
+host_archive="$(fetch_node "$host_arch" "$scratch" "$pins")"
 tar -xf "$host_archive" -C "$scratch"
 node_dir="${host_archive%.tar.xz}"
 export PATH="$node_dir/bin:$PATH"
@@ -72,10 +55,12 @@ if [ "$arch" = x86_64 ]; then
   if [ "$host_arch" = x86_64 ]; then
     export MC001_NODE_X64_TAR="$host_archive"
   else
-    MC001_NODE_X64_TAR="$(fetch_node x86_64)"
+    MC001_NODE_X64_TAR="$(fetch_node x86_64 "$scratch" "$pins")"
     export MC001_NODE_X64_TAR
   fi
   export MC001_SHELL_X64_BIN="$shell_bin"
+else
+  export MC001_NODE_ARM64_TAR="$host_archive"
 fi
 
 npm ci --prefix backend --omit=dev --no-audit --no-fund
@@ -99,17 +84,28 @@ dmg="MC-001-$version-macos-$arch.dmg"
 mkdir "$scratch/image" "$scratch/mount" "$scratch/artifact"
 ditto "$app" "$scratch/image/$app_name"
 ln -s /Applications "$scratch/image/Applications"
-hdiutil create -volname "MC-001 $version ($arch)" -srcfolder "$scratch/image" \
+cat > "$scratch/image/安装说明.txt" <<EOF
+MC-001 $version ($arch) · macOS 13 或更高版本
+
+1. 如果旧版仍在运行，请先通知玩家离线，在旧版应用菜单选择「停止服务并退出」，等待保存和停服完成。仅关闭窗口或按 ⌘Q 会让后台继续运行。
+2. 将 $app_name 拖到旁边的 Applications（应用程序）文件夹。
+3. 推出此磁盘映像，从「应用程序」打开 MC-001。
+
+这是本地候选版，未使用 Developer ID 签名，未经 Apple 公证。
+EOF
+hdiutil create -volname "MC-001 $version · 拖至应用程序" -srcfolder "$scratch/image" \
   -format UDZO -ov "$scratch/artifact/$dmg"
 hdiutil verify "$scratch/artifact/$dmg"
 hdiutil attach "$scratch/artifact/$dmg" -readonly -nobrowse -mountpoint "$scratch/mount"
 mounted=1
 test "$(readlink "$scratch/mount/Applications")" = /Applications
+cmp "$scratch/image/安装说明.txt" "$scratch/mount/安装说明.txt"
 diff -qr "$app" "$scratch/mount/$app_name"
 hdiutil detach "$scratch/mount"
 mounted=0
 
 (cd "$scratch/artifact" && shasum -a 256 "$dmg" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 mkdir -p "$(dirname "$output_dir")"
-mv "$scratch/artifact" "$output_dir"
+mkdir "$output_dir"
+mv "$scratch/artifact/$dmg" "$scratch/artifact/SHA256SUMS" "$output_dir/"
 printf 'Installer and checksum: %s\n' "$output_dir"
