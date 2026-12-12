@@ -48,6 +48,7 @@
 }
 
 .library-section {
+  grid-template-columns: minmax(0, 1fr);
   padding: clamp(12px, 2vw, 20px);
   border: 1px solid var(--color-divider);
   border-radius: var(--radius-lg);
@@ -55,6 +56,7 @@
   overflow-wrap: anywhere;
 }
 
+.library-section > .field, .library-section .field__input { min-width: 0; max-width: 100%; }
 .library-section > .btn, .library-section .form > .btn { justify-self: start; }
 .library-section .section-title { margin: 0; }
 .library-section__heading, .library-file-row, .library-actions {
