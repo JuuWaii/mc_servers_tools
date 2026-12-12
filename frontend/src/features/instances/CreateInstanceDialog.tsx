@@ -1,12 +1,22 @@
 // 新建实例对话框：真实 POST /api/v1/instances；错误按 code 显示（不把 409 当成功）。
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
 import type { CoreType } from "../../api/types";
 import { Button } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
 
-const CORES: CoreType[] = ["paper", "vanilla", "fabric"];
+const CORES = {
+  paper: { label: "Paper", hint: "适合希望使用 Bukkit、Spigot 或 Paper 插件的常规服务器。" },
+  vanilla: { label: "Vanilla（原版）", hint: "适合原版玩法，安装来源为 Mojang，使用原版服务端。" },
+  fabric: { label: "Fabric", hint: "适合 Fabric 模组。先准备 Fabric 核心，再选择与游戏版本匹配的服务端模组。" },
+  purpur: { label: "Purpur", hint: "基于 Paper，提供更多玩法设置，可使用兼容的 Bukkit、Spigot 和 Paper 插件。" },
+  folia: { label: "Folia", hint: "使用区域线程，适合玩家分散活动的服务器。请选择明确支持 Folia 的插件。" },
+  forge: { label: "Forge", hint: "适合 Forge 模组。macOS 受管安装支持 Minecraft 26.3 的 Forge 66.1.8，需要绑定 Java 25 并确认官方安装器。其他构建以安装计划为准，可能仅可下载。" },
+  neoforge: { label: "NeoForge", hint: "适合 NeoForge 模组。macOS 受管安装支持 Minecraft 26.3 的 NeoForge 26.3.0.109，需要绑定 Java 25 并确认官方安装器。其他构建以安装计划为准，可能仅可下载。" },
+} satisfies Record<CoreType, { label: string; hint: string }>;
+const CORE_OPTIONS = Object.entries(CORES);
+const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 const DEFAULT_VERSION = "1.21.4";
 
 export interface CreatedInstance {
@@ -25,6 +35,7 @@ export function CreateInstanceDialog({
   onClose: () => void;
   onCreated: (instance: CreatedInstance) => void;
 }) {
+  const coreHintId = useId();
   const [name, setName] = useState("");
   const [mcVersion, setMcVersion] = useState(DEFAULT_VERSION);
   const [core, setCore] = useState<CoreType>("paper");
@@ -43,9 +54,14 @@ export function CreateInstanceDialog({
 
   async function submit() {
     if (submitting) return;
+    const gameVersion = mcVersion.trim();
     const portNumber = port.trim() === "" ? null : Number(port);
     if (!name.trim()) {
       setError(new ApiError({ code: "VALIDATION_NAME", message: "实例名不能为空", status: 400 }));
+      return;
+    }
+    if (!MC_VERSION_RE.test(gameVersion)) {
+      setError(new ApiError({ code: "VALIDATION_VERSION", message: "Minecraft 版本请填写两段或三段数字，例如 1.21.4 或 26.3。", status: 400 }));
       return;
     }
     if (portNumber !== null && (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535)) {
@@ -55,7 +71,7 @@ export function CreateInstanceDialog({
     setSubmitting(true);
     setError(null);
     try {
-      const response = await api.createInstance({ name: name.trim(), mcVersion: mcVersion.trim(), core, port: portNumber });
+      const response = await api.createInstance({ name: name.trim(), mcVersion: gameVersion, core, port: portNumber });
       onCreated({ id: response.instance.id, name: response.instance.name });
     } catch (caught) {
       setError(caught);
@@ -80,7 +96,7 @@ export function CreateInstanceDialog({
     <Dialog
       open={open}
       title="新建实例"
-      description="实例会获得独立的数据根目录、端口与运行记录（逻辑/进程/数据隔离）。创建只写入元数据与目录骨架，不会自动下载服务端。"
+      description="创建会分配实例目录和端口。创建后在「核心安装」查看所选核心与游戏版本的可用构建和准备步骤。"
       onClose={onClose}
       footer={
         <>
@@ -119,18 +135,20 @@ export function CreateInstanceDialog({
             onChange={(event) => setMcVersion(event.target.value)}
             placeholder="1.21.4"
             inputMode="text"
+            aria-invalid={code === "VALIDATION_VERSION"}
           />
         </label>
         <label className="field">
           <span className="field__label">核心</span>
-          <select className="field__input" value={core} onChange={(event) => setCore(event.target.value as CoreType)}>
-            {CORES.map((item) => (
-              <option key={item} value={item}>
-                {item}
+          <select className="field__input" aria-describedby={coreHintId} value={core} onChange={(event) => setCore(event.target.value as CoreType)}>
+            {CORE_OPTIONS.map(([value, option]) => (
+              <option key={value} value={value}>
+                {option.label}
               </option>
             ))}
           </select>
         </label>
+        <p className="field__hint" id={coreHintId}>{CORES[core].hint}</p>
         <label className="field">
           <span className="field__label">端口</span>
           <input
