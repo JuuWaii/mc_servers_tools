@@ -188,6 +188,24 @@ test('level-name escape and eula.txt writes are rejected', async () => {
 });
 
 
+test('JSON edits preserve the source newline convention and final newline through masking', async () => {
+  for (const [ending, tail] of [['\r\n', '\r\n'], ['\n', ''], ['\r', '\r']]) {
+    const relative = 'config/line-endings.json';
+    const file = path.join(ctx.root, relative);
+    const raw = ['{', '  "token": "synthetic-only",', '  "n": 1', '}'].join(ending) + tail;
+    fs.writeFileSync(file, raw);
+    const doc = ctx.configService.read(ctx.id, relative);
+    assert.equal(doc.raw, raw.replace('synthetic-only', '***REDACTED***'));
+    await ctx.configService.write(ctx.id, relative, { content: doc.raw.replace('1', '2').replaceAll('\r\n', '\n'), ifMatch: doc.etag });
+    assert.equal(fs.readFileSync(file, 'utf8'), raw.replace('1', '2'));
+    const updated = ctx.configService.read(ctx.id, relative);
+    await assert.rejects(ctx.configService.write(ctx.id, relative, {
+      content: updated.raw.replace('***REDACTED***', 'changed'), ifMatch: updated.etag,
+    }), { code: 'BAD_REQUEST' });
+    assert.equal(fs.readFileSync(file, 'utf8'), raw.replace('1', '2'));
+  }
+});
+
 test('JSON parsed never leaks secrets (nested/array); write restores masked values and types', async () => {
   const read = await json(await fetch(`${ctx.base}/api/v1/instances/${ctx.id}/config?path=config/nested.json`, { headers: AUTH }));
   assert.equal(read.status, 200);

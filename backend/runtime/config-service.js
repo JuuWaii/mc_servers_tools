@@ -28,6 +28,14 @@ function portEditEtag(instance, fileEtag) {
   return etagFor(JSON.stringify([instance.id, instance.port, fileEtag]));
 }
 
+// Format only the masked/restored object. Never splice untrusted source text
+// into the output, even when retaining the original file's line endings.
+function formatJson(value, source) {
+  const newline = source.match(/\r\n|\r|\n/)?.[0] ?? '\n';
+  const tail = source.match(/(?:\r\n|\r|\n)$/)?.[0] ?? '';
+  return JSON.stringify(value, null, 2).replaceAll('\n', newline) + tail;
+}
+
 function allowedConfigPath(relative) {
   return relative === 'server.properties' || /^(?:config|plugins|mods)\//.test(relative);
 }
@@ -273,7 +281,7 @@ export class ConfigService {
       if (ext === '.json') {
         try { parsed = maskJson(JSON.parse(raw), redactedKeys); }
         catch { throw ERRORS.BAD_REQUEST('JSON 解析失败', { errors: [{ line: 0, code: 'JSON_PARSE_FAILED', message: 'JSON 解析失败（内容不回显）' }] }); }
-        masked = JSON.stringify(parsed, null, 2);
+        masked = formatJson(parsed, raw);
       } else if (ext === '.properties') {
         const blocks = parsePropertiesBlocks(raw);
         for (const block of blocks.blocks) {
@@ -457,7 +465,7 @@ export class ConfigService {
         throw ERRORS.BAD_REQUEST('当前 JSON 无法安全编辑', { errors: [{ line: 0, code: 'JSON_PARSE_FAILED', message: 'JSON 解析失败（内容不回显）' }] });
       }
       assertSecretEditsSafe(original, parsed);
-      restored = JSON.stringify(restoreJson(original, parsed), null, 2);
+      restored = formatJson(restoreJson(original, parsed), current);
     } else if (ext === '.properties') {
       restored = mergeSensitiveBlocks(current, content);
     } else {
