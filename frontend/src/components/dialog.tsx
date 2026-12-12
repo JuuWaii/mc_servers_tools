@@ -39,7 +39,7 @@ export function Dialog({
     const nodes = focusables();
     const initial = destructive
       ? nodes.find((node) => node.dataset.cancel === "true") ?? nodes[0]
-      : nodes[0];
+      : nodes.find(node => node.dataset.initialFocus === "true") ?? nodes[0];
     initial?.focus();
 
     function onKeyDown(event: KeyboardEvent) {

@@ -35,6 +35,7 @@ export function CreateInstanceDialog({
   onClose: () => void;
   onCreated: (instance: CreatedInstance) => void;
 }) {
+  const formId = useId();
   const coreHintId = useId();
   const [name, setName] = useState("");
   const [mcVersion, setMcVersion] = useState(DEFAULT_VERSION);
@@ -96,8 +97,8 @@ export function CreateInstanceDialog({
     <Dialog
       open={open}
       title="新建实例"
-      description="创建会分配实例目录和端口。创建后在「核心安装」查看所选核心与游戏版本的可用构建和准备步骤。"
-      onClose={onClose}
+      description="创建后可安装核心并绑定 Java。"
+      onClose={() => { if (!submitting) onClose(); }}
       footer={
         <>
           <Button
@@ -108,21 +109,21 @@ export function CreateInstanceDialog({
           >
             取消
           </Button>
-          <Button variant="primary" onClick={() => void submit()} disabled={submitting}>
+          <button type="submit" form={formId} className="btn btn--primary" disabled={submitting}>
             {submitting ? "创建中…" : "创建实例"}
-          </Button>
+          </button>
         </>
       }
     >
-      <div className="form">
+      <form id={formId} className="form create-instance" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <label className="field">
           <span className="field__label">实例名</span>
           <input
             className="field__input"
             value={name}
-            onChange={(event) => setName(event.target.value)}
+            onChange={(event) => { setName(event.target.value); setError(null); }}
             placeholder="例如：生存服"
-            autoFocus
+            data-initial-focus="true"
             maxLength={80}
             aria-invalid={Boolean(fieldHint && !name.trim())}
           />
@@ -132,7 +133,7 @@ export function CreateInstanceDialog({
           <input
             className="field__input"
             value={mcVersion}
-            onChange={(event) => setMcVersion(event.target.value)}
+            onChange={(event) => { setMcVersion(event.target.value); setError(null); }}
             placeholder="1.21.4"
             inputMode="text"
             aria-invalid={code === "VALIDATION_VERSION"}
@@ -154,16 +155,16 @@ export function CreateInstanceDialog({
           <input
             className="field__input"
             value={port}
-            onChange={(event) => setPort(event.target.value)}
+            onChange={(event) => { setPort(event.target.value); setError(null); }}
+            aria-invalid={code === "VALIDATION_PORT" || code === "INSTANCE_PORT_CONFLICT" || code === "INSTANCE_PORT_BUSY"}
             inputMode="numeric"
             placeholder="自动分配"
           />
-          <span className="field__hint">留空时从本机可用端口中自动分配。也可以填写 1–65535。</span>
+          <span className="field__hint">留空自动分配，或指定 1–65535 的端口。</span>
         </label>
         {fieldHint ? (
           <p className="form-error" role="alert">
             {fieldHint}
-            {code ? <span className="form-error__code">（{code}）</span> : null}
           </p>
         ) : null}
         {error && !fieldHint ? (
@@ -171,7 +172,7 @@ export function CreateInstanceDialog({
             {errorMessage ?? "创建失败"}
           </p>
         ) : null}
-      </div>
+      </form>
     </Dialog>
   );
 }

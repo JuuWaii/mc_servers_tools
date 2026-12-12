@@ -3,8 +3,10 @@
 //  - 未认证不发起实例轮询、不建立 SSE、不允许新建实例（meta 成功后才挂载业务 Shell）；
 //  - 令牌只在内存中；可由本页输入（独立浏览器 /app）或由桌面壳/联调代理在请求层注入。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
-import { ApiClient, coreLabel } from "../api/client";
+import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
+import { ConsoleMark } from "../components/WorldArt";
+import { Dialog } from "../components/dialog";
+import { ApiClient } from "../api/client";
 import { describeApiError } from "../api/errors";
 import type { HealthResponse, InstanceDetail, InstanceSummary, Meta } from "../api/types";
 import { useAsync, useLiveEvents } from "./hooks";
@@ -16,14 +18,13 @@ import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog
 import { InstancesPage } from "../features/instances/InstancesPage";
 import { InstancePage } from "../features/instances/InstancePage";
 import { LibraryPage } from "../features/library/LibraryPage";
-import { LIBRARY_TITLES } from "../features/library/library-sections";
 import { MarketplacePage } from "../features/marketplace/MarketplacePage";
 import { AiTranslationPanel, type AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
 import { Button, Toast, type Tone } from "../components/primitives";
-import { IconCube, IconGear, IconPlus, IconRefresh, IconSearch, IconTerminal } from "../components/icons";
+import { IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
 import type { SseEventPayload } from "../api/types";
 
 const CONNECTION_LABEL: Record<string, string> = {
@@ -72,7 +73,8 @@ export function App() {
 
   // 会话失效（401/403/429）：显示认证入口，不渲染业务界面
   if (sessionError || (metaState.status === "error" && (isUnauthorized(metaState.error) || isRateLimited(metaState.error)))) {
-    return <TokenGate error={sessionError ?? metaState.error} onSubmit={submitToken} pairSession={(code, clientName) => api.pairSession(code, clientName)} />;
+    const initialLogin = !sessionError && !token && describeApiError(metaState.error).code === "UNAUTHORIZED";
+    return <TokenGate error={initialLogin ? null : sessionError ?? metaState.error} onSubmit={submitToken} pairSession={(code, clientName) => api.pairSession(code, clientName)} />;
   }
 
   // 后端不可达：显示连接入口，不显示任何 0 统计
@@ -117,16 +119,14 @@ function BootScreen({ health }: { health: HealthResponse | null }) {
     <div className="gate-screen" role="status" aria-live="polite">
       <div className="gate-card">
         <div className="gate-card__brand">
-          <span className="brand-mark" aria-hidden="true">
-            <IconCube size={18} />
-          </span>
+          <ConsoleMark />
           <span>MC-001 控制台</span>
         </div>
-        <p className="gate-card__title">正在连接本机后端…</p>
+        <p className="gate-card__title">正在连接服务器管理服务…</p>
         <p className="gate-card__hint">
           {health?.app === "mc001-backend"
-            ? `后端 ${health.app} v${health.version ?? "?"} 已可达，正在获取能力矩阵与会话状态。`
-            : "正在确认后端身份（/health）；连接前不显示实例统计，避免把失败当 0。"}
+            ? "正在确认登录状态…"
+            : "正在检查连接…"}
         </p>
       </div>
     </div>
@@ -153,16 +153,14 @@ function ConnectionGate({
     <div className="gate-screen">
       <div className="gate-card">
         <div className="gate-card__brand">
-          <span className="brand-mark" aria-hidden="true">
-            <IconCube size={18} />
-          </span>
+          <ConsoleMark />
           <span>MC-001 控制台</span>
         </div>
-        <p className="gate-card__title">无法连接后端</p>
+        <p className="gate-card__title">连接失败</p>
         <p className="gate-card__hint">
           {health?.app === "mc001-backend"
-            ? `后端 ${health.app} 可达，但读取 /api/v1/meta 失败。`
-            : "尚未确认后端身份；请确认守护进程已启动并监听 loopback。"}
+            ? "已连接管理服务，暂时无法读取会话信息。"
+            : "请确认管理服务已启动，并检查网络连接。"}
         </p>
         <div className="banner banner--danger" role="alert">
           <p>{info.title}</p>
@@ -185,7 +183,6 @@ function ConnectionGate({
             </Button>
           ) : null}
         </div>
-        <p className="gate-card__hint">未连接期间不会轮询实例、不会建立事件流，也不会显示任何「0 个实例」之类的统计。</p>
       </div>
     </div>
   );
@@ -214,13 +211,25 @@ function AppShell({
   onAiSettingsChanged: () => void;
   health: HealthResponse | null;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiReceipt, setAiReceipt] = useState<AiFileReceipt | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
   const [eventTick, setEventTick] = useState(0);
 
-  const [instancesState, instancesReload] = useAsync(() => api.listInstances(), []);
+  const [instancesState, instancesReload] = useAsync(async () => {
+    const page = await api.listInstances();
+    const seen = new Set<string>();
+    while (page.nextCursor) {
+      if (seen.has(page.nextCursor)) throw new Error("实例列表分页异常，请刷新重试。");
+      seen.add(page.nextCursor);
+      const next = await api.listInstances({ cursor: page.nextCursor });
+      page.items.push(...next.items);
+      page.nextCursor = next.nextCursor;
+    }
+    return page;
+  }, [api]);
   const route = useRoute();
 
   useEffect(() => {
@@ -271,6 +280,7 @@ function AppShell({
       const modifier = event.metaKey || event.ctrlKey;
       if (modifier && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        if (document.querySelector('[role="dialog"]:not(.palette)')) return;
         setPaletteOpen((open) => !open);
       }
     }
@@ -280,123 +290,50 @@ function AppShell({
 
   const instanceItems: InstanceSummary[] = instancesState.data?.items ?? [];
   const loaded = instancesState.status === "success";
-  const activeItems = instanceItems.filter((item) => item.state !== "stopped" && item.state !== "crashed");
-  const crashedItems = instanceItems.filter((item) => item.state === "crashed");
-  const stoppedItems = instanceItems.filter((item) => item.state === "stopped");
-  const currentInstanceId = route.kind === "instance" ? route.id : null;
+  const recent = useRecentInstances(route, instanceItems);
+  const emptyHome = route.kind === "instances" && instancesState.data?.items.length === 0;
+  const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false;
+  const navigation = <ConsoleNavigation route={route} meta={meta} recent={recent} close={() => setMenuOpen(false)} />;
 
   return (
     <div className="shell">
       <header className="titlebar">
         <div className="titlebar__brand">
-          <span className="brand-mark" aria-hidden="true">
-            <IconCube size={18} />
-          </span>
+          <ConsoleMark />
           <span className="brand-name">MC-001 控制台</span>
         </div>
         <div className="titlebar__center">
-          <button type="button" className="search-trigger" onClick={() => setPaletteOpen(true)}>
-            <IconSearch size={14} />
+          <button className="nav-trigger icon-btn" type="button" aria-label="主导航" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
+            <IconMenu size={19} />
+          </button>
+          <button type="button" className="search-trigger" aria-label="搜索实例、页面" onClick={() => setPaletteOpen(true)}>
+            <IconSearch size={16} />
             <span>搜索实例、页面</span>
-            <kbd>⌘K</kbd>
+            <kbd>⌘ K</kbd>
           </button>
         </div>
         <div className="titlebar__actions">
-          <Button
-            variant="primary"
-            onClick={() => setCreateOpen(true)}
-            disabled={!meta.capabilities.instances.create || !loaded}
-            disabledReason={!loaded ? "实例列表尚未加载成功，不能新建" : "后端能力矩阵不支持创建实例"}
-          >
-            <IconPlus size={14} /> 新建实例
-          </Button>
+          {emptyHome ? <Button variant="ghost" onClick={instancesReload}><IconRefresh size={15} /> 刷新</Button> :
+            <Button variant="primary" onClick={() => setCreateOpen(true)} disabled={!canCreate || !loaded}
+              disabledReason={!loaded ? "正在读取实例列表" : "当前会话无法创建实例"}>
+              <IconPlus size={15} /> 新建实例
+            </Button>}
         </div>
       </header>
-
       <div className="body">
-        <nav className="mobile-nav" aria-label="主导航">
-          <button type="button" className="mobile-nav__item" onClick={() => navigate({ kind: "instances" })}>实例</button>
-          <button type="button" className="mobile-nav__item" aria-current={route.kind === "library" ? "page" : undefined}
-            onClick={() => navigate({ kind: "library", section: "runtimes" })}>资源库</button>
-          {meta.capabilities.marketplace ? <button type="button" className="mobile-nav__item" aria-current={route.kind === "marketplace" ? "page" : undefined}
-            onClick={() => navigate({ kind: "marketplace" })}>资源市场</button> : null}
-          <button type="button" className="mobile-nav__item" onClick={() => navigate({ kind: "settings" })}>设置</button>
-        </nav>
-        <aside className="sidebar" aria-label="侧栏">
-          <nav className="sidebar__section" aria-label="实例">
-            <div className="sidebar__heading">
-              <span>实例</span>
-              <span className="sidebar__count">{loaded ? instanceItems.length : "—"}</span>
-            </div>
-            {activeItems.length > 0 ? (
-              <>
-                <p className="sidebar__group">运行中</p>
-                {activeItems.map((instance) => (
-                  <InstanceNavItem key={instance.id} instance={instance} active={instance.id === currentInstanceId} />
-                ))}
-              </>
-            ) : null}
-            {crashedItems.length > 0 ? (
-              <>
-                <p className="sidebar__group sidebar__group--danger">异常</p>
-                {crashedItems.map((instance) => (
-                  <InstanceNavItem key={instance.id} instance={instance} active={instance.id === currentInstanceId} />
-                ))}
-              </>
-            ) : null}
-            {stoppedItems.length > 0 ? (
-              <>
-                <p className="sidebar__group">已停止</p>
-                {stoppedItems.map((instance) => (
-                  <InstanceNavItem key={instance.id} instance={instance} active={instance.id === currentInstanceId} />
-                ))}
-              </>
-            ) : null}
-            {instancesState.status === "error" ? (
-              <div className="sidebar__note" role="alert">
-                <p>实例列表未获取（不是 0 个实例）。</p>
-                <p>{describeApiError(instancesState.error).title}</p>
-                <Button variant="ghost" onClick={instancesReload}>
-                  <IconRefresh size={12} /> 重试
-                </Button>
-              </div>
-            ) : null}
-            {loaded && instanceItems.length === 0 ? <p className="sidebar__note">还没有实例。点右上角「新建实例」。</p> : null}
-          </nav>
-
-          <nav className="sidebar__section" aria-label="资源库">
-            <div className="sidebar__heading">
-              <span>资源库</span>
-            </div>
-            <SidebarLink label={LIBRARY_TITLES.runtimes} active={route.kind === "library" && route.section === "runtimes"} onClick={() => navigate({ kind: "library", section: "runtimes" })} />
-            <SidebarLink label={LIBRARY_TITLES.cores} active={route.kind === "library" && route.section === "cores"} onClick={() => navigate({ kind: "library", section: "cores" })} />
-            {meta.capabilities.marketplace ? <SidebarLink label="资源市场" active={route.kind === "marketplace"}
-              onClick={() => navigate({ kind: "marketplace" })} icon={<IconSearch size={14} />} /> : null}
-            <SidebarLink label={LIBRARY_TITLES.imports} active={route.kind === "library" && route.section === "imports"} onClick={() => navigate({ kind: "library", section: "imports" })} />
-          </nav>
-
-          <nav className="sidebar__section" aria-label="来源与条款">
-            <div className="sidebar__heading"><span>来源与条款</span></div>
-            <SidebarLink label={LIBRARY_TITLES.sources} active={route.kind === "library" && route.section === "sources"} onClick={() => navigate({ kind: "library", section: "sources" })} />
-            <SidebarLink label={LIBRARY_TITLES.licenses} active={route.kind === "library" && route.section === "licenses"} onClick={() => navigate({ kind: "library", section: "licenses" })} />
-            {(meta.capabilities.ai?.overlay === true || meta.capabilities.ai?.rollbackFile === true || (meta.capabilities.ai?.planFile === true && meta.capabilities.ai?.applyFile === true)) ? (
-              <SidebarLink label="汉化（AI）" active={route.kind === "ai"} onClick={() => navigate({ kind: "ai" })} />
-            ) : null}
-          </nav>
-
-          <div className="sidebar__footer">
-            <SidebarLink label="设置" active={route.kind === "settings"} onClick={() => navigate({ kind: "settings" })} icon={<IconGear size={14} />} />
-          </div>
-        </aside>
-
+        <aside className="sidebar" aria-label="侧栏">{navigation}</aside>
+        <Dialog open={menuOpen} title="主导航" onClose={() => setMenuOpen(false)}>
+          <div className="mobile-navigation">{navigation}</div>
+        </Dialog>
         <main className="main" id="main-content">
           {route.kind === "instances" ? (
             <InstancesPage
               meta={meta}
+              api={api}
               instances={instancesState}
               reload={instancesReload}
+              canCreate={canCreate}
               onCreate={() => setCreateOpen(true)}
-              onCreatePrompt={null}
               onOpen={(id) => navigate({ kind: "instance", id, tab: "overview" })}
             />
           ) : null}
@@ -446,15 +383,12 @@ function AppShell({
       </div>
 
       <footer className="statusbar">
-        <span className="statusbar__item" title="后端身份（/health.app）">
-          <IconTerminal size={12} /> {health?.app ?? "后端"} {meta.version ? `v${meta.version}` : ""}
-        </span>
-        <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? undefined}>
+        <span className="statusbar__item" title={health?.app}>MC-001 {meta.version ? `v${meta.version}` : ""}</span>
+        <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? (events.lastSeq != null ? `最近事件 #${events.lastSeq}` : undefined)}>
+          <span className="conn-dot" aria-hidden="true" />
           {CONNECTION_LABEL[events.status] ?? events.status}
           {events.status === "reconnecting" ? `（第 ${events.attempt} 次）` : ""}
         </span>
-        <span className="statusbar__item">事件 seq {events.lastSeq ?? "—"}</span>
-        <span className="statusbar__item">日志丢弃 —</span>
         <span className="statusbar__spacer" />
         <button
           type="button"
@@ -462,11 +396,12 @@ function AppShell({
           onClick={() => onThemeChange(themeChoice === "system" ? "light" : themeChoice === "light" ? "dark" : "system")}
           title="切换主题（跟随系统 → 亮 → 暗）"
         >
+          {themeChoice === "system" ? <IconMonitor size={14} /> : themeChoice === "light" ? <IconSun size={14} /> : <IconMoon size={14} />}
           主题：{themeChoice === "system" ? "跟随系统" : themeChoice === "light" ? "亮色" : "暗色"}
         </button>
       </footer>
 
-      <CommandPalette open={paletteOpen} instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />
+      <CommandPalette meta={meta} open={paletteOpen} instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />
       <CreateInstanceDialog
         open={createOpen}
         api={api}
@@ -520,41 +455,5 @@ function InstanceRoute({
       onNotify={onNotify}
       onDeleted={onDeleted}
     />
-  );
-}
-
-function InstanceNavItem({ instance, active }: { instance: InstanceSummary; active: boolean }) {
-  return (
-    <button
-      type="button"
-      className={active ? "side-item side-item--active" : "side-item"}
-      onClick={() => navigate({ kind: "instance", id: instance.id, tab: "overview" })}
-      title={`${instance.name} · ${instance.state} · 端口 ${instance.port}`}
-    >
-      <span className={`side-item__dot side-item__dot--${instance.state}`} aria-hidden="true" />
-      <span className="side-item__label">{instance.name}</span>
-      <span className="side-item__meta">
-        {coreLabel(instance)} · {instance.port}
-      </span>
-    </button>
-  );
-}
-
-function SidebarLink({
-  label,
-  active,
-  onClick,
-  icon,
-}: {
-  label: string;
-  active: boolean;
-  onClick: () => void;
-  icon?: ReactNode;
-}) {
-  return (
-    <button type="button" className={active ? "side-link side-link--active" : "side-link"} onClick={onClick} aria-label={label} aria-current={active ? "page" : undefined}>
-      {icon ?? <span className="side-link__bullet" aria-hidden="true" />}
-      <span>{label}</span>
-    </button>
   );
 }
