@@ -188,6 +188,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (req.method === 'GET' && url.pathname === '/api/v1/meta') {
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
+      meta.capabilities.instances.create = session.instanceIds === null && tokenStore.hasScope(session, 'operate');
       const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
         canOperateInstances: tokenStore.hasScope(session, 'operate'),

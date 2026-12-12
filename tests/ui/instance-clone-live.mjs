@@ -111,7 +111,7 @@ try {
   };
   await authenticate();
   const click = name => page.getByRole('button', { name, exact: true }).click();
-  await page.getByRole('banner').getByRole('button', { name: '新建实例' }).click();
+  await page.getByRole('main').getByRole('button', { name: '新建实例' }).click();
   const form = page.getByRole('dialog', { name: '新建实例' });
   await form.getByLabel('实例名', { exact: true }).fill('Clone source');
   await form.getByLabel('Minecraft 版本', { exact: true }).fill('1.20.4');
@@ -131,7 +131,7 @@ try {
   await page.getByRole('navigation', { name: '面包屑' }).getByText('实例', { exact: true }).click();
   await page.waitForURL('**/#/instances');
   assert.equal(await page.getByText(/配置.存档等仍未实现/).count(), 0);
-  await page.getByRole('button', { name: /Clone source.*1.20.4|Clone source.*vanilla/i }).first().click();
+  await page.getByRole('navigation', { name: '最近使用' }).getByRole('button', { name: /Clone source/ }).click();
   await page.getByRole('button', { name: '配置 Java', exact: true }).waitFor();
   await shots('first-steps', 1024);
   await shots('first-steps-mobile', 390);
