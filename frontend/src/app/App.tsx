@@ -2,7 +2,8 @@
 //  - 未认证/429/后端不可达时只显示认证或连接入口，绝不渲染「0 实例/0 运行中」这种把失败当 0 的界面；
 //  - 未认证不发起实例轮询、不建立 SSE、不允许新建实例（meta 成功后才挂载业务 Shell）；
 //  - 令牌只在内存中；可由本页输入（独立浏览器 /app）或由桌面壳/联调代理在请求层注入。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ConfigSession, useConfigSession } from "../features/config/drafts";
 import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
 import { ConsoleMark } from "../components/WorldArt";
 import { Dialog } from "../components/dialog";
@@ -40,6 +41,7 @@ export function App() {
   const tokenRef = useRef<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
+  const configSession = useConfigSession(authRevision);
   const [authDialog, setAuthDialog] = useState(false);
   const [sessionError, setSessionError] = useState<unknown>(null);
 
@@ -99,18 +101,20 @@ export function App() {
   }
 
   return (
-    <AppShell
-      api={api}
-      meta={metaState.data.meta}
-      token={token}
-      themeChoice={theme.choice}
-      onThemeChange={theme.setChoice}
-      onOpenToken={() => setAuthDialog(true)}
-      onAuthExpired={(error) => setSessionError(error)}
-      onClearToken={clearToken}
-      onAiSettingsChanged={metaReload}
-      health={healthState.data}
-    />
+    <ConfigSession.Provider value={configSession}>
+      <AppShell
+        api={api}
+        meta={metaState.data.meta}
+        token={token}
+        themeChoice={theme.choice}
+        onThemeChange={theme.setChoice}
+        onOpenToken={() => setAuthDialog(true)}
+        onAuthExpired={(error) => setSessionError(error)}
+        onClearToken={clearToken}
+        onAiSettingsChanged={metaReload}
+        health={healthState.data}
+      />
+    </ConfigSession.Provider>
   );
 }
 
@@ -211,6 +215,7 @@ function AppShell({
   onAiSettingsChanged: () => void;
   health: HealthResponse | null;
 }) {
+  const configSession = useContext(ConfigSession);
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiReceipt, setAiReceipt] = useState<AiFileReceipt | null>(null);
@@ -351,6 +356,7 @@ function AppShell({
               onNotify={(message) => notify(message)}
               onRenamed={instancesReload}
               onDeleted={(message) => {
+                configSession?.delete(route.id);
                 notify(message, "warning");
                 instancesReload();
                 navigate({ kind: "instances" });

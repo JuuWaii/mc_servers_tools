@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { ApiClient } from "../../api/client";
 import type { ServerPropertiesPatch, ServerPropertyDefinition } from "../../api/types";
-import { ApiError } from "../../api/errors";
+import { DiscardDialog, isConflict, useWorkspace, type PropertyDraft } from "./drafts";
+import { groups, propertyRows, validValue } from "./propertyRows";
+import { IconSearch, IconPlus, IconRefresh } from "../../components/icons";
 import { useAsync } from "../../app/hooks";
 import { Banner, Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import "./server-properties.css";
@@ -11,17 +13,6 @@ const BOOLEAN = [{ value: "true", label: "开启" }, { value: "false", label: "�
 const CUSTOM = "__mc001_custom__";
 const ONLINE_MODE = "online-mode";
 const ONLINE_MODE_HELP = "关闭后，服务器跳过 Minecraft 账号验证，其他人可能冒用玩家名。玩家 UUID 可能变化，原有玩家数据、白名单和管理员权限可能无法对应。";
-
-function validValue(value: string, field?: ServerPropertyDefinition) {
-  if (value.includes("\0") || value.length > 8192) return false;
-  if (field?.type === "integer") {
-    const number = Number(value);
-    return /^[+-]?\d+$/.test(value) && Number.isSafeInteger(number) && number >= (field.min ?? number) && number <= (field.max ?? number);
-  }
-  if (field?.type === "boolean") return BOOLEAN.some(option => option.value === value);
-  if (field?.type === "enum" && !field.custom) return Boolean(field.options?.some(option => option.value === value));
-  return true;
-}
 
 function PropertyInput({ id, field, value, onChange, invalid, describedBy }: {
   id: string;
@@ -47,265 +38,297 @@ function PropertyInput({ id, field, value, onChange, invalid, describedBy }: {
           {options.map(option => <option key={option.value} value={option.value}>{option.label} · {option.value}</option>)}
           {field?.custom ? <option value={CUSTOM}>自定义值</option> : null}
         </select>
-        {customMode ? <input className="field__input mono" aria-label="自定义属性值" value={value} onChange={event => onChange(event.target.value)} /> : null}
+        {customMode ? <input className="field__input mono" autoComplete="off" spellCheck={false} aria-label="自定义属性值" value={value} onChange={event => onChange(event.target.value)} /> : null}
       </>
     );
   }
   if (field?.type === "multiline" || value.includes("\n") || value.includes("\r")) {
-    return <textarea id={id} className="field__input mono" rows={3} spellCheck={false}
+    return <textarea id={id} className="field__input mono" rows={3} autoComplete="off" spellCheck={false}
       aria-invalid={invalid || undefined} value={value} onChange={event => onChange(event.target.value)} />;
   }
   const number = field?.type === "integer";
-  return <input id={id} className="field__input" type={number && (value === "" || /^[+-]?\d+$/.test(value)) ? "number" : "text"}
-    min={field?.min} max={field?.max} step={number ? 1 : undefined} inputMode={number ? "numeric" : undefined}
+  return <input id={id} className="field__input" type="text" autoComplete="off" spellCheck={false}
+    inputMode={number ? "numeric" : undefined}
     aria-invalid={invalid || undefined} value={value} onChange={event => onChange(event.target.value)} />;
 }
 
-export function ServerPropertiesPanel({ api, instanceId, instanceState, onNotify, onInstanceChanged }: {
+interface PropertiesProps {
   api: ApiClient;
   instanceId: string;
   instanceState?: string;
   onInstanceChanged?: () => void;
   onNotify: (message: string) => void;
-}) {
-  const [read, reload] = useAsync(() => api.readServerProperties(instanceId), [api, instanceId, instanceState]);
-  const [edits, setEdits] = useState<Record<number, string | null>>({});
-  const [additions, setAdditions] = useState<Record<string, string>>({});
-  const [query, setQuery] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [newKey, setNewKey] = useState("");
-  const [newValue, setNewValue] = useState("");
-  const [syncManaged, setSyncManaged] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [writeError, setWriteError] = useState<unknown>(null);
-  const [message, setMessage] = useState("");
-  const doc = read.data;
+}
 
-  function clear() {
-    setEdits({});
-    setAdditions({});
-    setSyncManaged(false);
-    setWriteError(null);
-    setNewKey("");
-    setNewValue("");
-    setAdding(false);
+export function ServerPropertiesPanel(props: PropertiesProps) {
+  return <PropertiesEditor key={props.instanceId} {...props} />;
+}
+
+function PropertiesEditor({ api, instanceId, instanceState, onNotify, onInstanceChanged }: PropertiesProps) {
+  const { properties, updateProperties } = useWorkspace(instanceId);
+  const { draft, saving, error, notice, revision = 0 } = properties;
+  const [read, reload] = useAsync(async () => ({
+    doc: await api.readServerProperties(instanceId), revision,
+  }), [api, instanceId, instanceState, revision]);
+  const newKeyInput = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("全部");
+  const [adding, setAdding] = useState(!!(draft?.newKey || draft?.newValue));
+  const [confirm, setConfirm] = useState(false);
+  const latest = read.data?.revision === revision ? read.data.doc : null;
+
+  if (!latest) return <>
+    {read.status === "error" && draft ? <>
+      <Banner tone="warning">读取失败，草稿仍保留在本次会话。恢复访问后可以继续编辑。</Banner>
+      <Button onClick={() => setConfirm(true)} disabled={saving}>放弃改动</Button>
+      <DiscardDialog open={confirm} name="server.properties" onClose={() => setConfirm(false)} onDiscard={discard} />
+    </> : null}
+    {notice ? <p role="status" className="config-feedback">{notice}</p> : null}
+    {read.status === "error" ? <ErrorState error={read.error} onRetry={reload} /> : <Spinner label="正在读取服务器属性" />}
+  </>;
+
+  // Keep the exact source rows and version the user saw. A newer GET must
+  // never retarget line-number changes or silently replace the old If-Match.
+  const editing: PropertyDraft = (latest.canEdit && draft) || {
+    base: latest, edits: {}, additions: {}, syncManaged: false, newKey: "", newValue: "",
+  };
+  const { base: doc, edits, additions, syncManaged, newKey, newValue, port } = editing;
+  const { rows, catalog, existing } = propertyRows(editing);
+  const portDirty = port !== undefined;
+  const conflict = isConflict(error) || !!draft && (doc.etag !== latest.etag ||
+    ((portDirty || syncManaged) && doc.portEdit?.etag !== latest.portEdit?.etag));
+  const waiting = !!saving || read.status !== "success";
+  const disabled = waiting || conflict || !latest.canEdit;
+  const changed = rows.filter(row => row.changed);
+  const count = changed.length + Number(syncManaged);
+  const invalid = changed.some(row => row.invalid);
+  const pending = !!(newKey || newValue);
+  const queryText = query.trim().toLowerCase();
+  const visible = rows.filter(row => row.search.includes(queryText) &&
+    (filter === "常用" ? row.group === groups[0] : filter === "已改" ? row.changed : true));
+  const typedKey = newKey.trim();
+  const newField = catalog.get(typedKey);
+  const newKeyAvailable = typedKey && !existing.has(typedKey) && !Object.hasOwn(additions, typedKey)
+    && !newField?.managed && !/pass(word)?|secret|token|api[-_]?key|private[-_]?key|credential/i.test(typedKey)
+    && !/[\u0000-\u001f]/.test(typedKey);
+  const canSubmit = !(disabled || invalid || pending || portDirty || !count);
+  const feedback = notice || (portDirty ? "端口草稿 · 请单独保存" : pending ? "新属性尚未加入改动"
+    : count ? `${count} 项未保存 · 草稿仅保留在本次会话` : "修改后需重启生效");
+
+  function change(patch: Partial<PropertyDraft>) {
+    if (disabled) return;
+    const next = { ...editing, ...patch };
+    const dirty = next.port !== undefined || next.syncManaged || next.newKey || next.newValue ||
+      Object.keys(next.edits).length || Object.keys(next.additions).length;
+    updateProperties({ revision, draft: dirty ? next : undefined });
   }
 
-  async function save(patch: ServerPropertiesPatch, etag = doc?.etag) {
-    if (!etag || !doc?.canEdit || saving || read.status !== "success") return;
-    setSaving(true);
-    setWriteError(null);
-    setMessage("");
-    try {
-      const result = await api.writeServerProperties(instanceId, patch, etag);
-      clear();
-      if (patch.port !== undefined) {
-        const notice = result.restartRequired ? `服务器端口已更改为 ${patch.port}。下次启动时生效。` : "服务器端口无需修改。";
-        setMessage(notice);
-        onNotify(notice);
-        onInstanceChanged?.();
-      } else {
-        setMessage(result.restartRequired ? "已保存。下次启动时生效。" : "配置已是最新。");
-        onNotify("服务器属性已保存");
-      }
-      reload();
-    } catch (error) {
-      setWriteError(error);
-    } finally {
-      setSaving(false);
+  function editRow(row: typeof rows[number], value: string | null) {
+    if (row.source) {
+      const next = { ...edits };
+      if (value === row.source.value) delete next[row.source.line];
+      else next[row.source.line] = value;
+      change({ edits: next });
+    } else {
+      const next = { ...additions, [row.key]: value ?? "" };
+      if (value === null) delete next[row.key];
+      change({ additions: next });
     }
   }
 
-  if (!doc) {
-    return read.status === "error" ? <ErrorState error={read.error} onRetry={reload} /> : <Spinner label="正在读取服务器属性" />;
-  }
-  const map = new Map(doc.catalog.map(field => [field.key, field]));
-  const q = query.trim().toLowerCase();
-  const matchesQuery = (key: string, label?: string) =>
-    [key, label ?? map.get(key)?.label ?? "扩展属性"].some(value => value.toLowerCase().includes(q));
-  const matches = doc.properties.filter(row => matchesQuery(row.key, row.label));
-  const updated = doc.properties.filter(row => Object.hasOwn(edits, row.line) && edits[row.line] !== row.value)
-    .map(row => ({ line: row.line, key: row.key, value: edits[row.line]! }));
-  const added = Object.entries(additions).map(([key, value]) => ({ key, value }));
-  const invalid = updated.some(({ key, value }) => value !== null && !validValue(value, map.get(key)))
-    || added.some(({ key, value }) => !validValue(value, map.get(key)));
-  const conflict = writeError instanceof ApiError && writeError.status === 412;
-  const submitted = updated.length + added.length;
-  const waiting = saving || read.status === "loading";
-  const disabled = waiting || read.status !== "success" || !doc.canEdit;
-  const existingKeys = new Set(doc.properties.map(row => row.key));
-  const onlineModeField = map.get(ONLINE_MODE);
-  const showDefaultOnlineMode = Boolean(onlineModeField?.defaultValue) && !existingKeys.has(ONLINE_MODE)
-    && !Object.hasOwn(additions, ONLINE_MODE) && matchesQuery(ONLINE_MODE);
-  const typedKey = newKey.trim();
-  const newField = map.get(typedKey);
-  const newKeyAvailable = typedKey && !existingKeys.has(typedKey) && !Object.hasOwn(additions, typedKey)
-    && !newField?.managed && !/pass(word)?|secret|token|api[-_]?key|private[-_]?key|credential/i.test(typedKey)
-    && !/[\u0000-\u001f]/.test(typedKey);
-
   function stageNew(event: FormEvent) {
     event.preventDefault();
-    if (disabled || !newKeyAvailable || !validValue(newValue, newField)) return;
-    setAdditions(previous => ({ ...previous, [typedKey]: newValue }));
-    setNewKey("");
-    setNewValue("");
+    if (disabled || portDirty || !newKeyAvailable || !validValue(newValue, newField)) return;
+    change({ additions: { ...additions, [typedKey]: newValue }, newKey: "", newValue: "" });
     setAdding(false);
+    setFilter("已改");
+    setQuery("");
   }
 
-  return (
-    <section className="server-properties" aria-label="服务器属性编辑器">
-      <div className="config__header">
-        <h2 className="section-title">服务器属性</h2>
-        <code>server.properties</code>
-      </div>
-      {!doc.canEdit ? <Banner tone="info">当前会话可查看服务器属性。</Banner> : null}
-      {read.status === "error" ? <ErrorState error={read.error} onRetry={reload} compact /> : null}
-      {conflict ? <Banner tone="warning">配置已被其他会话修改。重新读取后再保存。当前改动仍保留在此页。</Banner> : null}
-      {writeError ? <ErrorState error={writeError} compact /> : null}
-      {message ? <p role="status" className="inline-note">{message}</p> : null}
-      {doc.portEdit ? <InstancePortForm key={doc.portEdit.etag} port={doc.port} stopped={doc.portEdit.stopped && (instanceState === undefined || instanceState === "stopped")}
-        canEdit={doc.canEdit} disabled={waiting || read.status !== "success" || conflict || Boolean(submitted || syncManaged)}
-        dirtyProperties={Boolean(submitted || syncManaged)}
-        onSave={port => save({ port }, doc.portEdit?.etag)} /> : null}
+  async function save(patch: ServerPropertiesPatch, etag = doc.etag) {
+    if (disabled || !etag) return;
+    updateProperties({ revision, draft, saving: true });
+    try {
+      const result = await api.writeServerProperties(instanceId, patch, etag);
+      const notice = patch.port !== undefined
+        ? result.restartRequired ? `服务器端口已更改为 ${patch.port}。下次启动时生效。` : "服务器端口无需修改。"
+        : result.restartRequired ? "已保存。下次启动时生效。" : "配置已是最新。";
+      updateProperties({ notice, revision: revision + 1 });
+      setAdding(false);
+      if (filter === "已改") setFilter("全部");
+      onNotify(patch.port !== undefined ? notice : "服务器属性已保存");
+      if (patch.port !== undefined) onInstanceChanged?.();
+    } catch (error) {
+      updateProperties({ revision, draft, error });
+    }
+  }
 
-      {!doc.exists ? (
-        <div className="binding-card">
-          <EmptyState title="尚未生成 server.properties" description="创建时写入当前实例的托管网络设置和基本世界目录。首次启动时由游戏版本补齐默认值。" />
-          {doc.canEdit ? <Button variant="primary" disabled={disabled} onClick={() => void save({ initialize: true })}>创建 server.properties</Button> : null}
-          <Button variant="secondary" disabled={waiting} onClick={reload}>重新读取配置</Button>
+  function submit() {
+    if (!canSubmit) return;
+    const changes = doc.properties.filter(row => Object.hasOwn(edits, row.line))
+      .map(row => ({ line: row.line, key: row.key, value: edits[row.line]! }));
+    void save({ changes, additions: Object.entries(additions).map(([key, value]) => ({ key, value })), syncManaged });
+  }
+
+  function discard() {
+    updateProperties({ revision: revision + 1 });
+    setAdding(false);
+    setFilter("全部");
+  }
+
+  return <section className="server-properties" aria-label="服务器属性编辑器" onKeyDown={event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!event.nativeEvent.isComposing) submit();
+    }
+  }}>
+    <div className="properties-heading">
+      <h2>服务器属性</h2><span className="mono">server.properties</span>
+      <button type="button" className="icon-btn" aria-label="重新读取配置" title="重新读取配置"
+        disabled={waiting} onClick={() => draft ? setConfirm(true) : discard()}><IconRefresh /></button>
+    </div>
+    {!latest.canEdit ? <Banner tone="info">当前会话只读。修改属性需要实例操作权限。</Banner> : null}
+    {doc.portEdit ? <InstancePortForm port={doc.port} input={port ?? String(doc.port ?? "")}
+      onChange={value => change({ port: value === String(doc.port ?? "") ? undefined : value })}
+      stopped={!!latest.portEdit?.stopped && (instanceState === undefined || instanceState === "stopped")}
+      canEdit={latest.canEdit} disabled={disabled} dirtyProperties={!!count || pending}
+      onSave={value => save({ port: value }, doc.portEdit!.etag)} /> : null}
+    {doc.exists && doc.managedNeedsSync ? <div className="properties-managed">
+      <p>托管网络设置与实例不一致。同步会恢复分配的端口和本机监听地址，关闭查询、RCON 与 JMX。</p>
+      {latest.canEdit ? <label className="checkline">
+        <input type="checkbox" checked={syncManaged} disabled={disabled || portDirty} onChange={event => change({ syncManaged: event.target.checked })} />
+        <span>保存时同步托管网络设置</span>
+      </label> : null}
+    </div> : null}
+    {!doc.exists ? <EmptyState title="尚未生成 server.properties" description="创建时写入托管网络设置、正版验证和世界目录。游戏会在启动后补齐其他属性。"
+      action={latest.canEdit ? <Button variant="primary" disabled={disabled || portDirty}
+        onClick={() => void save({ initialize: true })}>创建 server.properties</Button> : undefined} /> : null}
+    <div className="properties-controls">
+      {conflict ? <Banner tone="warning" role="alert">文件或端口已变化，未覆盖。请复制要保留的内容，再放弃并重新读取。</Banner>
+        : error ? <ErrorState error={error} compact /> : null}
+      {doc.exists ? <div className="properties-filters">
+        <label className="property-search">
+          <IconSearch /><input type="search" className="field__input" aria-label="搜索属性"
+            placeholder="搜索中文名或英文键" value={query} onChange={event => setQuery(event.target.value)} />
+        </label>
+        <div className="property-switch" role="group" aria-label="筛选属性">
+          {["全部", "常用", "已改"].map(name => <button type="button" key={name} aria-pressed={filter === name}
+            onClick={() => setFilter(name)}>{name}{name === "已改" && count ? " " + count : ""}</button>)}
         </div>
-      ) : (
-        <>
-          <section className="binding-card server-properties__managed" aria-labelledby="server-properties-managed">
-            <div>
-              <h3 className="section-title" id="server-properties-managed">托管网络设置</h3>
-              <p className="field-hint">实例分配端口 {doc.port ?? "未分配"}。同步时使文件与当前实例的端口、回环监听及受管服务设置一致。</p>
-              {doc.managedNeedsSync ? <p className="field-hint">当前文件的托管设置缺失或与实例分配不同。</p> : null}
-            </div>
-            {doc.canEdit && doc.managedNeedsSync ? <label className="checkline">
-              <input type="checkbox" checked={syncManaged} disabled={disabled} onChange={event => setSyncManaged(event.target.checked)} />
-              <span>保存时同步托管网络设置</span>
-            </label> : null}
-          </section>
-          <div className="server-properties__toolbar">
-            <label className="field">
-              <span className="field__label">搜索属性</span>
-              <input className="field__input" value={query} onChange={event => setQuery(event.target.value)} placeholder="中文名称或英文键" />
-            </label>
-            {doc.canEdit ? <Button variant="secondary" disabled={disabled} onClick={() => setAdding(value => !value)}>添加属性</Button> : null}
-          </div>
-          {adding ? <form className="binding-card form" onSubmit={stageNew}>
-            <label className="field">
-              <span className="field__label">英文属性键</span>
-              <input className="field__input mono" list="available-server-properties" value={newKey} maxLength={120}
-                onChange={event => { setNewKey(event.target.value); setNewValue(""); }} />
-            </label>
-            <datalist id="available-server-properties">
-              {doc.catalog.filter(field => !field.managed && !existingKeys.has(field.key)).map(field =>
-                <option key={field.key} value={field.key} label={field.label} />)}
-            </datalist>
-            <label htmlFor="server-property-new-value" className="field__label">新属性值</label>
-            <PropertyInput key={typedKey} id="server-property-new-value" field={newField} value={newValue} onChange={setNewValue} />
-            <Button type="submit" variant="secondary" disabled={!newKeyAvailable || !validValue(newValue, newField) || disabled}>加入改动</Button>
-          </form> : null}
-
-          <div className="config__actions server-properties__actions">
-            {doc.canEdit ? <>
-              <Button variant="primary" disabled={disabled || conflict || invalid || (!submitted && !syncManaged)}
-                onClick={() => void save({ changes: updated, additions: added, syncManaged })}>{saving ? "保存中…" : "保存服务器属性"}</Button>
-              <Button variant="secondary" disabled={waiting || (!submitted && !syncManaged)} onClick={clear}>放弃改动</Button>
-            </> : null}
-            <Button variant="secondary" disabled={waiting} onClick={() => { clear(); setMessage(""); reload(); }}>重新读取配置</Button>
-            {invalid ? <span className="field-hint" role="alert">请修正范围或格式不符的属性。</span> : null}
-          </div>
-          <fieldset className="server-properties__list" disabled={disabled} aria-label="服务器属性列表">
-            {matches.map(row => {
-              const field = map.get(row.key);
-              const removed = Object.hasOwn(edits, row.line) && edits[row.line] === null;
-              const value = edits[row.line] ?? row.value ?? "";
-              const id = `server-property-line-${row.line}`;
-              const changed = Object.hasOwn(edits, row.line) && value !== row.value;
-              return <div className="binding-card server-properties__row" key={row.line}>
-                <label htmlFor={row.managed || row.sensitive || removed ? undefined : id} className="server-properties__label">
-                  <strong>{row.label ?? field?.label ?? "扩展属性"}</strong>
-                  <code>{row.key || "（空属性键）"}</code>
-                </label>
-                <div className="server-properties__value">
-                  {row.sensitive ? <span>已隐藏 · 保留原值</span>
-                    : row.managed ? <span><code>{value || "（空）"}</code> · 实例托管</span>
-                    : removed ? <span>待移除</span>
-                    : <>
-                      <PropertyInput id={id} value={value} field={field} invalid={changed && !validValue(value, field)}
-                        describedBy={row.key === ONLINE_MODE ? `${id}-hint` : undefined}
-                        onChange={newText => setEdits(previous => ({ ...previous, [row.line]: newText }))} />
-                      {row.key === ONLINE_MODE ? <span id={`${id}-hint`} className="field-hint">{ONLINE_MODE_HELP}</span> : null}
-                      {field?.type === "integer" ? <span className="field-hint">范围 {field.min} – {field.max}</span> : null}
-                    </>}
-                </div>
-                {doc.canEdit && !row.managed && !row.sensitive ? <Button variant="ghost" aria-label={`${removed ? "撤销移除" : "移除"} ${row.key}`}
-                  onClick={() => setEdits(previous => ({ ...previous, [row.line]: removed ? row.value : null }))}>{removed ? "撤销" : "移除"}</Button> : null}
-              </div>;
-            })}
-            {showDefaultOnlineMode && onlineModeField?.defaultValue ? <div className="binding-card server-properties__row">
-              <label htmlFor="server-property-online-mode-default" className="server-properties__label">
-                <strong>{onlineModeField.label}</strong><code>{ONLINE_MODE}</code>
+        {latest.canEdit ? <Button disabled={disabled || portDirty} onClick={() => {
+          setAdding(true);
+          newKeyInput.current?.focus();
+        }}><IconPlus size={14} />添加属性</Button> : null}
+      </div> : null}
+      {latest.canEdit && (doc.exists || draft || notice) ? <div className="properties-actions">
+        <span role="status" className={notice ? "config-feedback" : ""}>{feedback}</span>
+        {draft ? <Button variant="ghost" disabled={waiting} onClick={() => setConfirm(true)}>放弃改动</Button> : null}
+        {doc.exists && !portDirty ? <Button variant="primary" disabled={!canSubmit} onClick={submit} title="⌘ S / Ctrl S">{saving ? "保存中…" : "保存服务器属性"}</Button> : null}
+      </div> : null}
+      {invalid ? <p role="alert" className="properties-invalid">请在「已改」中修正标记的属性。</p> : null}
+    </div>
+    {conflict && draft && latest.canEdit ? <details className="property-copy">
+      <summary>查看并复制未保存的改动</summary>
+      {changed.map(row => <p className="mono" key={row.source ? row.source.line : "add-" + row.key}>
+        {row.status === "待移除" ? "移除 " + row.key : row.key + "=" + row.value}
+      </p>)}
+      {portDirty ? <p>端口 {port}</p> : null}
+      {pending ? <p className="mono">{newKey}={newValue}</p> : null}
+      {syncManaged ? <p>同步托管网络设置</p> : null}
+    </details> : null}
+    {adding && latest.canEdit ? <form className="property-new" onSubmit={stageNew} autoComplete="off">
+      <label className="field">
+        <span className="field__label">英文属性键</span>
+        <input className="field__input mono" ref={newKeyInput} autoFocus list="available-server-properties" value={newKey} maxLength={120}
+          disabled={disabled || portDirty} onChange={event => change({ newKey: event.target.value })} />
+      </label>
+      <datalist id="available-server-properties">
+        {doc.catalog.filter(field => !field.managed && !existing.has(field.key) && !Object.hasOwn(additions, field.key)).map(field =>
+          <option key={field.key} value={field.key} label={field.label} />)}
+      </datalist>
+      <fieldset className="field" disabled={disabled || portDirty}>
+        <label htmlFor="server-property-new-value" className="field__label">新属性值</label>
+        <PropertyInput key={typedKey} id="server-property-new-value" field={newField} value={newValue}
+          onChange={newValue => change({ newValue })} />
+      </fieldset>
+      <Button variant="ghost" disabled={disabled} onClick={() => { change({ newKey: "", newValue: "" }); setAdding(false); }}>取消添加</Button>
+      <Button type="submit" disabled={!newKeyAvailable || !validValue(newValue, newField) || disabled || portDirty}>加入改动</Button>
+      {typedKey && !newKeyAvailable ? <p role="alert">属性键不能重复，也不能添加敏感或托管属性。</p> : null}
+      {typedKey === ONLINE_MODE ? <p>{ONLINE_MODE_HELP}</p> : null}
+    </form> : null}
+    {doc.exists ? <fieldset className="properties-list" disabled={disabled || portDirty} aria-label="服务器属性列表">
+      {groups.map(group => {
+        const items = visible.filter(row => row.group === group);
+        return items.length ? <section key={group}>
+          <h3>{group}<span>{items.length}</span></h3>
+          {items.map((row, index) => {
+            const { key, source, field, label, value, status, invalid } = row;
+            const missing = status === "未写入";
+            const removed = status === "待移除";
+            const id = "server-property-" + groups.indexOf(group) + "-" + index;
+            const locked = source?.managed || source?.sensitive;
+            return <div className="property-row" key={source ? source.line : "new-" + key} data-changed={row.changed}>
+              <label className="property-label" htmlFor={locked || removed || missing ? undefined : id}>
+                <strong>{label}</strong><span className="mono">{key || "（空属性键）"}</span>
               </label>
-              <div className="server-properties__value">
-                <PropertyInput id="server-property-online-mode-default" field={onlineModeField} value={onlineModeField.defaultValue}
-                  describedBy="server-property-online-mode-default-hint"
-                  onChange={value => setAdditions(previous => ({ ...previous, [ONLINE_MODE]: value }))} />
-                <span id="server-property-online-mode-default-hint" className="field-hint">
-                  此配置尚未设置此项，游戏使用默认值。{ONLINE_MODE_HELP}
-                </span>
+              <div className="property-value">
+                {source?.sensitive ? <span>已隐藏 · 保留原值</span>
+                  : source?.managed ? <span><code>{value || "（空）"}</code> · 实例托管</span>
+                  : removed ? <span>待移除</span>
+                  : missing ? <span>未写入文件{field?.defaultValue ? " · 游戏默认值 " + field.defaultValue : ""}</span>
+                  : <>
+                    <PropertyInput id={id} value={value} field={field} invalid={invalid}
+                      describedBy={key === ONLINE_MODE ? id + "-hint" : undefined} onChange={value => editRow(row, value)} />
+                    {row.changed ? <small>{status}</small> : null}
+                    {invalid ? <small className="properties-invalid">{field?.type === "integer"
+                      ? `请输入 ${field.min} 至 ${field.max} 的整数` : "请检查属性值"}</small> : null}
+                  </>}
+                {key === ONLINE_MODE ? <span id={id + "-hint"} className="field-hint">{ONLINE_MODE_HELP}</span> : null}
               </div>
-            </div> : null}
-            {added.map(({ key, value }, index) => <div className="binding-card server-properties__row" key={key}>
-              <label htmlFor={`server-property-added-${index}`} className="server-properties__label">
-                <strong>{map.get(key)?.label ?? "扩展属性"} · 待添加</strong><code>{key}</code>
-              </label>
-              <div className="server-properties__value">
-                <PropertyInput id={`server-property-added-${index}`} value={value} field={map.get(key)} invalid={!validValue(value, map.get(key))}
-                  describedBy={key === ONLINE_MODE ? `server-property-added-${index}-hint` : undefined}
-                  onChange={text => setAdditions(previous => ({ ...previous, [key]: text }))} />
-                {key === ONLINE_MODE ? <span id={`server-property-added-${index}-hint`} className="field-hint">{ONLINE_MODE_HELP}</span> : null}
-              </div>
-              <Button variant="ghost" onClick={() => setAdditions(previous => Object.fromEntries(Object.entries(previous).filter(([name]) => name !== key)))}>撤销</Button>
-            </div>)}
-          </fieldset>
-          {!matches.length && !added.length && !showDefaultOnlineMode ? <EmptyState title={q ? "没有匹配的属性" : "配置文件尚无属性"} /> : null}
-
-        </>
-      )}
-    </section>
-  );
+              {latest.canEdit && !locked ? <button type="button" className="btn btn--ghost"
+                aria-label={`${missing ? "添加" : row.changed ? "撤销" : "移除"} ${key}`}
+                onClick={() => {
+                  editRow(row, missing ? field?.defaultValue ?? "" : row.changed ? source?.value ?? null : null);
+                  if (missing) requestAnimationFrame(() => document.getElementById(id)?.focus());
+                }}>
+                {missing ? "添加" : row.changed ? "撤销" : "移除"}
+              </button> : null}
+            </div>;
+          })}
+        </section> : null;
+      })}
+    </fieldset> : null}
+    {doc.exists && !visible.length ? <EmptyState title={filter === "已改" && !queryText ? syncManaged ? "仅同步托管网络设置" : "还没有改动" : "没有匹配的属性"}
+      action={<Button onClick={() => { setFilter("全部"); setQuery(""); }}>查看全部属性</Button>} /> : null}
+    <DiscardDialog open={confirm} name="server.properties" onClose={() => setConfirm(false)} onDiscard={discard} />
+  </section>;
 }
 
-function InstancePortForm({ port, stopped, canEdit, disabled, dirtyProperties, onSave }: {
+function InstancePortForm({ port, stopped, canEdit, disabled, dirtyProperties, onSave, input, onChange }: {
   port: number | null;
   stopped: boolean;
   canEdit: boolean;
   disabled: boolean;
   dirtyProperties: boolean;
   onSave: (port: number) => Promise<void>;
+  input: string;
+  onChange: (value: string) => void;
 }) {
-  const [value, setValue] = useState(port === null ? "" : String(port));
-  const number = Number(value);
-  const valid = /^[0-9]{1,5}$/.test(value) && number >= 1 && number <= 65535;
-  return <form className="binding-card server-properties__port" aria-labelledby="server-port-title" onSubmit={event => {
+  const number = Number(input);
+  const valid = /^[0-9]{1,5}$/.test(input) && number >= 1 && number <= 65535;
+  const locked = !canEdit || !stopped || disabled || dirtyProperties;
+  return <form className="properties-port" aria-labelledby="server-port-title" onSubmit={event => {
     event.preventDefault();
-    if (canEdit && stopped && !disabled && valid && number !== port) void onSave(number);
+    if (!locked && valid && number !== port) void onSave(number);
   }}>
     <div>
-      <h3 id="server-port-title" className="section-title">服务器端口</h3>
+      <h3 id="server-port-title">服务器端口</h3>
       <p className="field-hint" id="server-port-hint">{!stopped ? "请先停止实例，再修改服务器端口。" : dirtyProperties
-        ? "请先保存或放弃其他服务器属性改动。" : "可设置 1–65535。修改后需使用新端口连接服务器。"}</p>
+        ? "请先保存或放弃其他服务器属性改动。" : "范围 1–65535。更改后请使用新端口连接。"}</p>
     </div>
-    <label className="field">
-      <span className="field__label">实例端口</span>
-      <input className="field__input" type="text" inputMode="numeric" maxLength={5} value={value}
-        aria-describedby="server-port-hint" aria-invalid={value !== "" && !valid || undefined}
-        disabled={!canEdit || !stopped || disabled} onChange={event => setValue(event.target.value)} />
-    </label>
-    {canEdit ? <Button type="submit" variant="primary" disabled={!stopped || disabled || !valid || number === port}>保存端口</Button> : null}
+    <input className="field__input" type="text" inputMode="numeric" maxLength={5} value={input} autoComplete="off"
+      aria-label="实例端口" aria-describedby="server-port-hint" aria-invalid={!valid || undefined}
+      disabled={locked} onChange={event => onChange(event.target.value)} />
+    {canEdit ? <Button type="submit" variant="secondary" disabled={locked || !valid || number === port}>保存端口</Button> : null}
   </form>;
 }
