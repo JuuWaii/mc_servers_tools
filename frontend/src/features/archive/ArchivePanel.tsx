@@ -174,7 +174,8 @@ function worldCaptureLabel(capture: string | null | undefined): string {
   return "历史元数据状态未知";
 }
 
-export function ArchivePanel({ api, meta, instance, onNotify }: { api: ApiClient; meta: Meta | null; instance: InstanceDetail; onNotify: (m: string) => void }) {
+export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = false, onRestoreChange }: {
+  restoreBlocked?: boolean; onRestoreChange?: () => void; api: ApiClient; meta: Meta | null; instance: InstanceDetail; onNotify: (m: string) => void }) {
   const backupsEnabled = meta?.capabilities.backups === true;
   const [worlds, reloadWorlds] = useAsync<{ items: WorldRecord[] }>(() => backupsEnabled ? api.listWorlds(instance.id) : Promise.resolve({ items: [] }), [api, instance.id, backupsEnabled]);
   const [backups, reloadBackups] = useAsync(() => backupsEnabled ? api.listBackups(instance.id) : Promise.resolve({ items: [], nextCursor: null }), [api, instance.id, backupsEnabled]);
@@ -302,14 +303,15 @@ export function ArchivePanel({ api, meta, instance, onNotify }: { api: ApiClient
     finally { setBusy(false); }
   }
   async function doRestore() {
-    if (!restore || busy) return;
+    if (!restore || busy || restoreBlocked) return;
     setBusy(true); setError(null);
     try {
       const r = await api.restoreBackup(instance.id, restore.id);
+      onRestoreChange?.();
       setOp(r.operation);
       const result = await poll(r.operation.id, "恢复");
       if (result === "succeeded") { setRestore(null); refreshBackups(); reloadWorlds(); }
-    } catch (e) { setError(e); } finally { setBusy(false); }
+    } catch (e) { setError(e); } finally { setBusy(false); onRestoreChange?.(); }
   }
 
   async function runAction(action: () => Promise<void>) {
@@ -424,7 +426,8 @@ export function ArchivePanel({ api, meta, instance, onNotify }: { api: ApiClient
     <div className="archive">
       {running && hot ? <Banner tone="info">本实例支持在线一致性备份。恢复前需要停服。</Banner> : null}
       {running && !hot ? <Banner tone="warning">当前实例需停服后才能备份或恢复。运行中仍可保存游戏。</Banner> : null}
-      {stopped ? <Banner tone="info">当前可创建一致性停服快照。启动游戏后即可手动保存。</Banner> : null}
+      {restoreBlocked ? <Banner tone="warning">世界恢复尚未确认，请保留原世界与暂存目录，在概览核对结果。</Banner>
+        : stopped ? <Banner tone="info">当前可创建一致性停服快照。启动游戏后即可手动保存。</Banner> : null}
         <section className="ai-pane">
           <h2 className="section-title">世界</h2>
           {worlds.status === "loading" ? <Spinner label="读取世界" /> : null}
@@ -504,7 +507,7 @@ export function ArchivePanel({ api, meta, instance, onNotify }: { api: ApiClient
                           {verifyStates[verifyKey(b.id)]?.status === "checking" ? "校验中…" : "校验"}
                         </Button>
                         <Button variant="ghost" disabled={!ready || busy} onClick={() => void download(b)}>下载备份</Button>
-                        <Button variant="ghost" disabled={!ready || !stopped || busy} disabledReason={!stopped ? "恢复前需要停服" : undefined} onClick={() => setRestore(b)}>恢复…</Button>
+                        <Button variant="ghost" disabled={restoreBlocked || !ready || !stopped || busy} disabledReason={!stopped ? "恢复前需要停服" : undefined} onClick={() => setRestore(b)}>恢复…</Button>
                         <Button variant="ghost" disabled={!ready || busy} onClick={() => openDelete(b)}>
                           {protection ? "查看保护原因" : "删除…"}
                         </Button>
@@ -533,7 +536,7 @@ export function ArchivePanel({ api, meta, instance, onNotify }: { api: ApiClient
       <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={onNotify} worlds={worlds.data?.items} />
       <Dialog open={restore !== null} title="恢复备份" destructive description="请先停止实例。正式恢复会校验哈希、空间和版本，并在替换世界前备份当前状态。版本或核心不兼容的备份不能在这里覆盖原世界。"
         onClose={() => setRestore(null)}
-        footer={<><Button variant="secondary" onClick={() => setRestore(null)} data-cancel="true" disabled={busy}>取消</Button><Button variant="danger" onClick={() => void doRestore()} disabled={busy || !stopped}>{busy ? "恢复中…" : "确认恢复"}</Button></>}>
+        footer={<><Button variant="secondary" onClick={() => setRestore(null)} data-cancel="true" disabled={busy}>取消</Button><Button variant="danger" onClick={() => void doRestore()} disabled={restoreBlocked || busy || !stopped}>{busy ? "恢复中…" : "确认恢复"}</Button></>}>
         <p className="section-hint">恢复备份 {restore?.id.slice(0, 12)}… 到实例 {instance.name}。</p>
       </Dialog>
       <Dialog open={deleting !== null} title={blockedBy ? "备份删除保护" : "删除备份"} destructive

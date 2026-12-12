@@ -30,6 +30,18 @@ describe("instance overview", () => {
     expect(properties).toHaveBeenCalledOnce();
   });
 
+  it("prioritizes an uncertain world over first-launch guidance", async () => {
+    const tasks = vi.fn();
+    const blocked = { ...check, data: { ...check.data!, checks: [...check.data!.checks,
+      { code: "STORAGE_RESTORE_CLEAR", ok: false, reasonCode: "STORAGE_RESTORE_RECOVERY_REQUIRED" }] } };
+    render(<LaunchChecklist instance={instance} meta={meta} check={blocked} repairs={{ java: vi.fn(), tasks }} />);
+    expect(screen.getByText(/保留原世界/)).toBeVisible();
+    expect(screen.queryByText("配置 Java")).toBeNull();
+    expect(screen.queryByText("开服准备")).toBeNull();
+    await userEvent.click(screen.getByText("查看恢复任务"));
+    expect(tasks).toHaveBeenCalledOnce();
+  });
+
   it("no invented readiness, no action without rights or old backend support", () => {
     const view = render(<LaunchChecklist instance={instance} meta={{ ...meta, canOperateInstances: false }} check={check} repairs={{}} />);
     expect(screen.getByText(/只读/)).toBeVisible();

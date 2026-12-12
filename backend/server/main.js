@@ -19,6 +19,7 @@ import { createDesktopEulaConsent } from '../runtime/desktop-eula-consent.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { JavaService } from '../runtime/java-service.js';
 import { ProcessManager } from '../runtime/process-manager.js';
+import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import { recoverClones } from '../runtime/instance-clone.js';
 import { OperationService } from '../runtime/operations.js';
 import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
@@ -187,7 +188,13 @@ async function main() {
     .map((p) => p.trim())
     .filter(Boolean);
   const javaService = new JavaService({ runtimes, bindings, instances, audit, bus, dataDir: config.dataDir, javaRoots });
-  const instanceLocks = new InstanceLocks({ db, ownerPid: process.pid, bootId: String(Date.now()) });
+  const instanceLocks = new InstanceLocks({
+    db, ownerPid: process.pid, bootId: String(Date.now()),
+    // Do not retire or replace an instance root under a pending world swap.
+    beforeAcquire(id, purpose) {
+      if (purpose === 'delete' || purpose === 'core-write') assertRestoreStartable(db, id);
+    },
+  });
   const coreReceipts = new CoreReceiptStore({ db, locks: instanceLocks, installerVersion: VERSION });
   const migrationService = new MigrationService({ db, instances, bindings, audit, bus, dataDir: config.dataDir, locks: instanceLocks, legacyDirectoryConfirm: false });
   const configService = new ConfigService({ instances, audit, bus, locks: instanceLocks });

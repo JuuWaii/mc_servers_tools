@@ -305,7 +305,11 @@ test('cloning and target lookup require an unrestricted administrator even with 
   const limited = 'd4'.repeat(32);
   ctx.sessions.set(limited, { actor: 'restricted', scopes: ['read', 'admin', 'operate'], instanceIds: [id] });
   const headers = auth(limited);
-  for (const h of [headers, AUTH_SCOPED, AUTH_RO]) assert.equal((await post(h)).status, 403);
+  const noRead = 'e5'.repeat(32);
+  const noOperate = 'f6'.repeat(32);
+  ctx.sessions.set(noRead, { actor: 'no-read', scopes: ['admin', 'operate'], instanceIds: null });
+  ctx.sessions.set(noOperate, { actor: 'no-operate', scopes: ['admin', 'read'], instanceIds: null });
+  for (const h of [headers, auth(noRead), auth(noOperate), AUTH_SCOPED, AUTH_RO]) assert.equal((await post(h)).status, 403);
   const response = await json(await post(AUTH_ADMIN));
   assert.equal(response.status, 202);
   const op = response.body.operation;

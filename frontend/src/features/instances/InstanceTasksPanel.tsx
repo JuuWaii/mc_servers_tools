@@ -38,6 +38,8 @@ const PHASES: Record<string, string> = {
 };
 
 const ERROR_LABELS: Record<string, string> = {
+  STORAGE_RESTORE_RECOVERY_REQUIRED: "世界恢复未确认，请保留原件与暂存目录",
+  STORAGE_RESTORE_INTERRUPTED: "恢复已中断，请核对原世界",
   CLONE_SOURCE_INVALID: "源实例或文件不符合克隆条件",
   CLONE_INTERRUPTED: "克隆被中断，请重新克隆",
   CLONE_FAILED: "克隆失败，请检查源文件和磁盘",

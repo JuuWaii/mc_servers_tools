@@ -378,12 +378,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
 
     if (parts.length === 5 && parts[4] === 'clone') {
       if (!['GET', 'POST'].includes(req.method)) throw ERRORS.METHOD_NOT_ALLOWED();
-      requireScope(session, 'operate');
-      requireScope(session, 'admin');
+      requireCloneAccess(session);
       requireInstanceAccess(session, instanceId);
-      if (session.instanceIds !== null) throw ERRORS.FORBIDDEN('限定会话无法克隆实例');
       if (req.method === 'GET') {
-        requireScope(session, 'read');
         const operation = lookupClone(services, instanceId, url.searchParams.get('attemptId'));
         return sendJson(res, 200, { operation }, requestId);
       }
@@ -735,10 +732,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireScope(session, 'read');
       services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
       const op = services.operations.get(parts[3]);
-      if (op.kind === 'instance.clone') {
-        requireScope(session, 'admin');
-        if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
-      }
+      if (op.kind === 'instance.clone') requireCloneAccess(session);
       if (op.instanceId !== null) requireInstanceAccess(session, op.instanceId);
       else requireScope(session, 'admin');
       if ([JAVA_LIBRARY_OPERATION, CORE_LIBRARY_OPERATION].includes(op.kind) && session.instanceIds !== null) throw ERRORS.FORBIDDEN();
@@ -748,10 +742,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireScope(session, 'operate');
       services.marketplaceAttempts?.assertOperationAccess(session, parts[3]);
       const existing = services.operations.get(parts[3]);
-      if (existing.kind === 'instance.clone') {
-        requireScope(session, 'admin');
-        if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
-      }
+      if (existing.kind === 'instance.clone') requireCloneAccess(session);
       if (existing.kind === JAVA_PROVISION_OPERATION) requireScope(session, 'admin');
       if (existing.instanceId !== null) requireInstanceAccess(session, existing.instanceId);
       else requireScope(session, 'admin');
@@ -874,6 +865,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     authFailures.set(ip, window);
     if (window.count > config.limits.authFailuresPerMinute) throw ERRORS.AUTH_RATE_LIMITED();
     throw ERRORS.UNAUTHORIZED();
+  }
+
+  function requireCloneAccess(session) {
+    for (const scope of ['read', 'operate', 'admin']) requireScope(session, scope);
+    if (session.instanceIds !== null) throw ERRORS.FORBIDDEN('限定会话无法克隆实例');
   }
 
   function requireScope(session, scope) {

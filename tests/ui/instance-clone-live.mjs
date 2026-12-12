@@ -100,13 +100,10 @@ async function api(route, { method = 'GET', body, status = 200, etag } = {}) {
 const action = (instance, body) => api(url(instance) + '/actions', { method: 'POST', body });
 try {
   await launchDaemon();
-  const create = async name => (await api('/instances', { method: 'POST', body: { name, mcVersion: '1.20.4', core: 'vanilla' }, status: 201 })).instance;
-  const a = await create('Clone source');
-  assert.notEqual(a.port, 25565);
   browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--disable-sync', '--disable-background-networking'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.setDefaultTimeout(10000);
-  await page.goto(`http://127.0.0.1:${apiPort}/app/#/instance/${a.id}/overview`);
+  await page.goto(`http://127.0.0.1:${apiPort}/app/#/instances`);
   const authenticate = async () => {
     await page.getByRole('button', { name: '会话令牌', exact: true }).click();
     await page.getByLabel('会话令牌', { exact: true }).fill(token);
@@ -114,6 +111,16 @@ try {
   };
   await authenticate();
   const click = name => page.getByRole('button', { name, exact: true }).click();
+  await page.getByRole('banner').getByRole('button', { name: '新建实例' }).click();
+  const form = page.getByRole('dialog', { name: '新建实例' });
+  await form.getByLabel('实例名', { exact: true }).fill('Clone source');
+  await form.getByLabel('Minecraft 版本', { exact: true }).fill('1.20.4');
+  await form.getByRole('combobox').selectOption('vanilla');
+  await form.getByRole('button', { name: '创建实例', exact: true }).click();
+  await page.getByRole('heading', { name: 'Clone source' }).waitFor();
+  const [created] = (await api('/instances')).items;
+  const a = (await api(url(created))).instance;
+  assert.notEqual(a.port, 25565);
   const shots = async (name, width) => {
     await page.setViewportSize({ width, height: 840 });
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -121,21 +128,29 @@ try {
     await page.screenshot({ path: path.join(evidence, name + '.png'), animations: 'disabled' });
   };
   await page.getByRole('button', { name: '配置 Java', exact: true }).waitFor();
+  await page.getByRole('navigation', { name: '面包屑' }).getByText('实例', { exact: true }).click();
+  await page.waitForURL('**/#/instances');
+  assert.equal(await page.getByText(/配置.存档等仍未实现/).count(), 0);
+  await page.getByRole('button', { name: /Clone source.*1.20.4|Clone source.*vanilla/i }).first().click();
+  await page.getByRole('button', { name: '配置 Java', exact: true }).waitFor();
   await shots('first-steps', 1024);
   await shots('first-steps-mobile', 390);
   await page.setViewportSize({ width: 1280, height: 900 });
+  const { runtime } = await api('/runtimes/import', { method: 'POST', body: { absPath: path.join(jdk, 'bin/java'), consentToProbeJava: true }, status: 201 });
+  assert.equal(runtime.major, 17);
   await click('配置 Java');
   await page.getByRole('dialog', { name: '更改 Java 绑定' }).waitFor();
-  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').getByRole('radio').check();
+  await click('保存绑定');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '配置 Java', exact: true }).waitFor({ state: 'detached' });
   await click('准备核心');
   await page.waitForFunction(() => document.activeElement?.id === 'instance-core-title' && document.activeElement.closest('details')?.open);
   await page.keyboard.press('Enter');
-  const { runtime } = await api('/runtimes/import', { method: 'POST', body: { absPath: path.join(jdk, 'bin/java'), consentToProbeJava: true }, status: 201 });
-  assert.equal(runtime.major, 17);
   db = openDatabase(path.join(data, 'data/mc001.sqlite'), migrations);
   const receipts = new CoreReceiptStore({ db, allowTestInsert: true });
   for (const [fixture, maximum] of [[a, 7]]) {
-    await api(url(fixture) + '/java-binding', { method: 'PUT', body: { runtimeId: runtime.id, confirm: true } });
+    assert.equal((await api(url(fixture))).instance.javaBinding.runtimeId, runtime.id);
     const root = fixture.isolation.rootDir;
     fs.writeFileSync(path.join(root, 'server/server.jar'), bytes, { flag: 'wx' });
     fs.appendFileSync(inputPath(fixture), `level-type=minecraft:flat\nview-distance=3\nsimulation-distance=3\ngenerate-structures=false\nmax-players=${maximum}\n`);
@@ -176,6 +191,8 @@ try {
   } }));
   await click('复制地址');
   assert.equal(await page.evaluate(() => window.copiedGameAddress), '127.0.0.1:' + a.port);
+  await page.locator('.metrics-panel').getByRole('button', { name: '刷新', exact: true }).click();
+  await page.locator('.metrics-panel').getByText('0 / 7', { exact: true }).waitFor({ timeout: 16000 });
   await shots('running', 1024);
   await shots('running-mobile', 390);
   await page.setViewportSize({ width: 1280, height: 900 });

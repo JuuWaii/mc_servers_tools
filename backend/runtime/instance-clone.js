@@ -6,6 +6,7 @@ import { isUuid, uuidv7 } from '../core/ids.js';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { durableWrite } from './operations.js';
 import { buildStartupEligibility } from './startup-eligibility.js';
+import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import { stageClone } from './clone-files.js';
 
 const pending = (db, opId) => db.prepare('SELECT * FROM instance_clone WHERE operation_id=? AND pending=1').get(opId);
@@ -68,6 +69,7 @@ function sourceFor(services, id) {
   const db = instances.db;
   const source = instances.get(id);
   if (!source || source.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
+  assertRestoreStartable(db, id);
   if (source.state !== 'stopped' || db.prepare(`SELECT 1 FROM instance_lock WHERE instance_id=?
     UNION ALL SELECT 1 FROM instance_process WHERE instance_id=?
     UNION ALL SELECT 1 FROM instance_port_change WHERE instance_id=?`).get(id, id, id)) {
@@ -89,6 +91,9 @@ async function checkRecovery(services, instanceId) {
   const { instances, bindings, coreReceipts, instanceService } = services;
   const { checks } = await buildStartupEligibility({ db: instances.db, instances, bindings, coreReceipts,
     dataDir: instanceService.dataDir, instanceId });
+  if (checks.find(c => c.code === 'STORAGE_RESTORE_CLEAR')?.ok !== true) {
+    throw conflict('请先核实世界恢复结果，保留原目录和暂存目录');
+  }
   if (checks.some(c => !c.ok && ['MIGRATION_NOT_ACTIVE', 'GENERATION_NOT_PENDING', 'COMPONENT_JOURNAL_CLEAR'].includes(c.code))) {
     throw conflict('源实例存在迁移或组件恢复记录，请先处理恢复');
   }
@@ -170,7 +175,7 @@ async function execute(services, job, ctx) {
       catch { throw new ApiError('CLONE_CLEANUP_REQUIRED', '暂存目录未清理，请检查磁盘后重启管理器'); }
     }
     if (error instanceof ApiError && ['CLONE_SOURCE_INVALID', 'INSTANCE_PORT_BUSY', 'INSTANCE_PORT_CONFLICT',
-      'INSTANCE_BUSY', 'JAVA_VERSION_MAJOR_MISMATCH', 'JAVA_RUNTIME_NOT_FOUND'].includes(error.code)) throw error;
+      'INSTANCE_BUSY', 'STORAGE_INSUFFICIENT_SPACE', 'STORAGE_RESTORE_RECOVERY_REQUIRED', 'JAVA_VERSION_MAJOR_MISMATCH', 'JAVA_RUNTIME_NOT_FOUND'].includes(error.code)) throw error;
     throw new ApiError('CLONE_FAILED', error.code === 'ENOSPC' ? '磁盘空间不足，请清理后重试' : '克隆失败，请检查源文件、核心凭证和 Java 绑定');
   }
 }

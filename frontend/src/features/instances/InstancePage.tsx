@@ -178,6 +178,7 @@ export function InstancePage({
     return <ErrorState error={new Error("实例不存在")} onRetry={reload} />;
   }
 
+  const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
   const operate = canOperate(meta);
   const running = instance.state === "running";
   const launchable = instance.state === "stopped" || instance.state === "crashed";
@@ -227,7 +228,7 @@ export function InstancePage({
           <Button onClick={refresh} variant="ghost" title="重新读取详情（不会重启实例）">
             <IconRefresh size={14} /> 刷新
           </Button>
-          {meta?.canCloneInstance && <CloneInstance key={instance.id} api={api} instance={instance} />}
+          {meta?.canCloneInstance && !restoreBlocked && <CloneInstance key={instance.id} api={api} instance={instance} />}
           <InstanceActions
             check={check}
             repairs={repairs}
@@ -238,7 +239,7 @@ export function InstancePage({
             onChanged={reload}
             onNotify={onNotify}
             onOpenBinding={() => setBindingOpen(true)}
-            onOpenDelete={meta?.canDeleteInstance === false ? undefined : () => setDeleteOpen(true)}
+            onOpenDelete={restoreBlocked || meta?.canDeleteInstance === false ? undefined : () => setDeleteOpen(true)}
           />
         </div>
       </header>
@@ -268,7 +269,7 @@ export function InstancePage({
           </nav>}
           {running && <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
           <div className="instance-settings">
-            {meta?.capabilities.core?.plan && <details className="instance-fold">
+            {!restoreBlocked && meta?.capabilities.core?.plan && <details className="instance-fold">
               <summary id={SECTION_TARGETS.core}>核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
               <CorePanel hasReceipt={!!check.data?.receipt} api={api} meta={meta} instance={instance} onNotify={onNotify} onTask={task => {
                 setTaskRevision(task.id + task.state);
@@ -283,7 +284,7 @@ export function InstancePage({
               <summary id="instance-memory-fold">内存设置</summary>
               <InstanceMemoryPanel key={instance.id} api={api} instance={instance} />
             </details>}
-            {meta?.capabilities.migrations && <details className="instance-fold">
+            {!restoreBlocked && meta?.capabilities.migrations && <details className="instance-fold">
               <summary id="instance-migration-fold">版本迁移与回退</summary>
               <MigrationPanel api={api} meta={meta} instance={instance}
                 onPublished={() => { refresh(); onNotify("核心迁移已发布"); }}
@@ -371,7 +372,7 @@ export function InstancePage({
         </div>
       ) : tab === "archive" ? (
         <div id="panel-archive" role="tabpanel" aria-labelledby="tab-archive" className="tab-panel">
-          <ArchivePanel key={instance.id} api={api} meta={meta} instance={instance} onNotify={onNotify} />
+          <ArchivePanel restoreBlocked={restoreBlocked} onRestoreChange={() => void check.refresh()} key={instance.id} api={api} meta={meta} instance={instance} onNotify={onNotify} />
         </div>
       ) : tab === "config" ? (
         <div id="panel-config" role="tabpanel" aria-labelledby="tab-config" className="tab-panel">

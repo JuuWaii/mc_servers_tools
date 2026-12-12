@@ -31,6 +31,17 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
   if (!data || data.instanceId !== instance.id || loading) return <Spinner label="检查开服条件" />;
   const missing = data.checks.filter(item => !item.ok)
     .sort((a, b) => Number(a.code === "EULA_CONSENT_PRESENT") - Number(b.code === "EULA_CONSENT_PRESENT"));
+  const restore = missing.find(item => item.code === "STORAGE_RESTORE_CLEAR");
+  if (restore) return <section className="launch-checks" aria-label="世界恢复">
+    <div className="instance-line">
+      <h2 className="section-title">请先核对世界恢复结果</h2>
+      <Button variant="ghost" onClick={() => void refresh()}>重新检查</Button>
+    </div>
+    <p>{restore.reasonCode === "STORAGE_RESTORE_IN_PROGRESS"
+      ? "恢复仍在进行，请等待任务完成。"
+      : "尚未确认当前世界是否完整。请保留原世界、备份和暂存目录，联系本机管理员核对恢复记录。"}</p>
+    {repairs.tasks && <Button onClick={repairs.tasks}>查看恢复任务</Button>}
+  </section>;
   const ready = data.eligibility === "ready" && !!data.receipt && missing.length === 0;
   const operate = canOperate(meta);
   return <section className="launch-checks" aria-label="开服准备">
@@ -86,7 +97,7 @@ export function RecentPreparation({ api, id, revision, open, settled }: {
   api: ApiClient; id: string; revision: string; open: (id: string) => void; settled: () => void;
 }) {
   const [page, reload] = useAsync(() => api.listInstanceTasks(id, { limit: 10 }), [api, id, revision]);
-  const latest = page.data?.items.find(item => item.instanceId === id && /^(runtime\.provision|core\.|sources\.core|instance\.clone)/.test(item.kind));
+  const latest = page.data?.items.find(item => item.instanceId === id && /^(runtime\.provision|core\.|sources\.core|instance\.clone|storage\.restore)/.test(item.kind));
   const active = latest?.state === "queued" || latest?.state === "running";
   const watching = useRef<string | null>(null);
   const onSettled = useRef(settled);

@@ -45,8 +45,9 @@ function pidAlive(pid) {
 }
 
 export class InstanceLocks {
-  constructor({ db, ownerPid = process.pid, bootId = null, staleGraceMs = 30_000, leaseMs = 120_000, now = Date.now } = {}) {
+  constructor({ db, ownerPid = process.pid, bootId = null, staleGraceMs = 30_000, leaseMs = 120_000, now = Date.now, beforeAcquire = null } = {}) {
     this.db = db;
+    this.beforeAcquire = beforeAcquire;
     this.ownerPid = ownerPid;
     this.bootId = bootId ?? String(Date.now());
     this.staleGraceMs = staleGraceMs;
@@ -91,6 +92,7 @@ export class InstanceLocks {
         if (now - row.heartbeat_at_ms < this.staleGraceMs) throw ERRORS.INSTANCE_BUSY({ ...this.#holderDetails(row), stale: true });
         this.db.prepare('DELETE FROM instance_operation_lock WHERE instance_id = ?').run(instanceId);
       }
+      this.beforeAcquire?.(instanceId, purpose);
       this.db.prepare(`INSERT INTO instance_operation_lock
         (instance_id, purpose, owner_pid, owner_boot_id, owner_start_text, owner_token, operation_id,
          acquired_at_ms, heartbeat_at_ms, expires_at_ms)

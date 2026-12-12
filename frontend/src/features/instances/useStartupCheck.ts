@@ -53,6 +53,7 @@ export function repairFor(code: unknown): Repair | null {
   if (/PORT|^EFFECTIVE_|SERVER_PROPERTIES/.test(code)) return "properties";
   if (/^COMPONENT_/.test(code)) return "components";
   if (/^(MIGRATION_|GENERATION_)/.test(code)) return "migration";
+  if (code.startsWith("STORAGE_RESTORE_")) return "tasks";
   if (code === "INSTANCE_BUSY") return "tasks";
   return null;
 }

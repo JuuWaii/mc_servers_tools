@@ -14,6 +14,7 @@ import { useStartupCheck, repairFor, repairLabel, type Repairs, type StartupChec
 
 const CHECK_LABEL: Record<string, string> = {
   INSTANCE_STOPPED: "实例已停止",
+  STORAGE_RESTORE_CLEAR: "世界恢复已完成",
   JAVA_LOADER_COMPATIBLE: "Java 与加载器兼容",
   JAVA_BINDING_READY: "Java 绑定就绪",
   EULA_CONSENT_PRESENT: "本机 Minecraft EULA",
@@ -170,7 +171,7 @@ export function InstanceActions({
       setError(caught);
       setConfirmedReceipt(null);
       onChanged();
-      if (caught instanceof ApiError && caught.code === "EULA_REQUIRED") void loadEligibility();
+      if (caught instanceof ApiError && ["EULA_REQUIRED", "STORAGE_RESTORE_RECOVERY_REQUIRED"].includes(caught.code)) void loadEligibility();
     } finally {
       setBusy(false);
     }
@@ -206,6 +207,7 @@ export function InstanceActions({
     : repair === "properties" ? "请停服后核对端口和监听设置，再重新启动。" : null;
 
   const blockedChecks = eligibility?.instanceId === instance.id ? launchChecks(eligibility, restarting ? "restart" : "start") : [];
+  const restoreBlocked = blockedChecks.some(check => check.code === "STORAGE_RESTORE_CLEAR");
   const generationBlock = blockedChecks.find((check) => check.code === "GENERATION_NOT_PENDING") ?? null;
   const canStart = operate && eligibility?.instanceId === instance.id && (restarting ? running && restartEnabled : startEnabled && canOpenStart && eligibility.eligibility === "ready")
     && blockedChecks.length === 0 && Boolean(eligibility.receipt) && receiptConfirmed && !busy
@@ -215,10 +217,11 @@ export function InstanceActions({
     <>
       <Button variant="primary"
         onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
-        disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || Boolean(generationBlock))}
+        disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || restoreBlocked || Boolean(generationBlock))}
         disabledReason={
           !operate ? "当前会话没有操作权限" : stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)
             : !canOpenStart ? "当前实例状态无法启动"
+              : restoreBlocked ? "请先在概览核对世界恢复结果"
               : generationBlock ? generationBlockReason(generationBlock.reasonCode)
                 : !startEnabled || !startupCapability ? "后端未提供启动能力" : undefined
         }>
@@ -227,7 +230,7 @@ export function InstanceActions({
       </Button>
       {onOpenDelete && meta?.canDeleteInstance !== false && operate ? <Button variant="danger" onClick={onOpenDelete} disabled={instance.state !== "stopped" || busy}
         disabledReason="停服后可删除实例">删除实例…</Button> : null}
-      {running ? <Button variant="secondary" onClick={() => openLaunch("restart")} disabled={!restartEnabled || busy}
+      {running ? <Button variant="secondary" onClick={() => openLaunch("restart")} disabled={!restartEnabled || restoreBlocked || busy}
         disabledReason={!restartEnabled ? "后端未提供重启能力" : undefined}><IconRefresh size={14} /> 重启</Button> : null}
 
       {generationBlock ? (
@@ -273,19 +276,20 @@ export function InstanceActions({
                   : "请先完成下面列出的准备事项。"}
               </Banner>
 
-              {blockedChecks.some((check) => check.code === "JAVA_BINDING_READY" || check.code === "JAVA_LOADER_COMPATIBLE") ? (
+              {restoreBlocked && <Banner tone="warning">世界恢复结果尚未确认，请保留原件并核对恢复任务。</Banner>}
+              {!restoreBlocked && blockedChecks.some((check) => check.code === "JAVA_BINDING_READY" || check.code === "JAVA_LOADER_COMPATIBLE") ? (
                 <Banner tone="warning">
                   配置实例所需的 Java。
                   {operate && meta?.capabilities.javaBinding !== false && <Button variant="ghost" onClick={() => { close(); onOpenBinding(); }}>打开 Java 绑定</Button>}
                 </Banner>
               ) : null}
-              {blockedChecks.some((check) => check.code === "CORE_RECEIPT_PRESENT") ? (
+              {!restoreBlocked && blockedChecks.some((check) => check.code === "CORE_RECEIPT_PRESENT") ? (
                 <Banner tone="warning">
                   准备与 Minecraft 和加载器版本匹配的核心。
                   {onOpenCore && operate && meta?.capabilities.core?.plan ? <Button variant="ghost" onClick={() => { close(); onOpenCore(); }}>打开核心安装</Button> : null}
                 </Banner>
               ) : null}
-              {blockedChecks.some((check) => check.code === "EULA_CONSENT_PRESENT") ? (
+              {!restoreBlocked && blockedChecks.some((check) => check.code === "EULA_CONSENT_PRESENT") ? (
                 <LocalEulaInstructions key={instance.id} instanceId={instance.id} allowConfirmation={operate && meta?.localSession !== false} busy={eligibilityLoading} onRefresh={loadEligibility} />
               ) : null}
 

@@ -146,3 +146,18 @@ test('commit failure rolls back registration and restart removes only the record
     clean();
   }
 });
+
+test('preflights the sum of selected files before writing payloads, even if each file fits alone', async t => {
+  const { write, launch, finish, clean } = await fixture(t);
+  write('world/level.dat', 'world');
+  for (const x of [1, 2]) write('world/region/r.' + x + '.0.mca', Buffer.alloc(1024 * 1024));
+  const quota = t.mock.method(fs, 'statfsSync', dir => {
+    assert.match(path.basename(dir), /^\.clone-/);
+    assert.deepEqual(fs.readdirSync(dir), []);
+    return { bavail: 256 * 1024 + 1536, bsize: 1024 };
+  });
+  assert.equal((await finish(launch({ copyWorld: true }))).error.code, 'STORAGE_INSUFFICIENT_SPACE');
+  assert.equal(quota.mock.callCount(), 1);
+  clean();
+  assert.equal((await finish(launch())).state, 'succeeded');
+});

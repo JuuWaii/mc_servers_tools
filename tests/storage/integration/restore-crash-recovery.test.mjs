@@ -184,6 +184,13 @@ for (const tamper of ['published-bytes', 'unexpected-live-directory']) {
     assert.equal(status.checks.find(item => item.code === 'STORAGE_RESTORE_CLEAR').ok, false);
     assert.equal((await server.request('POST', env.endpoint + '/actions', { action: 'start' }, 409)).error.code, 'STORAGE_RESTORE_RECOVERY_REQUIRED');
     assert.equal((await server.request('POST', env.restore, { mode: 'production' }, 409)).error.code, 'STORAGE_RESTORE_RECOVERY_REQUIRED');
+    for (const copyWorld of [false, true]) {
+      const denied = await server.request('POST', env.endpoint + '/clone', { name: 'Blocked', attemptId: randomUUID(), copyWorld }, 409);
+      assert.equal(denied.error.code, 'STORAGE_RESTORE_RECOVERY_REQUIRED');
+    }
+    const deletion = await server.request('DELETE', env.endpoint + '?confirm=Restore%20A&purgeData=true', null, 409);
+    assert.equal(deletion.error.code, 'STORAGE_RESTORE_RECOVERY_REQUIRED');
+    assert.equal((await server.request('GET', '/instances')).items.length, 2);
     assert.equal(fs.readFileSync(path.join(env.a.world, 'external-change'), 'utf8'), 'preserved');
     assert.equal(fs.readFileSync(path.join(pending.work, 'old', marker), 'utf8'), 'original before restore');
     assert.equal(fs.existsSync(path.join(pending.work, 'data')), tamper === 'unexpected-live-directory');

@@ -3,6 +3,7 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { checkQuota } from '../storage/paths.js';
 import { ApiError } from '../core/errors.js';
 import { copyFileDurable, fsyncDir, writeFileDurable } from '../imports/durable.mjs';
 import { parseJavaProperties } from './java-properties.js';
@@ -70,6 +71,7 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
   const files = [];
   const dirs = new Set(SKELETON);
   let count = 0;
+  let totalBytes = 0;
   async function inspect(rel, directory, optional = false) {
     signal.throwIfAborted();
     const file = join(root, rel);
@@ -93,6 +95,8 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
   async function add(rel, hash = null, size = null) {
     const s = await inspect(rel, false);
     if (size !== null && s.size !== BigInt(size)) invalid('核心或组件大小不符，请先修复源实例');
+    totalBytes += Number(s.size);
+    if (!Number.isSafeInteger(totalBytes)) invalid('复制内容过大');
     files.push({ rel, hash });
   }
   async function world(name, sub = '') {
@@ -158,11 +162,20 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
       await world('world_the_end');
     }
   }
+  // All selected files count, even disabled components. Use the same safety
+  // margin as restores, including metadata and directory allocation overhead.
+  const indexText = JSON.stringify({ schemaVersion: 1, components });
+  const properties = settings(props, port);
+  const required = totalBytes + Buffer.byteLength(indexText) + Buffer.byteLength(properties)
+    + (files.length + dirs.size + 3) * 4096;
+  if (!checkQuota(stage, required).ok) {
+    throw new ApiError('STORAGE_INSUFFICIENT_SPACE', '克隆所需的磁盘空间不足，请清理空间或选择新世界', { status: 507 });
+  }
   for (const dir of dirs) await fs.mkdir(join(stage, dir), { mode: 0o700 });
   initializeEulaFile(stage);
-  await writeFileDurable(join(stage, 'server.properties'), settings(props, port), { mode: 0o600 });
+  await writeFileDurable(join(stage, 'server.properties'), properties, { mode: 0o600 });
   if (dirs.has('.mc-components')) {
-    await writeFileDurable(join(stage, '.mc-components/index.json'), JSON.stringify({ schemaVersion: 1, components }), { mode: 0o600 });
+    await writeFileDurable(join(stage, '.mc-components/index.json'), indexText, { mode: 0o600 });
   }
   let core = null;
   let done = 0;
