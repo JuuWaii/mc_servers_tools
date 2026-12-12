@@ -172,6 +172,7 @@ export async function handle(ctx) {
     if (req.method === 'GET') {
       return send(res, 200, await service.listSnapshotsWithWorld(instanceId, {
         worldId: url.searchParams.get('worldId') ?? undefined,
+        category: url.searchParams.get('category'),
         cursor: url.searchParams.get('cursor') ?? null,
         limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
       }));
@@ -280,6 +281,10 @@ export async function handle(ctx) {
         limit: url.searchParams.get('limit') ?? 100,
       }));
     }
+    if (action === 'restore' && req.method === 'GET' && rest.length === 5) {
+      const review = await service.reviewRestore(instanceId, resourceId, { canOperate: session.scopes.includes('operate') });
+      return send(res, 200, { review });
+    }
     if (action === 'restore' && req.method === 'POST') {
       const body = await readBody();
       return handleRestore({ ctx, res, services, service, instanceId, snapshotId: resourceId, body, sync, send });
@@ -303,7 +308,7 @@ export async function handle(ctx) {
   if (resource === 'retention' && (resourceId === null || resourceId === 'preview' || resourceId === 'apply')) {
     if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
     const body = await readBody();
-    const apply = resourceId === 'apply' || body.apply === true;
+    const apply = resourceId === 'apply' || (resourceId === null && body.apply === true);
     if (!apply) {
       const result = await service.applyRetention(instanceId, body.policy ?? body, { preview: true });
       return send(res, 200, { retention: result });
@@ -325,8 +330,13 @@ async function handleRestore({ ctx, res, services, service, instanceId, snapshot
   if (mode !== 'production' && mode !== 'sandbox') {
     throw ERRORS.BAD_REQUEST('mode 必须为 production 或 sandbox');
   }
+  if (body.expectedRevision !== undefined &&
+      (mode !== 'production' || typeof body.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(body.expectedRevision))) {
+    throw ERRORS.BAD_REQUEST('恢复预检标识无效');
+  }
   const options = {
     snapshotId,
+    expectedRevision: body.expectedRevision,
     mode,
     confirmVersionChange: body.confirmVersionChange === true,
     preRestoreSnapshot: mode === 'production',

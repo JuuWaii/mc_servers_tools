@@ -21,9 +21,18 @@ import { scanTreeAsync, copyTreePortable, cloneTreeViaCp, normalizeIgnorePattern
 import { buildManifest, manifestFromEntries, writeManifest, writeMeta, readMeta, readManifest, verifySnapshotData, fsyncDir, META_FILE, MANIFEST_FILE } from './manifest.js';
 import { discoverWorlds, registerDiscoveredWorlds, readServerProperties, primaryWorldRelPath } from './worlds.js';
 import { legacyArchivePaths } from './restore-recovery.js';
+import { encodeCursor } from './repo.js';
 import { uuidv7 } from '../core/ids.js';
 
 export const SNAPSHOT_KINDS = Object.freeze(['manual', 'scheduled', 'pre_restore', 'pre_upgrade', 'post_stop']);
+const HISTORY_CATEGORIES = new Set([...SNAPSHOT_KINDS, 'imported', 'unknown']);
+const MANUAL_HISTORY = new Set(['manual', 'imported', 'unknown']);
+
+function historyCategory(row, history) {
+  if (row.kind !== 'manual') return row.kind;
+  if (history.source === 'imported') return 'imported';
+  return row.consistency === 'unknown' ? 'unknown' : 'manual';
+}
 
 export class SnapshotService {
   /**
@@ -59,11 +68,11 @@ export class SnapshotService {
     return instance;
   }
 
-  layoutFor(instanceId) {
+  layoutFor(instanceId, { create = true } = {}) {
     const instance = this.instance(instanceId);
     const backupsDir = this.backupsRoot ? path.join(this.backupsRoot, instanceId) : null;
     const layout = instanceLayout(instance.rootDir, { backupsDir });
-    ensureLayout(layout);
+    if (create) ensureLayout(layout);
     return { instance, layout };
   }
 
@@ -477,10 +486,12 @@ export class SnapshotService {
    */
   historyFieldsFromMeta(row, meta) {
     const schema = ['mc001.snapshot.v0', 'mc001.snapshot.v1'].includes(meta?.schema) ? meta.schema : null;
-    const legacy = { world: null, worldCapture: 'legacy-missing', metadataSchema: schema };
-    if (!meta || schema !== 'mc001.snapshot.v1' || !meta.world || typeof meta.world !== 'object') return legacy;
+    const matches = schema === 'mc001.snapshot.v1' && meta.instanceId === row.instanceId && meta.id === row.id;
+    const origin = matches && meta.source === 'imported' ? { source: 'imported' } : {};
+    const legacy = { world: null, worldCapture: 'legacy-missing', metadataSchema: schema, ...origin };
+    if (!matches || !meta.world || typeof meta.world !== 'object') return legacy;
     const w = meta.world;
-    if (w.id !== row.worldId || meta.instanceId !== row.instanceId || meta.id !== row.id) return legacy;
+    if (w.id !== row.worldId) return legacy;
     const relPath = w.relPath;
     if (typeof relPath !== 'string' || relPath.length > 4096 || path.isAbsolute(relPath)
       || path.win32.isAbsolute(relPath) || /[\x00-\x1f\\]/.test(relPath)
@@ -495,46 +506,47 @@ export class SnapshotService {
       },
       worldCapture: 'snapshot-meta',
       metadataSchema: schema,
-      ...(meta.source === 'imported' ? { source: 'imported' } : {}),
+      ...origin,
     };
+  }
+
+  async readStoredMeta(instanceId, snapshotId) {
+    const { layout } = this.layoutFor(instanceId, { create: false });
+    const dir = snapshotDir(layout, snapshotId);
+    const base = path.resolve(this.backupsRoot ?? layout.root);
+    const baseInfo = await fsp.lstat(base);
+    if (!baseInfo.isDirectory() || baseInfo.isSymbolicLink()) throw new Error('unsafe snapshot root');
+    const canonicalBase = await fsp.realpath(base);
+    const expectedDir = path.join(canonicalBase, path.relative(base, dir));
+    const dirInfo = await fsp.lstat(dir);
+    if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink() || await fsp.realpath(dir) !== expectedDir) throw new Error('unsafe snapshot directory');
+    const file = path.join(dir, META_FILE);
+    const before = await fsp.lstat(file);
+    const maxBytes = 64 * 1024;
+    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) throw new Error('unsafe snapshot metadata file');
+    const handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const pinned = await handle.stat();
+      if (!pinned.isFile() || pinned.nlink !== 1 || pinned.dev !== before.dev || pinned.ino !== before.ino || pinned.size !== before.size) throw new Error('snapshot metadata identity changed');
+      const bytes = Buffer.alloc(pinned.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      const after = await handle.stat();
+      if (offset !== pinned.size || after.size !== pinned.size || after.mtimeMs !== pinned.mtimeMs) throw new Error('snapshot metadata changed');
+      return { meta: JSON.parse(bytes.subarray(0, offset).toString('utf8')), dir: expectedDir };
+    } finally {
+      await handle.close();
+    }
   }
 
   async historyFieldsFor(instanceId, row) {
     try {
-      // Unlike layoutFor(), history never creates directories. Backups may be
-      // on a configured external volume; only a real child of that root is read.
-      const instance = this.instance(instanceId);
-      const backupsDir = this.backupsRoot ? path.join(this.backupsRoot, instanceId) : null;
-      const layout = instanceLayout(instance.rootDir, { backupsDir });
-      const dir = snapshotDir(layout, row.id);
-      const base = path.resolve(this.backupsRoot ?? layout.root);
-      const baseInfo = await fsp.lstat(base);
-      if (!baseInfo.isDirectory() || baseInfo.isSymbolicLink()) throw new Error('unsafe history root');
-      const canonicalBase = await fsp.realpath(base);
-      const expectedDir = path.join(canonicalBase, path.relative(base, dir));
-      const dirInfo = await fsp.lstat(dir);
-      if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink() || await fsp.realpath(dir) !== expectedDir) throw new Error('unsafe history directory');
-      const file = path.join(dir, META_FILE);
-      const before = await fsp.lstat(file);
-      const maxBytes = 64 * 1024;
-      if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > maxBytes) throw new Error('unsafe history file');
-      const handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-      try {
-        const pinned = await handle.stat();
-        if (!pinned.isFile() || pinned.nlink !== 1 || pinned.dev !== before.dev || pinned.ino !== before.ino || pinned.size !== before.size) throw new Error('history identity changed');
-        const bytes = Buffer.alloc(pinned.size + 1);
-        let offset = 0;
-        while (offset < bytes.length) {
-          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-        }
-        const after = await handle.stat();
-        if (offset !== pinned.size || after.size !== pinned.size || after.mtimeMs !== pinned.mtimeMs) throw new Error('history bytes changed');
-        return this.historyFieldsFromMeta(row, JSON.parse(bytes.subarray(0, offset).toString('utf8')));
-      } finally {
-        await handle.close();
-      }
+      const { meta } = await this.readStoredMeta(instanceId, row.id);
+      return this.historyFieldsFromMeta(row, meta);
     } catch {
       return { world: null, worldCapture: 'legacy-missing', metadataSchema: null };
     }
@@ -565,22 +577,36 @@ export class SnapshotService {
     const { row, view } = this.get(instanceId, snapshotId);
     const history = await this.historyFieldsFor(instanceId, row);
     const protections = this.deletionProtections(instanceId, [row]);
-    return { ...view, ...history, deleteProtection: protections.get(row.id) ?? null };
+    return { ...view, ...history, category: historyCategory(row, history), deleteProtection: protections.get(row.id) ?? null };
   }
 
-  /** API history list：逐条读取 meta（分页内有限），不 join 当前世界；legacy → world:null + worldId。 */
-  async listWithWorld(instanceId, query = {}) {
-    const page = this.list(instanceId, query);
-    const items = await Promise.all(
-      page.items.map(async (view) => {
+  /** Match immutable history across pages, including old imports stored as kind=manual. */
+  async listWithWorld(instanceId, { category = null, worldId, cursor = null, limit = 20 } = {}) {
+    if (category !== null && !HISTORY_CATEGORIES.has(category)) throw STORAGE_ERRORS.CONFIG_INVALID('未知备份分类');
+    const pageSize = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
+    const filterMeta = MANUAL_HISTORY.has(category);
+    const kind = filterMeta ? 'manual' : category;
+    const matches = [];
+    let nextCursor = null;
+    do {
+      const page = this.list(instanceId, { worldId, kind, cursor, limit: filterMeta ? Math.min(40, pageSize + 1) : pageSize });
+      const rows = await Promise.all(page.items.map(async (view) => {
         const history = await this.historyFieldsFor(instanceId, view);
-        return { ...view, ...history };
-      }),
-    );
-    const protections = this.deletionProtections(instanceId, page.items);
+        return { ...view, ...history, category: historyCategory(view, history) };
+      }));
+      matches.push(...rows.filter(row => !category || row.category === category));
+      cursor = page.nextCursor;
+      if (!filterMeta) {
+        nextCursor = cursor;
+        break;
+      }
+    } while (matches.length <= pageSize && cursor);
+    const items = matches.slice(0, pageSize);
+    if (matches.length > pageSize) nextCursor = encodeCursor(items.at(-1));
+    const protections = this.deletionProtections(instanceId, items);
     return {
       items: items.map(item => ({ ...item, deleteProtection: protections.get(item.id) ?? null })),
-      nextCursor: page.nextCursor,
+      nextCursor,
     };
   }
 

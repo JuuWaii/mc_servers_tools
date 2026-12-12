@@ -187,8 +187,12 @@ test('HTTP save plan and backup plan show actual outcome, next run, and changing
   const { base, token } = await startApp(env, {});
   const req = (method, route, body) => httpJson(base, token, method, route, body);
   const uri = `/api/v1/instances/${instance.id}`;
+  const secondary = path.join(path.dirname(world), 'resource-world');
+  await fs.mkdir(secondary);
+  await fs.writeFile(path.join(secondary, 'level.dat'), buildLevelDat({ levelName: 'Resources', versionName: '1.21.4', dataVersion: 4189 }));
   const worlds = await req('GET', `${uri}/worlds`);
-  const worldId = worlds.body.items[0].id;
+  const worldId = worlds.body.items.find(item => item.relPath === 'resource-world').id;
+  const mainWorldId = worlds.body.items.find(item => item.relPath === 'world').id;
   const running = () => env.instances.setState(instance.id, 'running', null, Date.now());
   const forceDue = id => env.db.prepare('UPDATE instance_schedule SET next_run_at_ms = 1 WHERE id = ?').run(id);
 
@@ -226,6 +230,11 @@ test('HTTP save plan and backup plan show actual outcome, next run, and changing
   env.instances.setState(instance.id, 'stopped', null, Date.now());
   const manual = await req('POST', `${uri}/backups`, { worldId, clone: false });
   assert.equal((await pollOperation(base, token, manual.body.operation.id)).state, 'succeeded');
+  const storage = getStorageService({ services: env.services, config: env.config, bus: env.bus });
+  const peerWorldSnapshots = [
+    await storage.createScheduledSnapshot(instance.id, { worldId: mainWorldId, clone: false }),
+    await storage.createScheduledSnapshot(instance.id, { worldId: mainWorldId, clone: false }),
+  ];
   forceDue(schedule.id);
   await env.services.scheduler.tick();
   await fs.writeFile(path.join(world, 'scheduled-marker.txt'), 'safe fixture');
@@ -238,7 +247,10 @@ test('HTTP save plan and backup plan show actual outcome, next run, and changing
   assert.deepEqual(auto.history.map(item => item.state), ['succeeded', 'succeeded', 'skipped']);
   assert.deepEqual(results.find(item => item.id === save.id).history.map(item => item.state), ['succeeded', 'failed']);
   const backups = (await req('GET', `${uri}/backups`)).body.items;
-  assert.deepEqual(backups.map(item => item.kind).sort(), ['manual', 'scheduled']);
+  assert.deepEqual(backups.filter(item => item.worldId === worldId).map(item => item.kind).sort(), ['manual', 'scheduled']);
+  assert.equal(backups.find(item => item.id === auto.lastResult.snapshotId).worldId, worldId);
+  assert.deepEqual(new Set(backups.filter(item => item.worldId === mainWorldId).map(item => item.id)),
+    new Set(peerWorldSnapshots.map(item => item.id)));
 });
 
 test('same-instance save and backup plans due together execute sequentially without starvation', async t => {
@@ -299,4 +311,61 @@ test('disabled backups also close legacy storage aliases while save actions and 
   assert.equal((await req('POST', `${instancePath}/actions`, { action: 'save' })).body.result.saved, true);
   assert.equal((await req('POST', `${instancePath}/schedules`, { kind: 'save', rrule: 'FREQ=DAILY' })).status, 201);
   assert.equal((await req('POST', `${instancePath}/schedules`, { kind: 'snapshot', rrule: 'FREQ=DAILY' })).status, 501);
+});
+
+test('retention preview never applies a policy and exactly predicts the eligible unprotected deletes', async t => {
+  const env = bootTestBackend('archive-retention-protection');
+  t.after(() => closeApp(env));
+  const a = await fixture(env, 'Retention-A');
+  const b = await fixture(env, 'Retention-B');
+  const secondary = path.join(path.dirname(a.world), 'world2');
+  await fs.mkdir(secondary);
+  await fs.writeFile(path.join(secondary, 'level.dat'), buildLevelDat({ levelName: 'Wintry woods', versionName: '1.21.4', dataVersion: 4189 }));
+  const { base, token } = await startApp(env);
+  const uri = `/api/v1/instances/${a.instance.id}`;
+  const peerUri = `/api/v1/instances/${b.instance.id}`;
+  const call = (method, route, body) => httpJson(base, token, method, route, body);
+  const worlds = (await call('GET', `${uri}/worlds`)).body.items;
+  const main = worlds.find(world => world.relPath === 'world');
+  const other = worlds.find(world => world.relPath === 'world2');
+  const snapshot = async (instanceUri, worldId) => {
+    const result = await call('POST', `${instanceUri}/backups?sync=1`, { worldId, clone: false });
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    return result.body.snapshot.id;
+  };
+  const peerId = await snapshot(peerUri);
+  const referenced = await snapshot(uri, main.id);
+  const explicit = await snapshot(uri, main.id);
+  const remove1 = await snapshot(uri, main.id);
+  const remove2 = await snapshot(uri, other.id);
+  const latestOther = await snapshot(uri, other.id);
+  const restored = await call('POST', `${uri}/backups/${referenced}/restore?sync=1`, {});
+  assert.equal(restored.status, 200, JSON.stringify(restored.body));
+  const safety = restored.body.restore.preRestoreSnapshotId;
+  const latest = await snapshot(uri, main.id);
+  const list = async () => (await call('GET', `${uri}/backups`)).body.items.map(item => item.id);
+  const before = await list();
+  const preserved = new Set([latest, latestOther, safety, explicit, referenced]);
+  const policy = { keepLast: before.length, maxTotalBytes: 1, keepPreRestore: false, protectIds: [explicit] };
+  const preview = await call('POST', `${uri}/retention/preview`, { policy, apply: true });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  const plan = preview.body.retention;
+  assert.equal(plan.preview, true);
+  assert.deepEqual(await list(), before);
+  assert.deepEqual(new Set(plan.kept.map(item => item.snapshotId)), preserved);
+  assert.ok(plan.kept.every(item => item.reason === 'protected'));
+  assert.deepEqual(new Set(plan.deleted.map(item => item.snapshotId)), new Set([remove1, remove2]));
+
+  const applied = await call('POST', `${uri}/retention/apply`, { policy });
+  assert.equal(applied.body.retention.preview, false);
+  assert.deepEqual(applied.body.retention.deleted, plan.deleted.map(({ snapshotId, reason }) => ({ snapshotId, reason })));
+  assert.deepEqual(applied.body.retention.skipped, []);
+  assert.deepEqual(new Set(await list()), preserved);
+  const legacyRemoval = await snapshot(uri, main.id);
+  const legacyLatest = await snapshot(uri, main.id);
+  const legacy = await call('POST', `${uri}/retention`, { policy: { ...policy, keepLast: 20 }, apply: true });
+  assert.equal(legacy.body.retention.preview, false);
+  assert.ok(legacy.body.retention.deleted.some(item => item.snapshotId === legacyRemoval));
+  assert.ok((await list()).includes(legacyLatest));
+  assert.deepEqual((await call('GET', `${peerUri}/backups`)).body.items.map(item => item.id), [peerId]);
 });

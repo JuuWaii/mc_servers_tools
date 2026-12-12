@@ -52,7 +52,9 @@ function validateDescriptor(input) {
       || !Number.isSafeInteger(input.totalBytes) || input.totalBytes < 1 || input.totalBytes > MAX_DATA) throw invalidArchive();
   const instance = copyCoreFacts(input.instance);
   if (!instance.gameVersion || !instance.core.type) throw invalidArchive('备份包缺少游戏或核心版本');
-  return { ...input, instance };
+  const sourceCreatedAtMs = Number.isSafeInteger(input.sourceCreatedAtMs) && input.sourceCreatedAtMs > 0
+    && input.sourceCreatedAtMs < 8.64e15 ? input.sourceCreatedAtMs : null;
+  return { ...input, instance, sourceCreatedAtMs };
 }
 
 function limitBytes(max, error) {
@@ -85,6 +87,7 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res) {
   const descriptor = validateDescriptor({
     format: FORMAT, instance: meta.instance, manifestHash: manifest.manifestHash, directoryHash: directoryHash(manifest.entries),
     fileCount: manifest.fileCount, totalBytes: manifest.totalBytes,
+    sourceCreatedAtMs: meta.source === 'imported' ? meta.sourceCreatedAtMs : row.createdAtMs,
   });
   const pack = tar.pack();
   res.writeHead(200, {
@@ -212,7 +215,7 @@ export async function importBackupArchive(snapshots, instanceId, worldId, req) {
     const written = await writeManifest(staging, manifest);
     const meta = {
       schema: 'mc001.snapshot.v1', source: 'imported', id, instanceId, kind: 'manual', consistency: 'unknown',
-      createdAtMs: now, completedAtMs: now,
+      createdAtMs: now, completedAtMs: now, sourceCreatedAtMs: descriptor.sourceCreatedAtMs,
       world: { id: world.id, relPath: world.relPath, levelName: importedWorld.levelName, dataVersion: importedWorld.dataVersion,
         versionName: importedWorld.versionName, levelFingerprint: importedWorld.fingerprint },
       instance: descriptor.instance,

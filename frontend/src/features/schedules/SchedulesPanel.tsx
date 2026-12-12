@@ -2,41 +2,83 @@ import { useEffect, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta, ScheduleRecord, ScheduleRun, WorldRecord } from "../../api/types";
 import { useAsync } from "../../app/hooks";
-import { Button, ErrorState, Spinner } from "../../components/primitives";
+import { Dialog } from "../../components/dialog";
+import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 
 const DAY_MS = 86_400_000;
-const weekdays = [["MO", "周一"], ["TU", "周二"], ["WE", "周三"], ["TH", "周四"], ["FR", "周五"], ["SA", "周六"], ["SU", "周日"]];
-const frequencyLabels = { MINUTELY: "按分钟", HOURLY: "按小时", DAILY: "每天", WEEKLY: "每周", custom: "自定义 RRULE" } as const;
+const weekdays = { MO: "周一", TU: "周二", WE: "周三", TH: "周四", FR: "周五", SA: "周六", SU: "周日" };
+const frequencyLabels = { DAILY: "每天", WEEKLY: "每周", HOURLY: "按小时", MINUTELY: "按分钟", custom: "自定义" } as const;
+const defaultRule = "FREQ=DAILY;BYHOUR=3;BYMINUTE=0";
 type Frequency = keyof typeof frequencyLabels;
 type Retention = "count" | "age" | "all";
+type ScheduleKind = ScheduleRecord["kind"];
 
-function displayTime(milliseconds?: number | null, timezone?: string) {
-  if (!milliseconds) return "—";
-  return new Date(milliseconds).toLocaleString(undefined, timezone ? { timeZone: timezone } : undefined);
+function displayTime(milliseconds: number | null | undefined, timezone: string) {
+  if (!milliseconds) return "暂无";
+  const options = { dateStyle: "short", timeStyle: "short" } as const;
+  try { return new Date(milliseconds).toLocaleString("zh-CN", { ...options, timeZone: timezone }); }
+  catch { return new Date(milliseconds).toLocaleString("zh-CN", options); }
 }
 
 function runLabel(run: ScheduleRun) {
   if (run.state === "succeeded") {
-    const consistency = run.consistency === "quiesced" ? " · 在线一致性备份" : run.consistency === "stopped" ? " · 停服备份" : "";
-    return `成功${consistency}${run.retentionSkipped ? ` · 清理延期 ${run.retentionSkipped} 项` : ""}`;
+    const consistency = run.consistency === "quiesced" ? " · 在线备份" : run.consistency === "stopped" ? " · 停服备份" : "";
+    return `成功${consistency}${run.retentionSkipped ? ` · 有 ${run.retentionSkipped} 份旧备份待清理` : ""}`;
   }
-  if (run.state === "failed") return `失败 · ${run.errorCode ?? (run.reason === "save-confirm-timeout" ? "游戏保存确认超时" : "未收到游戏确认")}`;
+  if (run.state === "failed") {
+    const failures: Record<string, string> = {
+      "save-confirm-timeout": "等待游戏保存确认超时", "save-confirm-missing": "游戏未确认保存",
+      STORAGE_INSUFFICIENT_SPACE: "磁盘空间不足", STORAGE_INVALID_WORLD: "找不到目标世界", LOCK_TIMEOUT: "实例繁忙",
+      STORAGE_RESTORE_RECOVERY_REQUIRED: "上次恢复尚未确认",
+    };
+    return `失败 · ${failures[run.reason ?? ""] ?? failures[run.errorCode ?? ""] ?? "请在任务中查看原因"}`;
+  }
   const reasons: Record<string, string> = {
-    "hot-unavailable": "运行中无法创建一致性备份",
-    "instance-busy": "实例正在执行其他操作",
-    "storage-busy": "正在执行存档操作",
-    "storage-unavailable": "备份功能暂不可用",
-    "plan-updated": "计划在等待期间已修改",
-    stopped: "游戏未运行",
+    "hot-unavailable": "当前无法在线备份", "instance-busy": "实例正在执行其他操作", "storage-busy": "已有存档操作",
+    "storage-unavailable": "备份暂不可用", "plan-updated": "计划已更新", stopped: "游戏未运行",
   };
-  return `延期 · ${reasons[run.reason?.split(":")[0] ?? ""] ?? "等待下一次计划"}`;
+  return `已延期 · ${reasons[run.reason?.split(":")[0] ?? ""] ?? "等待下次执行"}`;
 }
 
 function retentionLabel(options: ScheduleRecord["snapshotOptions"]) {
   const policy = options?.retention;
-  if (policy?.maxAgeMs) return `最近 ${Math.ceil(policy.maxAgeMs / DAY_MS)} 天`;
-  if (policy?.keepLast != null) return `最近 ${policy.keepLast} 份`;
-  return "全部保留";
+  const terms = [];
+  if (policy && (policy.keepLast ?? 24) > 0) terms.push(`最近 ${policy.keepLast ?? 24} 份`);
+  if (policy?.maxAgeMs != null) terms.push(`最近 ${Math.ceil(policy.maxAgeMs / DAY_MS)} 天`);
+  if (policy?.maxTotalBytes != null) terms.push(`容量上限 ${formatBytes(policy.maxTotalBytes)}`);
+  return terms.join(" · ") || (policy ? "保留最新一份" : "全部保留");
+}
+
+function ruleFields(raw: string) {
+  const fields = Object.fromEntries(raw.split(";").map(field => field.trim().toUpperCase().split("=").map(part => part.trim())));
+  const freq = fields.FREQ;
+  const day = fields.BYDAY as keyof typeof weekdays;
+  const fixedClock = fields.BYHOUR != null && fields.BYMINUTE != null;
+  const simple = freq === "MINUTELY" || freq === "HOURLY" || (fixedClock && (freq === "DAILY" || (freq === "WEEKLY" && day in weekdays)));
+  return {
+    frequency: simple ? freq as Frequency : "custom" as const,
+    time: `${(fields.BYHOUR ?? "3").padStart(2, "0")}:${(fields.BYMINUTE ?? "0").padStart(2, "0")}`,
+    interval: fields.INTERVAL ?? "1",
+    day: day in weekdays ? day : "MO" as const,
+  };
+}
+
+function frequencySummary(rule: string) {
+  const { frequency, time, interval, day } = ruleFields(rule);
+  const every = Number(interval);
+  if (frequency === "DAILY") return every === 1 ? `每天 ${time}` : `每 ${every} 天 ${time}`;
+  if (frequency === "WEEKLY") return every === 1 ? `${weekdays[day]} ${time}` : `每 ${every} 周 · ${weekdays[day]} ${time}`;
+  if (frequency === "HOURLY") return `每 ${every} 小时`;
+  if (frequency === "MINUTELY") return `每 ${every} 分钟`;
+  return "自定义执行时间";
+}
+
+function worldOption(world: WorldRecord) {
+  return world.levelName && world.levelName !== world.relPath ? `${world.levelName}（${world.relPath}）` : world.relPath;
+}
+
+function planName(kind: ScheduleKind) {
+  return kind === "save" ? "自动保存" : "自动备份";
 }
 
 export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
@@ -51,20 +93,8 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   const canBackup = cap?.snapshot === true && meta?.capabilities.backups === true;
   const enabled = canSave || canBackup;
   const [list, reload] = useAsync(() => enabled ? api.listSchedules(instance.id) : Promise.resolve({ items: [] }), [api, instance.id, enabled]);
-  const [editing, setEditing] = useState<ScheduleRecord | null>(null);
-  const [kind, setKind] = useState<"save" | "snapshot">(canSave ? "save" : "snapshot");
-  const [frequency, setFrequency] = useState<Frequency>("DAILY");
-  const [interval, setIntervalValue] = useState("1");
-  const [time, setTime] = useState("03:00");
-  const [day, setDay] = useState("MO");
-  const [rrule, setRrule] = useState("FREQ=DAILY;BYHOUR=3;BYMINUTE=0");
-  const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
-  const [worldId, setWorldId] = useState("");
-  const [worldChanged, setWorldChanged] = useState(false);
-  const [retention, setRetention] = useState<Retention>("all");
-  const [retentionChanged, setRetentionChanged] = useState(false);
-  const [quantity, setQuantity] = useState("10");
-  const [age, setAge] = useState("30");
+  const [editor, setEditor] = useState<ScheduleRecord | "new" | null>(null);
+  const [deleting, setDeleting] = useState<ScheduleRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
@@ -74,151 +104,211 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   }, [enabled, reload]);
   if (!enabled) return null;
 
-  function edit(item: ScheduleRecord) {
-    setEditing(item);
-    setKind(item.kind);
-    const fields = Object.fromEntries(item.rrule.split(";").map(field => field.split("=")));
-    const freq = fields.FREQ;
-    if (freq === "MINUTELY" || freq === "HOURLY" || (["DAILY", "WEEKLY"].includes(freq ?? "") && fields.BYHOUR != null && !fields.BYDAY?.includes(","))) {
-      setFrequency(freq as Frequency);
-      setIntervalValue(fields.INTERVAL ?? "1");
-      setTime(`${(fields.BYHOUR ?? "3").padStart(2, "0")}:${(fields.BYMINUTE ?? "0").padStart(2, "0")}`);
-      setDay(fields.BYDAY ?? "MO");
-    } else {
-      setFrequency("custom");
-    }
-    setRrule(item.rrule);
-    setTimezone(item.timezone);
-    setWorldId(item.snapshotOptions?.worldId ?? "");
-    setWorldChanged(false);
-    setRetentionChanged(false);
-    const policy = item.snapshotOptions?.retention;
-    setRetention(policy?.maxAgeMs ? "age" : policy?.keepLast != null ? "count" : "all");
-    if (policy?.maxAgeMs) setAge(String(Math.ceil(policy.maxAgeMs / DAY_MS)));
-    if (policy?.keepLast != null) setQuantity(String(policy.keepLast));
-    setError(null);
-  }
-
-  async function save() {
-    setBusy(true);
-    setError(null);
-    try {
-      const [hour, minute] = time.split(":").map(Number);
-      const clock = frequency === "DAILY" || frequency === "WEEKLY" ? `;BYHOUR=${hour};BYMINUTE=${minute}` : "";
-      const weekday = frequency === "WEEKLY" ? `;BYDAY=${day}` : "";
-      const rule = frequency === "custom" ? rrule : `FREQ=${frequency};INTERVAL=${Number(interval)}${clock}${weekday}`;
-      const policy = retention === "count" ? { keepLast: Number(quantity) } : retention === "age" ? { keepLast: 0, maxAgeMs: Number(age) * DAY_MS } : null;
-      const previous = editing?.snapshotOptions;
-      const options = kind === "snapshot" ? {
-        ...previous,
-        mode: previous?.mode ?? "auto" as const,
-        ...(worldChanged || !editing ? { worldId: worldId || undefined, worldRelPath: undefined } : {}),
-        retention: retentionChanged || !editing ? policy : previous?.retention,
-      } : undefined;
-      if (editing) {
-        await api.updateSchedule(instance.id, editing.id, { rrule: rule, timezone, snapshotOptions: options });
-      } else {
-        await api.createSchedule(instance.id, { kind, rrule: rule, timezone, enabled: true, snapshotOptions: options });
-      }
-      setEditing(null);
-      onNotify("计划已保存");
-      reload();
-    } catch (caught) {
-      setError(caught);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function change(item: ScheduleRecord, remove = false) {
     setBusy(true);
     setError(null);
     try {
       if (remove) {
         await api.deleteSchedule(instance.id, item.id);
-        if (editing?.id === item.id) setEditing(null);
+        setDeleting(null);
         onNotify("计划已删除");
       } else {
         await api.updateSchedule(instance.id, item.id, { enabled: !item.enabled });
+        onNotify(item.enabled ? "计划已暂停" : "计划已启用");
       }
       reload();
-    } catch (caught) {
-      setError(caught);
+    } catch (failure) {
+      setError(failure);
     } finally {
       setBusy(false);
     }
   }
 
-  return (
-    <section className="ai-pane">
-      <div className="components__toolbar">
-        <h2 className="section-title">自动保存和备份</h2>
-        <Button variant="ghost" onClick={reload}>刷新计划</Button>
+  return <section className="archive-section" aria-labelledby="archive-schedules">
+    <header className="archive-section__header">
+      <div>
+        <h2 id="archive-schedules">自动保存和备份</h2>
+        <p className="field-hint">{canSave && canBackup ? "定时保存游戏进度，或为指定世界定期创建备份。"
+          : canSave ? "服务器运行时定时保存游戏进度。" : "为指定世界定期创建可恢复备份。"}</p>
       </div>
-      <form onSubmit={event => { event.preventDefault(); void save(); }}>
-        <div className="ai-plan-form">
-          <label className="field"><span className="field__label">计划类型</span>
-            <select className="field__input" value={kind} disabled={editing !== null} onChange={event => setKind(event.target.value as typeof kind)}>
-              {canSave ? <option value="save">自动保存</option> : null}
-              {canBackup ? <option value="snapshot">自动备份</option> : null}
-            </select>
-          </label>
-          <label className="field"><span className="field__label">频率</span>
-            <select className="field__input" value={frequency} onChange={event => setFrequency(event.target.value as Frequency)}>
-              {Object.entries(frequencyLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          {frequency === "custom" ? (
-            <label className="field"><span className="field__label">RRULE</span><input className="field__input mono" required value={rrule} onChange={event => setRrule(event.target.value)} /></label>
-          ) : (
-            <label className="field"><span className="field__label">间隔</span><input className="field__input" type="number" min="1" max="365" required value={interval} onChange={event => setIntervalValue(event.target.value)} /></label>
-          )}
-          {frequency === "DAILY" || frequency === "WEEKLY" ? <label className="field"><span className="field__label">执行时间</span><input className="field__input" type="time" required value={time} onChange={event => setTime(event.target.value)} /></label> : null}
-          {frequency === "WEEKLY" ? <label className="field"><span className="field__label">星期</span><select className="field__input" value={day} onChange={event => setDay(event.target.value)}>{weekdays.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label> : null}
-          <label className="field"><span className="field__label">时区</span><input className="field__input" required value={timezone} onChange={event => setTimezone(event.target.value)} /></label>
-          {kind === "snapshot" ? <>
-            <label className="field"><span className="field__label">备份世界</span><select className="field__input" value={worldId} onChange={event => { setWorldId(event.target.value); setWorldChanged(true); }}>
-              <option value="">主世界</option>
-              {worlds.map(world => <option key={world.id} value={world.id}>{world.levelName ?? world.relPath}</option>)}
-            </select></label>
-            <label className="field"><span className="field__label">自动备份保留方式</span>
-              <select className="field__input" value={retention} onChange={event => { setRetention(event.target.value as Retention); setRetentionChanged(true); }}>
-                <option value="all">全部保留</option><option value="count">按数量保留</option><option value="age">按时间保留</option>
-              </select>
-            </label>
-            {retention === "count" ? <label className="field"><span className="field__label">保留份数</span><input className="field__input" type="number" min="1" required value={quantity} onChange={event => { setQuantity(event.target.value); setRetentionChanged(true); }} /></label> : null}
-            {retention === "age" ? <label className="field"><span className="field__label">保留天数</span><input className="field__input" type="number" min="1" max="36500" required value={age} onChange={event => { setAge(event.target.value); setRetentionChanged(true); }} /></label> : null}
-          </> : null}
-        </div>
-        {kind === "snapshot" ? <p className="field-hint">清理只影响该世界的自动备份，并保留至少一份。无法在线一致性备份时，本次任务延期到下一次计划。</p> : null}
-        <div className="table-actions">
-          <Button type="submit" disabled={busy || (kind === "save" ? !canSave : !canBackup)}>保存计划</Button>
-          {editing ? <Button variant="ghost" onClick={() => setEditing(null)} disabled={busy}>取消编辑</Button> : null}
-        </div>
-      </form>
+      <Button variant="primary" disabled={busy} onClick={() => setEditor("new")}>新建计划</Button>
+    </header>
+    {error && !deleting ? <ErrorState error={error} compact /> : null}
+    {list.status === "loading" && !list.data ? <Spinner label="读取计划" /> : null}
+    {list.status === "error" ? <ErrorState error={list.error} onRetry={reload} compact /> : null}
+    {list.status === "success" && !list.data?.items.length ? <EmptyState title="暂无定时计划" /> : null}
+    {list.data?.items.length ? <div className="archive-history-list">
+      {list.data.items.map(item => {
+        const target = worlds.find(world => world.id === item.snapshotOptions?.worldId);
+        const targetLabel = target ? worldOption(target) : item.snapshotOptions?.worldId ? "目标世界当前缺失" : item.snapshotOptions?.worldRelPath ?? "主世界";
+        return <article className="archive-record" key={item.id}>
+          <div className="archive-record__description">
+            <h3>{planName(item.kind)}{item.kind === "snapshot" ? ` · ${targetLabel}` : ""}</h3>
+            <p className="archive-record__data"><span>{frequencySummary(item.rrule)}</span><span>{item.timezone}</span>{item.kind === "snapshot" ? <span>{retentionLabel(item.snapshotOptions)}</span> : null}</p>
+            <dl className="archive-plan-facts">
+              <dt>下次执行</dt><dd>{item.enabled ? displayTime(item.nextRunAtMs, item.timezone) : "已暂停"}</dd>
+              <dt>上次结果</dt><dd>{item.lastResult ? `${runLabel(item.lastResult)} · ${displayTime(item.lastRunAtMs, item.timezone)}` : "暂无执行记录"}</dd>
+            </dl>
+            {item.history?.length ? <details className="archive-details">
+              <summary>运行历史</summary>
+              <ul>{item.history.map((run, index) => <li key={`${run.atMs}-${index}`}>{displayTime(run.atMs, item.timezone)} · {runLabel(run)}</li>)}</ul>
+            </details> : null}
+          </div>
+          <div className="archive-record__actions">
+            <Button disabled={busy} onClick={() => setEditor(item)}>编辑计划</Button>
+            <Button disabled={busy} onClick={() => void change(item)}>{item.enabled ? "暂停" : "启用"}</Button>
+            <Button variant="ghost" disabled={busy} onClick={() => { setError(null); setDeleting(item); }}>删除计划…</Button>
+          </div>
+        </article>;
+      })}
+    </div> : null}
+    {editor ? <ScheduleEditor key={editor === "new" ? "new" : editor.id} api={api} instanceId={instance.id}
+      item={editor === "new" ? null : editor} canSave={canSave} canBackup={canBackup} worlds={worlds}
+      onClose={() => setEditor(null)} onSaved={() => { setEditor(null); reload(); onNotify("计划已保存"); }} /> : null}
+    {deleting ? <Dialog open title="删除定时计划" description="计划将停止执行。现有备份会继续保留。" destructive
+      onClose={() => { if (!busy) setDeleting(null); }}
+      footer={<><Button data-cancel="true" onClick={() => setDeleting(null)} disabled={busy}>取消</Button>
+        <Button variant="danger" onClick={() => void change(deleting, true)} disabled={busy}>确认删除计划</Button></>}>
       {error ? <ErrorState error={error} compact /> : null}
-      {list.status === "loading" && !list.data ? <Spinner label="读取计划" /> : null}
-      {list.status === "error" ? <ErrorState error={list.error} onRetry={reload} compact /> : null}
-      {list.status === "success" && !list.data?.items.length ? <p className="section-hint">暂无计划。</p> : null}
-      {list.data?.items.length ? (
-        <table className="table">
-          <thead><tr><th>计划</th><th>下次执行</th><th>上次结果</th><th>操作</th></tr></thead>
-          <tbody>{list.data.items.map(item => (
-            <tr key={item.id}>
-              <td>{item.kind === "save" ? "自动保存" : "自动备份"}{item.kind === "snapshot" ? ` · ${retentionLabel(item.snapshotOptions)}` : ""}<br /><small>{item.rrule} · {item.timezone}</small></td>
-              <td>{item.enabled ? displayTime(item.nextRunAtMs, item.timezone) : "已暂停"}</td>
-              <td>{item.lastResult ? <>{runLabel(item.lastResult)}<br /><small>{displayTime(item.lastRunAtMs, item.timezone)}</small></> : "暂无运行记录"}
-                {item.history?.length ? <details><summary>运行历史</summary><ul>{item.history.map((run, index) => <li key={`${run.atMs}-${index}`}>{displayTime(run.atMs, item.timezone)} · {runLabel(run)}</li>)}</ul></details> : null}
-              </td>
-              <td><div className="table-actions">
-                <Button variant="ghost" disabled={busy} onClick={() => edit(item)}>编辑计划</Button>
-                <Button variant="ghost" disabled={busy} onClick={() => void change(item)}>{item.enabled ? "暂停" : "启用"}</Button>
-                <Button variant="ghost" disabled={busy} onClick={() => void change(item, true)}>删除计划</Button>
-              </div></td>
-            </tr>
-          ))}</tbody>
-        </table>
-      ) : null}
-    </section>
-  );
+    </Dialog> : null}
+  </section>;
+}
+
+function ScheduleEditor({ api, instanceId, item, canSave, canBackup, worlds, onClose, onSaved }: {
+  api: ApiClient;
+  instanceId: string;
+  item: ScheduleRecord | null;
+  canSave: boolean;
+  canBackup: boolean;
+  worlds: WorldRecord[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const previous = item?.snapshotOptions;
+  const oldPolicy = previous?.retention;
+  const originalRule = item?.rrule ?? defaultRule;
+  const initial = ruleFields(originalRule);
+  const [kind, setKind] = useState<ScheduleKind>(item?.kind ?? (canSave ? "save" : "snapshot"));
+  const [frequency, setFrequency] = useState<Frequency>(initial.frequency);
+  const [interval, setIntervalValue] = useState(initial.interval);
+  const [time, setTime] = useState(initial.time);
+  const [day, setDay] = useState(initial.day);
+  const [rrule, setRrule] = useState(originalRule);
+  const [ruleChanged, setRuleChanged] = useState(false);
+  const [timezone, setTimezone] = useState(item?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC");
+  const [worldId, setWorldId] = useState(previous?.worldId ?? "");
+  const [worldChanged, setWorldChanged] = useState(false);
+  const [retention, setRetention] = useState<Retention>(oldPolicy?.maxAgeMs != null ? "age" : oldPolicy?.keepLast != null ? "count" : "all");
+  const [retentionChanged, setRetentionChanged] = useState(false);
+  const [quantity, setQuantity] = useState(String(oldPolicy?.keepLast ?? 10));
+  const [age, setAge] = useState(String(oldPolicy?.maxAgeMs != null ? Math.ceil(oldPolicy.maxAgeMs / DAY_MS) : 30));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const target = !item && worlds.length === 1 ? worlds[0]!.id : worldId;
+  const needsWorld = kind === "snapshot" && (!item || worldChanged);
+  const invalid = kind === "save" ? !canSave : !canBackup || (needsWorld && !worlds.some(world => world.id === target));
+  const knownWorld = worlds.some(world => world.id === target);
+  const clockRule = frequency === "DAILY" || frequency === "WEEKLY";
+
+  async function save() {
+    if (invalid || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const [hour, minute] = time.split(":").map(Number);
+      const clock = clockRule ? `;BYHOUR=${hour};BYMINUTE=${minute}` : "";
+      const weekday = frequency === "WEEKLY" ? `;BYDAY=${day}` : "";
+      const rule = item && !ruleChanged ? originalRule
+        : frequency === "custom" ? rrule : `FREQ=${frequency};INTERVAL=${Number(interval)}${clock}${weekday}`;
+      const remainingPolicy = { maxTotalBytes: oldPolicy?.maxTotalBytes, protectIds: oldPolicy?.protectIds };
+      const policy = retention === "count" ? { ...remainingPolicy, keepLast: Number(quantity) }
+        : retention === "age" ? { ...remainingPolicy, keepLast: 0, maxAgeMs: Number(age) * DAY_MS }
+        : null;
+      const snapshotOptions = kind === "snapshot" ? {
+        ...previous, mode: previous?.mode ?? "auto" as const,
+        ...(needsWorld ? { worldId: target, worldRelPath: undefined } : {}),
+        retention: retentionChanged || !item ? policy : oldPolicy,
+      } : undefined;
+      if (item) await api.updateSchedule(instanceId, item.id, { rrule: rule, timezone, snapshotOptions });
+      else await api.createSchedule(instanceId, { kind, rrule: rule, timezone, enabled: true, snapshotOptions });
+      onSaved();
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Dialog open title={item ? "编辑定时计划" : "新建定时计划"} onClose={() => { if (!busy) onClose(); }}>
+    <form className="archive-plan-form" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <label className="field"><span className="field__label">计划类型</span>
+        <select className="field__input" value={kind} disabled={Boolean(item) || busy} onChange={event => setKind(event.target.value as ScheduleKind)}>
+          {canSave || item?.kind === "save" ? <option value="save">自动保存</option> : null}
+          {canBackup || item?.kind === "snapshot" ? <option value="snapshot">自动备份</option> : null}
+        </select>
+      </label>
+      {kind === "snapshot" ? <label className="field"><span className="field__label">备份世界</span>
+        <select className="field__input" value={target} disabled={busy || (!item && worlds.length === 1)} onChange={event => { setWorldId(event.target.value); setWorldChanged(true); }}>
+          {!target || item && !previous?.worldId ? <option value="" disabled={!item || worldChanged}>{item ? "原计划使用主世界" : "选择目标世界"}</option> : null}
+          {target && !knownWorld ? <option value={target} disabled>当前无法找到原计划的世界</option> : null}
+          {worlds.map(world => <option key={world.id} value={world.id}>{worldOption(world)}</option>)}
+        </select>
+        {!item && worlds.length === 0 ? <span className="field-hint">实例拥有可备份的世界后即可创建计划。</span> : null}
+      </label> : null}
+      <div className="archive-filters">
+        <label className="field"><span className="field__label">频率</span>
+          <select className="field__input" value={frequency} disabled={busy} onChange={event => { setFrequency(event.target.value as Frequency); setRuleChanged(true); }}>
+            {Object.entries(frequencyLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        {clockRule ? <label className="field"><span className="field__label">执行时间</span>
+          <input className="field__input" type="time" required value={time} disabled={busy} onChange={event => { setTime(event.target.value); setRuleChanged(true); }} />
+        </label> : null}
+        {frequency === "WEEKLY" ? <label className="field"><span className="field__label">星期</span>
+          <select className="field__input" value={day} disabled={busy} onChange={event => { setDay(event.target.value as typeof day); setRuleChanged(true); }}>
+            {Object.entries(weekdays).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label> : null}
+        {frequency === "HOURLY" || frequency === "MINUTELY" ? <label className="field"><span className="field__label">间隔（{frequency === "HOURLY" ? "小时" : "分钟"}）</span>
+          <input className="field__input" type="number" min="1" max="365" required value={interval} disabled={busy} onChange={event => { setIntervalValue(event.target.value); setRuleChanged(true); }} />
+        </label> : null}
+      </div>
+      {frequency === "custom" ? <label className="field"><span className="field__label">自定义规则（RRULE）</span>
+        <input className="field__input" required value={rrule} disabled={busy} onChange={event => { setRrule(event.target.value); setRuleChanged(true); }} />
+      </label> : null}
+      {kind === "snapshot" ? <>
+        <div className="archive-filters">
+          <label className="field"><span className="field__label">保留方式</span>
+            <select className="field__input" value={retention} disabled={busy} onChange={event => { setRetention(event.target.value as Retention); setRetentionChanged(true); }}>
+              <option value="all">全部保留</option>
+              <option value="count">保留最近几份</option>
+              <option value="age">保留最近几天</option>
+            </select>
+          </label>
+          {retention === "count" ? <label className="field"><span className="field__label">保留份数</span>
+            <input className="field__input" type="number" min="0" required value={quantity} disabled={busy} onChange={event => { setQuantity(event.target.value); setRetentionChanged(true); }} />
+          </label> : null}
+          {retention === "age" ? <label className="field"><span className="field__label">保留天数</span>
+            <input className="field__input" type="number" min="0" max="36500" required value={age} disabled={busy} onChange={event => { setAge(event.target.value); setRetentionChanged(true); }} />
+          </label> : null}
+        </div>
+        <p className="field-hint">清理仅作用于该世界的自动备份，至少保留最近一份。无法在线备份时，本次计划会延期。</p>
+        {item && !retentionChanged && oldPolicy ? <p className="field-hint">现有策略 · {retentionLabel(previous)}</p> : null}
+      </> : null}
+      <details className="archive-details">
+        <summary>时间设置 · {timezone}</summary>
+        <div className="archive-filters">
+          <label className="field"><span className="field__label">时区</span><input className="field__input" required value={timezone} disabled={busy} onChange={event => setTimezone(event.target.value)} /></label>
+          {clockRule ? <label className="field"><span className="field__label">间隔（{frequency === "DAILY" ? "天" : "周"}）</span>
+            <input className="field__input" type="number" min="1" max="365" required value={interval} disabled={busy} onChange={event => { setIntervalValue(event.target.value); setRuleChanged(true); }} />
+          </label> : null}
+        </div>
+      </details>
+      {error ? <ErrorState error={error} compact /> : null}
+      <div className="archive-actions archive-plan-form__actions">
+        <Button disabled={busy} onClick={onClose}>取消</Button>
+        <Button type="submit" variant="primary" disabled={invalid || busy}>{busy ? "正在保存…" : "保存计划"}</Button>
+      </div>
+    </form>
+  </Dialog>;
 }

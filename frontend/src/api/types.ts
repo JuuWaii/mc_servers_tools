@@ -814,15 +814,55 @@ export interface WorldRecord {
   versionName?: string | null;
   levelFingerprint?: string | null;
   lastSeenAtMs?: number | null;
+  present?: boolean;
 }
 
 export type BackupDeleteProtectionReason = "latest" | "pre-restore" | "referenced-by-restore";
+export type BackupCategory = "manual" | "scheduled" | "imported" | "pre_restore" | "pre_upgrade" | "post_stop" | "unknown";
+export interface BackupHistoryQuery {
+  cursor?: string;
+  worldId?: string;
+  category?: BackupCategory;
+  limit?: number;
+}
+
+export type RestoreBlocker = "permission" | "stop" | "pending" | "target" | "backup" | "incompatible" | "space" | "space-unknown";
+export interface RestoreReviewWorld {
+  name: string | null;
+  worldVersion: string | null;
+  dataVersion: number | null;
+  gameVersion: string | null;
+  core: { type: string | null; version: string | null; loader: string | null; loaderVersion: string | null };
+}
+export interface RestoreDifference {
+  field: string;
+  kind: string | null;
+  source: string | number | null;
+  target: string | number | null;
+}
+export interface RestoreSpace {
+  requiredBytes: number;
+  availableBytes: number;
+}
+export interface RestoreReview {
+  backupId: string;
+  source: RestoreReviewWorld & { createdAtMs: number | null; importedAtMs: number | null; sizeBytes: number | null; fileCount: number | null };
+  target: RestoreReviewWorld & { worldId: string; folderName?: string | null; present: boolean | null; protectBeforeRestore: boolean | null };
+  differences: RestoreDifference[];
+  warnings: RestoreDifference[];
+  blockers: RestoreBlocker[];
+  space: { stage: RestoreSpace; protection: RestoreSpace | null; shared: boolean; enough: boolean } | null;
+  mustStop: boolean;
+  canRestore: boolean;
+  revision: string | null;
+}
 
 export interface BackupRecord {
   id: string;
   instanceId?: string;
   worldId?: string | null;
   kind?: string | null;
+  category?: BackupCategory;
   state?: string | null;
   createdAtMs?: number | null;
   sizeBytes?: number | null;
@@ -963,7 +1003,7 @@ export interface ScheduleRecord {
     worldRelPath?: string;
     mode?: "auto" | "hot" | "stopped";
     clone?: boolean;
-    retention?: { keepLast?: number; maxAgeMs?: number | null } | null;
+    retention?: { keepLast?: number; maxAgeMs?: number | null; maxTotalBytes?: number | null; protectIds?: string[] } | null;
   } | null;
   createdAtMs?: number | null;
   updatedAtMs?: number | null;

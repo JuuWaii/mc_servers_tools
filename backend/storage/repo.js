@@ -46,7 +46,7 @@ function pageByCursor(rows, { cursor = null, limit = 20 } = {}) {
   const pageSize = Math.max(1, Math.min(200, Number(limit) || 20));
   const page = items.slice(0, pageSize);
   const last = page.at(-1);
-  return { items: page, nextCursor: last ? encodeCursor({ createdAtMs: last.createdAtMs, id: last.id }) : null };
+  return { items: page, nextCursor: items.length > pageSize ? encodeCursor({ createdAtMs: last.createdAtMs, id: last.id }) : null };
 }
 
 /** 内存仓库：实现契约供单测/集成测试；生产替换为 SQLite 仓储。 */
@@ -95,10 +95,10 @@ export class InMemoryStorageRepository extends StorageRepository {
     return row;
   }
   listSnapshots(instanceId, query = {}) {
-    const { worldId = null, cursor = null, limit = 20, readyOnly = false } = query;
+    const { worldId = null, kind = null, cursor = null, limit = 20, readyOnly = false } = query;
     const rows = [...this.snapshots.values()].filter((s) =>
       s.instanceId === instanceId && (readyOnly ? s.state === 'ready' : s.state !== 'deleted') &&
-      (!worldId || s.worldId === worldId));
+      (!worldId || s.worldId === worldId) && (!kind || s.kind === kind));
     return pageByCursor(rows, { cursor, limit });
   }
   referencedSnapshotIds(instanceId, ids) {
@@ -421,7 +421,7 @@ export class SqliteStorageRepository extends StorageRepository {
     return mapSnapshotRow(row);
   }
 
-  listSnapshots(instanceId, { worldId = null, cursor = null, limit = 20, readyOnly = false } = {}) {
+  listSnapshots(instanceId, { worldId = null, kind = null, cursor = null, limit = 20, readyOnly = false } = {}) {
     const pageSize = Math.max(1, Math.min(200, Number(limit) || 20));
     const where = ['instance_id = ?', readyOnly ? "state = 'ready'" : "state != 'deleted'"];
     const params = [instanceId];
@@ -429,19 +429,23 @@ export class SqliteStorageRepository extends StorageRepository {
       where.push('world_id = ?');
       params.push(worldId);
     }
+    if (kind) {
+      where.push('kind = ?');
+      params.push(kind);
+    }
     const decoded = cursor ? decodeCursor(cursor) : null;
     if (cursor && !decoded) throw STORAGE_ERRORS.CONFIG_INVALID('分页 cursor 不合法');
     if (decoded) {
       where.push('(created_at_ms < ? OR (created_at_ms = ? AND id < ?))');
       params.push(decoded.createdAtMs, decoded.createdAtMs, decoded.id);
     }
-    params.push(pageSize);
+    params.push(pageSize + 1);
     const rows = this.db
       .prepare(`SELECT ${SNAPSHOT_COLUMNS} FROM storage_snapshots WHERE ${where.join(' AND ')} ORDER BY created_at_ms DESC, id DESC LIMIT ?`)
       .all(...params);
-    const items = rows.map(mapSnapshotRow);
+    const items = rows.slice(0, pageSize).map(mapSnapshotRow);
     const last = items.at(-1);
-    return { items, nextCursor: last ? encodeCursor({ createdAtMs: last.createdAtMs, id: last.id }) : null };
+    return { items, nextCursor: rows.length > pageSize ? encodeCursor({ createdAtMs: last.createdAtMs, id: last.id }) : null };
   }
 
   referencedSnapshotIds(instanceId, ids) {
@@ -564,12 +568,12 @@ export class SqliteStorageRepository extends StorageRepository {
       where.push('(started_at_ms < ? OR (started_at_ms = ? AND id < ?))');
       params.push(decoded.createdAtMs, decoded.createdAtMs, decoded.id);
     }
-    params.push(pageSize);
+    params.push(pageSize + 1);
     const rows = this.db
       .prepare(`SELECT ${JOB_COLUMNS} FROM storage_restore_jobs WHERE ${where.join(' AND ')} ORDER BY started_at_ms DESC, id DESC LIMIT ?`)
       .all(...params);
-    const items = rows.map((row) => ({ ...mapJobRow(row), createdAtMs: row.started_at_ms ?? 0 }));
+    const items = rows.slice(0, pageSize).map((row) => ({ ...mapJobRow(row), createdAtMs: row.started_at_ms ?? 0 }));
     const last = items.at(-1);
-    return { items, nextCursor: last ? encodeCursor({ createdAtMs: last.startedAtMs ?? 0, id: last.id }) : null };
+    return { items, nextCursor: rows.length > pageSize ? encodeCursor({ createdAtMs: last.startedAtMs ?? 0, id: last.id }) : null };
   }
 }

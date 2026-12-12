@@ -25,9 +25,27 @@ export function levelFingerprint(buffer) {
 
 export function readWorldMeta(worldAbs, { fingerprintBuffer = null } = {}) {
   const levelDat = path.join(worldAbs, 'level.dat');
-  const st = fs.statSync(levelDat);
-  if (st.size > LEVEL_DAT_MAX_BYTES) throw new Error(`level.dat 过大：${st.size}`);
-  const buffer = fingerprintBuffer ?? fs.readFileSync(levelDat);
+  let buffer = fingerprintBuffer;
+  if (!buffer) {
+    const fd = fs.openSync(levelDat, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const before = fs.fstatSync(fd);
+      if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > LEVEL_DAT_MAX_BYTES) {
+        throw new Error('无法读取安全的 level.dat');
+      }
+      buffer = Buffer.alloc(before.size);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const count = fs.readSync(fd, buffer, offset, buffer.length - offset, offset);
+        if (!count) throw new Error('level.dat 在读取时发生变化');
+        offset += count;
+      }
+      const after = fs.fstatSync(fd);
+      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new Error('level.dat 在读取时发生变化');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
   const lvl = parseLevelDat(buffer);
   return {
     levelName: getPath(lvl, 'Data/LevelName') ?? null,
@@ -35,7 +53,7 @@ export function readWorldMeta(worldAbs, { fingerprintBuffer = null } = {}) {
     versionName: getPath(lvl, 'Data/Version/Name') ?? null,
     randomSeed: String(getPath(lvl, 'Data/RandomSeed') ?? ''),
     dimensions: ['DIM-1', 'DIM1'].filter((d) => fs.existsSync(path.join(worldAbs, d))),
-    fingerprint: fingerprintBuffer ? levelFingerprint(buffer) : levelFingerprint(buffer),
+    fingerprint: levelFingerprint(buffer),
     levelDatBytes: buffer.length,
   };
 }

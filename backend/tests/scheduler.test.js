@@ -43,7 +43,7 @@ before(() => {
       storageCalls.scheduled += 1;
       assert.equal(options.kind, 'scheduled');
       assert.equal('retention' in options, false, 'retention must not be passed to createScheduledSnapshot');
-      return { id: 'snap-1', state: 'ready' };
+      return { id: 'snap-1', worldId: 'world-1', state: 'ready' };
     },
     async applyRetention() {
       storageCalls.retention += 1;
@@ -277,4 +277,73 @@ test('scheduled snapshot/save acquire durable gate; two instances and conflict a
   await ctx.scheduler.runOne({ ...ctx.db.prepare('SELECT * FROM instance_schedule WHERE id = ?').get(scheduleA.id) });
   assert.equal(ctx.scheduler.get(scheduleA.id).lastResult.state, 'succeeded');
   assert.equal(ctx.locks.inspect(a), null);
+});
+
+for (const { rule, interval } of [
+  { rule: 'FREQ=MINUTELY;INTERVAL=1', interval: 60_000 },
+  { rule: 'FREQ=HOURLY;INTERVAL=2', interval: 7_200_000 },
+]) {
+  test(`${rule} stays on its original cadence and collapses missed slots after a scheduler restart`, async () => {
+    const instanceId = makeInstance();
+    const { db, scheduler, locks, instances } = ctx;
+    instances.setState(instanceId, 'running', null, Date.now());
+    const plan = scheduler.create(instanceId, { kind: 'save', rrule: rule, timezone: 'Asia/Shanghai' });
+    const initial = plan.nextRunAtMs;
+    await scheduler.tick(initial + 30_000);
+    assert.equal(scheduler.get(plan.id).nextRunAtMs, initial + interval);
+
+    const restart = new SchedulerService({
+      db, locks, instances, audit: scheduler.audit, bus: scheduler.bus,
+      processManager: scheduler.processManager, storageProvider: scheduler.storageProvider,
+    });
+    const now = initial + 4 * interval + 15_000;
+    // Model a daemon that quit with an outstanding durable claim.
+    db.prepare('UPDATE instance_schedule SET next_run_at_ms = ? WHERE id = ?').run(now + 1_000, plan.id);
+    const before = ctx.consoleCalls.filter(call => call.instanceId === instanceId).length;
+    try {
+      await restart.tick(now);
+      assert.equal(ctx.consoleCalls.filter(call => call.instanceId === instanceId).length, before);
+      await restart.tick(now + 1_000);
+      await restart.tick(now + 1_000);
+      assert.equal(ctx.consoleCalls.filter(call => call.instanceId === instanceId).length, before + 1);
+      assert.equal(restart.get(plan.id).nextRunAtMs, initial + 5 * interval);
+    } finally {
+      scheduler.remove(instanceId, plan.id);
+    }
+  });
+}
+
+test('a claimed plan cannot execute or overwrite a pause or edited cadence while waiting for its gate', async () => {
+  const instanceId = makeInstance();
+  ctx.instances.setState(instanceId, 'running', null, Date.now());
+  for (const replacement of [{ enabled: false }, { rrule: 'FREQ=HOURLY;INTERVAL=2' }]) {
+    const plan = ctx.scheduler.create(instanceId, { kind: 'save', rrule: 'FREQ=MINUTELY;INTERVAL=1' });
+    let enter;
+    let unblock;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const blocked = new Promise(resolve => { unblock = resolve; });
+    const scheduler = new SchedulerService({
+      db: ctx.db, instances: ctx.instances, audit: ctx.scheduler.audit, bus: ctx.scheduler.bus,
+      processManager: ctx.scheduler.processManager, storageProvider: ctx.scheduler.storageProvider,
+      locks: { async withLock(id, options, fn) {
+        if (id !== instanceId) return ctx.locks.withLock(id, options, fn);
+        enter();
+        await blocked;
+        return ctx.locks.withLock(id, options, fn);
+      } },
+    });
+    const before = ctx.consoleCalls.filter(call => call.instanceId === instanceId).length;
+    const running = scheduler.tick(plan.nextRunAtMs + 1000);
+    await entered;
+    const revised = scheduler.update(instanceId, plan.id, replacement);
+    unblock();
+    await running;
+    assert.equal(ctx.consoleCalls.filter(call => call.instanceId === instanceId).length, before);
+    const saved = scheduler.get(plan.id);
+    assert.equal(saved.enabled, revised.enabled);
+    assert.equal(saved.nextRunAtMs, revised.nextRunAtMs);
+    assert.equal(saved.lastResult.reason, 'plan-updated');
+    if (replacement.rrule) assert.equal(saved.nextRunAtMs, plan.createdAtMs + 7_200_000);
+    scheduler.remove(instanceId, plan.id);
+  }
 });

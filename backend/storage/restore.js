@@ -2,16 +2,34 @@
 // → 原子替换目标世界目录（rename），失败回滚原世界。跨版本/降级默认要求沙箱 + 显式确认。
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { STORAGE_ERRORS } from './errors.js';
-import { snapshotDir, checkQuota } from './paths.js';
-import { copyTreePortable } from './copy.js';
-import { readMeta, readManifest, verifySnapshotData, fsyncDir } from './manifest.js';
+import { checkQuota, sameVolume } from './paths.js';
+import { copyTreePortable, scanTreeAsync } from './copy.js';
+import { MANIFEST_FILE, readManifest, verifySnapshotData, fsyncDir } from './manifest.js';
+import { readWorldMeta } from './worlds.js';
 import { uuidv7 } from '../core/ids.js';
 import { captureIntent, directoryIdentity, publishSwap, swapPaths, treeDigest, verifyAndSyncTree } from './restore-swap.js';
 import { convergeRestoreSwap, finishPublishedRestore, legacyArchivePaths, markRestoreUncertain, recoverRestores } from './restore-recovery.js';
 
 const KNOWN_CORES = new Set(['vanilla', 'paper', 'purpur', 'folia', 'fabric', 'forge', 'neoforge']);
 const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
+const publicLabel = (value) => typeof value === 'string' && !/[\\/\x00-\x1f\x7f]/.test(value) ? value.slice(0, 120) : null;
+const publicVersion = (value) => Number.isSafeInteger(value) || (typeof value === 'string' && /^[a-z0-9._+-]{1,100}$/i.test(value)) ? value : null;
+
+function publicCore(type, version, loader, loaderVersion) {
+  return { type: publicVersion(type), version: publicVersion(version), loader: publicVersion(loader), loaderVersion: publicVersion(loaderVersion) };
+}
+
+function publicDifference({ field, kind, snapshot, instance }) {
+  return { field, kind: kind ?? null, source: field === 'javaRuntimeId' ? null : publicVersion(snapshot), target: field === 'javaRuntimeId' ? null : publicVersion(instance) };
+}
+
+function stopRequired(runtime, instanceId) {
+  return Boolean(runtime.isRunning?.(instanceId) ||
+    (runtime.isRestoreStopped && !runtime.isRestoreStopped(instanceId)));
+}
+
 export class RestoreService {
   constructor({ repo, runtime, snapshots, events = null, uuid = uuidv7, now = Date.now,
     statfsSync = fs.statfsSync, quotaMarginBytes, restoreCopy = copyTreePortable,
@@ -36,8 +54,7 @@ export class RestoreService {
   }
 
   assertStopped(instanceId) {
-    if (this.runtime.isRunning?.(instanceId) ||
-        (this.runtime.isRestoreStopped && !this.runtime.isRestoreStopped(instanceId))) {
+    if (stopRequired(this.runtime, instanceId)) {
       throw STORAGE_ERRORS.INSTANCE_RUNNING({ instanceId, hint: '请先证明实例已停止，再执行恢复。' });
     }
   }
@@ -160,30 +177,167 @@ export class RestoreService {
     return { compatible: differences.length === 0, differences, warnings, downgrade };
   }
 
-  /**
-   * Synchronous preflight for HTTP routing: validates version/core/loader/java
-   * compatibility before an operation (or any write) is created. Production
-   * mismatch is a hard reject even with confirmVersionChange; sandbox may proceed
-   * only with explicit confirmation. The restore itself re-checks to avoid TOCTOU.
-   */
-  async preflight(instanceId, options = {}) {
-    const mode = options.mode ?? 'production';
-    const confirmVersionChange = options.confirmVersionChange === true;
-    if (mode !== 'production' && mode !== 'sandbox') throw STORAGE_ERRORS.CONFIG_INVALID(`未知恢复模式：${mode}`);
-    const instance = this.snapshots.instance(instanceId);
-    const { row } = this.snapshots.get(instanceId, options.snapshotId);
-    const world = this.repo.getWorld(instanceId, row.worldId);
-    this.assertAvailable(instanceId, mode, world);
-    const { layout } = this.snapshots.layoutFor(instanceId);
-    const meta = await readMeta(snapshotDir(layout, options.snapshotId));
-    const compat = this.versionCompatibility(row, meta, instance, world);
-    const sandboxConfirmed = mode === 'sandbox' && confirmVersionChange;
-    if (!compat.compatible && !sandboxConfirmed) {
-      throw STORAGE_ERRORS.RESTORE_VERSION_INCOMPATIBLE({
-        instanceId, snapshotId: options.snapshotId, differences: compat.differences, downgrade: compat.downgrade,
-        mode, productionConfirmationRejected: mode === 'production' && confirmVersionChange,
+  inspectTarget(instance, world, snapshotId) {
+    try {
+      const paths = swapPaths(instance.rootDir, world.relPath, snapshotId);
+      const parent = directoryIdentity(paths.parent);
+      const identity = directoryIdentity(paths.world);
+      if (!parent || (identity && parent[0] !== identity[0])) throw new Error('unsafe world volume');
+      if (!identity) return { paths, parent, identity, live: null, level: null };
+      const levelPath = path.join(paths.world, 'level.dat');
+      const before = fs.lstatSync(levelPath, { bigint: true });
+      const live = readWorldMeta(paths.world);
+      const after = fs.lstatSync(levelPath, { bigint: true });
+      if (before.ino !== after.ino || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+          JSON.stringify(directoryIdentity(paths.world)) !== JSON.stringify(identity)) throw new Error('world changed');
+      const level = [String(after.ino), String(after.mtimeNs), String(after.ctimeNs), live.fingerprint];
+      return { paths, parent, identity, live, level };
+    } catch {
+      throw STORAGE_ERRORS.RESTORE_TARGET_UNAVAILABLE();
+    }
+  }
+
+  async restoreSource(instanceId, row) {
+    try {
+      const { meta, dir } = await this.snapshots.readStoredMeta(instanceId, row.id);
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta) ||
+          (meta.id != null && meta.id !== row.id) || (meta.instanceId != null && meta.instanceId !== instanceId) ||
+          (meta.world?.id != null && meta.world.id !== row.worldId) ||
+          (meta.manifest?.sha256 != null && meta.manifest.sha256 !== row.manifestSha256)) throw new Error('snapshot identity mismatch');
+      const manifest = fs.lstatSync(path.join(dir, MANIFEST_FILE));
+      if (!manifest.isFile() || manifest.nlink !== 1 || !directoryIdentity(path.join(dir, 'data'))) {
+        throw new Error('backup files unavailable');
+      }
+      return { meta, dir };
+    } catch {
+      throw STORAGE_ERRORS.INVALID_SNAPSHOT('无法读取这份备份或校验清单，请刷新历史，或选择另一份备份。');
+    }
+  }
+
+  restoreRevision(row, instance, world, meta, target) {
+    return createHash('sha256').update(JSON.stringify([
+      row.instanceId, row.id, row.manifestSha256, meta, world.id, world.relPath,
+      instance.mcVersion, instance.core, instance.coreVersion, instance.loader, instance.loaderVersion,
+      instance.javaBinding?.runtimeId, target.parent, target.identity, target.level,
+    ])).digest('hex');
+  }
+
+  async reviewSpace(row, dir, target) {
+    const parent = target.paths.parent;
+    const backupVolume = path.dirname(dir);
+    if (!Number.isSafeInteger(row.totalBytes) || row.totalBytes < 0) throw new Error('backup size unavailable');
+    const stage = checkQuota(parent, row.totalBytes, this.quota);
+    let protection = null;
+    if (target.identity) {
+      const { entries } = await scanTreeAsync(target.paths.world);
+      const bytes = entries.reduce((size, entry) => size + (entry.kind === 'file' ? entry.size : 0), 0);
+      protection = checkQuota(backupVolume, bytes, {
+        marginBytes: this.snapshots.quotaMarginBytes, statfsSync: this.snapshots.statfsSync,
       });
     }
+    if (protection && sameVolume(parent, backupVolume)) {
+      const requiredBytes = Math.max(protection.required, stage.required + protection.estimated);
+      const availableBytes = Math.min(stage.avail, protection.avail);
+      return { stage: { requiredBytes, availableBytes }, protection: null, shared: true, enough: availableBytes >= requiredBytes };
+    }
+    const summary = ({ required, avail }) => ({ requiredBytes: required, availableBytes: avail });
+    return { stage: summary(stage), protection: protection ? summary(protection) : null, shared: false, enough: stage.ok && (!protection || protection.ok) };
+  }
+
+  async review(instanceId, snapshotId, { canOperate = true } = {}) {
+    const instance = this.snapshots.instance(instanceId);
+    const { row } = this.snapshots.get(instanceId, snapshotId);
+    const world = this.repo.getWorld(instanceId, row.worldId);
+    const blockers = [];
+    const mustStop = stopRequired(this.runtime, instanceId);
+    if (!canOperate) blockers.push('permission');
+    if (mustStop) blockers.push('stop');
+    try { this.assertAvailable(instanceId, 'production', world); }
+    catch (error) { blockers.push(error.code === 'STORAGE_RESTORE_RECOVERY_REQUIRED' ? 'pending' : 'target'); }
+
+    let source;
+    try { source = await this.restoreSource(instanceId, row); }
+    catch { blockers.push('backup'); }
+    let target;
+    if (!blockers.includes('pending') && !blockers.includes('target')) {
+      try { target = this.inspectTarget(instance, world, row.id); }
+      catch { blockers.push('target'); }
+    }
+    const meta = source?.meta;
+    const capture = this.snapshots.historyFieldsFromMeta(row, meta);
+    const compat = source ? this.versionCompatibility(row, meta, instance, target?.live) : null;
+    if (compat && !compat.compatible) blockers.push('incompatible');
+
+    let space = null;
+    if (source && target && !mustStop && canOperate) {
+      try {
+        space = await this.reviewSpace(row, source.dir, target);
+        if (!space.enough) blockers.push('space');
+      } catch { blockers.push('space-unknown'); }
+    }
+    const ready = blockers.length === 0;
+    const capturedAtMs = capture.source === 'imported' ? meta.sourceCreatedAtMs : row.createdAtMs;
+    return {
+      backupId: row.id,
+      source: {
+        name: publicLabel(capture.world?.levelName) ?? publicLabel(capture.source === 'imported' ? null : capture.world?.relPath?.split('/').at(-1)),
+        createdAtMs: Number.isSafeInteger(capturedAtMs) && capturedAtMs > 0 ? capturedAtMs : null,
+        importedAtMs: capture.source === 'imported' ? row.createdAtMs : null,
+        worldVersion: publicVersion(capture.world?.versionName),
+        dataVersion: publicVersion(capture.world?.dataVersion),
+        gameVersion: publicVersion(meta?.instance?.gameVersion ?? row.gameVersion),
+        core: publicCore(meta?.instance?.core?.type ?? row.coreType, meta?.instance?.core?.version ?? row.coreVersion,
+          meta?.instance?.core?.loader ?? row.loaderType, meta?.instance?.core?.loaderVersion ?? row.loaderVersion),
+        sizeBytes: row.totalBytes ?? null,
+        fileCount: row.totalFiles ?? null,
+      },
+      target: {
+        worldId: world.id,
+        name: publicLabel(target?.live?.levelName) ?? publicLabel(world.relPath.split('/').at(-1)),
+        folderName: publicLabel(world.relPath.split('/').at(-1)),
+        present: target ? target.identity !== null : null,
+        worldVersion: publicVersion(target?.live?.versionName),
+        dataVersion: publicVersion(target?.live?.dataVersion),
+        gameVersion: publicVersion(instance.mcVersion),
+        core: publicCore(instance.core?.type ?? instance.core, instance.core?.version ?? instance.coreVersion,
+          instance.core?.loader ?? instance.loader, instance.core?.loaderVersion ?? instance.loaderVersion),
+        protectBeforeRestore: target ? target.identity !== null : null,
+      },
+      differences: compat?.differences.map(publicDifference) ?? [],
+      warnings: compat?.warnings.map(publicDifference) ?? [],
+      blockers, space, mustStop, canRestore: ready,
+      revision: ready ? this.restoreRevision(row, instance, world, meta, target) : null,
+    };
+  }
+
+  async validateRestore(instanceId, { snapshotId, mode = 'production', confirmVersionChange, expectedRevision } = {}) {
+    if (mode !== 'production' && mode !== 'sandbox') throw STORAGE_ERRORS.CONFIG_INVALID(`未知恢复模式：${mode}`);
+    const instance = this.snapshots.instance(instanceId);
+    const { row } = this.snapshots.get(instanceId, snapshotId);
+    const world = this.repo.getWorld(instanceId, row.worldId);
+    this.assertAvailable(instanceId, mode, world);
+    if (mode === 'production') this.assertStopped(instanceId);
+    const { meta, dir } = await this.restoreSource(instanceId, row);
+    const target = mode === 'production' ? this.inspectTarget(instance, world, snapshotId) : null;
+    const compat = this.versionCompatibility(row, meta, instance, target ? target.live : world);
+    if (!compat.compatible && !(mode === 'sandbox' && confirmVersionChange === true)) {
+      throw STORAGE_ERRORS.RESTORE_VERSION_INCOMPATIBLE({
+        instanceId, snapshotId,
+        differences: compat.differences.map(difference => {
+          const { field, kind, source, target: current } = publicDifference(difference);
+          return { field, kind, snapshot: source, instance: current, row: publicVersion(difference.row) };
+        }),
+        downgrade: compat.downgrade,
+        mode, productionConfirmationRejected: mode === 'production' && confirmVersionChange === true,
+      });
+    }
+    const revision = target ? this.restoreRevision(row, instance, world, meta, target) : null;
+    if (expectedRevision && expectedRevision !== revision) throw STORAGE_ERRORS.RESTORE_REVIEW_CHANGED();
+    return { instance, row, world, meta, compat, mode, dir, target, revision };
+  }
+
+  async preflight(instanceId, options = {}) {
+    const { compat, mode } = await this.validateRestore(instanceId, options);
     return { compat, mode };
   }
 
@@ -213,25 +367,9 @@ export class RestoreService {
       }
     };
     const operationId = options.operationId ?? this.uuid();
-    if (mode !== 'production' && mode !== 'sandbox') throw STORAGE_ERRORS.CONFIG_INVALID(`未知恢复模式：${mode}`);
-    const instance = this.snapshots.instance(instanceId);
-    const { row } = this.snapshots.get(instanceId, snapshotId);
-    const world = this.repo.getWorld(instanceId, row.worldId);
-    this.assertAvailable(instanceId, mode, world);
-    const { layout } = this.snapshots.layoutFor(instanceId);
-    const dir = snapshotDir(layout, snapshotId);
-    const meta = await readMeta(dir);
-    const compat = this.versionCompatibility(row, meta, instance, world);
-    // Production restore is destructive: cross-version/core/loader mismatch is a
-    // hard reject even if a caller sends confirmVersionChange. Only the isolated
-    // sandbox target may proceed, and only with an explicit confirmation.
-    const sandboxConfirmed = mode === 'sandbox' && confirmVersionChange === true;
-    if (!compat.compatible && !sandboxConfirmed) {
-      throw STORAGE_ERRORS.RESTORE_VERSION_INCOMPATIBLE({
-        instanceId, snapshotId, differences: compat.differences, downgrade: compat.downgrade,
-        mode, productionConfirmationRejected: mode === 'production' && confirmVersionChange === true,
-      });
-    }
+    const { instance, row, world, meta, compat, dir, target, revision } =
+      await this.validateRestore(instanceId, { snapshotId, mode, confirmVersionChange, expectedRevision: options.expectedRevision });
+    const { layout } = this.snapshots.layoutFor(instanceId, { create: mode === 'sandbox' });
     const jobId = this.uuid();
     let job = this.repo.beginRestoreJob({
       id: jobId,
@@ -279,7 +417,9 @@ export class RestoreService {
       if (mode === 'production') {
         this.assertStopped(instanceId);
         paths = swapPaths(instance.rootDir, world.relPath, jobId);
-        previous = directoryIdentity(paths.world);
+        const current = this.inspectTarget(instance, world, snapshotId);
+        if (this.restoreRevision(row, instance, world, meta, current) !== revision) throw STORAGE_ERRORS.RESTORE_REVIEW_CHANGED();
+        previous = target.identity;
         progress('pre_restore');
         if (preRestoreSnapshot && previous !== null) {
           const preRestore = await this.snapshots.create(instanceId, { worldId: row.worldId, kind: 'pre_restore', mode: 'stopped', clone: true, signal });
@@ -321,6 +461,8 @@ export class RestoreService {
       progress('swap');
       checkCancelled();
       this.assertStopped(instanceId);
+      const current = this.inspectTarget(instance, world, snapshotId);
+      if (this.restoreRevision(row, instance, world, meta, current) !== revision) throw STORAGE_ERRORS.RESTORE_REVIEW_CHANGED();
       intent = captureIntent(paths, world.relPath, expectedTree, previous, {
         verified: manifest.fileCount, manifestHash: manifest.manifestHash, compat, preRestoreSnapshotId,
       });

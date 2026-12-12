@@ -75,6 +75,8 @@ import type {
   ScheduleRecord,
   WorldRecord,
   BackupRecord,
+  BackupHistoryQuery,
+  RestoreReview,
   BackupVerifyResult,
   LogsPage,
   ActionRequest,
@@ -500,9 +502,12 @@ export class ApiClient {
   }
 
   /** R4 备份列表。 */
-  listBackups(instanceId: string, cursor?: string): Promise<{ items: BackupRecord[]; nextCursor?: string | null }> {
-    const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups${query}`, { method: "GET" }, true);
+  listBackups(instanceId: string, filters: BackupHistoryQuery | string = {}): Promise<{ items: BackupRecord[]; nextCursor?: string | null }> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(typeof filters === "string" ? { cursor: filters } : filters)) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups${params.size ? `?${params}` : ""}`, { method: "GET" }, true);
   }
 
   getBackup(instanceId: string, backupId: string): Promise<{ snapshot: BackupRecord }> {
@@ -518,9 +523,12 @@ export class ApiClient {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/backups`, { method: "POST", body: JSON.stringify(body) });
   }
 
-  /** R4 恢复 → 202 operation（需实例 stopped，后端校验）。 */
-  restoreBackup(instanceId: string, backupId: string): Promise<{ operation: OperationRecord }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", body: JSON.stringify({ preRestoreSnapshot: true }) });
+  reviewBackupRestore(instanceId: string, backupId: string): Promise<{ review: RestoreReview }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "GET" }, true);
+  }
+
+  restoreBackup(instanceId: string, backupId: string, expectedRevision?: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", body: JSON.stringify({ preRestoreSnapshot: true, expectedRevision }) });
   }
 
   deleteBackup(instanceId: string, backupId: string): Promise<{ deleted: boolean }> {

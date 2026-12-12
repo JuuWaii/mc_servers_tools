@@ -1,0 +1,305 @@
+.archive-review__comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.archive-review__comparison section,
+.archive-review__space {
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.archive-review__comparison h3,
+.archive-review__space h3 {
+  margin: 0 0 var(--space-2);
+}
+
+.archive-review__comparison dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.archive-review__comparison dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.archive-review__space p,
+.archive-review__differences {
+  margin: 0;
+}
+
+.archive-review__space,
+.archive-review__differences {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+@media (max-width: 540px) {
+  .archive-review__comparison {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.archive-navigation {
+  display: flex;
+  align-self: flex-start;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: var(--space-1);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+}
+
+.archive-navigation button {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.archive-navigation button[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-accent-subtle);
+  font-weight: 650;
+}
+
+.archive-navigation button:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.archive-section {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+}
+
+.archive-section__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.archive-section__header h2 {
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+.archive-section__header .field-hint {
+  margin-top: var(--space-1);
+}
+
+.archive-target,
+.archive-actions,
+.archive-record__data {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+}
+
+.archive-target {
+  color: var(--color-text-secondary);
+}
+.archive-target strong {
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.archive-worlds,
+.archive-verify {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.archive-worlds legend,
+.archive-verify legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+  font-weight: 600;
+}
+
+.archive-worlds__choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: var(--space-2);
+}
+
+.archive-worlds__choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.archive-worlds__choice:has(input:checked) {
+  background: var(--color-accent-subtle);
+  border-color: var(--color-accent);
+}
+.archive-worlds__choice small {
+  display: block;
+  color: var(--color-text-secondary);
+}
+
+.archive input[type="radio"] {
+  accent-color: var(--color-accent);
+}
+
+.archive-details > summary {
+  width: fit-content;
+  max-width: 100%;
+  color: var(--color-accent);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.archive-details > :not(summary) {
+  margin-top: var(--space-2);
+}
+.archive-import {
+  align-items: flex-end;
+}
+.archive-import .field,
+.archive-import input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.archive-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+  gap: var(--space-2) var(--space-3);
+}
+.archive-filters .field,
+.archive-filters .field__input {
+  min-width: 0;
+  width: 100%;
+}
+
+.archive-verify {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  color: var(--color-text-secondary);
+}
+
+.archive-history-list {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.archive-record {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-3) var(--space-4);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.archive-record__description {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.archive-record h3 {
+  color: var(--color-text-primary);
+  font-size: var(--text-base);
+  font-weight: 650;
+}
+
+.archive-record__data {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  column-gap: 0;
+}
+.archive-record__data span + span::before {
+  margin-inline: var(--space-2);
+  content: "·";
+}
+
+.archive-record__actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+.archive-record__actions .btn {
+  white-space: normal;
+}
+
+.archive-record__protection {
+  color: var(--color-warning);
+  font-size: var(--text-sm);
+}
+.archive-operation {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.archive-plan-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.archive-plan-form {
+  display: grid;
+  gap: var(--space-3);
+}
+.archive-plan-form__actions {
+  justify-content: flex-end;
+  margin-top: var(--space-2);
+}
+.archive-review__comparison,
+.archive-review__space,
+.archive-review__differences {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 660px) {
+  .archive-section {
+    padding: var(--space-3);
+  }
+  .archive-record {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 540px) {
+  .archive-review__comparison section,
+  .archive-review__space {
+    padding: var(--space-2);
+  }
+
+  .archive-review__comparison dl {
+    font-size: var(--text-sm);
+    row-gap: var(--space-1);
+  }
+}

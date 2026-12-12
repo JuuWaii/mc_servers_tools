@@ -124,6 +124,21 @@ function zonedEpoch(year, month, day, hour, minute, timeZone) {
   return Math.min(...matches);
 }
 
+function fixedIntervalMs(rule) {
+  if (rule.freq === 'MINUTELY') return rule.interval * MIN_INTERVAL_MS;
+  if (rule.freq === 'HOURLY') return rule.interval * 60 * MIN_INTERVAL_MS;
+  return null;
+}
+
+function nextScheduleOccurrence(ruleText, now, timezone, createdAt) {
+  const intervalMs = fixedIntervalMs(parseRrule(ruleText));
+  if (intervalMs === null) return nextOccurrence(ruleText, now, timezone);
+  // The creation timestamp survives retries and daemon restarts. A delayed run
+  // consumes the due slot and resumes at the next future point on this cadence.
+  const periods = Math.max(1, Math.floor((now - createdAt) / intervalMs) + 1);
+  return createdAt + intervalMs * periods;
+}
+
 /**
  * Next occurrence for the supported subset in the given IANA timezone.
  * MINUTELY/HOURLY use absolute intervals; DAILY/WEEKLY respect INTERVAL,
@@ -132,11 +147,8 @@ function zonedEpoch(year, month, day, hour, minute, timeZone) {
 export function nextOccurrence(rruleText, fromMs = Date.now(), timeZone = 'UTC') {
   const tz = assertTimezone(timeZone);
   const rule = parseRrule(rruleText);
-  if (rule.freq === 'MINUTELY' || rule.freq === 'HOURLY') {
-    const unit = rule.freq === 'MINUTELY' ? 60_000 : 3_600_000;
-    // Anchored on `from`, never ceil to an epoch boundary that could be < INTERVAL.
-    return fromMs + rule.interval * unit;
-  }
+  const intervalMs = fixedIntervalMs(rule);
+  if (intervalMs !== null) return fromMs + intervalMs;
   const local = partsInTz(fromMs, tz);
   const hour = rule.byHour ?? local.hour;
   const minute = rule.hasByMinute ? rule.byMinute : rule.byHour === null ? local.minute : 0;
@@ -255,9 +267,11 @@ export class SchedulerService {
     const timezone = input.timezone ? assertTimezone(input.timezone) : current.timezone;
     const rule = parseRrule(rrule);
     const snapshotOptions = input.snapshotOptions === undefined ? current.snapshotOptions : snapshotOptionsFor(current.kind, input.snapshotOptions);
-    const nextRunAt = enabled ? nextOccurrence(rule.raw, Date.now(), timezone) : null;
+    const now = Date.now();
+    const nextRunAt = enabled ? nextScheduleOccurrence(rule.raw, now, timezone, current.createdAtMs) : null;
+    const updatedAt = Math.max(now, current.updatedAtMs + 1);
     this.db.prepare('UPDATE instance_schedule SET enabled = ?, rrule = ?, timezone = ?, next_run_at_ms = ?, updated_at_ms = ?, snapshot_options_json = ? WHERE id = ?')
-      .run(enabled ? 1 : 0, rule.raw, timezone, nextRunAt, Date.now(), snapshotOptions ? JSON.stringify(snapshotOptions) : null, id);
+      .run(enabled ? 1 : 0, rule.raw, timezone, nextRunAt, updatedAt, snapshotOptions ? JSON.stringify(snapshotOptions) : null, id);
     this.audit.append({ instanceId: current.instanceId, actor, action: 'schedule.update', detail: { scheduleId: id, enabled, rrule: rule.raw }, requestId });
     return this.get(id);
   }
@@ -283,8 +297,8 @@ export class SchedulerService {
       const claimed = new Map();
       for (const row of due) {
         const res = this.db
-          .prepare('UPDATE instance_schedule SET next_run_at_ms = ? WHERE id = ? AND next_run_at_ms = ?')
-          .run(lease, row.id, row.next_run_at_ms);
+          .prepare('UPDATE instance_schedule SET next_run_at_ms = ? WHERE id = ? AND enabled = 1 AND next_run_at_ms = ? AND updated_at_ms = ?')
+          .run(lease, row.id, row.next_run_at_ms, row.updated_at_ms);
         if (res.changes === 1) {
           if (!claimed.has(row.instance_id)) claimed.set(row.instance_id, []);
           claimed.get(row.instance_id).push({ ...row, next_run_at_ms: lease });
@@ -293,7 +307,7 @@ export class SchedulerService {
       const queue = [...claimed.values()];
       const worker = async () => {
         while (queue.length > 0) {
-          for (const row of queue.shift()) await this.runOne(row);
+          for (const row of queue.shift()) await this.runOne(row, now);
         }
       };
       await Promise.all(Array.from({ length: Math.min(this.maxConcurrent, Math.max(queue.length, 1)) }, worker));
@@ -302,16 +316,16 @@ export class SchedulerService {
     }
   }
 
-  async runOne(row) {
+  async runOne(row, claimedAt = Date.now()) {
     const schedule = mapRow(row);
     const currentPlan = () => {
-      const current = this.db.prepare('SELECT enabled, next_run_at_ms FROM instance_schedule WHERE id = ?').get(schedule.id);
-      return current?.enabled === 1 && current.next_run_at_ms === schedule.nextRunAtMs;
+      const current = this.db.prepare('SELECT enabled, next_run_at_ms, updated_at_ms FROM instance_schedule WHERE id = ?').get(schedule.id);
+      return current?.enabled === 1 && current.next_run_at_ms === schedule.nextRunAtMs && current.updated_at_ms === schedule.updatedAtMs;
     };
     if (!currentPlan()) return;
     const startedAt = Date.now();
     const finish = result => {
-      this.reschedule(schedule, result);
+      this.reschedule(schedule, result, claimedAt);
       this.bus.publish(`schedule.${schedule.kind}.${result.state}`, { scheduleId: schedule.id, instanceId: schedule.instanceId,
         ...result, durationMs: Date.now() - startedAt });
       this.audit.append({ instanceId: schedule.instanceId, actor: 'scheduler', action: `schedule.${schedule.kind}.${result.state}`,
@@ -395,20 +409,20 @@ export class SchedulerService {
       throw error;
     }
     let retention = null;
-    if (retentionPolicy && storage.applyRetention && currentPlan()) {
+    if (retentionPolicy && snapshot?.worldId && storage.applyRetention && currentPlan()) {
       retention = await storage.applyRetention(schedule.instanceId, { ...retentionPolicy, keepPreRestore: true },
-        { kind: 'scheduled', worldId: snapshot?.worldId });
+        { kind: 'scheduled', worldId: snapshot.worldId });
     }
     return { state: 'succeeded', snapshotId: snapshot?.id ?? null, consistency: snapshot?.consistency ?? null, retention };
   }
 
-  reschedule(schedule, _result) {
-    const now = Date.now();
-    const nextRunAt = nextOccurrence(schedule.rrule, now, schedule.timezone);
+  reschedule(schedule, result, claimedAt) {
+    const finishedAt = Date.now();
+    const nextRunAt = nextScheduleOccurrence(schedule.rrule, Math.max(claimedAt, finishedAt), schedule.timezone, schedule.createdAtMs);
     this.db
       .prepare(`UPDATE instance_schedule SET last_run_at_ms = ?, last_result_json = ?,
-        next_run_at_ms = CASE WHEN enabled = 1 AND next_run_at_ms = ? THEN ? ELSE next_run_at_ms END WHERE id = ?`)
-      .run(now, JSON.stringify(_result), schedule.nextRunAtMs, nextRunAt, schedule.id);
+        next_run_at_ms = CASE WHEN enabled = 1 AND next_run_at_ms = ? AND updated_at_ms = ? THEN ? ELSE next_run_at_ms END WHERE id = ?`)
+      .run(finishedAt, JSON.stringify(result), schedule.nextRunAtMs, schedule.updatedAtMs, nextRunAt, schedule.id);
   }
 }
 
