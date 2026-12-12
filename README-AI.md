@@ -77,7 +77,7 @@ git status --short
 ```sh
 node --test --test-concurrency=1 tests/ui/{library-download-watch,marketplace-watch}.test.mjs tests/sources/node/{core-library,http,retry,verified-transfer,import,marketplace}.test.mjs backend/tests/{java-provisioner,marketplace-recovery}.test.js
 npm --prefix frontend test -- src/features/marketplace src/features/library/CoreLibraryPanel.test.tsx
-node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs
+node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs desktop/shell/content-recovery.test.mjs
 ```
 
 [传输策略](backend/sources/verified-transfer.mjs)只重连单个 GET。内置来源有预期摘要的文件与整合包内的受信文件共用 Java 的重连预算。单文件最多请求 24 次，连续 3 次未将可续传前缀的最高记录增加至少 1 MiB 即停止。忽略 Range 的响应从零写入，重叠字节不增加预算。校验失败立即结束。显式 `retries` 限定首次以外的重试次数，自定义源外层下载保持为零。导入开始写入后仍受提交保护，重连不会重放创建实例或安装请求。

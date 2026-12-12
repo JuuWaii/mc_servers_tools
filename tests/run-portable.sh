@@ -14,6 +14,7 @@ done
 node --test --test-reporter=spec "$@" \
   tests/ai/*.test.js \
   tests/dsh-panel-host-adapter/*.test.mjs \
+  desktop/shell/content-recovery.test.mjs \
   tests/release/*.test.mjs \
   tests/sources/node/*.test.mjs \
   tests/storage/integration/*.test.mjs \

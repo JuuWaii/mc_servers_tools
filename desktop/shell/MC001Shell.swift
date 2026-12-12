@@ -255,6 +255,86 @@ private struct DaemonIdentity {
     let start: String
 }
 
+// BEGIN ConsoleRecoveryPolicy (also exercised by the offline tests)
+struct ConsoleRecoveryPolicy {
+    enum Phase: Equatable { case ready, waiting, checking(UUID), loading(UUID), failed }
+    private(set) var phase = Phase.ready
+    private var usedAutomaticAttempt = false
+    private var navigationIssued = false
+
+    mutating func contentLost() {
+        phase = usedAutomaticAttempt ? .failed : .waiting
+    }
+
+    mutating func begin(visible: Bool, manual: Bool) -> UUID? {
+        guard visible, manual ? phase == .failed : phase == .waiting && !usedAutomaticAttempt else { return nil }
+        usedAutomaticAttempt = true
+        let attempt = UUID()
+        phase = .checking(attempt)
+        return attempt
+    }
+
+    mutating func verified(_ attempt: UUID) -> Bool {
+        guard phase == .checking(attempt) else { return false }
+        phase = .loading(attempt)
+        navigationIssued = false
+        return true
+    }
+
+    mutating func completed(_ attempt: UUID) {
+        if phase == .loading(attempt) { phase = .ready }
+    }
+
+    mutating func failed(_ attempt: UUID) {
+        if phase == .checking(attempt) || phase == .loading(attempt) { phase = .failed }
+    }
+
+    mutating func suspend() {
+        switch phase {
+        case .checking, .loading: phase = .failed
+        default: break
+        }
+    }
+
+    static func url(port: Int, path: String = "/app/") -> URL? {
+        guard (1...65535).contains(port) else { return nil }
+        return URL(string: "http://127.0.0.1:\(port)\(path)")
+    }
+
+    mutating func authorize(_ request: URLRequest, port: Int, mainFrame: Bool) -> Bool {
+        guard case .loading = phase, !navigationIssued, mainFrame, request.httpMethod == "GET",
+              request.url == Self.url(port: port) else { return false }
+        navigationIssued = true
+        return true
+    }
+
+    static func accepts(_ response: URLResponse, port: Int) -> Bool {
+        (response as? HTTPURLResponse)?.statusCode == 200 && response.url == url(port: port)
+    }
+    static func acceptsHealth(_ response: URLResponse?, data: Data?, port: Int, nonce: String) -> Bool {
+        guard let http = response as? HTTPURLResponse, http.url == url(port: port, path: "/health"),
+              http.statusCode == 200, let data, data.count <= 16384,
+              let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return !nonce.isEmpty && health["app"] as? String == "mc001-backend" && health["nonce"] as? String == nonce
+    }
+}
+
+final class ConsolePageLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCurrent: Bool { lock.withLock { !cancelled } }
+    func invalidate() { lock.withLock { cancelled = true } }
+}
+
+// END ConsoleRecoveryPolicy
+
+private final class RecoveryHealthSession: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 private enum BackupSaveSmokeChoice {
     case cancel
     case save(URL)
@@ -283,7 +363,7 @@ private struct InstanceMenuContext {
     let actions: Set<InstanceMenuAction>
 }
 
-final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, NSMenuDelegate, NSMenuItemValidation {
+final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, NSMenuDelegate, NSMenuItemValidation, NSWindowDelegate {
     private var daemon: Process?
     private var daemonOwned = false
     private var verifiedDaemon: DaemonIdentity?
@@ -300,6 +380,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var window: NSWindow?
     private var webView: WKWebView?
     private var token: String = ""
+    private var pageLifetime = ConsolePageLifetime()
+    private var windowClosed = false
+    private var quitting = false
+    private var recovery = ConsoleRecoveryPolicy()
+    private var recoveryNavigation: WKNavigation?
+    private var recoveryCommitted = false
     private var finished = false
     private var watchdogItem: DispatchWorkItem?
     private var reopenSmokeStarted = false
@@ -394,6 +480,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private func stopAndQuit() {
         guard !stopInProgress else { return }
         stopInProgress = true
+        suspendRecovery()
         let identity = verifiedDaemon
         DispatchQueue.global(qos: .userInitiated).async {
             var result = self.sendDesktopRequest(["action": "shutdown"], identity: identity)
@@ -423,6 +510,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 alert.informativeText = self.shutdownSummary(report)
                 alert.runModal()
                 if ok { NSApp.terminate(nil) }
+                else { self.beginRecovery() }
             }
         }
     }
@@ -961,7 +1049,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
-                               replyHandler: @escaping (Any?, String?) -> Void) {
+                               replyHandler complete: @escaping (Any?, String?) -> Void) {
+        let lifetime = pageLifetime
+        let replyHandler: (Any?, String?) -> Void = { value, error in
+            if lifetime.isCurrent { complete(value, error) }
+            else { complete(["state": "cancelled"], nil) }
+        }
         func respond(_ state: String, reason: String? = nil) {
             var reply = ["state": state]
             if let reason { reply["reason"] = reason }
@@ -969,7 +1062,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
         let origin = message.frameInfo.securityOrigin
         let page = message.frameInfo.request.url?.path ?? ""
-        guard message.webView === webView, message.frameInfo.isMainFrame,
+        guard message.webView != nil, message.webView === webView, message.frameInfo.isMainFrame,
+              !windowClosed, !quitting, recovery.phase == .ready || recoveryCommitted,
               origin.protocol == "http", origin.host == "127.0.0.1", origin.port == daemonPort,
               page == "/app" || page.hasPrefix("/app/"), let identity = verifiedDaemon else {
             respond("error", reason: "FORBIDDEN")
@@ -1007,6 +1101,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = self.sendDesktopRequest(request, identity: identity)
                 DispatchQueue.main.async {
+                    guard lifetime.isCurrent else { respond("cancelled"); return }
                     guard result["ok"] as? Bool == true, let file = result["file"] as? String,
                           file.hasPrefix("/"), let dev = result["device"] as? NSNumber, let ino = result["inode"] as? NSNumber else {
                         respond("error", reason: "DOWNLOAD_LOCATION_UNAVAILABLE")
@@ -1053,8 +1148,16 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                     respond("accepted")
                     return
                 }
-                guard let challenge = prepared["challenge"] as? String, let name = prepared["name"] as? String,
-                      hostWindow.isVisible else {
+                guard let challenge = prepared["challenge"] as? String else {
+                    self.eulaInProgress = false
+                    respond("error", reason: "EULA_CONFIRMATION_EXPIRED")
+                    return
+                }
+                guard lifetime.isCurrent, let name = prepared["name"] as? String, hostWindow.isVisible else {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let payload = request.merging(["action": "eula.cancel", "challenge": challenge]) { _, new in new }
+                        _ = self.sendDesktopRequest(payload, identity: identity)
+                    }
                     self.eulaInProgress = false
                     respond("error", reason: "EULA_CONFIRMATION_EXPIRED")
                     return
@@ -1066,12 +1169,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 alert.addButton(withTitle: "我同意")
                 alert.addButton(withTitle: "查看官方协议")
                 alert.beginSheetModal(for: hostWindow) { choice in
-                    let accepted = choice == .alertSecondButtonReturn
-                    if choice == .alertThirdButtonReturn,
+                    let accepted = lifetime.isCurrent && choice == .alertSecondButtonReturn
+                    if lifetime.isCurrent, choice == .alertThirdButtonReturn,
                        let official = URL(string: "https://www.minecraft.net/en-us/eula") {
                         NSWorkspace.shared.open(official)
                     }
                     DispatchQueue.global(qos: .userInitiated).async {
+                        let accepted = accepted && lifetime.isCurrent
                         let payload = request.merging(["action": accepted ? "eula.confirm" : "eula.cancel", "challenge": challenge]) { _, new in new }
                         let result = self.sendDesktopRequest(payload, identity: identity)
                         DispatchQueue.main.async {
@@ -1095,6 +1199,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             return
         }
         backupSaveInProgress = true
+        let lifetime = pageLifetime
         let filename = "mc001-backup-\(backupId.uuidString.lowercased()).tar.gz"
         let panel = NSSavePanel()
         let validator = BackupSavePanelDelegate()
@@ -1118,7 +1223,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             if response == .OK { selected = panel.url }
             else if case let .save(url) = smokeChoice { selected = url }
             else { selected = nil }
-            guard let destinationURL = selected else {
+            guard lifetime.isCurrent, let destinationURL = selected else {
                 self.finishBackupSave(["state": "cancelled"], replyHandler)
                 return
             }
@@ -1170,10 +1275,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func finishTransferBeforeQuitting() -> NSApplication.TerminateReply {
-        guard let backupDownload else { return .terminateNow }
-        backupQuitPending = true
-        backupDownload.cancel()
-        return .terminateLater
+        quitting = true
+        suspendRecovery()
+        let transfer = backupDownload
+        backupQuitPending = transfer != nil
+        invalidatePageOperations()
+        return transfer == nil ? .terminateNow : .terminateLater
     }
 
     private func chooseImportDirectory(_ identity: DaemonIdentity, replyHandler: @escaping (Any?, String?) -> Void) {
@@ -1183,6 +1290,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             return
         }
         directoryPickerInProgress = true
+        let lifetime = pageLifetime
         let panel = NSOpenPanel()
         panel.title = "选择整合包目录"
         panel.prompt = "选择目录"
@@ -1195,7 +1303,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
         panel.beginSheetModal(for: window) { response in
             let selected = response == .OK ? panel.url : smokeChoice
-            guard let url = selected else {
+            guard lifetime.isCurrent, let url = selected else {
                 self.directoryPickerInProgress = false
                 replyHandler(["state": "cancelled"], nil)
                 return
@@ -1203,9 +1311,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             let session = self.token
             DispatchQueue.global(qos: .userInitiated).async {
                 let result: [String: Any]
-                if let id = try? stageImportDirectory(url) {
-                    result = self.sendDesktopRequest(["action": "imports.inspect-directory", "stageId": id,
-                        "sessionToken": session], identity: identity)
+                if let id = try? stageImportDirectory(url, cancelled: { !lifetime.isCurrent }) {
+                    if lifetime.isCurrent {
+                        result = self.sendDesktopRequest(["action": "imports.inspect-directory", "stageId": id,
+                            "sessionToken": session], identity: identity)
+                    } else {
+                        result = ["ok": false, "reason": "IMPORT_SELECTION_EXPIRED"]
+                    }
                     // Only a validated IPC response transfers ownership to the daemon.
                     if result["ok"] as? Bool != true {
                         try? FileManager.default.removeItem(at: URL(fileURLWithPath: runtimeDir)
@@ -1263,7 +1375,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private var activeInstanceMenuContext: InstanceMenuContext? {
-        guard let window, window.isVisible, !window.isMiniaturized, window.isKeyWindow, NSApp.isActive,
+        guard recovery.phase == .ready, !windowClosed, !quitting, let window, window.isVisible, !window.isMiniaturized, window.isKeyWindow, NSApp.isActive,
               window.attachedSheet == nil, !eulaInProgress, !stopInProgress else { return nil }
         return instanceMenuContext
     }
@@ -1287,14 +1399,202 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         instanceMenuContext = nil
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === self.webView, navigation === recoveryNavigation,
+              case .loading(let attempt) = recovery.phase else { return }
+        guard webView.url == ConsoleRecoveryPolicy.url(port: daemonPort) else {
+            failRecovery(attempt)
+            return
+        }
+        recoveryCommitted = true
+    }
+
+    private func recoveryNavigationFailed(_ webView: WKWebView, _ navigation: WKNavigation?) {
+        guard webView === self.webView, navigation === recoveryNavigation,
+              case .loading(let attempt) = recovery.phase else { return }
+        failRecovery(attempt)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        recoveryNavigationFailed(webView, navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        recoveryNavigationFailed(webView, navigation)
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        recoveryNavigationFailed(webView, navigation)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard webView === self.webView, !quitting else { decisionHandler(.cancel); return }
+        if case .loading(let attempt) = recovery.phase, navigationResponse.isForMainFrame,
+           !ConsoleRecoveryPolicy.accepts(navigationResponse.response, port: daemonPort) {
+            decisionHandler(.cancel)
+            failRecovery(attempt)
+            return
+        }
+        decisionHandler(.allow)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        instanceMenuContext = nil
+        guard webView === self.webView, !quitting else { return }
+        emit(["stage": "webview-content-terminated"])
+        retireWebView()
+        token = ""
+        recovery.contentLost()
+        window?.subtitle = "页面已中断，未保存的表单可能丢失"
+        invalidatePageOperations()
+        showRecoveryPanel()
+        beginRecovery()
     }
 
-    private func loadUI() {
+    private func invalidatePageOperations() {
+        pageLifetime.invalidate()
+        instanceMenuContext = nil
+        backupDownload?.cancel()
+        if let sheet = window?.attachedSheet {
+            if let panel = sheet as? NSSavePanel { panel.cancel(nil) }
+            else { window?.endSheet(sheet, returnCode: .cancel) }
+        }
+    }
+
+    private func retireWebView() {
+        let old = webView
+        webView = nil
+        recoveryNavigation = nil
+        recoveryCommitted = false
+        old?.navigationDelegate = nil
+        old?.uiDelegate = nil
+        old?.configuration.userContentController.removeAllScriptMessageHandlers()
+        old?.configuration.userContentController.removeAllUserScripts()
+        old?.stopLoading()
+    }
+
+    private func showRecoveryPanel() {
+        guard let window else { return }
+        let failed = recovery.phase == .failed
+        let title = NSTextField(labelWithString: failed ? "控制台未能恢复" : "正在恢复控制台")
+        title.font = .boldSystemFont(ofSize: 20)
+        var detail = """
+            未保存的表单可能丢失。请核对已提交操作的结果，再决定是否重做。
+            恢复只重新打开本机控制台。游戏服务和后台按原状态运行。
+            """
+        if failed { detail += "\n可以重试，或从应用菜单退出界面。" }
+        let hint = NSTextField(wrappingLabelWithString: detail)
+        let stack = NSStackView(views: [title, hint])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        if failed {
+            let retry = NSButton(title: "重试连接原后台", target: self, action: #selector(retryRecovery))
+            stack.addArrangedSubview(retry)
+        }
+        let panel = NSView(frame: window.contentView?.bounds ?? .zero)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: panel.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: panel.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: panel.leadingAnchor, constant: 24),
+            hint.widthAnchor.constraint(lessThanOrEqualToConstant: 430),
+        ])
+        window.contentView = panel
+    }
+
+    @objc private func retryRecovery() { beginRecovery(manual: true) }
+
+    private func beginRecovery(manual: Bool = false) {
+        guard !quitting, !finished, !stopInProgress, !windowClosed, let window,
+              let attempt = recovery.begin(visible: window.isVisible && !window.isMiniaturized, manual: manual) else { return }
+        showRecoveryPanel()
+        let port = daemonPort
+        guard let owner = verifiedDaemon, let url = ConsoleRecoveryPolicy.url(port: port, path: "/health") else {
+            failRecovery(attempt)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in self?.failRecovery(attempt) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard self.recoveryOwnerMatches(owner, port: port) else {
+                DispatchQueue.main.async { self.failRecovery(attempt) }
+                return
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.httpShouldSetCookies = false
+            config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+                                                "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
+            config.timeoutIntervalForResource = 3
+            let session = URLSession(configuration: config, delegate: RecoveryHealthSession(), delegateQueue: nil)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            session.dataTask(with: request) { data, response, error in
+                defer { session.finishTasksAndInvalidate() }
+                guard error == nil, ConsoleRecoveryPolicy.acceptsHealth(response, data: data, port: port, nonce: owner.nonce),
+                      let sessionToken = self.readTokenStrict(path: runtimeDir + "/session-token"),
+                      self.recoveryOwnerMatches(owner, port: port) else {
+                    DispatchQueue.main.async { self.failRecovery(attempt) }
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard !self.windowClosed, !self.quitting, !self.stopInProgress,
+                          self.recovery.verified(attempt) else { return }
+                    self.token = sessionToken
+                    let web = self.makeWebView()
+                    window.contentView = web
+                    self.recoveryNavigation = self.loadConsole(web)
+                    if self.recoveryNavigation == nil { self.failRecovery(attempt) }
+                }
+            }.resume()
+        }
+    }
+
+    private func recoveryOwnerMatches(_ owner: DaemonIdentity, port: Int) -> Bool {
+        guard let saved = readDaemonIdentity(), saved["pid"] as? Int == Int(owner.pid),
+              saved["port"] as? Int == port, saved["nonce"] as? String == owner.nonce,
+              saved["lstart"] as? String == owner.start, daemonLockMatches(owner.pid), kill(owner.pid, 0) == 0,
+              let start = try? runPS(["ps", "-p", String(owner.pid), "-o", "lstart="])
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return start == owner.start
+    }
+
+    private func failRecovery(_ attempt: UUID) {
+        guard recovery.phase == .checking(attempt) || recovery.phase == .loading(attempt) else { return }
+        recovery.failed(attempt)
+        retireWebView()
+        invalidatePageOperations()
+        token = ""
+        emit(["stage": "webview-recovery-unavailable"])
+        showRecoveryPanel()
+    }
+
+    private func suspendRecovery() {
+        let previous = recovery.phase
+        recovery.suspend()
+        if previous != recovery.phase {
+            retireWebView()
+            invalidatePageOperations()
+            token = ""
+            showRecoveryPanel()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        windowClosed = true
+        suspendRecovery()
+        invalidatePageOperations()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) { beginRecovery() }
+
+    private func makeWebView() -> WKWebView {
+        pageLifetime = ConsolePageLifetime()
         let config = WKWebViewConfiguration()
         if verifiedDaemon != nil {
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "confirmInstanceEula")
@@ -1304,13 +1604,17 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveBackupArchive")
         }
         config.userContentController.addUserScript(
-            WKUserScript(source: authInjectionJS(token: token), injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            WKUserScript(source: authInjectionJS(token: token, port: daemonPort), injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), configuration: config)
         web.navigationDelegate = self
         web.uiDelegate = self
         webView = web
+        return web
+    }
 
+    private func loadUI() {
+        let web = makeWebView()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1319,27 +1623,39 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         )
         window.title = attachedVersionLabel.map { "MC-001 控制台 · \($0)" } ?? "MC-001 控制台"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentView = web
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
         NSApp.activate(ignoringOtherApps: !isSmoke)
 
-        let url = URL(string: "http://127.0.0.1:\(daemonPort)/app/")!
-        web.load(URLRequest(url: url))
+        _ = loadConsole(web)
+    }
+
+    private func loadConsole(_ web: WKWebView) -> WKNavigation? {
+        guard let url = ConsoleRecoveryPolicy.url(port: daemonPort) else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
         emit(["stage": "webview-load", "url": url.absoluteString])
+        return web.load(request)
     }
 
     func restoreMainWindow(_ app: NSApplication) {
         // AppKit counts minimized windows as visible in the reopen callback.
         // Use the retained window's actual state and keep its WebView session.
-        guard let window else { return }
+        guard let window, !quitting else { return }
         if smokeReopen && reopenSmokeStarted {
             emit(["stage": "system-reopen", "miniaturized": window.isMiniaturized, "visible": window.isVisible])
+        }
+        if windowClosed {
+            windowClosed = false
+            pageLifetime = ConsolePageLifetime()
         }
         app.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        beginRecovery()
     }
 
     @MainActor
@@ -1603,8 +1919,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, !quitting else { return }
+        let recovered: Bool
+        if case .loading(let attempt) = recovery.phase {
+            guard navigation === recoveryNavigation, recoveryCommitted else { return }
+            recovery.completed(attempt)
+            recoveryNavigation = nil
+            recoveryCommitted = false
+            emit(["stage": "webview-recovered"])
+            recovered = true
+        } else {
+            recovered = false
+        }
         emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
-        guard isSmoke else { return }
+        guard isSmoke, !recovered else { return }
         if let instance = env["MC001_SHELL_SMOKE_BACKUP_INSTANCE"], UUID(uuidString: instance) != nil,
            let backup = env["MC001_SHELL_SMOKE_BACKUP_ID"], UUID(uuidString: backup) != nil {
             Task { @MainActor in
@@ -1699,9 +2027,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(smokeHoldMs) / 1000.0) {
+            guard webView === self.webView, !self.quitting else { return }
             webView.evaluateJavaScript(
                 "({title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 400), theme: document.documentElement.dataset.theme || null, eulaBridge: typeof window.webkit?.messageHandlers?.confirmInstanceEula?.postMessage === 'function'})"
             ) { value, error in
+                guard webView === self.webView, !self.quitting else { return }
                 if let dict = value as? [String: Any] {
                     emit(["stage": "smoke-check", "title": dict["title"] ?? "", "text": dict["text"] ?? "", "theme": dict["theme"] ?? "", "eulaBridge": dict["eulaBridge"] ?? false])
                     let text = (dict["text"] as? String) ?? ""
@@ -1739,6 +2069,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     // 安全导航：主窗口只允许本机后端同源；外链交给系统默认浏览器，不在 WebView 内打开。
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard webView === self.webView, !quitting else { decisionHandler(.cancel); return }
+        if case .loading = recovery.phase {
+            decisionHandler(recovery.authorize(navigationAction.request, port: daemonPort,
+                mainFrame: navigationAction.targetFrame?.isMainFrame == true) ? .allow : .cancel)
+            return
+        }
         guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
             return
@@ -1759,6 +2095,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard webView === self.webView, !quitting, recovery.phase == .ready else { return nil }
         if let url = navigationAction.request.url, url.scheme == "http" || url.scheme == "https" {
             emit(["stage": "external-link", "url": url.absoluteString, "action": "open-in-default-browser"])
             NSWorkspace.shared.open(url)
@@ -1794,12 +2131,14 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
 }
 
-func authInjectionJS(token: String) -> String {
+func authInjectionJS(token: String, port: Int) -> String {
     let data = try? JSONSerialization.data(withJSONObject: [token], options: [])
     let array = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
     let jsonToken = String(array.dropFirst().dropLast())
     return """
     (() => {
+      if (location.origin !== 'http://127.0.0.1:\(port)' ||
+          (location.pathname !== '/app' && !location.pathname.startsWith('/app/'))) return;
       const token = \(jsonToken);
       const originalFetch = window.fetch;
       window.fetch = function(input, init) {
@@ -1862,7 +2201,8 @@ application.run()
 // child lookups inside directory handles even if the source is renamed during a copy.
 private struct DirectorySelectionError: Error {}
 
-private func stageImportDirectory(_ source: URL) throws -> String {
+private func stageImportDirectory(_ source: URL, cancelled: () -> Bool = { false }) throws -> String {
+    guard !cancelled() else { throw DirectorySelectionError() }
     let manager = FileManager.default
     let id = UUID().uuidString.lowercased()
     let root = URL(fileURLWithPath: runtimeDir, isDirectory: true)
@@ -1898,6 +2238,7 @@ private func stageImportDirectory(_ source: URL) throws -> String {
         try buffer.withUnsafeMutableBytes { buffer in
             guard let base = buffer.baseAddress else { throw DirectorySelectionError() }
             while true {
+                guard !cancelled() else { throw DirectorySelectionError() }
                 let n = read(input, base, buffer.count)
                 if n < 0 && errno == EINTR { continue }
                 if n == 0 { break }
@@ -1923,6 +2264,7 @@ private func stageImportDirectory(_ source: URL) throws -> String {
         defer { closedir(dir) }
         while true {
             errno = 0
+            guard !cancelled() else { throw DirectorySelectionError() }
             guard let entry = readdir(dir) else {
                 if errno != 0 { throw DirectorySelectionError() }
                 break
