@@ -3,6 +3,7 @@
 // failure rate limiting, per-session instance ACL and bounded SSE are baseline.
 import http from 'node:http';
 import { createHash } from 'node:crypto';
+import { staticEncoding } from './static-encoding.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1310,15 +1311,31 @@ function serveStatic(req, res, url) {
   } catch {
     throw ERRORS.PATH_ESCAPE({ path: relative });
   }
+  const key = path.relative(STATIC_DIR, file).split(path.sep).join('/');
+  if (/^encoded(?:\/|$)/i.test(key) || /\.gz$/i.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
   if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
   if (!fs.existsSync(file)) {
     // SPA fallback for client-side routes (never for asset-like paths).
     if (path.extname(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
     file = path.join(STATIC_DIR, 'index.html');
   }
-  const stat = fs.statSync(file);
   const ext = path.extname(file).toLowerCase();
-  const immutable = relative.startsWith('/assets/') || /-[A-Za-z0-9]{8,}\./.test(path.basename(file));
+  const immutable = ext !== '.html' && (key.startsWith('assets/') || /-[A-Za-z0-9_-]{8,}\./.test(path.basename(file)));
+  if (/^assets\/[\w.-]+\.(?:js|css)$/.test(key) && (ext === '.js' || ext === '.css')) {
+    res.setHeader('vary', 'Accept-Encoding, Origin');
+    const compressed = resolveInside(STATIC_DIR, 'encoded/' + key + '.gz');
+    const available = fs.statSync(compressed, { throwIfNoEntry: false })?.isFile() === true;
+    const encoding = staticEncoding(req.headers['accept-encoding'], available);
+    if (encoding === null) {
+      res.writeHead(406, { 'cache-control': 'no-store', 'content-length': 0 });
+      return res.end();
+    }
+    if (encoding === 'gzip') {
+      file = compressed;
+      res.setHeader('content-encoding', 'gzip');
+    }
+  }
+  const stat = fs.statSync(file);
   res.writeHead(200, {
     'content-type': MIME[ext] ?? 'application/octet-stream',
     'content-length': stat.size,
@@ -1329,7 +1346,10 @@ function serveStatic(req, res, url) {
     ...(ext === '.html' && { 'referrer-policy': 'same-origin' }),
   });
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(file).pipe(res);
+  const stream = fs.createReadStream(file);
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
 }
 
 function sendJson(res, status, body, requestId) {

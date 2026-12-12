@@ -1,5 +1,6 @@
 /// <reference types="vitest/config" />
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
@@ -35,7 +36,22 @@ if (!token) {
 }
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: "precompress-console-assets",
+    apply: "build",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      // Keep the public asset list and HTML references unchanged. The desktop
+      // package hashes the whole dist tree, including these representations.
+      for (const output of Object.values(bundle)) {
+        if (!/^assets\/[\w.-]+\.(?:js|css)$/.test(output.fileName)) continue;
+        const source = output.type === "chunk" ? output.code : output.source;
+        const compressed = gzipSync(source, { level: 9 });
+        if (compressed.length >= Buffer.byteLength(source)) continue;
+        this.emitFile({ type: "asset", fileName: "encoded/" + output.fileName + ".gz", source: compressed });
+      }
+    },
+  }],
   server: {
     host: "127.0.0.1",
     port: 5199,
