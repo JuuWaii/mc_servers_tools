@@ -1170,33 +1170,39 @@ export class ProcessManager {
 
   async consoleCommand(instanceId, line, { expect = null, timeoutMs = 10000, expectedRec = null, hotOwner = null, signal = null } = {}) {
     const buffer = this.logBuffer(instanceId);
-    let cursor = buffer.seq;
     signal?.throwIfAborted();
-    this.writeConsole(instanceId, line, { expectedRec, hotOwner });
-    const deadline = Date.now() + timeoutMs;
+    // A burst may evict an ACK before the next process/abort check. Observe
+    // only this buffer, retaining at most the reply tail and the first match.
     const collected = [];
-    const matches = (text) => {
-      if (!expect) return false;
-      if (typeof expect === 'function') return Boolean(expect(text));
-      return expect.test(text);
-    };
-    while (Date.now() < deadline) {
-      signal?.throwIfAborted();
-      if (expectedRec && this.children.get(instanceId) !== expectedRec) {
-        throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝确认 console 命令', { status: 409 });
+    let match = null;
+    let failure = null;
+    const unsubscribe = buffer.observe(entry => {
+      if (match || failure) return;
+      collected.push(entry.line);
+      if (collected.length > MAX_CONSOLE_REPLY_LINES) collected.shift();
+      if (!expect || entry.truncated || (hotOwner && entry.stream !== 'stdout')) return;
+      try {
+        if (typeof expect === 'function' ? expect(entry.line) : expect.test(entry.line)) match = entry;
+      } catch (error) {
+        failure = error;
       }
-      const lines = buffer.since(cursor);
-      for (const entry of lines) {
-        cursor = entry.seq;
-        collected.push(entry.line);
-        if (collected.length > MAX_CONSOLE_REPLY_LINES) collected.shift();
-        if (!entry.truncated && (!hotOwner || entry.stream === 'stdout') && matches(entry.line)) {
-          return { matched: true, output: collected.join('\n'), line: entry.line, seq: entry.seq, timedOut: false };
+    });
+    try {
+      this.writeConsole(instanceId, line, { expectedRec, hotOwner });
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        signal?.throwIfAborted();
+        if (expectedRec && this.children.get(instanceId) !== expectedRec) {
+          throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝确认 console 命令', { status: 409 });
         }
+        if (failure) throw failure;
+        if (match) return { matched: true, output: collected.join('\n'), line: match.line, seq: match.seq, timedOut: false };
+        await new Promise((r) => setTimeout(r, 100));
       }
-      await new Promise((r) => setTimeout(r, 100));
+      return { matched: false, output: collected.join('\n'), timedOut: true };
+    } finally {
+      unsubscribe();
     }
-    return { matched: false, output: collected.join('\n'), timedOut: true };
   }
 
   requireChildren(instanceId) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LogBuffer, MAX_LOG_LINE_BYTES } from '../runtime/log-buffer.js';
+import { LogBuffer, MAX_LOG_BUFFER_BYTES, MAX_LOG_LINE_BYTES } from '../runtime/log-buffer.js';
 import { ProcessManager } from '../runtime/process-manager.js';
 import { EventBus } from '../server/events.js';
 
@@ -133,4 +133,145 @@ test('disk limits include line framing and remain enforced when rotation cannot 
   assert.deepEqual(fs.readFileSync(obstructed), prior);
   assert.equal(log.info().disk.dropped, 1);
   assert.equal(log.info().disk.errors, 1);
+});
+
+test('byte eviction removes as many complete rows as necessary, then returns to the normal line window', () => {
+  const buffer = new LogBuffer();
+  const full = '🧱'.repeat(2048);
+  buffer.appendBatch('stdout', Array(512).fill('🧱'));
+  buffer.appendBatch('stdout', Array(1023).fill(full));
+  buffer.append('stderr', '界'.repeat(2048));
+  assert.equal(buffer.info().bytes, 8 * 1024 * 1024);
+  assert.equal(buffer.info().dropped, 0);
+  buffer.append('stdout', full);
+  assert.equal(buffer.info().firstSeq, 514);
+  assert.equal(buffer.info().dropped, 513);
+  assert.equal(buffer.info().bytes, MAX_LOG_BUFFER_BYTES - 2048);
+  assert.equal(buffer.info().truncated, 0);
+  assert.equal(buffer.since(1535)[0].stream, 'stderr');
+  for (let i = 0; i < 4300; i++) buffer.append('stdout', '字' + i);
+  const rows = buffer.since();
+  const info = buffer.info();
+  assert.equal(rows.length, 2000);
+  assert.equal(info.bytes, rows.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0));
+  assert.equal(info.dropped, info.lastSeq - rows.length);
+  assert.deepEqual(buffer.since(info.firstSeq - 50), rows);
+  assert.deepEqual(buffer.since(info.lastSeq - 700), rows.slice(-700));
+  assert.deepEqual(buffer.since(info.lastSeq + 1), []);
+  assert.ok(rows.every((entry, i) => entry.seq === info.firstSeq + i && entry.line === '字' + (2300 + i)));
+});
+
+test('a batch larger than the byte window still publishes and persists every line; replay shares retained payloads', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-log-bytes-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bus = new EventBus();
+  const pm = new ProcessManager({ bus, dataDir: dir });
+  const ring = pm.logBuffer('A');
+  const file = path.join(dir, 'console.log');
+  ring.enableDisk(file, { maxBytes: 12 * 1024 * 1024 });
+  pm.appendLog('B', 'stderr', 'peer');
+  const peer = pm.logBuffer('B').info();
+  let seen = 0;
+  const unsub = bus.subscribe(event => {
+    assert.equal(event.topic, 'log.line');
+    assert.equal(event.instanceId, 'A');
+    assert.equal(event.data.seq, ++seen);
+    assert.equal(event.data.truncated, true);
+    assert.equal(event.data.line.includes('\uFFFD'), false);
+    assert.equal(Buffer.byteLength(event.data.line), MAX_LOG_LINE_BYTES);
+  });
+  t.after(unsub);
+  const count = 1100;
+  const input = Buffer.from(('a'.repeat(2) + '界'.repeat(2800) + '\r\n').repeat(count));
+  pm.onChunk('A', 'stdout', input);
+  assert.equal(seen, count);
+  assert.equal(fs.statSync(file).size, ring.info().disk.bytes);
+  assert.equal(fs.readFileSync(file, 'utf8').split('\n').length, count + 1);
+  assert.equal(ring.info().bytes, MAX_LOG_BUFFER_BYTES);
+  assert.equal(ring.info().truncated, count);
+  assert.equal(ring.info().dropped, count - 1024);
+  assert.equal(ring.info().firstSeq, count - 1024 + 1);
+  assert.equal(ring.info().lastSeq, count);
+  const rows = ring.since();
+  const events = bus.since(0);
+  assert.equal(events.length, 1000);
+  for (const event of events) assert.equal(event.data, rows[event.data.seq - ring.info().firstSeq]);
+  assert.deepEqual(pm.logBuffer('B').info(), peer);
+});
+
+test('split CRLF, malformed UTF-8 expansion and truncation markers are charged by final UTF-8 bytes', t => {
+  const { manager } = processFixture(t);
+  const ring = manager.logBuffer('fixture');
+  const write = bytes => manager.onChunk('fixture', 'stdout', bytes);
+  const exact = '🧱'.repeat(2048);
+  write(Buffer.from(exact + '\r'));
+  write(Buffer.from('\n' + exact + '🧱\r'));
+  write(Buffer.from('\n'));
+  write(Buffer.alloc(3000, 0xff));
+  write(Buffer.from('\n'));
+  const rows = ring.since();
+  assert.equal(rows[0].line, exact);
+  assert.equal(rows[0].truncated, undefined);
+  assert.ok(rows[1].line.endsWith(' [truncated]') && !rows[1].line.includes('\uFFFD'));
+  assert.equal(rows[2].truncated, true);
+  assert.ok(rows.every(row => Buffer.byteLength(row.line) <= MAX_LOG_LINE_BYTES));
+  assert.equal(ring.info().bytes, rows.reduce((n, row) => n + Buffer.byteLength(row.line), 0));
+  assert.equal(ring.info().truncated, 2);
+});
+
+test('a valid stdout save acknowledgement survives eviction between console polls', async t => {
+  const { manager } = processFixture(t);
+  const id = 'hot';
+  const ring = new LogBuffer();
+  manager.logs.set(id, ring);
+  const rec = {};
+  manager.children.set(id, rec);
+  const ack = '[Server thread/INFO]: Saved the game';
+  manager.appendLog(id, 'stdout', ack);
+  manager.writeConsole = () => {
+    manager.appendLog(id, 'stderr', ack);
+    manager.appendLog(id, 'stdout', ack + '界'.repeat(3000));
+    manager.appendLog(id, 'stdout', ack);
+    const batch = Buffer.from(('x'.repeat(MAX_LOG_LINE_BYTES) + '\n').repeat(128));
+    for (let i = 0; i < 8; i++) manager.onChunk(id, 'stdout', batch);
+  };
+  const result = await manager.consoleCommand(id, 'save-all flush', {
+    expect: /^\[Server thread\/INFO\]: Saved the game/, hotOwner: {}, expectedRec: rec, timeoutMs: 250,
+  });
+  assert.equal(ring.info().firstSeq, 5);
+  assert.equal(result.matched, true);
+  assert.equal(result.seq, 4);
+  assert.equal(result.line, ack);
+});
+
+test('console observations release on errors and cannot confirm a replaced process or cancelled request', async t => {
+  const { manager } = processFixture(t);
+  const rec = {};
+  const id = 'pending';
+  const controller = new AbortController();
+  let inspected = 0;
+  const options = {
+    expectedRec: rec, hotOwner: {}, timeoutMs: 500, signal: controller.signal,
+    expect(text) { inspected++; return text === 'ack'; },
+  };
+  manager.children.set(id, rec);
+  manager.writeConsole = () => { throw Error('write failed'); };
+  await assert.rejects(manager.consoleCommand(id, 'test', options), /write failed/);
+  manager.appendLog(id, 'stdout', 'ignore');
+  assert.equal(inspected, 0);
+  manager.writeConsole = () => {
+    manager.appendLog('other', 'stdout', 'ack');
+    manager.appendLog(id, 'stdout', 'ack');
+    manager.children.set(id, {});
+  };
+  await assert.rejects(manager.consoleCommand(id, 'test', options), { code: 'STORAGE_HOT_PROCESS_CHANGED' });
+  assert.equal(inspected, 1);
+  manager.children.set(id, rec);
+  manager.writeConsole = () => {
+    manager.appendLog(id, 'stdout', 'candidate');
+    controller.abort();
+  };
+  await assert.rejects(manager.consoleCommand(id, 'test', options), { name: 'AbortError' });
+  manager.appendLog(id, 'stdout', 'ignore');
+  assert.equal(inspected, 2);
 });
