@@ -130,15 +130,28 @@ function headerValue(headers, name) {
   return headers[name] ?? headers[name.toLowerCase()] ?? null;
 }
 
+// Normalize caller cancellation at the source boundary, including native
+// AbortError, custom reasons and socket errors raised by destroying a stream.
+function abortError(signal) {
+  if (signal.reason?.name === "TimeoutError" || signal.reason?.code === "TIMEOUT") {
+    return new SourcePolicyError("TIMEOUT", "request timed out");
+  }
+  return new SourcePolicyError("CANCELED", "request aborted");
+}
+
+export function throwIfSourceAborted(signal) {
+  if (signal?.aborted) throw abortError(signal);
+}
+
 function createTimeout(signal, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort(new SourcePolicyError("TIMEOUT", `request timed out after ${timeoutMs}ms`));
   }, timeoutMs);
   timer.unref?.();
-  const onAbort = () => controller.abort(signal.reason);
+  const onAbort = () => controller.abort(abortError(signal));
   if (signal) {
-    if (signal.aborted) controller.abort(signal.reason);
+    if (signal.aborted) controller.abort(abortError(signal));
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   return {
@@ -258,19 +271,29 @@ export async function safeGet(rawUrl, {
   const chain = [];
   let current = rawUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    signal?.throwIfAborted();
+    throwIfSourceAborted(signal);
     const v = validateUrl(current, allowedHosts);
     if (!v.ok) {
       throw new SourcePolicyError("URL_NOT_ALLOWED", v.problems.join("; "), {
         url: current, problems: v.problems,
       });
     }
-    await resolvePublicAddresses(v.host, resolver);
-    signal?.throwIfAborted();
-    chain.push(current);
-    const res = await requestImpl(current, {
-      allowedHosts, headers, timeoutMs, signal, resolver, userAgent, streamingBody,
-    });
+    let res;
+    try {
+      await resolvePublicAddresses(v.host, resolver);
+      throwIfSourceAborted(signal);
+      chain.push(current);
+      res = await requestImpl(current, {
+        allowedHosts, headers, timeoutMs, signal, resolver, userAgent, streamingBody,
+      });
+    } catch (error) {
+      throwIfSourceAborted(signal);
+      throw error;
+    }
+    if (signal?.aborted) {
+      res.stream?.destroy?.();
+      throw abortError(signal);
+    }
     if (res.status >= 300 && res.status < 400) {
       const loc = headerValue(res.headers, "location");
       res.stream?.resume?.();
@@ -396,7 +419,7 @@ export async function downloadVerified(rawUrl, {
   if (idleTimeoutMs !== undefined && (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2147483647)) {
     throw new SourcePolicyError("BAD_ARGUMENT", "invalid idleTimeoutMs");
   }
-  signal?.throwIfAborted();
+  throwIfSourceAborted(signal);
   const expected = {};
   for (const algo of ["sha256", "sha512", "sha1", "md5"]) {
     if (hashes[algo]) expected[algo] = String(hashes[algo]).toLowerCase();
@@ -468,10 +491,10 @@ export async function downloadVerified(rawUrl, {
   const interrupt = () => stream.destroy?.();
   try {
     signal?.addEventListener("abort", interrupt, { once: true });
-    signal?.throwIfAborted();
+    throwIfSourceAborted(signal);
     if (append) {
       for await (const chunk of createReadStream(tmp)) {
-        signal?.throwIfAborted();
+        throwIfSourceAborted(signal);
         for (const d of Object.values(digests)) d.update(chunk);
       }
       fh = await open(tmp, fsConstants.O_WRONLY | fsConstants.O_APPEND);
@@ -485,7 +508,7 @@ export async function downloadVerified(rawUrl, {
       }, idleTimeoutMs);
     }
     for await (const chunk of stream) {
-      signal?.throwIfAborted();
+      throwIfSourceAborted(signal);
       if (!chunk.length) continue;
       idleTimer?.refresh();
       bytes += chunk.length;
@@ -499,7 +522,7 @@ export async function downloadVerified(rawUrl, {
     }
     clearTimeout(idleTimer);
     if (idleError) throw idleError;
-    signal?.throwIfAborted();
+    throwIfSourceAborted(signal);
     if (expected.size !== undefined && bytes !== expected.size) {
       throw new SourcePolicyError("SIZE_MISMATCH", `size ${bytes} != expected ${expected.size}`);
     }
@@ -517,14 +540,14 @@ export async function downloadVerified(rawUrl, {
     await fh.sync();
     await fh.close();
     fh = undefined;
-    signal?.throwIfAborted();
+    throwIfSourceAborted(signal);
     await rename(tmp, dest);
     return {
       ok: true, url: rawUrl, finalUrl, chain, dest, size: bytes, hashes: observed,
       resumedFrom: start, verifiedAt: new Date().toISOString(),
     };
   } catch (error) {
-    const e = idleError ?? error;
+    const e = idleError ?? (signal?.aborted ? abortError(signal) : error);
     interrupt();
     if (fh) await fh.close().catch(() => {});
     if (keepPartial && bytes > 0 && !signal?.aborted) {

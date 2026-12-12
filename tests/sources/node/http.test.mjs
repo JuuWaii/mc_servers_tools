@@ -199,3 +199,49 @@ test("verified streaming bodies outlive the header deadline while bytes arrive",
   assert.equal(result.size, body.length);
   assert.deepEqual(await readFile(dest), body);
 });
+
+test("pre-cancel, header abort and destroyed body all report CANCELED without retaining a partial", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mc-source-abort-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const phase of ["pre", "headers", "body"]) {
+    const controller = new AbortController();
+    if (phase === "pre") controller.abort();
+    let requests = 0;
+    const requestImpl = async () => {
+      requests++;
+      if (phase === "headers") {
+        controller.abort(new Error("private reason"));
+        throw Object.assign(new Error("closed"), { code: "ECONNRESET" });
+      }
+      return response(200, "prefix");
+    };
+    await assert.rejects(downloadVerified("https://piston-data.mojang.com/test.jar", {
+      dest: join(dir, "final.jar"), partialPath: join(dir, "partial.jar"), keepPartial: true,
+      allowedHosts: MOJANG_HOSTS, resolver: publicResolver, requestImpl, signal: controller.signal,
+      onProgress: () => controller.abort(), size: 100,
+    }), { code: "CANCELED", message: "request aborted" });
+    assert.equal(requests, phase === "pre" ? 0 : 1);
+    assert.deepEqual(await readdir(dir), []);
+  }
+});
+
+test("a stalled body, external deadline and unrelated disconnect stay distinct from user cancellation", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mc-source-interrupt-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const phase of ["idle", "deadline", "reset"]) {
+    const stream = new Readable({ read() {} });
+    stream.push(Buffer.from("a"));
+    const controller = new AbortController();
+    const requestImpl = async () => ({ status: 200, headers: {}, stream });
+    await assert.rejects(downloadVerified("https://piston-data.mojang.com/test.jar", {
+      dest: join(dir, "final.jar"), allowedHosts: MOJANG_HOSTS, resolver: publicResolver,
+      requestImpl, signal: controller.signal, idleTimeoutMs: 80,
+      onProgress: () => {
+        if (phase === "deadline") controller.abort(new DOMException("deadline", "TimeoutError"));
+        if (phase === "reset") stream.destroy(Object.assign(new Error("reset"), { code: "ECONNRESET" }));
+      },
+    }), { code: phase === "reset" ? "ECONNRESET" : "TIMEOUT" });
+    assert.equal(stream.destroyed, true);
+    assert.deepEqual(await readdir(dir), []);
+  }
+});

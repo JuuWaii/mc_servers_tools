@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { allowedHostsFor } from "./catalog.mjs";
-import { downloadVerified } from "./http.mjs";
+import { downloadVerified, throwIfSourceAborted } from "./http.mjs";
 import { storeArtifact } from "./cache.mjs";
 
 /**
@@ -40,6 +40,7 @@ export async function downloadArtifact({
     err.code = "NO_ALLOWLIST";
     throw err;
   }
+  throwIfSourceAborted(signal);
   await mkdir(downloadsRoot, { recursive: true });
   const tmpDest = join(downloadsRoot, `${randomUUID()}.download`);
   const retryable = (e) => ["NETWORK_ERROR", "TIMEOUT", "ECONNRESET", "HTTP_ERROR"].includes(e?.code);
@@ -48,6 +49,7 @@ export async function downloadArtifact({
   let resumeFrom = null;
   try {
     for (;;) {
+      throwIfSourceAborted(signal);
       attempts += 1;
       try {
         result = await downloadImpl(artifact.url, {
@@ -68,6 +70,7 @@ export async function downloadArtifact({
         });
         break;
       } catch (e) {
+        throwIfSourceAborted(signal);
         if (e.partialPath && e.partialBytes > 0) {
           resumeFrom = { path: e.partialPath, bytes: e.partialBytes };
         }
@@ -81,7 +84,7 @@ export async function downloadArtifact({
       err.code = "HASH_MISMATCH";
       throw err;
     }
-    signal?.throwIfAborted();
+    throwIfSourceAborted(signal);
     beforeStore?.();
     const stored = await storeArtifact({
       root: cacheRoot,
