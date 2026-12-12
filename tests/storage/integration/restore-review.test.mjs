@@ -48,6 +48,7 @@ test('restore review is read-only, identifies recorded and live worlds, and bloc
   assert.equal(ready.canRestore, true);
   assert.equal(ready.source.name, 'Captured survival');
   assert.equal(ready.target.name, 'Current survival');
+  assert.equal(ready.target.folderName, 'world');
   assert.equal(ready.source.createdAtMs, snapshot.createdAtMs);
   assert.equal(ready.source.core.type, 'paper');
   assert.equal(ready.source.gameVersion, '1.21.4');

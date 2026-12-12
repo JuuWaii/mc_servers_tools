@@ -56,14 +56,14 @@ describe("ArchivePanel historical snapshot UX", () => {
   it("shows historical world/core and uses manifest.totalBytes (legacy sizeBytes fallback)", async () => {
     const api = makeApi();
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     await waitFor(() => expect(within(backupSection).getByText("旧世界")).toBeInTheDocument());
     expect(within(backupSection).getByText("world")).toBeInTheDocument();
     expect(within(backupSection).getByText(/paper 1\.21\.4/)).toBeInTheDocument();
     expect(within(backupSection).getByText(/vanilla （核心版本未记录）/)).toBeInTheDocument();
     expect(within(backupSection).getByText("1.5 MiB")).toBeInTheDocument();
     expect(within(backupSection).getByText("2.0 KiB")).toBeInTheDocument();
-    expect(within(backupSection).getByText(/历史元数据缺失；不回填当前世界名称/)).toBeInTheDocument();
+    expect(within(backupSection).getByText("历史世界名称未记录")).toBeInTheDocument();
     // Legacy row must not join the current world name; the current world only appears in the world list.
     expect(within(within(backupSection).getByRole("region", { name: "备份列表" })).queryByText(/CURRENT-WORLD/)).not.toBeInTheDocument();
   });
@@ -72,13 +72,12 @@ describe("ArchivePanel historical snapshot UX", () => {
     const api = makeApi(["queued", "running", "succeeded"]);
     const onNotify = vi.fn();
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />);
-    const worldSection = (await screen.findByText("世界")).closest("section")!;
-    const radio = await within(worldSection).findByRole("radio");
-    fireEvent.click(radio);
+    const worldSection = (await screen.findByRole("heading", { name: "存档操作" })).closest("section")!;
+    await within(worldSection).findByText("目标世界");
     fireEvent.click(within(worldSection).getByRole("button", { name: /创建停服备份/ }));
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(3), { timeout: 6000 });
     expect(onNotify).not.toHaveBeenCalledWith(expect.stringContaining("失败"));
-    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("备份完成（后端 Operation 成功）"));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("备份完成"));
     expect(api.listBackups).toHaveBeenCalledTimes(2); // initial + reload after true terminal
   });
 });
@@ -130,7 +129,7 @@ describe("ArchivePanel deletion protection", () => {
     api.listBackups.mockResolvedValue({ items: [protectedBackup] });
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
     const explain = await screen.findByRole("button", { name: "查看保护原因" });
-    expect(within(explain.closest("tr")!).getByText("该世界最新的可用备份")).toBeVisible();
+    expect(within(explain.closest("article")!).getByText("该世界最新的可用备份")).toBeVisible();
     fireEvent.click(explain);
     const dialog = screen.getByRole("dialog", { name: "备份删除保护" });
     expect(within(dialog).getByText(/为同一世界创建一份新备份/)).toBeVisible();
@@ -157,7 +156,7 @@ describe("ArchivePanel deletion protection", () => {
     expect(within(protectedDialog).getByRole("alert")).toHaveTextContent("已有恢复记录引用这份备份");
     expect(within(protectedDialog).queryByRole("button", { name: "确认删除" })).not.toBeInTheDocument();
     expect(api.deleteBackup).toHaveBeenCalledExactlyOnceWith(instance.id, backup.id);
-    expect((await screen.findByRole("button", { name: "查看保护原因" })).closest("tr")).toHaveTextContent("已有恢复记录引用这份备份");
+    expect((await screen.findByRole("button", { name: "查看保护原因" })).closest("article")).toHaveTextContent("已有恢复记录引用这份备份");
   });
 });
 
@@ -168,7 +167,7 @@ describe("ArchivePanel hot backup", () => {
     const api = makeApi();
     api.getInstanceStorageCapabilities.mockResolvedValueOnce({ hotBackup: true });
     render(<ArchivePanel api={api} meta={meta} instance={running} onNotify={() => {}} />);
-    fireEvent.click(await screen.findByRole("radio", { name: /选择世界 CURRENT-WORLD/ }));
+    await screen.findByText("目标世界");
     fireEvent.click(await screen.findByRole("button", { name: "创建在线备份" }));
     expect(api.getInstanceStorageCapabilities).toHaveBeenCalledWith("inst-1");
     expect(api.createBackup).toHaveBeenCalledWith("inst-1", { worldId: "w-current", mode: "hot", kind: "manual" });
@@ -177,7 +176,7 @@ describe("ArchivePanel hot backup", () => {
   it("requires stopping a running instance when hot backup is unavailable", async () => {
     const api = makeApi();
     render(<ArchivePanel api={api} meta={meta} instance={running} onNotify={() => {}} />);
-    fireEvent.click(await screen.findByRole("radio", { name: /选择世界 CURRENT-WORLD/ }));
+    await screen.findByText("目标世界");
     expect(screen.getByRole("button", { name: "创建停服备份" })).toBeDisabled();
     expect(api.createBackup).not.toHaveBeenCalled();
   });
@@ -193,6 +192,8 @@ it("keeps confirmed game saves and save plans reachable when backup APIs are dis
   fireEvent.click(screen.getByRole("button", { name: "立即保存" }));
   await waitFor(() => expect(onNotify).toHaveBeenCalledWith("游戏已确认保存"));
   expect(saveWorld).toHaveBeenCalledWith(instance.id);
+  fireEvent.click(screen.getByRole("button", { name: "定时计划" }));
+  await screen.findByRole("heading", { name: "自动保存和备份" });
   expect(listSchedules).toHaveBeenCalledWith(instance.id);
   expect(api.listWorlds).not.toHaveBeenCalled();
   expect(api.listBackups).not.toHaveBeenCalled();
@@ -204,7 +205,7 @@ describe("ArchivePanel backup verify status", () => {
   it("does not run automatically; 抽样 sends bounded sample and shows pass counts only", async () => {
     const api = makeApi();
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     await within(backupSection).findByText("旧世界");
     expect(api.verifyBackup).not.toHaveBeenCalled();
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
@@ -218,7 +219,7 @@ describe("ArchivePanel backup verify status", () => {
   it("完整 sends sample=null and labels the result 完整", async () => {
     const api = makeApi();
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getByRole("radio", { name: "完整" }));
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     await waitFor(() => expect(api.verifyBackup).toHaveBeenCalledWith("inst-1", "snapshot-new-123456", { sample: null }));
@@ -233,7 +234,7 @@ describe("ArchivePanel backup verify status", () => {
       manifestShaMatch: true, manifestHashMatch: true, dataOk: false, sample: 20,
     });
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     expect(await within(backupSection).findByText(/未通过（抽样）/)).toBeInTheDocument();
     expect(within(backupSection).getByText(/缺失 1 \/ 不匹配 1/)).toBeInTheDocument();
@@ -244,9 +245,9 @@ describe("ArchivePanel backup verify status", () => {
     const api = makeApi();
     api.verifyBackup.mockRejectedValueOnce(new ApiError({ code: "FORBIDDEN", message: "需要 operate 权限", status: 403 }));
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
-    expect(await within(backupSection).findByRole("alert")).toHaveTextContent(/operate 权限/);
+    expect(await within(backupSection).findByRole("alert")).toHaveTextContent(/需要操作权限/);
     expect(within(backupSection).queryByText(/通过（/)).not.toBeInTheDocument();
   });
 
@@ -254,7 +255,7 @@ describe("ArchivePanel backup verify status", () => {
     const api = makeApi();
     api.verifyBackup.mockResolvedValueOnce({ checkedCount: 1 });
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     expect(await within(backupSection).findByRole("alert")).toHaveTextContent(/ok 必须为布尔值/);
     expect(within(backupSection).queryByText(/通过（/)).not.toBeInTheDocument();
@@ -265,7 +266,7 @@ describe("ArchivePanel backup verify status", () => {
     let resolveVerify: ((value: unknown) => void) | undefined;
     api.verifyBackup.mockReturnValueOnce(new Promise((resolve) => { resolveVerify = resolve; }));
     const { rerender } = render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    const backupSection = (await screen.findByText("备份")).closest("section")!;
+    const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     await waitFor(() => expect(api.verifyBackup).toHaveBeenCalledTimes(1));
     const other = { ...instance, id: "inst-2", name: "另一个实例" } as unknown as InstanceDetail;
@@ -299,7 +300,7 @@ describe("ArchivePanel strict verify response parsing", () => {
       const api = makeApi();
       api.verifyBackup.mockResolvedValueOnce(item.response);
       render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-      const backupSection = (await screen.findByText("备份")).closest("section")!;
+      const backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
       if (item.full) fireEvent.click(within(backupSection).getByRole("radio", { name: "完整" }));
       fireEvent.click((await within(backupSection).findAllByRole("button", { name: "校验" }))[0]!);
       expect(await within(backupSection).findByRole("alert")).toHaveTextContent(item.expected);
@@ -317,14 +318,14 @@ describe("ArchivePanel verify generation A→B→A", () => {
       .mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }))
       .mockReturnValueOnce(new Promise((resolve) => { resolveNew = resolve; }));
     const { rerender } = render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    let backupSection = (await screen.findByText("备份")).closest("section")!;
+    let backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     await waitFor(() => expect(api.verifyBackup).toHaveBeenCalledTimes(1));
 
     const other = { ...instance, id: "inst-2", name: "另一个实例" } as unknown as InstanceDetail;
     rerender(<ArchivePanel api={api} meta={meta} instance={other} onNotify={() => {}} />);
     rerender(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
-    backupSection = (await screen.findByText("备份")).closest("section")!;
+    backupSection = (await screen.findByRole("heading", { name: "备份历史" })).closest("section")!;
     fireEvent.click(within(backupSection).getAllByRole("button", { name: "校验" })[0]!);
     await waitFor(() => expect(api.verifyBackup).toHaveBeenCalledTimes(2));
 
@@ -352,7 +353,9 @@ describe("ArchivePanel target and history scope", () => {
       .mockResolvedValueOnce({ items: [first, second] });
     const props = { api, meta, instance, onNotify: vi.fn() };
     const view = render(<ArchivePanel {...props} />);
-    expect(await screen.findByRole("radio", { name: "选择世界 first" })).toBeChecked();
+    const command = await screen.findByRole("region", { name: "存档操作" });
+    expect(await within(command).findByText("First")).toBeVisible();
+    expect(within(command).queryByRole("radio")).toBeNull();
     expect(screen.queryByRole("radio", { name: "选择世界 second" })).toBeNull();
     expect(screen.getByRole("button", { name: "创建停服备份" })).toBeEnabled();
 
@@ -449,4 +452,24 @@ describe("ArchivePanel restore review", () => {
     expect(screen.getByText("上次恢复尚未确认")).toBeVisible();
     expect(screen.getByRole("button", { name: "确认恢复" })).toBeDisabled();
   });
+});
+
+it("retains the current backup page after an error and safely retries only the failed page", async () => {
+  const api = makeApi();
+  const first = { id: "a", instanceId: instance.id, world: { levelName: "第一页的世界" } };
+  const next = { id: "b", instanceId: instance.id, world: { levelName: "第二页的世界" } };
+  let failures = 0;
+  api.listBackups.mockImplementation((_id, query) => {
+    if (!query.cursor) return Promise.resolve({ items: [first], nextCursor: "next" });
+    if (!failures++) return Promise.reject(new Error("分页查询失败"));
+    return Promise.resolve({ items: [next], nextCursor: null });
+  });
+  render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "加载更多备份" }));
+  expect(await screen.findByText("分页查询失败")).toBeVisible();
+  expect(screen.getByText("第一页的世界")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  expect(await screen.findByText("第二页的世界")).toBeVisible();
+  expect(screen.getByText("第一页的世界")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "加载更多备份" })).toBeNull();
 });

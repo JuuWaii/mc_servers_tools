@@ -1,3 +1,4 @@
+import "./archive.css";
 import { useEffect, useRef, useState } from "react";
 import { exportBackup } from "./backup-export";
 import type { ApiClient } from "../../api/client";
@@ -33,7 +34,7 @@ type VerifyRowState = {
 
 function verifyErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.code === "FORBIDDEN" || error.status === 403) return "需要 operate 权限；校验是 POST 请求，不是无副作用的只读 GET。";
+    if (error.code === "FORBIDDEN" || error.status === 403) return "需要操作权限才能校验备份。";
     return error.message;
   }
   return (error as Error)?.message ?? "校验请求失败";
@@ -127,13 +128,13 @@ function backupCategory(backup: ArchiveBackup): string {
 }
 
 function backupStatus(backup: ArchiveBackup): string {
-  if (backup.state === "failed") return `失败${backup.error?.code ? ` · ${backup.error.code}` : ""}`;
+  if (backup.state === "failed") return "备份失败";
   if (backup.state === "creating") return "创建中";
   if (backup.state === "deleting") return "删除中";
   if (backup.state !== "ready") return "不可用";
-  if (backup.consistency === "quiesced") return "在线一致性";
-  if (backup.consistency === "stopped") return "停服快照";
-  return backup.source === "imported" ? "已导入 · 一致性未知" : "一致性未知";
+  if (backup.consistency === "quiesced") return "在线备份";
+  if (backup.consistency === "stopped") return "停服备份";
+  return "一致性未记录";
 }
 
 function protectionReason(reason: unknown): BackupDeleteProtectionReason | null {
@@ -170,10 +171,14 @@ function backupTotalBytes(backup: ArchiveBackup): number | null {
   return null;
 }
 
-function worldCaptureLabel(capture: string | null | undefined): string {
-  if (capture === "snapshot-meta") return "快照内历史元数据";
-  if (capture === "legacy-missing") return "旧快照：无历史世界元数据";
-  return "历史元数据状态未知";
+const operationStatus: Record<string, string> = {
+  queued: "等待开始", running: "正在处理", succeeded: "已完成", failed: "失败", cancelled: "已取消",
+};
+const operationPhase: Record<string, string> = {
+  scan: "读取世界", verify: "校验文件", pre_restore: "备份当前世界", copy: "复制文件", swap: "替换世界",
+};
+function exactTime(ms: number | null | undefined) {
+  return ms != null ? new Date(ms).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" }) : "时间未记录";
 }
 
 type ArchiveProps = {
@@ -191,11 +196,15 @@ export function ArchivePanel(props: ArchiveProps) {
 
 function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false, onRestoreChange }: ArchiveProps) {
   const backupsEnabled = meta?.capabilities.backups === true;
+  const schedulesEnabled = meta?.capabilities.schedules?.save === true || (backupsEnabled && meta?.capabilities.schedules?.snapshot === true);
+  const [view, setView] = useState<"archives" | "schedules">("archives");
   const [worlds, reloadWorlds] = useAsync<{ items: WorldRecord[] }>(() => backupsEnabled ? api.listWorlds(instance.id) : Promise.resolve({ items: [] }), [api, instance.id, backupsEnabled]);
   const [targetId, setTargetId] = useState("");
   const [op, setOp] = useState<OperationRecord | null>(null);
+  const [opLabel, setOpLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [savingBackup, setSavingBackup] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{ id: string; error: unknown } | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [restore, setRestore] = useState<BackupRecord | null>(null);
   const [restoreError, setRestoreError] = useState<string | null>(null);
@@ -262,15 +271,6 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   const notify = (message: string) => { if (active.current) onNotify(message); };
   const verifyKey = (backupId: string) => `${instance.id}:${backupId}`;
 
-  if (!backupsEnabled) return (
-    <div className="archive">
-      <p className="section-hint">当前环境未启用备份。</p>
-      {meta?.capabilities.actions?.save ? <Button disabled={!canSave || busy} onClick={() => void saveNow()}>立即保存</Button> : null}
-      {error ? <ErrorState error={error} compact /> : null}
-      <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={onNotify} />
-    </div>
-  );
-
   function refreshBackups() {
     backups.refresh();
   }
@@ -283,25 +283,25 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
       try {
         p = await api.getOperation(id);
       } catch (caught) {
-        reportError(new Error(`${label}状态未知：查询 Operation ${id} 失败（${(caught as Error)?.message ?? "unknown"}）；不会把超时当成功。`));
+        reportError(new Error(`暂时无法确认${label}进度。请在任务中查看结果。`));
         return "unknown";
       }
       if (!active.current) return "unknown";
       setOp(p.operation);
       if (TERMINAL_OPERATION_STATES.has(p.operation.state)) {
-        if (p.operation.state === "succeeded") notify(`${label}完成（后端 Operation 成功）`);
-        else if (p.operation.state === "failed") reportError(new Error(`${label}失败：${p.operation.error?.message ?? "unknown"}`));
-        else notify(`${label}已取消（后端 Operation 终态 cancelled）`);
+        if (p.operation.state === "succeeded") notify(`${label}完成`);
+        else if (p.operation.state === "failed") reportError(new Error(`${label}失败。请在任务中查看原因。`));
+        else notify(`${label}已取消`);
         return p.operation.state as "succeeded" | "failed" | "cancelled";
       }
       // queued / running / 其它非终态：继续轮询，绝不提前展示成功。
     }
-    reportError(new Error(`${label}仍在进行或状态未知（Operation ${id}）；不会把轮询窗口结束当成成功。`));
+    reportError(new Error(`${label}仍未确认完成。请在任务中查看结果。`));
     return "unknown";
   }
   async function create() {
     if (!selectedWorld || !canCreate || busy) return;
-    setBusy(true); setError(null); setOp(null);
+    setBusy(true); setError(null); setOp(null); setOpLabel("备份");
     try {
       const r = await api.createBackup(instance.id, hot
         ? { worldId: selectedWorld.id, kind: "manual", mode: "hot" }
@@ -318,7 +318,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   }
   async function doRestore(revision: string) {
     if (!restore || busy || restoreBlocked || !stopped) return;
-    setBusy(true); setRestoreError(null);
+    setBusy(true); setRestoreError(null); setOpLabel("恢复");
     try {
       const r = await api.restoreBackup(instance.id, restore.id, revision);
       if (active.current) onRestoreChange?.();
@@ -375,9 +375,12 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   async function download(backup: ArchiveBackup) {
     await runAction(async () => {
       setSavingBackup(backup.id);
+      setDownloadError(null);
       try {
         const result = await exportBackup(api, instance.id, backup.id);
         notify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
+      } catch (failure) {
+        setDownloadError({ id: backup.id, error: failure });
       } finally {
         setSavingBackup(null);
       }
@@ -440,131 +443,149 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     }
   }
 
+  const navigation = schedulesEnabled ? <nav className="archive-navigation" aria-label="存档功能">
+    <button type="button" aria-pressed={view === "archives"} disabled={busy} onClick={() => setView("archives")}>备份与恢复</button>
+    <button type="button" aria-pressed={view === "schedules"} disabled={busy} onClick={() => { setImportFile(null); setView("schedules"); }}>定时计划</button>
+  </nav> : null;
+
+  if (view === "schedules" && schedulesEnabled) return <div className="archive">
+    {navigation}
+    <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} />
+  </div>;
+
+  if (!backupsEnabled) return <div className="archive">
+    {navigation}
+    <section className="archive-section">
+      <h2>存档操作</h2>
+      <p className="field-hint">当前环境未启用备份。</p>
+      {meta?.capabilities.actions?.save ? <Button disabled={!canSave || busy} onClick={() => void saveNow()}>立即保存</Button> : null}
+      {error ? <ErrorState error={error} compact /> : null}
+    </section>
+  </div>;
+
   return (
     <div className="archive">
-      {running && hot ? <Banner tone="info">本实例支持在线一致性备份。恢复前需要停服。</Banner> : null}
-      {running && !hot ? <Banner tone="warning">当前实例需停服后才能备份或恢复。运行中仍可保存游戏。</Banner> : null}
-      {restoreBlocked ? <Banner tone="warning">世界恢复尚未确认，请保留原世界与暂存目录，在概览核对结果。</Banner>
-        : stopped ? <Banner tone="info">当前可创建一致性停服快照。启动游戏后即可手动保存。</Banner> : null}
-        <section className="ai-pane">
-          <h2 className="section-title">世界</h2>
-          {worlds.status === "loading" ? <Spinner label="读取世界" /> : null}
-          {worlds.status === "error" ? <ErrorState error={worlds.error} onRetry={reloadWorlds} compact /> : null}
-          {worlds.status === "success" && currentWorlds.length === 0 ? <p className="section-hint">当前未找到可以备份的世界。</p> : null}
-          {currentWorlds.length ? (
-            <table className="table"><thead><tr><th>世界</th><th>levelName</th><th>版本</th><th>指纹</th><th>选择</th></tr></thead>
-              <tbody>{currentWorlds.map((w) => <tr key={w.id}><td className="mono">{w.relPath}</td><td>{w.levelName ?? "—"}</td><td>{w.versionName ?? w.dataVersion ?? "—"}</td><td className="mono">{w.levelFingerprint ? `${w.levelFingerprint.slice(0, 10)}…` : "—"}</td><td><input type="radio" name="world" aria-label={`选择世界 ${w.relPath}`} checked={selectedWorld?.id === w.id} disabled={busy} onChange={() => setTargetId(w.id)} /></td></tr>)}</tbody>
-            </table>
-          ) : null}
-          <div className="table-actions">
-            {meta?.capabilities.actions?.save ? <Button onClick={() => void saveNow()} disabled={!canSave || busy}>立即保存</Button> : null}
-            <Button variant="primary" onClick={() => void create()} disabled={!canCreate || busy}>{hot ? "创建在线备份" : "创建停服备份"}</Button>
+      {navigation}
+      {restoreBlocked ? <Banner tone="warning">上次世界恢复尚未确认。请保留现场文件，并到实例概览核对结果。</Banner> : null}
+      <section className="archive-section" aria-labelledby="archive-actions">
+        <header className="archive-section__header">
+          <div>
+            <h2 id="archive-actions">存档操作</h2>
+            <p className="field-hint">{stopped ? "服务器已停止，可以备份当前世界。" : hot
+              ? "服务器运行中，可以创建在线备份。" : "可在游戏运行时保存。请停服后再创建备份。"}</p>
           </div>
-          <p className="field-hint">保存会请求游戏写盘。备份会额外创建可恢复的世界快照。</p>
-          <div className="components__toolbar">
+        </header>
+        {worlds.status === "loading" ? <Spinner label="读取世界" /> : null}
+        {worlds.status === "error" ? <ErrorState error={worlds.error} onRetry={reloadWorlds} compact /> : null}
+        {worlds.status === "success" && !currentWorlds.length ? <p className="field-hint">当前未找到可以备份的世界。</p> : null}
+        {currentWorlds.length === 1 && selectedWorld ? <p className="archive-target">
+          <span>目标世界</span><strong>{selectedWorld.levelName ?? selectedWorld.relPath}</strong>
+        </p> : null}
+        {currentWorlds.length > 1 ? <fieldset className="archive-worlds">
+          <legend>选择目标世界</legend>
+          <div className="archive-worlds__choices">{currentWorlds.map(world => <label key={world.id} className="archive-worlds__choice">
+            <input type="radio" name="world" aria-label={`选择世界 ${world.relPath}`} checked={selectedWorld?.id === world.id} disabled={busy} onChange={() => setTargetId(world.id)} />
+            <span>{world.levelName ?? world.relPath}{world.levelName && world.relPath !== world.levelName ? <small>{world.relPath}</small> : null}</span>
+          </label>)}</div>
+        </fieldset> : null}
+        <div className="archive-actions">
+          <Button variant="primary" onClick={() => void create()} disabled={!canCreate || busy}>{hot ? "创建在线备份" : "创建停服备份"}</Button>
+          {meta?.capabilities.actions?.save ? <Button onClick={() => void saveNow()} disabled={!canSave || busy} title="请求服务器把当前游戏进度写入世界">立即保存</Button> : null}
+        </div>
+        <details className="archive-details">
+          <summary>导入备份文件</summary>
+          <p className="field-hint">选择曾导出的 .tar.gz 备份。导入后可在历史中预检并恢复。</p>
+          <div className="archive-actions archive-import">
             <label className="field"><span className="field__label">选择备份文件</span>
               <input ref={importInput} type="file" accept=".tar.gz,application/gzip" onChange={event => setImportFile(event.target.files?.[0] ?? null)} disabled={busy} />
             </label>
             <Button onClick={() => void upload()} disabled={!selectedWorld || !importFile || busy}>导入备份</Button>
           </div>
-          <p className="field-hint">为导入选择目标世界。经校验的备份会加入历史，覆盖世界需要另行确认。</p>
-        </section>
-        <section className="ai-pane">
-          <h2 className="section-title">备份</h2>
-          <div className="components__toolbar">
-            <label className="field"><span className="field__label">历史世界</span>
-              <select className="field__input" value={historyWorld} onChange={event => setHistoryWorld(event.target.value)}>
-                <option value="">全部世界</option>
-                {(worlds.data?.items ?? []).map(item => <option key={item.id} value={item.id}>
-                  {item.levelName ?? item.relPath}{item.present === false ? "（当前缺失）" : ""}
-                </option>)}
-              </select>
-            </label>
-            <label className="field"><span className="field__label">备份分类</span>
-              <select className="field__input" value={category} onChange={event => setCategory(event.target.value as BackupCategory | "all")}>
-                <option value="all">全部备份</option>
-                {Object.entries(backupCategories).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </select>
-            </label>
-            <Button variant="ghost" disabled={busy} onClick={refreshBackups}>刷新备份</Button>
-          </div>
-          <div className="components__toolbar" role="group" aria-label="校验范围">
-            <span className="field-hint">校验范围</span>
-            <label className="checkline"><input type="radio" name="verify-scope" value="sample" checked={verifyMode === "sample"} onChange={() => setVerifyMode("sample")} />抽样</label>
-            <label className="checkline"><input type="radio" name="verify-scope" value="full" checked={verifyMode === "full"} onChange={() => setVerifyMode("full")} />完整</label>
-            <span className="field-hint">抽样最多 {VERIFY_SAMPLE_LIMIT} 个文件；校验为 POST（需 operate 权限），后端可能确保存储目录存在，但不修改快照/世界内容；UI 只显示计数，不展示文件路径。</span>
-          </div>
+        </details>
+        {op ? <p className="archive-operation" role="status">{opLabel} · {operationStatus[op.state] ?? "等待确认"}
+          {op.progress?.phase && operationPhase[op.progress.phase] ? ` · ${operationPhase[op.progress.phase]}` : ""}
+        </p> : null}
+        {error ? <ErrorState error={error} compact /> : null}
+      </section>
+      <section className="archive-section" aria-labelledby="archive-history">
+        <header className="archive-section__header">
+          <h2 id="archive-history">备份历史</h2>
+          <Button variant="ghost" disabled={busy} onClick={refreshBackups}>刷新备份</Button>
+        </header>
+        <div className="archive-filters">
+          <label className="field"><span className="field__label">历史世界</span>
+            <select className="field__input" value={historyWorld} onChange={event => setHistoryWorld(event.target.value)}>
+              <option value="">全部世界</option>
+              {(worlds.data?.items ?? []).map(item => <option key={item.id} value={item.id}>
+                {item.levelName && item.levelName !== item.relPath ? `${item.levelName}（${item.relPath}）` : item.relPath}{item.present === false ? "（当前缺失）" : ""}
+              </option>)}
+            </select>
+          </label>
+          <label className="field"><span className="field__label">备份分类</span>
+            <select className="field__input" value={category} onChange={event => setCategory(event.target.value as BackupCategory | "all")}>
+              <option value="all">全部备份</option>
+              {Object.entries(backupCategories).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+        </div>
+        <fieldset className="archive-verify">
+          <legend>校验范围</legend>
+          <label className="checkline"><input type="radio" name="verify-scope" value="sample" checked={verifyMode === "sample"} onChange={() => setVerifyMode("sample")} />抽样</label>
+          <label className="checkline"><input type="radio" name="verify-scope" value="full" checked={verifyMode === "full"} onChange={() => setVerifyMode("full")} />完整</label>
+          <span className="field-hint">抽样最多 {VERIFY_SAMPLE_LIMIT} 个文件。</span>
+        </fieldset>
           {backups.status === "loading" ? <Spinner label="读取备份" /> : null}
           {backups.status === "error" ? <ErrorState error={backups.error} onRetry={backups.refresh} compact /> : null}
           {backups.status === "success" && backupRows.length === 0 ? <EmptyState title="暂无备份" description={category === "all" && !historyWorld ? "创建或导入备份后，文件会显示在这里。" : "没有符合当前筛选条件的备份。"} /> : null}
-          {backupRows.length ? (
-            <div className="table-wrap" role="region" aria-label="备份列表" tabIndex={0}>
-              <table className="table"><thead><tr><th>时间</th><th>类型/捕获</th><th>历史世界</th><th>核心/版本</th><th>大小</th><th>ID</th><th>操作</th></tr></thead>
-              <tbody>{backupRows.map((b) => {
-                const world = b.world;
-                const core = b.core;
-                const ready = b.state === "ready";
-                const reason = backupProtection(b);
-                const protection = reason ? protectionMessage(reason, b) : null;
-                return (
-                  <tr key={b.id}>
-                    <td>{formatRelative(b.createdAtMs)}</td>
-                    <td>{backupCategories[backupCategory(b) as BackupCategory] ?? "—"}<br /><span className="field-hint">{backupStatus(b)}</span><br /><span className="field-hint">{worldCaptureLabel(b.worldCapture)}</span></td>
-                    <td>
-                      {world ? (
-                        <span title={world.id ?? undefined}>
-                          {world.levelName ?? "（无名称）"}<br />
-                          <span className="mono">{world.relPath ?? "—"}</span><br />
-                          <span className="field-hint">id {world.id ? `${world.id.slice(0, 10)}…` : "—"} · {world.versionName ?? (world.dataVersion != null ? `dataVersion ${world.dataVersion}` : "版本未知")}</span>
-                        </span>
-                      ) : (
-                        <span title={b.worldId ?? undefined}>
-                          <span className="mono">{b.worldId ? `${b.worldId.slice(0, 10)}…` : "—"}</span><br />
-                          <span className="field-hint">历史元数据缺失；不回填当前世界名称</span>
-                        </span>
-                      )}
-                    </td>
-                    <td>{core?.type ?? "—"} {core?.version?.trim() || (core?.type ? "（核心版本未记录）" : "")}{core?.loader ? ` / ${core.loader}${core.loaderVersion ? ` ${core.loaderVersion}` : ""}` : ""}<br /><span className="field-hint">游戏 {b.gameVersion ?? "未知"}</span></td>
-                    <td>{formatBytes(backupTotalBytes(b))}</td>
-                    <td className="mono" title={b.id}>{b.id.slice(0, 10)}…</td>
-                    <td>
-                      <div className="table-actions">
-                        <Button variant="ghost" disabled={!ready || busy || verifyStates[verifyKey(b.id)]?.status === "checking"} onClick={() => void verifyBackup(b)}>
-                          {verifyStates[verifyKey(b.id)]?.status === "checking" ? "校验中…" : "校验"}
-                        </Button>
-                        <Button variant="ghost" disabled={!ready || busy} onClick={() => void download(b)}>
-                          {savingBackup === b.id ? "正在保存备份…" : "下载备份"}
-                        </Button>
-                        <Button variant="ghost" disabled={!ready || busy} onClick={() => { setRestoreError(null); setRestore(b); }}>恢复…</Button>
-                        <Button variant="ghost" disabled={!ready || busy} onClick={() => openDelete(b)}>
-                          {protection ? "查看保护原因" : "删除…"}
-                        </Button>
-                      </div>
-                      {protection ? <span className="field-hint">{protection.title}</span> : null}
-                      {(() => {
-                        const state = verifyStates[verifyKey(b.id)];
-                        if (!state) return null;
-                        const modeLabel = verifyModeLabel(state.mode);
-                        if (state.status === "checking") return <span className="field-hint" role="status">校验中…</span>;
-                        if (state.status === "ok" && state.summary) return <span className="field-hint" role="status">通过（{modeLabel}）· {state.summary.checkedCount}/{state.summary.fileCount} 个文件</span>;
-                        if (state.status === "failed" && state.summary) return <span className="field-hint" role="status">未通过（{modeLabel}）· 缺失 {state.summary.missingCount} / 不匹配 {state.summary.mismatchCount}</span>;
-                        return <span className="field-hint" role="alert">{state.error ?? "校验结果未知，未确认通过。"}</span>;
-                      })()}
-                    </td>
-                  </tr>
-                );
-              })}</tbody>
-              </table>
-            </div>
-          ) : null}
+        {backupRows.length ? <div className="archive-history-list" role="region" aria-label="备份列表">
+          {backupRows.map(backup => {
+            const world = backup.world;
+            const core = backup.core;
+            const ready = backup.state === "ready";
+            const reason = backupProtection(backup);
+            const protection = reason ? protectionMessage(reason, backup) : null;
+            const verify = verifyStates[verifyKey(backup.id)];
+            const verification = verify?.summary;
+            return <article className="archive-record" key={backup.id}>
+              <div className="archive-record__description">
+                <h3>{world?.levelName ?? world?.relPath ?? "历史世界名称未记录"}</h3>
+                {world?.relPath && world.levelName && world.levelName !== world.relPath ? <p className="field-hint">{world.relPath}</p> : null}
+                <p className="archive-record__data">
+                  <span>{exactTime(backup.createdAtMs)}</span>
+                  <span>{formatBytes(backupTotalBytes(backup))}</span>
+                  <span>{backupCategories[backupCategory(backup) as BackupCategory] ?? "来源未记录"}</span>
+                </p>
+                <p className="field-hint">{[
+                  core?.type && [core.type, core.version?.trim() || "（核心版本未记录）", core.loader, core.loaderVersion].filter(Boolean).join(" "),
+                  backup.gameVersion && `游戏 ${backup.gameVersion}`,
+                  backupStatus(backup),
+                ].filter(Boolean).join(" · ")}</p>
+                {protection ? <p className="archive-record__protection">{protection.title}</p> : null}
+                {downloadError?.id === backup.id ? <ErrorState error={downloadError.error} compact /> : null}
+                {verify?.status === "ok" && verification ? <p className="field-hint" role="status">通过（{verifyModeLabel(verify.mode)}）· {verification.checkedCount}/{verification.fileCount} 个文件</p> : null}
+                {verify?.status === "failed" && verification ? <p className="field-hint" role="status">未通过（{verifyModeLabel(verify.mode)}）· 缺失 {verification.missingCount} / 不匹配 {verification.mismatchCount}</p> : null}
+                {verify?.status === "unknown" ? <p className="field-hint" role="alert">{verify.error ?? "校验结果未确认。"}</p> : null}
+              </div>
+              <div className="archive-record__actions">
+                <Button disabled={!ready || busy} onClick={() => void download(backup)}>
+                  {savingBackup === backup.id ? "正在保存备份…" : "下载备份"}
+                </Button>
+                <Button disabled={!ready || busy} onClick={() => { setRestoreError(null); setRestore(backup); }}>恢复…</Button>
+                <Button variant="ghost" disabled={!ready || busy || verify?.status === "checking"} onClick={() => void verifyBackup(backup)}>
+                  {verify?.status === "checking" ? "校验中…" : "校验"}
+                </Button>
+                <Button variant="ghost" disabled={!ready || busy} onClick={() => openDelete(backup)}>
+                  {protection ? "查看保护原因" : "删除…"}
+                </Button>
+              </div>
+            </article>;
+          })}
+        </div> : null}
           {backups.moreError ? <ErrorState error={backups.moreError} onRetry={() => void backups.loadMore()} compact /> : null}
-          {backups.nextCursor ? <Button variant="ghost" disabled={busy || backups.loadingMore} onClick={() => void backups.loadMore()}>
+          {backups.nextCursor && !backups.moreError ? <Button variant="ghost" disabled={busy || backups.loadingMore} onClick={() => void backups.loadMore()}>
             {backups.loadingMore ? "正在加载…" : "加载更多备份"}
           </Button> : null}
-          {op ? <p className="inline-note" role="status">Operation {op.id}：{op.state}{op.progress?.phase ? ` · ${op.progress.phase}` : ""}{op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""}</p> : null}
-        </section>
-      {error ? <ErrorState error={error} compact /> : null}
-      <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} />
+      </section>
       {restore ? <RestoreBackupDialog key={restore.id} api={api} instance={instance} backupId={restore.id}
         blocked={restoreBlocked} busy={busy} error={restoreError} onResetError={() => setRestoreError(null)}
         onClose={() => setRestore(null)} onConfirm={doRestore} /> : null}

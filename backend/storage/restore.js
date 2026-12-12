@@ -294,6 +294,7 @@ export class RestoreService {
       target: {
         worldId: world.id,
         name: publicLabel(target?.live?.levelName) ?? publicLabel(world.relPath.split('/').at(-1)),
+        folderName: publicLabel(world.relPath.split('/').at(-1)),
         present: target ? target.identity !== null : null,
         worldVersion: publicVersion(target?.live?.versionName),
         dataVersion: publicVersion(target?.live?.dataVersion),

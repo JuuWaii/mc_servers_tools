@@ -844,7 +844,7 @@ export interface RestoreSpace {
 export interface RestoreReview {
   backupId: string;
   source: RestoreReviewWorld & { createdAtMs: number | null; importedAtMs: number | null; sizeBytes: number | null; fileCount: number | null };
-  target: RestoreReviewWorld & { worldId: string; present: boolean | null; protectBeforeRestore: boolean | null };
+  target: RestoreReviewWorld & { worldId: string; folderName?: string | null; present: boolean | null; protectBeforeRestore: boolean | null };
   differences: RestoreDifference[];
   warnings: RestoreDifference[];
   blockers: RestoreBlocker[];
@@ -1000,7 +1000,7 @@ export interface ScheduleRecord {
     worldRelPath?: string;
     mode?: "auto" | "hot" | "stopped";
     clone?: boolean;
-    retention?: { keepLast?: number; maxAgeMs?: number | null } | null;
+    retention?: { keepLast?: number; maxAgeMs?: number | null; maxTotalBytes?: number | null; protectIds?: string[] } | null;
   } | null;
   createdAtMs?: number | null;
   updatedAtMs?: number | null;

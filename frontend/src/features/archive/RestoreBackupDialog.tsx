@@ -1,4 +1,3 @@
-import "./archive.css";
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, RestoreBlocker, RestoreReviewWorld, RestoreSpace } from "../../api/types";
@@ -74,6 +73,11 @@ export function RestoreBackupDialog({ api, instance, backupId, blocked, busy, er
     {check.status === "error" ? <Banner tone="warning" role="alert">无法读取恢复方案。请检查连接，再重新检查。</Banner> : null}
     {!review && check.status !== "error" ? <Spinner label="正在检查恢复方案" /> : null}
     {review ? <>
+      {review.blockers.map(reason => {
+        const [title, next] = blockerText[reason] ?? ["无法确认恢复条件", "请重新检查恢复方案。"];
+        return <Banner key={reason} tone="warning"><strong>{title}</strong><p>{next}</p></Banner>;
+      })}
+      {blocked && !review.blockers.includes("pending") ? <Banner tone="warning">{blockerText.pending.join("。")}</Banner> : null}
       <div className="archive-review__comparison">
         <section>
           <h3>备份来源</h3>
@@ -91,7 +95,7 @@ export function RestoreBackupDialog({ api, instance, backupId, blocked, busy, er
           <h3>恢复目标</h3>
           <dl>
             <dt>实例</dt><dd>{instance.name}</dd>
-            <dt>世界</dt><dd>{review.target.name ?? "未确认"}{review.target.present === false ? "（当前缺失）" : ""}</dd>
+            <dt>世界</dt><dd><span>{review.target.name ?? "未确认"}</span>{review.target.folderName && review.target.folderName !== review.target.name ? <small className="field-hint"> · {review.target.folderName}</small> : null}{review.target.present === false ? "（当前缺失）" : ""}</dd>
             <dt>游戏版本</dt><dd>{review.target.gameVersion ?? "未记录"}</dd>
             <dt>核心</dt><dd>{worldCore(review.target)}</dd>
             <dt>世界版本</dt><dd>{worldVersion(review.target)}</dd>
@@ -106,11 +110,6 @@ export function RestoreBackupDialog({ api, instance, backupId, blocked, busy, er
         {review.space.protection ? <p>保护备份 · {spaceText(review.space.protection)}</p> : null}
         <p className="field-hint">开始恢复后会重新检查空间，并校验全部备份文件。</p>
       </section> : null}
-      {review.blockers.map(reason => {
-        const [title, next] = blockerText[reason] ?? ["无法确认恢复条件", "请重新检查恢复方案。"];
-        return <Banner key={reason} tone="warning"><strong>{title}</strong><p>{next}</p></Banner>;
-      })}
-      {blocked && !review.blockers.includes("pending") ? <Banner tone="warning">{blockerText.pending.join("。")}</Banner> : null}
       {review.differences.length ? <ul className="archive-review__differences" aria-label="版本差异">{review.differences.map((item, index) => <li key={index}>
         {comparisonLabels[item.field.replace(/^snapshot\.meta\./, "")] ?? "备份记录"}
         {item.source != null || item.target != null ? ` · 备份 ${item.source ?? "未记录"} / 目标 ${item.target ?? "未记录"}` : ""}
