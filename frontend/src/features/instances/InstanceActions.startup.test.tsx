@@ -41,7 +41,7 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     const api = makeApi(async () => eligibility());
     renderActions(api, { capabilities: { actions: { start: true, stop: true } } } as unknown as Meta);
     expect(screen.getByRole("button", { name: /^启动$/ })).toBeDisabled();
-    expect(screen.getByText(/未提供启动资格接口/)).toBeInTheDocument();
+    expect(screen.getByText(/当前版本无法检查启动条件/)).toBeInTheDocument();
     expect(screen.queryByText(/Minecraft EULA/)).not.toBeInTheDocument();
     expect(api.getStartupEligibility).not.toHaveBeenCalled();
   });
@@ -90,16 +90,18 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     }
   });
 
-  it("GENERATION_NOT_PENDING 阻止主启动入口并显示保守原因；不显示路径", async () => {
+  it("阻止启动时解释原因和下一步，并提供诊断码", async () => {
     const api = makeApi(async () => eligibility("receipt-1", "sha256:f1", [
       { code: "GENERATION_NOT_PENDING", ok: false, reasonCode: "PENDING_NO_DB_MIGRATION" },
     ]));
     renderActions(api);
     const startButton = await screen.findByRole("button", { name: /^启动$/ });
     expect(startButton).toBeDisabled();
-    expect(screen.getByText(/检测到未完成的生成事务意图/)).toBeInTheDocument();
-    expect(screen.getByText(/启动已阻止/)).toBeInTheDocument();
-    expect(screen.getByText(/实例停止\/运行控制不受影响/)).toBeInTheDocument();
+    expect(screen.getByText("暂时无法启动。")).toBeVisible();
+    expect(screen.getByText(/找不到对应的任务记录/)).toBeVisible();
+    expect(screen.getByText(/请保留迁移记录和备份/)).toBeVisible();
+    await userEvent.click(screen.getByText("诊断信息"));
+    expect(screen.getByText("PENDING_NO_DB_MIGRATION")).toBeVisible();
     expect(screen.queryByText(/\/tmp\/|\/private\/|\/Users\//)).not.toBeInTheDocument();
   });
 
@@ -108,21 +110,27 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     const api = makeApi(async () => eligibility());
     api.getStartupEligibility.mockResolvedValueOnce(eligibility('receipt-1','sha256:f1',[{code:'GENERATION_NOT_PENDING',ok:false,reasonCode:'FINALIZED_UNPROVEN'}]));
     renderActions(api);
-    const refresh = await screen.findByRole('button',{name:'刷新启动资格'});
+    const refresh = await screen.findByRole('button',{name:'重新检查启动条件'});
     expect(screen.getByRole('button',{name:/^启动$/})).toBeDisabled();
     await user.click(refresh);
     await waitFor(()=>expect(screen.getByRole('button',{name:/^启动$/})).toBeEnabled());
     expect(api.performAction).not.toHaveBeenCalled();
   });
 
-  it("generation 阻止不影响运行中实例的停止动作", async () => {
+  it("迁移未完成时可停止实例，重启入口只允许查看原因", async () => {
+    const user = userEvent.setup();
+    const meta = { capabilities: { actions: { start: true, stop: true, restart: true }, startupEligibility: true } } as unknown as Meta;
     const running = { ...instance, state: "running" } as unknown as InstanceDetail;
     const api = makeApi(async () => eligibility("receipt-1", "sha256:f1", [
       { code: "GENERATION_NOT_PENDING", ok: false, reasonCode: "PENDING_GENERATION" },
     ]));
-    render(<InstanceActions api={api} instance={running} meta={baseMeta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-    expect(await screen.findByRole("button", { name: "停止" })).toBeEnabled();
-    expect(screen.getByText(/生成事务仍在进行或未完成/)).toBeInTheDocument();
+    render(<InstanceActions api={api} instance={running} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
+    expect(await screen.findByText("暂时无法重启。")).toBeVisible();
+    expect(screen.getByText(/迁移仍在进行或尚未完成。仍可正常停服/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "重启" }));
+    expect(screen.getByRole("button", { name: "保存并重启" })).toBeDisabled();
+    expect(api.performAction).not.toHaveBeenCalled();
   });
 
   it("legacy backend 缺少 GENERATION_NOT_PENDING 视为可选，不阻止 ready 启动", async () => {
