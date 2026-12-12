@@ -1,6 +1,7 @@
 // Build unsigned .app: fixed Node + LICENSE + hash, whitelisted backend runtime + production dep tree,
 // Web dist, frontend/backend dependency licenses, NOTICE. Validates paths/types; refuses symlink escape.
 import fs from "node:fs";
+import { bundleVersion } from "./bundle-version.mjs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
@@ -171,6 +172,7 @@ const need = (rel) => { const p = path.join(repo, rel); if (!fs.existsSync(p)) {
 need("backend/server/main.js"); need("frontend/dist/index.html");
 need("frontend/dist/LICENSES.txt");
 const backendVersion = JSON.parse(fs.readFileSync(path.join(repo, "backend/package.json"), "utf8")).version;
+const buildVersion = bundleVersion(backendVersion);
 if (!process.env.MC001_BACKEND_CANONICAL) { console.error("refuse: MC001_BACKEND_CANONICAL missing; run through build_and_smoke.sh with explicit canonical file"); process.exit(2); }
 const pinned = JSON.parse(fs.readFileSync(path.join(repo, "desktop/shell/node-versions.json"), "utf8"));
 const shellArch = (bin) => {
@@ -310,7 +312,7 @@ fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encodin
 <key>CFBundleName</key><string>MC-001 控制台</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${backendVersion}</string>
-<key>CFBundleVersion</key><string>${backendVersion.replace(/[^0-9]/g, "")}</string>
+<key>CFBundleVersion</key><string>${buildVersion}</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -373,7 +375,7 @@ if (releaseMode) {
   }
 }
 const notice = [
-  `MC-001 控制台候选版 ${backendVersion}。本包未签名、未公证，构建目标为 macOS 13.0。验收范围见对应发行记录。`,
+  `MC-001 控制台候选版 ${backendVersion}。本包未使用 Developer ID 签名，未经 Apple 公证，构建目标为 macOS 13.0。验收范围见对应发行记录。`,
   `构建时 dev 部署状态为 ${process.env.MC001_DEV_DEPLOY_STATUS ?? `pending-deploy-${backendVersion}`}，dev 版本为 ${process.env.MC001_DEV_DEPLOYED_VERSION ?? "unknown"}。`,
   "此版本的 MC-001 仓库没有单独的项目许可文件。以下许可信息适用于各自的第三方软件。",
   `Node.js ${nodeVersion} ${nodeArch} 及随附组件的许可见 Resources/runtime/LICENSE-node。Node 可执行文件 sha256=${nodeHash}`,
@@ -431,6 +433,7 @@ const treeHash = createHash("sha256").update(treeRows.join("\n")).digest("hex");
 const manifest = {
   schemaVersion: 1,
   appVersion: backendVersion,
+  bundleVersion: buildVersion,
   arch: targetArch,
   verifiedOnHardware: false,
   candidate: backendVersion,

@@ -17,7 +17,7 @@ build_dir="$shell_dir/.build"
 app="$build_dir/$app_name"
 shell_bin="$build_dir/$shell_name"
 output_dir="$build_dir/installers/$arch"
-for output in "$app" "$shell_bin" "$output_dir"; do
+for output in "$app" "$app.manifest.json" "$app.manifest.release.json" "$shell_bin" "$output_dir"; do
   if [ -e "$output" ] || [ -L "$output" ]; then
     printf 'Installer build needs a fresh destination: %s\n' "$output" >&2
     exit 2
@@ -39,31 +39,14 @@ cleanup() {
 trap cleanup EXIT
 
 pins="$shell_dir/node-versions.json"
-read_pin() {
-  /usr/bin/plutil -extract "$1" raw -o - "$pins"
-}
-
-fetch_node() {
-  local catalog_key archive checksum
-  case "$1" in
-    arm64) catalog_key=darwin-arm64 ;;
-    x86_64) catalog_key=darwin-x64 ;;
-    *) return 2 ;;
-  esac
-  archive="$(read_pin "$catalog_key.tar")" || return
-  checksum="$(read_pin "$catalog_key.tarSha256")" || return
-  curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
-    --location --retry 3 --max-time 180 --output "$scratch/$archive" "$(read_pin sourceBase)$archive" || return
-  (cd "$scratch" && printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -) >&2 || return
-  printf '%s\n' "$scratch/$archive"
-}
+source "$shell_dir/node-archive.sh"
 
 host_arch="$(uname -m)"
 if [ "$arch" = arm64 ] && [ "$host_arch" != arm64 ]; then
   printf 'The arm64 bundle requires an Apple Silicon build host.\n' >&2
   exit 2
 fi
-host_archive="$(fetch_node "$host_arch")"
+host_archive="$(fetch_node "$host_arch" "$scratch" "$pins")"
 tar -xf "$host_archive" -C "$scratch"
 node_dir="${host_archive%.tar.xz}"
 export PATH="$node_dir/bin:$PATH"
@@ -72,7 +55,7 @@ if [ "$arch" = x86_64 ]; then
   if [ "$host_arch" = x86_64 ]; then
     export MC001_NODE_X64_TAR="$host_archive"
   else
-    MC001_NODE_X64_TAR="$(fetch_node x86_64)"
+    MC001_NODE_X64_TAR="$(fetch_node x86_64 "$scratch" "$pins")"
     export MC001_NODE_X64_TAR
   fi
   export MC001_SHELL_X64_BIN="$shell_bin"
@@ -111,5 +94,6 @@ mounted=0
 
 (cd "$scratch/artifact" && shasum -a 256 "$dmg" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 mkdir -p "$(dirname "$output_dir")"
-mv "$scratch/artifact" "$output_dir"
+mkdir "$output_dir"
+mv "$scratch/artifact/$dmg" "$scratch/artifact/SHA256SUMS" "$output_dir/"
 printf 'Installer and checksum: %s\n' "$output_dir"
