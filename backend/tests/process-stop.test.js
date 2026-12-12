@@ -381,9 +381,12 @@ const foliaGame = { core: 'folia', mcVersion: '1.21.4' };
 const foliaHash = 'dcf2333211c1468c8eddc482bc8549600818cc661a709124a79c752f8fa2ac3a';
 const foliaReceipt = { provider: 'folia', gameVersion: '1.21.4', artifactSha256: foliaHash };
 const foliaLines = [
-  'Scheduler halted', 'Saved all worlds', 'Saved all player data',
-  'Waiting for I/O tasks to complete...', 'All I/O tasks to complete',
-].map(step => '[01:16:00 INFO]: [RegionShutdownThread] ' + step);
+  '[01:25:53 INFO]: [RegionShutdownThread] Scheduler halted',
+  '[01:25:54 INFO]: [RegionShutdownThread] Saved all worlds',
+  '[01:25:54 INFO]: [RegionShutdownThread] Saved all player data',
+  '[01:25:54 INFO]: Waiting for I/O tasks to complete...',
+  '[01:25:54 INFO]: All I/O tasks to complete',
+];
 const foliaEnd = foliaLines.join('\n');
 
 function pinFolia({ manager, rec, id }) {
@@ -423,6 +426,9 @@ for (const [reason, message, exit = 0] of [
   ['stderr', 'stderr:' + foliaEnd],
   ['missing final drain', foliaLines.slice(0, 4).join('\n')],
   ['player message', foliaEnd.replace('[RegionShutdownThread] Saved all worlds', '<Steve> [RegionShutdownThread] Saved all worlds')],
+  ['false region prefix on I/O wait', foliaEnd.replace('Waiting for I/O', '[RegionShutdownThread] Waiting for I/O')],
+  ['foreign logger on I/O completion', foliaEnd.replace('All I/O', '[Plugin] All I/O')],
+  ['missing player save logger', foliaEnd.replace('[RegionShutdownThread] Saved all player', 'Saved all player')],
   ['out of order', [0, 2, 1, 3, 4].map(i => foliaLines[i]).join('\n')],
   ['failed write', foliaEnd + '\n[01:16:01 ERROR]: Failed to save chunk'],
   ['nonzero exit', foliaEnd, 1],

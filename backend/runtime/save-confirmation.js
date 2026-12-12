@@ -90,13 +90,14 @@ export class SaveConfirmation {
 }
 
 const FOLIA_STEPS = [
-  'Scheduler halted',
-  'Saved all worlds',
-  'Saved all player data',
+  '[RegionShutdownThread] Scheduler halted',
+  '[RegionShutdownThread] Saved all worlds',
+  '[RegionShutdownThread] Saved all player data',
   'Waiting for I/O tasks to complete...',
   'All I/O tasks to complete',
 ];
-const REGION_MESSAGE = /^\[\d{2}:\d{2}:\d{2} INFO\]: \[RegionShutdownThread\] (.+)$/;
+// Only the first three messages include the region thread label.
+const FOLIA_INFO = /^\[\d{2}:\d{2}:\d{2} INFO\]: (.+)$/;
 
 // Observe only the stop request's live stdout. Folia's separate region
 // shutdown thread finishes world and player writes before draining I/O.
@@ -113,9 +114,9 @@ export class FoliaShutdownConfirmation {
   observe({ text, truncated }) {
     if (this.#discard) { this.#discard = false; return; }
     if (this.#step < 0) return;
-    const message = REGION_MESSAGE.exec(text)?.[1];
+    const message = FOLIA_INFO.exec(text)?.[1];
     if (truncated || /^\[\d{2}:\d{2}:\d{2} (?:ERROR|FATAL)\]:/.test(text)
-        || ((message || /^\[\d{2}:\d{2}:\d{2} WARN\]:/.test(text)) && FAILED.test(text))) {
+        || ((message?.startsWith('[RegionShutdownThread] ') || /^\[\d{2}:\d{2}:\d{2} WARN\]:/.test(text)) && FAILED.test(text))) {
       this.#step = -1;
       return;
     }
