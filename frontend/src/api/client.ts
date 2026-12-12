@@ -694,6 +694,10 @@ export class ApiClient {
   }
 
   /** task43：启动资格只读投影；不返回路径/EULA/token；ready 不是启动保证。 */
+  getPortStatus(instanceId: string): Promise<{ configuredPort: number | null; listenPort: number | null; listener: string }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/port-status`, { method: "GET" }, true);
+  }
+
   getStartupEligibility(instanceId: string): Promise<StartupEligibility> {
     return this.request<StartupEligibility>(`/instances/${encodeURIComponent(instanceId)}/startup-eligibility`, { method: "GET" }, true);
   }

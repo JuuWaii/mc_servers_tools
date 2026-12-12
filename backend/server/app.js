@@ -190,6 +190,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
+        canOperateInstances: tokenStore.hasScope(session, 'operate'),
+        canDeleteInstance: tokenStore.hasScope(session, 'admin'),
+        localSession: session.clientName === 'static-local' && session.expiresAtMs === null
+          && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress),
         canCloneInstance: Boolean(services.instanceLocks && services.operations && services.coreReceipts)
           && session.instanceIds === null && tokenStore.hasScope(session, 'operate') && tokenStore.hasScope(session, 'admin'),
         canDownloadCore: session.instanceIds === null && tokenStore.hasScope(session, 'admin') && tokenStore.hasScope(session, 'operate'),
@@ -427,6 +431,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     }
 
     if (parts.length === 5 && parts[4] === 'port-status') {
+      requireScope(session, 'read');
       if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
       requireInstanceAccess(session, instanceId);
       const result = await services.processManager.portStatus(instanceId);
@@ -1151,6 +1156,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       actions: { start: true, stop: true, restart: Boolean(services.processManager?.restart), save: Boolean(services.scheduler), kill: true },
       instanceTasks: Boolean(services.operations?.listForInstance),
       startupEligibility: true,
+      portStatus: Boolean(services.processManager?.portStatus),
       logs: true,
       metrics: true,
       instanceMemory: Boolean(services.processManager?.getMemory),

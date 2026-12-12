@@ -2,6 +2,8 @@
 import { coreLabel } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
 import { BindingDialog } from "./BindingDialog";
+import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
+import { useStartupCheck, type Repairs } from "./useStartupCheck";
 import { InstanceActions } from "./InstanceActions";
 import { InstanceMemoryPanel } from "./InstanceMemoryPanel";
 import { PlayerConsolePanel } from "../players/PlayerConsolePanel";
@@ -20,7 +22,7 @@ import { TAB_IDS, type InstanceFocus, type TabId } from "../../app/router";
 import type { ApiClient } from "../../api/client";
 import { useCallback, useEffect, useState } from "react";
 import { useInstanceMenu, type InstanceMenuAction } from "./instanceMenu";
-import { CapabilityNotice, ErrorState, MetricValue, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
+import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
 import { IconChevronRight, IconRefresh } from "../../components/icons";
 import { Tabs } from "../../components/tabs";
 import { Button } from "../../components/primitives";
@@ -38,9 +40,9 @@ const TAB_LABEL: Record<TabId, string> = {
 
 const TAB_DISABLED_REASON: Record<TabId, string> = {
   overview: "",
-  console: "后端当前版本未实现日志/终端流（meta.capabilities.logs=false、console=false）",
-  components: "后端能力矩阵 components.list=false；当前版本没有可用的组件接口",
-  config: "后端能力矩阵 config/files=false；当前版本不可用",
+  console: "当前管理器未提供日志或终端",
+  components: "当前管理器未提供组件管理",
+  config: "当前管理器未提供配置文件读写",
   properties: "当前后端未提供服务器属性编辑",
   archive: "当前后端未提供存档或存取调度",
   tasks: "当前后端版本未提供实例任务查询",
@@ -52,6 +54,15 @@ const SECTION_TARGETS = {
   players: "online-players-title",
   logs: "instance-logs-title",
 };
+
+function reveal(id: string) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  const container = node.closest("details");
+  if (container) container.open = true;
+  node.focus();
+  node.scrollIntoView?.({ block: "nearest" });
+}
 
 export function InstancePage({
   api,
@@ -79,16 +90,18 @@ export function InstancePage({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [taskForLog, setTaskForLog] = useState<string>();
   const instance = state.data;
+  const check = useStartupCheck(api, instance, meta);
+  const [taskRevision, setTaskRevision] = useState("");
   const section = focus?.kind;
   useEffect(() => {
     if (!section || section === "log" || section === "task" || !instance) return;
-    const frame = requestAnimationFrame(() => document.getElementById(SECTION_TARGETS[section])?.focus());
+    const frame = requestAnimationFrame(() => reveal(SECTION_TARGETS[section]));
     return () => cancelAnimationFrame(frame);
   }, [section, instance?.id]);
 
   const openSection = useCallback((targetTab: TabId, target: keyof typeof SECTION_TARGETS) => {
     if (section === target && tab === targetTab) {
-      requestAnimationFrame(() => document.getElementById(SECTION_TARGETS[target])?.focus());
+      requestAnimationFrame(() => reveal(SECTION_TARGETS[target]));
     } else {
       onTabChange(targetTab, { kind: target });
     }
@@ -165,6 +178,25 @@ export function InstancePage({
     return <ErrorState error={new Error("实例不存在")} onRetry={reload} />;
   }
 
+  const operate = canOperate(meta);
+  const running = instance.state === "running";
+  const launchable = instance.state === "stopped" || instance.state === "crashed";
+  const refresh = () => { reload(); void check.refresh(); };
+  const openFold = (id: string) => {
+    if (tab !== "overview") onTabChange("overview");
+    requestAnimationFrame(() => reveal(id));
+  };
+  const repairs: Repairs = {
+    java: operate && meta?.capabilities.javaBinding ? () => setBindingOpen(true) : undefined,
+    core: operate && meta?.capabilities.core?.plan && meta.capabilities.core.install !== false
+      ? () => openSection("overview", "core") : undefined,
+    properties: capabilityOf("properties") ? () => onTabChange("properties") : undefined,
+    components: capabilityOf("components") ? () => onTabChange("components") : undefined,
+    logs: meta?.capabilities.logs ? () => openSection("console", "logs") : undefined,
+    tasks: capabilityOf("tasks") ? () => onTabChange("tasks") : undefined,
+    memory: meta?.capabilities.instanceMemory ? () => openFold("instance-memory-fold") : undefined,
+    migration: meta?.capabilities.migrations ? () => openFold("instance-migration-fold") : undefined,
+  };
   return (
     <section className="page instance-workspace" aria-labelledby="instance-title">
       <nav className="breadcrumbs" aria-label="面包屑">
@@ -172,7 +204,7 @@ export function InstancePage({
           实例
         </button>
         <IconChevronRight size={12} />
-        <span>{instance.name}</span>
+        <span>{TAB_LABEL[tab]}</span>
       </nav>
 
       <header className="instance-header">
@@ -187,30 +219,26 @@ export function InstancePage({
             <span>{coreLabel(instance)}</span>
             <span>Minecraft {instance.mcVersion}</span>
             <span>端口 {instance.port ?? "未分配"}</span>
-            {capabilityOf("properties") && tab !== "properties" ? <button className="linkish" type="button" onClick={() => onTabChange("properties")}>修改端口</button> : null}
+            {operate && capabilityOf("properties") && tab !== "properties" ? <button className="linkish" type="button" onClick={() => onTabChange("properties")}>修改端口</button> : null}
             <span>更新于 {formatRelative(instance.updatedAtMs)}</span>
-          </p>
-          <p className="instance-header__id">
-            实例 ID：<code>{instance.id}</code>
-            <Button variant="ghost" onClick={() => void copy(instance.id, "实例 ID")} title="复制实例 ID">
-              复制 ID
-            </Button>
           </p>
         </div>
         <div className="instance-header__actions">
-          <Button onClick={reload} variant="ghost" title="重新读取详情（不会重启实例）">
+          <Button onClick={refresh} variant="ghost" title="重新读取详情（不会重启实例）">
             <IconRefresh size={14} /> 刷新
           </Button>
           {meta?.canCloneInstance && <CloneInstance key={instance.id} api={api} instance={instance} />}
           <InstanceActions
-            {...{ onOpenCore: () => openSection("overview", "core") }}
+            check={check}
+            repairs={repairs}
+            onOpenCore={repairs.core}
             api={api}
             instance={instance}
             meta={meta}
             onChanged={reload}
             onNotify={onNotify}
             onOpenBinding={() => setBindingOpen(true)}
-            onOpenDelete={() => setDeleteOpen(true)}
+            onOpenDelete={meta?.canDeleteInstance === false ? undefined : () => setDeleteOpen(true)}
           />
         </div>
       </header>
@@ -219,102 +247,82 @@ export function InstancePage({
 
       {tab === "overview" ? (
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" className="tab-panel">
-          {nativeMenu ? null : <nav className="instance-section-links" aria-label="实例概览快捷入口">
-            {capabilityOf("console") ? <Button variant="ghost" onClick={() => openSection("console", "players")}>查看玩家</Button> : null}
-            {meta?.capabilities.logs ? <Button variant="ghost" onClick={() => openSection("console", "logs")}>查看日志</Button> : null}
-            {capabilityOf("tasks") ? <Button variant="ghost" onClick={() => onTabChange("tasks")}>查看任务</Button> : null}
-            <Button variant="ghost" onClick={() => openSection("overview", "core")}>核心安装</Button>
-            {meta?.capabilities.javaBinding ? <Button variant="ghost" onClick={() => openSection("overview", "java")}>Java 绑定</Button> : null}
+          {instance.state === "crashed" && <div className="instance-line instance-interrupted" role="status">
+            <strong>上次进程异常退出</strong>
+            {repairs.logs && <Button onClick={repairs.logs}>查看启动日志</Button>}
+          </div>}
+          {launchable && meta && <LaunchChecklist check={check} instance={instance} meta={meta} repairs={repairs} />}
+          {running && meta && <ConnectionLine key={`port-${instance.id}`} api={api} instance={instance} meta={meta}
+            copy={text => void copy(text, "本机连接地址")} />}
+          {!running && !launchable && <div className="instance-line" role="status">
+            <span>{{ starting: "正在启动，等待服务器就绪", stopping: "正在保存并停止服务器", installing: "正在安装实例",
+              restoring: "正在恢复存档", unknown: "暂时无法确认进程状态" }[instance.state as "starting" | "stopping" | "installing" | "restoring" | "unknown"]}</span>
+            {repairs.logs && <Button onClick={repairs.logs}>查看日志</Button>}
+          </div>}
+          {capabilityOf("tasks") && !running && <RecentPreparation key={`tasks-${instance.id}`} api={api} id={instance.id}
+            revision={taskRevision} settled={refresh} open={id => onTabChange("tasks", { kind: "task", id })} />}
+          {nativeMenu || !running ? null : <nav className="instance-section-links" aria-label="实例概览快捷入口">
+            {capabilityOf("console") && <Button variant="ghost" onClick={() => openSection("console", "players")}>查看玩家</Button>}
+            {repairs.logs && <Button variant="ghost" onClick={repairs.logs}>查看日志</Button>}
+            {repairs.tasks && <Button variant="ghost" onClick={repairs.tasks}>查看任务</Button>}
           </nav>}
-          <h2 className="section-title">状态与来源</h2>
-          <dl className="facts-grid">
-            <Fact label="状态说明" value={instance.stateReason ?? "—"} />
-            <Fact label="核心" value={coreLabel(instance)} />
-            <Fact label="游戏版本" value={instance.mcVersion} />
-            <Fact label="端口" value={String(instance.port)} />
-            <Fact label="玩家数" value={instance.players ? `${instance.players.online} / ${instance.players.max}` : "暂无数据"} />
-          </dl>
-
-          <h2 className="section-title">真实指标</h2>
-          <p className="section-hint">
-            TPS/MSPT 只在服务端真实提供时显示；CPU/RSS/磁盘由后端采样，未提供时显示「暂无数据」，本界面不会估算。
+          {running && <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
+          <div className="instance-settings">
+            {meta?.capabilities.core?.plan && <details className="instance-fold">
+              <summary id={SECTION_TARGETS.core}>核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
+              <CorePanel hasReceipt={!!check.data?.receipt} api={api} meta={meta} instance={instance} onNotify={onNotify} onTask={task => {
+                setTaskRevision(task.id + task.state);
+                if (task.state === "succeeded") refresh();
+              }} />
+            </details>}
+            <details className="instance-fold">
+              <summary id={SECTION_TARGETS.java}>Java 绑定 <span>{instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
+              <JavaBindingPanel meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
+            </details>
+            {meta?.capabilities.instanceMemory && <details className="instance-fold">
+              <summary id="instance-memory-fold">内存设置</summary>
+              <InstanceMemoryPanel key={instance.id} api={api} instance={instance} />
+            </details>}
+            {meta?.capabilities.migrations && <details className="instance-fold">
+              <summary id="instance-migration-fold">版本迁移与回退</summary>
+              <MigrationPanel api={api} meta={meta} instance={instance}
+                onPublished={() => { refresh(); onNotify("核心迁移已发布"); }}
+                onRolledBack={() => { refresh(); onNotify("旧核心与存档已恢复"); }} />
+            </details>}
+            {!running && <details className="instance-fold">
+              <summary>运行指标</summary>
+              <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />
+            </details>}
+            <details className="instance-fold">
+              <summary>实例信息与诊断</summary>
+          <p className="instance-header__id">
+            实例 ID：<code>{instance.id}</code>
+            <Button variant="ghost" onClick={() => void copy(instance.id, "实例 ID")} title="复制实例 ID">
+              复制 ID
+            </Button>
           </p>
-          <div className="metrics-grid">
-            <MetricValue
-              label="CPU"
-              metric={{ value: instance.metrics.cpuPercent ?? null, unit: "%", reason: instance.metrics.cpuPercent == null ? "no-source" : null, source: instance.metrics.source ?? null }}
-            />
-            <MetricValue
-              label="内存 RSS"
-              metric={{
-                value: instance.metrics.rssBytes == null ? null : Math.round(instance.metrics.rssBytes / (1024 * 1024)),
-                unit: "MiB",
-                reason: instance.metrics.rssBytes == null ? "no-source" : null,
-                source: instance.metrics.source ?? null,
-              }}
-            />
-            <MetricValue
-              label="磁盘"
-              metric={{
-                value: instance.metrics.diskBytes == null ? null : Math.round(instance.metrics.diskBytes / (1024 * 1024)),
-                unit: "MiB",
-                reason: instance.metrics.diskBytes == null ? "no-source" : null,
-                source: instance.metrics.source ?? null,
-              }}
-            />
-            <MetricValue
-              label="TPS"
-              metric={{ value: instance.metrics.tps, unit: "", reason: instance.metrics.tpsReason, digits: 1, source: instance.metrics.source ?? null }}
-            />
-            <MetricValue
-              label="MSPT"
-              metric={{ value: instance.metrics.mspt, unit: "ms", reason: instance.metrics.msptReason, digits: 1, source: instance.metrics.source ?? null }}
-            />
-          </div>
-
-          <h2 className="section-title">采样指标</h2>
-          <MetricsPanel api={api} instance={instance} />
-
-          {meta?.capabilities.instanceMemory ? (
-            <InstanceMemoryPanel key={instance.id} api={api} instance={instance} />
-          ) : null}
-
-          <h2 id={SECTION_TARGETS.core} tabIndex={-1} className="section-title">核心安装（R5）</h2>
-          <CorePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />
-
-          <h2 id={SECTION_TARGETS.java} tabIndex={-1} className="section-title">Java 绑定（R10）</h2>
-          <JavaBindingPanel
-            meta={meta}
-            instance={instance}
-            onOpenDialog={() => setBindingOpen(true)}
-            onNotify={onNotify}
-          />
+          <dl className="facts-grid"><Fact label="状态说明" value={instance.stateReason ?? "—"} /></dl>
           <h2 className="section-title">启动环境</h2>
           {instance.effectiveLaunchPlan ? (
             <dl className="facts-grid">
               <Fact label="解析时间" value={formatRelative(instance.effectiveLaunchPlan.resolvedAtMs)} />
-              <Fact label="argv hash" value={instance.effectiveLaunchPlan.argvHash} />
+              <Fact label="启动参数摘要" value={instance.effectiveLaunchPlan.argvHash} />
               <Fact label="工作目录" value={instance.effectiveLaunchPlan.cwd} />
               <Fact label="环境策略" value={instance.effectiveLaunchPlan.envPolicy} />
               <Fact label="临时目录" value={instance.effectiveLaunchPlan.tmpDir} />
               <Fact label="崩溃转储" value={instance.effectiveLaunchPlan.crashDumpPath} />
             </dl>
           ) : (
-            <p className="section-hint">后端尚未提供解析后的启动计划（effectiveLaunchPlan=null）；这里不显示猜测值。</p>
+            <p className="section-hint">还没有可显示的启动计划。</p>
           )}
 
-          <h2 className="section-title">隔离信息（R11）</h2>
+          <h2 className="section-title">进程与数据目录</h2>
           <dl className="facts-grid">
             <Fact label="数据根目录" value={instance.isolation.rootDir} mono />
             <Fact label="PID" value={instance.isolation.pid == null ? "未运行" : String(instance.isolation.pid)} />
             <Fact label="启动时间" value={formatRelative(instance.isolation.startedAtMs)} />
           </dl>
           <TrustBoundaryNote trustBoundary={instance.isolation.trustBoundary} note={instance.isolation.note ?? null} />
-
-          <h2 className="section-title">迁移候选（R11）</h2>
-          <MigrationPanel api={api} meta={meta} instance={instance}
-            onPublished={() => { reload(); onNotify("核心迁移已发布"); }}
-            onRolledBack={() => { reload(); onNotify("旧核心与存档已恢复"); }} />
 
           <h2 className="section-title">能力状态</h2>
           <ul className="chip-list" aria-label="后端能力矩阵">
@@ -332,11 +340,13 @@ export function InstancePage({
                   "静态托管": meta.capabilities.staticWeb,
                 }).map(([label, enabled]) => (
                   <li key={label} className={enabled ? "chip chip--on" : "chip chip--off"}>
-                    {label}：{enabled ? "已实现" : "未实现"}
+                    {label}：{enabled ? "可用" : "未提供"}
                   </li>
                 ))
-              : <li className="chip chip--off">能力矩阵加载中</li>}
+              : <li className="chip chip--off">正在检查功能</li>}
           </ul>
+            </details>
+          </div>
         </div>
       ) : !capabilityOf(tab) ? (
         <div id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`} className="tab-panel">
@@ -392,7 +402,7 @@ export function InstancePage({
         onClose={() => setDeleteOpen(false)}
         onDeleted={result => onDeleted(result.purged ? "实例与数据已永久删除。" : "实例已删除，数据保留在归档回收目录。")} />
       <BindingDialog open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
-        onSaved={message => { onNotify(message); reload(); }} />
+        onSaved={message => { onNotify(message); setTaskRevision(String(Date.now())); refresh(); }} />
     </section>
   );
 }
@@ -418,7 +428,7 @@ function JavaBindingPanel({
   onNotify: (message: string) => void;
 }) {
   const { javaBinding, javaBindingRunning } = instance;
-  const capability = meta?.capabilities.javaBinding ?? false;
+  const capability = canOperate(meta) && meta?.capabilities.javaBinding === true;
 
   async function copyPath(path: string) {
     try {
@@ -429,48 +439,17 @@ function JavaBindingPanel({
     }
   }
 
-  if (!javaBinding && !javaBindingRunning) {
-    return (
-      <div className="binding-grid">
-        <div className="binding-card binding-card--empty">
-          <p className="binding-card__title">下次启动</p>
-          <p className="binding-card__value">尚未绑定 Java 运行时</p>
-          <p className="binding-card__hint">实例尚未绑定 Java 运行时（javaBinding=null）。界面不显示假路径或假版本；绑定只影响下一次启动。</p>
-        </div>
-        <div className="binding-card binding-card--empty">
-          <p className="binding-card__title">运行中</p>
-          <p className="binding-card__value">未运行（javaBindingRunning=null）</p>
-          <p className="binding-card__hint">运行中实例的 Java 版本是固定的；切换绑定只影响下一次启动。</p>
-        </div>
-        <div className="binding-grid__actions">
-          <Button
-            variant="secondary"
-            onClick={onOpenDialog}
-            disabled={!capability}
-            disabledReason={meta ? "后端能力矩阵 javaBinding=false；不能切换绑定" : "能力矩阵未加载"}
-          >
-            更改 Java 绑定
-          </Button>
-          <span className="field-hint">需要先在资源库导入/安装 Java 运行时；不会自动扫描或修改系统 Java。</span>
-        </div>
-        {!capability ? (
-          <p className="section-hint binding-grid__note">能力矩阵 javaBinding={String(capability)}：当前后端未提供绑定接口。</p>
-        ) : null}
-      </div>
-    );
-  }
-
   return (
     <div className="binding-grid">
-      <BindingCard title="下次启动" binding={javaBinding} onCopyPath={copyPath} />
-      <BindingCard title="运行中实际" binding={javaBindingRunning} onCopyPath={copyPath} emptyText="未运行（没有运行中 JVM）" />
+      <BindingCard title="下次启动" emptyText="尚未绑定 Java" binding={javaBinding} onCopyPath={copyPath} />
+      <BindingCard title="运行中实际" binding={javaBindingRunning} onCopyPath={copyPath} emptyText="无运行中的进程" />
       {javaBinding && javaBindingRunning && javaBinding.runtimeId !== javaBindingRunning.runtimeId ? (
         <p className="binding-grid__note binding-grid__note--warning" role="status">
           运行中与下次启动不一致：运行中实例的 Java 版本固定，切换只影响下一次启动。
         </p>
       ) : null}
       <div className="binding-grid__actions">
-        <Button variant="secondary" onClick={onOpenDialog} disabled={!capability} disabledReason={meta ? "后端能力矩阵 javaBinding=false；不能切换绑定" : "能力矩阵未加载"}>
+        <Button variant="secondary" onClick={onOpenDialog} disabled={!capability} disabledReason={"当前会话无法更改 Java 绑定"}>
           更改 Java 绑定
         </Button>
         <span className="field-hint">只影响下一次启动；不会修改系统 Java 或其它实例。</span>

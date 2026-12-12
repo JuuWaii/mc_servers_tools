@@ -12,7 +12,7 @@ const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 const INSTALLER_INSTALL = "core.installer.install";
 const INSTALLER_DOWNLOAD = "core.installer.download";
 
-type CorePanelProps = { api: ApiClient; meta: Meta | null; instance: InstanceDetail; onNotify: (m: string) => void };
+type CorePanelProps = { hasReceipt?: boolean; api: ApiClient; meta: Meta | null; instance: InstanceDetail; onNotify: (m: string) => void; onTask?: (task: OperationRecord) => void };
 
 function isForgeFamily(source: string | undefined): source is "forge" | "neoforge" {
   return source === "forge" || source === "neoforge";
@@ -22,10 +22,10 @@ export function CorePanel(props: CorePanelProps) {
   return <InstanceCorePanel key={props.instance.id} {...props} />;
 }
 
-function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
+function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }: CorePanelProps) {
   const cap = meta?.capabilities.core;
   const enabled = cap?.plan === true;
-  const canPrepare = meta?.canPrepareCore !== false;
+  const canPrepare = meta?.canOperateInstances !== false && meta?.canPrepareCore !== false && cap?.install !== false;
   const foliaInstall = cap?.foliaInstall === true;
   const selectedCore = instance.core?.type;
   const [source, setSource] = useState<string>(() => SOURCES.find(candidate => candidate === selectedCore) ?? "mojang");
@@ -60,6 +60,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
 
   function applyOperationResult(next: OperationRecord) {
     setOp(next);
+    onTask?.(next);
     setOpUnknown(false);
     if (next.state === "succeeded") {
       const message = next.kind === INSTALLER_INSTALL ? "官方安装器已完成核心准备，可进行启动检查"
@@ -157,6 +158,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
       }
       createdOp = created.operation;
       setOp(created.operation);
+      if (!TERMINAL.has(created.operation.state)) onTask?.(created.operation);
       if (TERMINAL.has(created.operation.state)) { applyOperationResult(created.operation); return; }
       for (let i = 0; i < 120; i += 1) {
         await new Promise((r) => setTimeout(r, 750));
@@ -211,7 +213,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
     const message = typeof warning === "string" ? warning : warning.message;
     return code === "EXPERIMENTAL_BUILD" || /\b(ALPHA|BETA|EXPERIMENTAL)\b/i.test(message);
   }) ?? [];
-  const hint = code === "USE_RUNTIME_MIGRATION" ? "替换/迁移已有根必须走 runtime migration（停服+候选+试运行+确认）；本页不覆盖根。" :
+  const hint = code === "USE_RUNTIME_MIGRATION" ? "如需替换现有核心，请先停止服务器，在概览中打开「版本迁移与回退」。" :
     code === "INSTALLER_TRUST_REQUIRED" || code === "INSTALLER_TRUST_NOT_CONFIRMED" ? "请确认信任此安装器。" :
     code === "INSTALLER_CONFIRM_REQUIRED" || code === "INSTALLER_PLAN_STALE" ? "请重新生成计划并确认新的构建和官方 SHA-1。" :
     code === "INSTALLER_JAVA_REQUIRED" ? `请为实例绑定 Java ${installerJavaMajor ?? "所需版本"}，再重新生成计划。` :
@@ -237,7 +239,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
         <dl className="facts-grid">
           <div className="fact"><dt>来源</dt><dd>{core.data.core.source ?? "—"}</dd></div>
           <div className="fact"><dt>游戏版本</dt><dd>{core.data.core.gameVersion ?? "—"}</dd></div>
-          <div className="fact"><dt>artifact sha256</dt><dd className="mono">{core.data.core.artifact?.sha256 ? `${core.data.core.artifact.sha256.slice(0, 16)}…` : "—"}</dd></div>
+          <div className="fact"><dt>文件 SHA-256</dt><dd className="mono">{core.data.core.artifact?.sha256 ? `${core.data.core.artifact.sha256.slice(0, 16)}…` : "—"}</dd></div>
           <div className="fact"><dt>安装状态</dt><dd>已安装</dd></div>
         </dl>
         {meta?.canInspectDownloadResources ? <ResourceFileActions key={instance.id} api={api} resource={{ kind: "core", id: instance.id }} /> : null}
@@ -246,7 +248,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
         ) : null}
         </>
       ) : (
-        <p className="section-hint">尚未检测到已安装核心（不显示 ready/running）。</p>
+        <p className="section-hint">{hasReceipt ? "已有核心安装凭证，启动时将核对文件。" : "尚未检测到已安装核心。"}</p>
       )}
 
       {canPrepare ? <><div className="ai-plan-form">
@@ -319,7 +321,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
               {installerBlocker ? <Banner tone="warning">{installerBlocker}</Banner> : null}
             </>
           ) : plan.executable ? (
-            <Banner tone="info">点击「下载并安装核心」会提交 202 Operation（后端校验 hash）；安装完成仅表示“已安装，未启动”。</Banner>
+            <Banner tone="info">安装时将校验下载文件。完成后仍需在实例页启动。</Banner>
           ) : (
             <Banner tone="warning">此构建提供安装器下载和校验。</Banner>
           )}
@@ -353,9 +355,9 @@ function InstanceCorePanel({ api, meta, instance, onNotify }: CorePanelProps) {
           </Button>
           {op ? (
             <p className="inline-note" role="status">
-              Operation {op.id}：{op.state}{op.progress?.phase ? ` · ${op.progress.phase}` : ""}
+              {op.state === "queued" ? "等待准备核心" : op.state === "succeeded" ? "任务已完成" : op.state === "failed" ? "任务失败" : op.state === "cancelled" ? "任务已取消" : "正在准备核心"}
               {op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""}
-              {op.cancellable === false ? "（当前阶段不可取消；本页不提供 cancel）" : ""}
+              {op.cancellable === false ? "（当前阶段不可取消）" : ""}
               {opUnknown ? "（状态未知）" : ""}
             </p>
           ) : null}

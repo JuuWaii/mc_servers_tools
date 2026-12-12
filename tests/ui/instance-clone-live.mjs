@@ -13,7 +13,7 @@ import { openDatabase } from '../../backend/db/database.js';
 import { CoreReceiptStore } from '../../backend/runtime/core-receipts.js';
 import { recordDesktopConsent, readEditableEula } from '../../backend/runtime/eula-consent.js';
 import { parseJavaProperties } from '../../backend/runtime/java-properties.js';
-import { isPortAvailable } from '../../backend/runtime/isolation.js';
+import { isPortAvailable, reserveLoopbackPort } from '../../backend/runtime/isolation.js';
 import { queryMinecraftPlayerStatus } from '../../backend/runtime/minecraft-player-status.js';
 
 const args = process.argv.slice(2);
@@ -103,6 +103,33 @@ try {
   const create = async name => (await api('/instances', { method: 'POST', body: { name, mcVersion: '1.20.4', core: 'vanilla' }, status: 201 })).instance;
   const a = await create('Clone source');
   assert.notEqual(a.port, 25565);
+  browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--disable-sync', '--disable-background-networking'] });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(10000);
+  await page.goto(`http://127.0.0.1:${apiPort}/app/#/instance/${a.id}/overview`);
+  const authenticate = async () => {
+    await page.getByRole('button', { name: '会话令牌', exact: true }).click();
+    await page.getByLabel('会话令牌', { exact: true }).fill(token);
+    await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
+  };
+  await authenticate();
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const shots = async (name, width) => {
+    await page.setViewportSize({ width, height: 840 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok(await page.evaluate(() => { const el = document.querySelector('.main'); return el.scrollWidth <= el.clientWidth + 1; }));
+    await page.screenshot({ path: path.join(evidence, name + '.png'), animations: 'disabled' });
+  };
+  await page.getByRole('button', { name: '配置 Java', exact: true }).waitFor();
+  await shots('first-steps', 1024);
+  await shots('first-steps-mobile', 390);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await click('配置 Java');
+  await page.getByRole('dialog', { name: '更改 Java 绑定' }).waitFor();
+  await page.keyboard.press('Escape');
+  await click('准备核心');
+  await page.waitForFunction(() => document.activeElement?.id === 'instance-core-title' && document.activeElement.closest('details')?.open);
+  await page.keyboard.press('Enter');
   const { runtime } = await api('/runtimes/import', { method: 'POST', body: { absPath: path.join(jdk, 'bin/java'), consentToProbeJava: true }, status: 201 });
   assert.equal(runtime.major, 17);
   db = openDatabase(path.join(data, 'data/mc001.sqlite'), migrations);
@@ -125,25 +152,41 @@ try {
     assert.deepEqual(await api(url(fixture) + '/port-status'), { configuredPort: port, listenPort: port, listener: 'owned' });
     return { pid: pid(fixture), port, status: counts };
   };
-  await start(a);
+  await click('重新检查');
+  await page.getByText('启动条件已核对').waitFor();
+  const launchThroughUi = async () => {
+    await click('启动');
+    const dialog = page.getByRole('dialog', { name: '启动实例' });
+    await dialog.getByRole('checkbox', { name: /我确认信任/ }).check();
+    await dialog.getByRole('button', { name: '确认启动' }).click();
+  };
+  const occupied = await reserveLoopbackPort(a.port);
+  try {
+    await launchThroughUi();
+    await click('查看服务器属性');
+    await page.getByRole('form', { name: '服务器端口' }).waitFor();
+    trace('launch-repair', { occupiedPort: a.port, directRepair: true });
+  } finally { await occupied.release(); }
+  await page.getByRole('tab', { name: '概览' }).click();
+  await launchThroughUi();
   const initial = await running(a, a.port, 7);
-  assert.equal((await action(a, { action: 'stop' })).result.stopped, true);
+  await page.getByRole('button', { name: '复制地址' }).waitFor({ timeout: 30000 });
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: {
+    writeText: async text => { window.copiedGameAddress = text; },
+  } }));
+  await click('复制地址');
+  assert.equal(await page.evaluate(() => window.copiedGameAddress), '127.0.0.1:' + a.port);
+  await shots('running', 1024);
+  await shots('running-mobile', 390);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await click('停止');
+  await click('停止实例');
+  await page.getByRole('button', { name: '克隆实例', exact: true }).waitFor({ timeout: 30000 });
   assert.equal(await isPortAvailable(a.port), true);
   trace('source-ready-and-stopped', initial);
   const level = fixture => path.join(fixture.isolation.rootDir, 'world/level.dat');
   const sourceBytes = fs.readFileSync(level(a));
   const before = fs.readFileSync(inputPath(a));
-  browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--disable-sync', '--disable-background-networking'] });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  page.setDefaultTimeout(10000);
-  await page.goto(`http://127.0.0.1:${apiPort}/app/#/instance/${a.id}/overview`);
-  const authenticate = async () => {
-    await page.getByRole('button', { name: '会话令牌', exact: true }).click();
-    await page.getByLabel('会话令牌', { exact: true }).fill(token);
-    await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
-  };
-  await authenticate();
-  const click = name => page.getByRole('button', { name, exact: true }).click();
   await click('克隆实例');
   const dialog = page.getByRole('dialog');
   const world = dialog.getByRole('checkbox');

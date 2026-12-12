@@ -1,0 +1,110 @@
+import { useEffect, useRef } from "react";
+import type { ApiClient } from "../../api/client";
+import type { InstanceDetail, Meta } from "../../api/types";
+import { useAsync } from "../../app/hooks";
+import { Button, ErrorState, Spinner, formatRelative } from "../../components/primitives";
+import { LocalEulaInstructions } from "./LocalEulaInstructions";
+import { repairFor, repairLabel, type Repairs, type StartupCheck } from "./useStartupCheck";
+import { STATES, TaskSummary, taskName } from "./InstanceTasksPanel";
+
+export function canOperate(meta: Meta | null) {
+  return !!meta && (meta.canOperateInstances ?? meta.canPrepareCore) !== false;
+}
+
+const requirements: Record<string, string> = {
+  JAVA_BINDING_READY: "选择与此游戏版本匹配的 Java",
+  JAVA_LOADER_COMPATIBLE: "更换与加载器兼容的 Java",
+  CORE_RECEIPT_PRESENT: "安装或验证服务端核心",
+  PORT_CONFIGURED: "为服务器分配游戏端口",
+  COMPONENT_JOURNAL_CLEAR: "上次组件变更尚未完成，请检查组件与备份",
+  MIGRATION_NOT_ACTIVE: "处理未完成的迁移",
+  GENERATION_NOT_PENDING: "请核实迁移恢复状态",
+  INSTANCE_STOPPED: "等待服务器完全停止",
+};
+
+export function LaunchChecklist({ instance, check, meta, repairs }: {
+  instance: InstanceDetail; meta: Meta; check: StartupCheck; repairs: Repairs;
+}) {
+  const { data, loading, error, refresh } = check;
+  if (!meta.capabilities.startupEligibility) return null;
+  if (error) return <ErrorState error={error} onRetry={() => void refresh()} compact />;
+  if (!data || data.instanceId !== instance.id || loading) return <Spinner label="检查开服条件" />;
+  const missing = data.checks.filter(item => !item.ok)
+    .sort((a, b) => Number(a.code === "EULA_CONSENT_PRESENT") - Number(b.code === "EULA_CONSENT_PRESENT"));
+  const ready = data.eligibility === "ready" && !!data.receipt && missing.length === 0;
+  const operate = canOperate(meta);
+  return <section className="launch-checks" aria-label="开服准备">
+    <div className="instance-line">
+      <h2 className="section-title">{ready ? "启动条件已核对" : "开服准备"}</h2>
+      <Button variant="ghost" onClick={() => void refresh()}>重新检查</Button>
+    </div>
+    {!operate ? <p className="section-hint">当前会话为只读，请联系有操作权限的管理员。</p>
+      : !meta.capabilities.actions?.start ? <p className="section-hint">当前管理器未提供启动操作。</p>
+      : ready ? <p className="section-hint">点「启动」核对本次使用的核心。启动时还会检查文件、内存和端口。</p>
+      : !missing.length ? <p>暂时无法确认所有条件，请重新检查。</p> : null}
+    {missing.map(({ code }) => {
+      if (code === "EULA_CONSENT_PRESENT") return <LocalEulaInstructions key={code} instanceId={instance.id}
+        compact allowConfirmation={operate && meta.localSession !== false} busy={loading} onRefresh={refresh} />;
+      const action = repairFor(code);
+      const run = action && repairs[action];
+      return <div className="instance-line launch-checks__step" key={code}>
+        <span>{requirements[code] ?? "另有启动条件尚未满足，请检查实例状态"}</span>
+        {action && run ? <Button onClick={run}>{repairLabel[action]}</Button>
+          : operate && action ? <span className="section-hint">请在有权限的管理器中处理</span> : null}
+      </div>;
+    })}
+  </section>;
+}
+
+export function ConnectionLine({ api, instance, meta, copy }: {
+  api: ApiClient; instance: InstanceDetail; meta: Meta; copy: (text: string) => void;
+}) {
+  const local = meta.localSession === true && ["127.0.0.1", "[::1]", "localhost"].includes(window.location.hostname);
+  const verify = local && meta.capabilities.portStatus === true && instance.state === "running";
+  const [port, refresh] = useAsync(async () => verify ? api.getPortStatus(instance.id) : null,
+    [verify, instance.id, instance.port, instance.isolation.pid]);
+  const confirmed = verify && port.status !== "error" && port.data?.listener === "owned"
+    && port.data.listenPort === instance.port && port.data.configuredPort === instance.port && !!instance.port;
+  useEffect(() => {
+    if (!verify) return;
+    const timer = window.setInterval(() => { if (!document.hidden && port.status !== "loading") refresh(); }, confirmed ? 15000 : 5000);
+    return () => window.clearInterval(timer);
+  }, [verify, confirmed, refresh, port.status]);
+  const address = "127.0.0.1:" + instance.port;
+  return <div className="instance-line connection-line">
+    {confirmed ? <><span>本机连接 <code>{address}</code></span><Button onClick={() => copy(address)}>复制地址</Button></>
+      : !local ? <span>游戏监听在服务器所在 Mac 的本机回环地址。远程控制台地址不能用于加入游戏。</span>
+      : !verify ? <span>当前管理器不支持核对监听端口。</span>
+      : <><span>{port.status === "loading" ? "正在核对游戏端口…" : "暂未确认当前实例的监听端口"}</span>
+        <Button variant="ghost" disabled={port.status === "loading"} onClick={refresh}>检查端口</Button></>}
+  </div>;
+}
+
+// Keep one relevant task visible while preparing a server. Only poll when an
+// actual task is still active. The task page remains the full history.
+export function RecentPreparation({ api, id, revision, open, settled }: {
+  api: ApiClient; id: string; revision: string; open: (id: string) => void; settled: () => void;
+}) {
+  const [page, reload] = useAsync(() => api.listInstanceTasks(id, { limit: 10 }), [api, id, revision]);
+  const latest = page.data?.items.find(item => item.instanceId === id && /^(runtime\.provision|core\.|sources\.core|instance\.clone)/.test(item.kind));
+  const active = latest?.state === "queued" || latest?.state === "running";
+  const watching = useRef<string | null>(null);
+  const onSettled = useRef(settled);
+  onSettled.current = settled;
+  useEffect(() => {
+    if (!active || !latest) {
+      if (latest && watching.current === latest.id) onSettled.current();
+      watching.current = null;
+      return;
+    }
+    watching.current = latest.id;
+    const timer = window.setTimeout(reload, 1800);
+    return () => window.clearTimeout(timer);
+  }, [active, latest, page.loadedAtMs, reload]);
+  if (page.status === "error") return <Button variant="ghost" onClick={reload}>重新读取准备任务</Button>;
+  if (!latest) return null;
+  return <div className="instance-line recent-task">
+    <span role="status">{taskName(latest)} · {STATES[latest.state]} <TaskSummary task={latest} /></span>
+    <button type="button" className="linkish" onClick={() => open(latest.id)}>任务详情 · {formatRelative(latest.updatedAtMs)}</button>
+  </div>;
+}

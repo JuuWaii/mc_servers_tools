@@ -34,7 +34,7 @@ describe("核心安装 Operation 状态与去重（mock，非真实后端）", (
     // 冻结到 plan 的 source/gameVersion，而非当前可变选择器（默认 mojang）。
     const call = installCore.mock.calls[0] as unknown as [string, Record<string, unknown>] | undefined;
     expect(call?.[1]).toMatchObject({ source: "paper", gameVersion: "1.21.4" });
-    expect(await screen.findByText(/Operation op-1：queued/)).toBeInTheDocument();
+    expect(await screen.findByText(/等待准备核心/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /生成安装计划/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: /安装中|操作进行中/ })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: /生成安装计划/ }));

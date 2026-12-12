@@ -46,7 +46,7 @@ describe("Round19 local start UX 证据门禁", () => {
   it("已记录 EULA + stopped 的 ready 面板不显示缺失文件指引", async () => {
     const user = userEvent.setup();
     render(<InstanceActions api={apiFor(eligibility(allOk()))} instance={baseInstance()} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     expect((await screen.findAllByText(/本机 Minecraft EULA/)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/查看本机确认命令/)).not.toBeInTheDocument();
     expect(screen.getAllByText(/后台会重新校验文件/).length).toBeGreaterThan(0);
@@ -56,17 +56,17 @@ describe("Round19 local start UX 证据门禁", () => {
     const user = userEvent.setup();
     const data = eligibility(allOk().map((c) => c.code === "COMPONENT_JOURNAL_CLEAR" ? { code: c.code, ok: false, reasonCode: "COMPONENT_JOURNAL_INCOMPLETE" } : c));
     render(<InstanceActions api={apiFor(data)} instance={baseInstance()} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     expect((await screen.findAllByText(/组件更新未完成/)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/COMPONENT_JOURNAL_/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "按当前 receipt 启动" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "确认启动" })).toBeDisabled();
   });
 
   it("启动门禁显示下次启动的 Java，不冒充正在运行的版本或显示路径", async () => {
     const user = userEvent.setup();
     const binding = { runtimeId: "r1", vendor: "Eclipse Adoptium", version: "21.0.1", absPath: "/tmp/java", arch: "arm64", major: 21 };
     render(<InstanceActions api={apiFor(eligibility(allOk()))} instance={baseInstance({ javaBinding: binding as never })} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     expect((await screen.findAllByText(/下次启动/)).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/21\.0\.1/).length).toBeGreaterThan(0);
     expect(screen.getByText("实例未运行")).toBeInTheDocument();
@@ -78,10 +78,10 @@ describe("Round19 local start UX 证据门禁", () => {
       const user = userEvent.setup();
       const data = eligibility(allOk().map((c) => c.code === "COMPONENT_JOURNAL_CLEAR" ? { ...c, ok: false, reasonCode } : c));
       render(<InstanceActions api={apiFor(data)} instance={baseInstance()} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-      await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+      await user.click(screen.getByRole("button", { name: /^启动$/ }));
       expect(await screen.findByText(/已阻止启动/)).toBeInTheDocument();
       expect(screen.queryByText(/COMPONENT_JOURNAL_/)).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "按当前 receipt 启动" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "确认启动" })).toBeDisabled();
     },
   );
 
@@ -92,11 +92,11 @@ describe("Round19 local start UX 证据门禁", () => {
       status: 409, code: "CONFLICT", message: "technical diagnostic", details: { code: "COMPONENT_JOURNAL_INCOMPLETE" },
     }));
     render(<InstanceActions api={api} instance={baseInstance()} meta={meta} onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} />);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     await user.click(await screen.findByRole("checkbox"));
-    await user.click(screen.getByRole("button", { name: "按当前 receipt 启动" }));
+    await user.click(screen.getByRole("button", { name: "确认启动" }));
     expect(await screen.findByText(/上次组件更新未完成/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "按当前 receipt 启动" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "确认启动" })).toBeDisabled();
     expect(screen.queryByText(/technical diagnostic|COMPONENT_JOURNAL_/)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "刷新启动资格" }));
     expect(screen.getByRole("checkbox")).not.toBeChecked();

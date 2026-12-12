@@ -133,10 +133,10 @@ try {
   const startFromUI = async x => {
     const cursor = await before(x);
     await page.goto(overview(x));
-    await page.getByRole('button', { name: '启动（本机）', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '启动实例（本机）' });
-    await dialog.getByRole('checkbox', { name: /我确认信任当前 receipt/ }).check();
-    await dialog.getByRole('button', { name: '按当前 receipt 启动' }).click();
+    await page.getByRole('button', { name: '启动', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '启动实例' });
+    await dialog.getByRole('checkbox', { name: /我确认信任/ }).check();
+    await dialog.getByRole('button', { name: '确认启动' }).click();
     await dialog.waitFor({ state: 'hidden' });
     return cursor;
   };

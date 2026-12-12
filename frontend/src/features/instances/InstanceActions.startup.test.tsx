@@ -40,7 +40,7 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
   it("无 startupEligibility 时 fail-closed，不出现 legacy EULA 布尔", async () => {
     const api = makeApi(async () => eligibility());
     renderActions(api, { capabilities: { actions: { start: true, stop: true } } } as unknown as Meta);
-    expect(screen.getByRole("button", { name: /启动（本机）/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^启动$/ })).toBeDisabled();
     expect(screen.getByText(/未提供启动资格接口/)).toBeInTheDocument();
     expect(screen.queryByText(/Minecraft EULA/)).not.toBeInTheDocument();
     expect(api.getStartupEligibility).not.toHaveBeenCalled();
@@ -50,10 +50,10 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     const user = userEvent.setup();
     const api = makeApi(async () => eligibility());
     renderActions(api);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     expect((await screen.findAllByText(/不保证启动成功/)).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/字节未验证/).length).toBeGreaterThan(0);
-    const confirm = screen.getByRole("button", { name: "按当前 receipt 启动" });
+    const confirm = screen.getByRole("button", { name: "确认启动" });
     expect(confirm).toBeDisabled();
     await user.click(screen.getByRole("checkbox"));
     expect(confirm).toBeEnabled();
@@ -79,11 +79,11 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     try {
       const user = userEvent.setup();
       renderActions(api);
-      await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+      await user.click(screen.getByRole("button", { name: /^启动$/ }));
       await user.click(await screen.findByRole("button", { name: "确认 Minecraft EULA" }));
       await screen.findByText(/启动检查已通过/);
       expect(postMessage).toHaveBeenCalledExactlyOnceWith("inst-1");
-      expect(screen.getByRole("button", { name: "按当前 receipt 启动" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "确认启动" })).toBeDisabled();
       expect(api.performAction).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
@@ -95,7 +95,7 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
       { code: "GENERATION_NOT_PENDING", ok: false, reasonCode: "PENDING_NO_DB_MIGRATION" },
     ]));
     renderActions(api);
-    const startButton = await screen.findByRole("button", { name: /启动（本机）/ });
+    const startButton = await screen.findByRole("button", { name: /^启动$/ });
     expect(startButton).toBeDisabled();
     expect(screen.getByText(/检测到未完成的生成事务意图/)).toBeInTheDocument();
     expect(screen.getByText(/启动已阻止/)).toBeInTheDocument();
@@ -109,9 +109,9 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     api.getStartupEligibility.mockResolvedValueOnce(eligibility('receipt-1','sha256:f1',[{code:'GENERATION_NOT_PENDING',ok:false,reasonCode:'FINALIZED_UNPROVEN'}]));
     renderActions(api);
     const refresh = await screen.findByRole('button',{name:'刷新启动资格'});
-    expect(screen.getByRole('button',{name:/启动（本机）/})).toBeDisabled();
+    expect(screen.getByRole('button',{name:/^启动$/})).toBeDisabled();
     await user.click(refresh);
-    await waitFor(()=>expect(screen.getByRole('button',{name:/启动（本机）/})).toBeEnabled());
+    await waitFor(()=>expect(screen.getByRole('button',{name:/^启动$/})).toBeEnabled());
     expect(api.performAction).not.toHaveBeenCalled();
   });
 
@@ -129,10 +129,10 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
     const user = userEvent.setup();
     const api = makeApi(async () => eligibility());
     renderActions(api);
-    const start = screen.getByRole("button", { name: /启动（本机）/ });
+    const start = screen.getByRole("button", { name: /^启动$/ });
     expect(start).toBeEnabled();
     await user.click(start);
-    expect(await screen.findByRole("button", { name: "按当前 receipt 启动" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "确认启动" })).toBeDisabled();
     expect(screen.queryByText(/生成事务/)).not.toBeInTheDocument();
   });
 
@@ -144,11 +144,11 @@ describe("task43 本地启动面板（mock，非真实后端）", () => {
       return calls >= 3 ? eligibility("receipt-2", "sha256:f2") : eligibility("receipt-1", "sha256:f1");
     });
     renderActions(api);
-    await user.click(screen.getByRole("button", { name: /启动（本机）/ }));
+    await user.click(screen.getByRole("button", { name: /^启动$/ }));
     await user.click(await screen.findByRole("checkbox"));
-    const confirm = screen.getByRole("button", { name: "按当前 receipt 启动" });
+    const confirm = screen.getByRole("button", { name: "确认启动" });
     await user.click(confirm);
-    await screen.findByText(/receipt 已变化/);
+    await screen.findByText(/核心凭证已变化/);
     expect(api.performAction).not.toHaveBeenCalled();
     expect(screen.getByRole("checkbox")).not.toBeChecked();
   });
@@ -167,9 +167,9 @@ it("同一个主按钮在运行时为停止，只在运行中提供重启，并�
     onChanged={() => {}} onNotify={() => {}} onOpenBinding={() => {}} onOpenDelete={() => {}} />;
   const { rerender } = render(component("stopped"));
   expect(screen.queryByRole("button", { name: "重启" })).toBeNull();
-  expect(screen.getByRole("button", { name: "启动（本机）" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "启动" })).toBeEnabled();
   rerender(component("running"));
-  expect(screen.queryByRole("button", { name: "启动（本机）" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "启动" })).toBeNull();
   expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
   expect(screen.getByRole("button", { name: "删除实例…" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "重启" }));

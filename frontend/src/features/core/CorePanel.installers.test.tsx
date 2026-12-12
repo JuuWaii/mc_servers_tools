@@ -62,7 +62,7 @@ describe("official Forge-family installer preparation", () => {
       source, gameVersion: "26.3", build: builds[source],
       installerTrusted: true, confirm: true, downloadOnly: false, expectedSha1: sha1,
     });
-    expect(screen.getByText(/Operation op-1：queued/)).toBeVisible();
+    expect(screen.getByText(/等待准备核心/)).toBeVisible();
     expect(onNotify).not.toHaveBeenCalled();
     expect(planButton()).toBeDisabled();
     expect(await screen.findByText("核心已准备，可以进行启动检查。")).toBeVisible();

@@ -119,7 +119,7 @@ export async function buildStartupEligibility({ db, instances, bindings, coreRec
   } catch { migrationOk = false; migrationReason = 'MIGRATION_RECOVERY_REQUIRED'; }
   checks.push(check('MIGRATION_NOT_ACTIVE', migrationOk, migrationOk ? null : migrationReason));
 
-  const portOk = Number.isInteger(instance.port) && instance.port >= 30000 && instance.port <= 65535;
+  const portOk = Number.isInteger(instance.port) && instance.port >= 1 && instance.port <= 65535;
   checks.push(check('PORT_CONFIGURED', portOk, portOk ? null : 'CONFLICT'));
 
   return {

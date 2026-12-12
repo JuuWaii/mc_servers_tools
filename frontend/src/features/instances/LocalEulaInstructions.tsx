@@ -13,14 +13,16 @@ const EULA_ERRORS: Partial<Record<string, string>> = {
   FORBIDDEN: "当前会话无法确认 EULA。请在运行该实例的 Mac 上打开 MC-001 桌面应用。",
 };
 
-export function LocalEulaInstructions({ instanceId, onRefresh, busy }: {
+export function LocalEulaInstructions({ instanceId, onRefresh, busy, compact = false, allowConfirmation = true }: {
+  compact?: boolean;
+  allowConfirmation?: boolean;
   instanceId: string;
   onRefresh: () => void | Promise<unknown>;
   busy: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const bridge = (window as Window & EulaHost).webkit?.messageHandlers?.confirmInstanceEula;
+  const bridge = allowConfirmation && (window as Window & EulaHost).webkit?.messageHandlers?.confirmInstanceEula;
 
   async function confirm() {
     if (!bridge || confirming) return;
@@ -40,14 +42,15 @@ export function LocalEulaInstructions({ instanceId, onRefresh, busy }: {
     }
   }
 
-  return <Banner tone="warning">
+  const content = <>
     <p>请阅读 <a href="https://www.minecraft.net/en-us/eula" target="_blank" rel="noreferrer">Minecraft 官方协议</a>。{bridge
       ? "阅读后，可为当前实例打开同意确认。"
       : "请在运行此实例的 Mac 上用 MC-001 桌面应用确认。"}</p>
     {bridge ? <Button variant="secondary" disabled={busy || confirming} onClick={() => void confirm()}>
       {confirming ? "等待确认…" : "确认 Minecraft EULA"}
     </Button> : null}{" "}
-    <Button variant="ghost" disabled={busy || confirming} onClick={() => void onRefresh()}>刷新启动检查</Button>
+    {!compact && <Button variant="ghost" disabled={busy || confirming} onClick={() => void onRefresh()}>刷新启动检查</Button>}
     {error ? <p role="alert">{error}</p> : null}
-  </Banner>;
+  </>;
+  return compact ? <div className="instance-line launch-checks__step">{content}</div> : <Banner tone="warning">{content}</Banner>;
 }

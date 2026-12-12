@@ -283,3 +283,12 @@ test('Round89 finalized startup-eligibility via HTTP: owner read, scoped denied,
     fs.rmSync(path.join(journalRoot, ctx.instanceId), { recursive: true, force: true });
   }
 });
+
+test('manually selected game ports below the automatic pool pass the configuration check', async () => {
+  const { instances, instanceId } = ctx;
+  for (const port of [1, 25444, 29999, 65535, null, 65536, 0]) {
+    const state = await buildStartupEligibility({ ...ctx, dataDir: ctx.dir, instanceId,
+      instances: { get: id => ({ ...instances.get(id), port }) } });
+    assert.equal(state.checks.find(c => c.code === 'PORT_CONFIGURED').ok, port >= 1 && port <= 65535);
+  }
+});

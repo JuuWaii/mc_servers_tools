@@ -5,7 +5,7 @@ import { useAsync } from "../../app/hooks";
 import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 import { IconChevronRight, IconRefresh } from "../../components/icons";
 
-const STATES: Record<InstanceTaskState, string> = {
+export const STATES: Record<InstanceTaskState, string> = {
   queued: "排队中",
   running: "进行中",
   succeeded: "已完成",
@@ -65,7 +65,7 @@ function taskProgress(task: InstanceTask) {
   return task.progress ? [task.progress.done, task.progress.total].join(" / ") : null;
 }
 
-function TaskSummary({ task }: { task: InstanceTask }) {
+export function TaskSummary({ task }: { task: InstanceTask }) {
   if (task.state === "failed") return <span className="instance-task-row__failure">
     {task.errorCode && ERROR_LABELS[task.errorCode] ? <span>{ERROR_LABELS[task.errorCode]} · </span> : null}
     {task.errorCode ? <code>{task.errorCode}</code> : "查看详情"}
@@ -76,7 +76,7 @@ function TaskSummary({ task }: { task: InstanceTask }) {
   return phase || progress ? <>{[phase, progress].filter(Boolean).join(" · ")}</> : null;
 }
 
-function taskName(task: InstanceTask) {
+export function taskName(task: InstanceTask) {
   return KINDS[task.kind] ?? task.kind;
 }
 

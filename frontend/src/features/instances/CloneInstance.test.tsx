@@ -25,7 +25,7 @@ it("defaults to a clean world, blocks the source port and recovers a lost POST o
   await user.clear(port);
   await user.click(screen.getByText("开始克隆"));
   await waitFor(() => expect(lookupClone).toHaveBeenCalledTimes(1));
-  const input = cloneInstance.mock.calls[0][1];
+  const input = cloneInstance.mock.calls[0]?.[1];
   expect(input).toMatchObject({ name: "原服 副本", copyWorld: false, port: null });
   view.unmount();
   render(<CloneInstance api={api} instance={instance} />);

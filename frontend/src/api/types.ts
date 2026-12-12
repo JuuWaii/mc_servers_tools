@@ -166,6 +166,7 @@ export interface Capabilities {
     replaceExisting?: boolean;
     eulaStartGate?: boolean;
   } | null;
+  portStatus?: boolean;
   startupEligibility?: boolean;
   instanceTasks?: boolean;
   schedules?: { save?: boolean; snapshot?: boolean; note?: string } | null;
@@ -186,6 +187,9 @@ export interface Meta {
   canInspectDownloadResources?: boolean;
   canDownloadCore?: boolean;
   version: string;
+  localSession?: boolean;
+  canOperateInstances?: boolean;
+  canDeleteInstance?: boolean;
   canCloneInstance?: boolean;
   canPrepareCore?: boolean;
   marketplaceRecoveryScope?: string;

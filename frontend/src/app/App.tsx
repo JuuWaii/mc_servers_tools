@@ -217,7 +217,6 @@ function AppShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiReceipt, setAiReceipt] = useState<AiFileReceipt | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [createPrompt, setCreatePrompt] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
   const [eventTick, setEventTick] = useState(0);
 
@@ -397,7 +396,7 @@ function AppShell({
               instances={instancesState}
               reload={instancesReload}
               onCreate={() => setCreateOpen(true)}
-              onCreatePrompt={createPrompt}
+              onCreatePrompt={null}
               onOpen={(id) => navigate({ kind: "instance", id, tab: "overview" })}
             />
           ) : null}
@@ -474,7 +473,7 @@ function AppShell({
         onClose={() => setCreateOpen(false)}
         onCreated={(instance) => {
           setCreateOpen(false);
-          setCreatePrompt(`已创建实例「${instance.name}」。当前能力：创建/列表/详情/事件流、日志/终端、启停（需 EULA 同意与 Java 绑定）；配置/存档等仍未实现。`);
+          notify(`已创建「${instance.name}」`);
           instancesReload();
           navigate({ kind: "instance", id: instance.id, tab: "overview" });
         }}

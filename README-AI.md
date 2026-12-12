@@ -58,3 +58,9 @@ rm -f "$canonical_file"
 ```
 
 arm64 应用输出为 `desktop/shell/.build/MC-001.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE；浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
+
+## 实例首启与运行状态
+
+概览与启动弹窗通过 `useStartupCheck` 共享当前实例的 `startup-eligibility`。检查仅表示前置条件，提交前必须再次读取并比对核心凭证和指纹。启动时后端再次核验文件与 EULA。端口配置检查涵盖 1–65535，自动分配仍使用高端口。实例操作、删除和本机会话分别读取 `meta.canOperateInstances`、`canDeleteInstance` 和 `localSession`。地址复制还要求页面来自回环主机且 `port-status` 证明本实例拥有该监听端口。旧后端没有这些证据时不展示可复制地址。
+
+执行 `npm --prefix frontend test` 和 `node --test backend/tests/startup-eligibility.test.js`。在具备测试授权的环境下，[克隆双服脚本](docs/INSTANCE_CLONE.md)还覆盖空实例引导、端口冲突后的修复跳转、显式核心确认、浏览器启停及连接地址。脚本拦截剪贴板写入核对内容，避免覆盖系统剪贴板。Java 登记和核心凭证使用隔离夹具，未通过脚本下载游戏。
