@@ -64,3 +64,23 @@ for (const [arch, key] of [["arm64", "darwin-arm64"], ["x86_64", "darwin-x64"]])
     assert.equal(fs.statSync(path.join(cache, name)).mtimeMs, before.mtimeMs);
   });
 }
+
+test("macOS icon round-trips every 1x and Retina size", { skip: process.platform !== "darwin" }, t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-icon-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const run = (file, args) => {
+    const result = spawnSync(file, args, { cwd: tmp, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  run("/usr/bin/xcrun", ["--sdk", "macosx", "swift", path.join(shell, "draw-icon.swift"), "MC001.iconset"]);
+  run("/usr/bin/iconutil", ["-c", "icns", "MC001.iconset", "-o", "MC001.icns"]);
+  run("/usr/bin/iconutil", ["-c", "iconset", "MC001.icns", "-o", "decoded.iconset"]);
+  for (const points of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const name = `icon_${points}x${points}${scale === 2 ? "@2x" : ""}.png`;
+      const bytes = fs.readFileSync(path.join(tmp, "decoded.iconset", name));
+      assert.equal(bytes.readUInt32BE(16), points * scale, name);
+      assert.equal(bytes.readUInt32BE(20), points * scale, name);
+    }
+  }
+});

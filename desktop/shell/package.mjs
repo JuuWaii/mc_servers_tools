@@ -180,6 +180,8 @@ const shellArch = (bin) => {
   catch (error) { console.error(`refuse: cannot read architecture of ${bin}: ${error.message}`); process.exit(2); }
 };
 
+const nodePin = pinned[targetArch === "x86_64" ? "darwin-x64" : "darwin-arm64"];
+let archiveHash = null;
 let nodeVersion;
 let nodeArch;
 let nodeBin;
@@ -190,13 +192,21 @@ if (targetArch === "arm64") {
   // Default arm64 path stays strict: exact version + arch + bundled process.execPath + sha.
   nodeVersion = process.versions.node;
   nodeArch = process.arch;
-  if (nodeVersion !== "22.23.4") { console.error(`refuse: Node version ${nodeVersion} != 22.23.4`); process.exit(2); }
+  if (nodeVersion !== pinned.node) { console.error(`refuse: Node version ${nodeVersion} != ${pinned.node}`); process.exit(2); }
   if (nodeArch !== "arm64") { console.error(`refuse: Node arch ${nodeArch} != arm64`); process.exit(2); }
   nodeBin = fs.realpathSync(process.execPath);
   const nodeDir = path.dirname(path.dirname(nodeBin));
   nodeLicense = path.join(nodeDir, "LICENSE");
   if (!fs.existsSync(nodeLicense)) { console.error("refuse: Node LICENSE missing (NOTICE would be false)"); process.exit(2); }
   nodeHash = createHash("sha256").update(fs.readFileSync(nodeBin)).digest("hex");
+  if (process.env.MC001_NODE_ARM64_TAR !== undefined) {
+    archiveHash = createHash("sha256").update(fs.readFileSync(process.env.MC001_NODE_ARM64_TAR)).digest("hex");
+    const licenseHash = createHash("sha256").update(fs.readFileSync(nodeLicense)).digest("hex");
+    if (archiveHash !== nodePin.tarSha256 || nodeHash !== nodePin.binSha256 || licenseHash !== pinned.license.sha256) {
+      console.error("refuse: arm64 Node archive, binary or LICENSE differs from the pin");
+      process.exit(2);
+    }
+  }
 } else {
   // x86_64 research build: only from pinned official tar (SHA in node-versions.json); no download/install.
   // Requires an actual x86_64 Swift shell binary (not the arm64 default) and its own Node LICENSE from same tar.
@@ -207,6 +217,7 @@ if (targetArch === "arm64") {
   const tarAbs = fs.realpathSync(path.resolve(tarPath));
   const tarHash = createHash("sha256").update(fs.readFileSync(tarAbs)).digest("hex");
   if (tarHash !== x64.tarSha256) { console.error(`refuse: x64 tar sha mismatch (${tarHash} != pinned ${x64.tarSha256})`); process.exit(2); }
+  archiveHash = tarHash;
   const shellAbs = fs.realpathSync(path.resolve(x64Shell));
   const archs = shellArch(shellAbs);
   if (!archs.includes("x86_64") || archs.includes("arm64")) { console.error(`refuse: x64 shell binary architecture must be x86_64 only, got ${archs.join(",")}`); process.exit(2); }
@@ -304,10 +315,20 @@ execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-std=c11", "-Wall",
   "-arch", targetArch, "-mmacosx-version-min=13.0", "-o", generationRenameBin, generationRenameSource]);
 fs.chmodSync(generationRenameBin, 0o755);
 
+const iconTmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-icon-"));
+try {
+  const iconset = path.join(iconTmp, "MC001.iconset");
+  execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "swift", need("desktop/shell/draw-icon.swift"), iconset]);
+  execFileSync("/usr/bin/iconutil", ["-c", "icns", iconset, "-o", path.join(contents, "Resources/MC001.icns")]);
+} finally {
+  fs.rmSync(iconTmp, { recursive: true, force: true });
+}
+
 fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>mc001-shell</string>
+<key>CFBundleIconFile</key><string>MC001.icns</string>
 <key>CFBundleIdentifier</key><string>com.mc001.console.shell</string>
 <key>CFBundleName</key><string>MC-001 控制台</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -379,8 +400,8 @@ const notice = [
   `构建时 dev 部署状态为 ${process.env.MC001_DEV_DEPLOY_STATUS ?? `pending-deploy-${backendVersion}`}，dev 版本为 ${process.env.MC001_DEV_DEPLOYED_VERSION ?? "unknown"}。`,
   "此版本的 MC-001 仓库没有单独的项目许可文件。以下许可信息适用于各自的第三方软件。",
   `Node.js ${nodeVersion} ${nodeArch} 及随附组件的许可见 Resources/runtime/LICENSE-node。Node 可执行文件 sha256=${nodeHash}`,
-  `Node.js 官方发行文件：${pinned.sourceBase}${targetArch === "x86_64" ? pinned["darwin-x64"].tar : pinned["darwin-arm64"].tar}。`,
-  targetArch === "x86_64" ? `打包使用已校验的 x86_64 归档，归档 sha256=${pinned["darwin-x64"].tarSha256}。` : "打包使用本机安装的 arm64 Node.js。",
+  `Node.js 官方发行文件：${pinned.sourceBase}${nodePin.tar}。`,
+  archiveHash ? `打包使用已校验的 ${targetArch} 归档，归档 sha256=${archiveHash}。` : "打包使用本机安装的 arm64 Node.js。",
   `后端运行时依赖及其包清单中的许可：${backendLicenseSummary.join("、")}。许可原文见 Resources/licenses/backend/。`,
   `前端运行时依赖：${frontDeps.join("、")}。许可原文见 Resources/licenses/frontend/。`,
   "Web 界面可通过 /app/LICENSES.txt 阅读随包分发的许可和声明。",
@@ -446,7 +467,7 @@ const manifest = {
   builtAt: new Date().toISOString(),
   snapshotNote: "每次 build 重新计算；不得用旧 manifest 声称对应新源码",
   node: { version: nodeVersion, arch: nodeArch, sha256: nodeHash, licenseSha256: nodeLicense ? createHash("sha256").update(fs.readFileSync(nodeLicense)).digest("hex") : null },
-  source: { official: pinned.sourceBase, tar: targetArch === "x86_64" ? pinned["darwin-x64"].tar : pinned["darwin-arm64"].tar, tarSha256: targetArch === "x86_64" ? pinned["darwin-x64"].tarSha256 : null },
+  source: { official: pinned.sourceBase, tar: nodePin.tar, tarSha256: archiveHash },
   shellSha256: createHash("sha256").update(fs.readFileSync(shellSource)).digest("hex"),
   backendDeps,
   backendCanonicalHash: process.env.MC001_BACKEND_CANONICAL,

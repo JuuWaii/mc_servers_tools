@@ -59,6 +59,8 @@ if [ "$arch" = x86_64 ]; then
     export MC001_NODE_X64_TAR
   fi
   export MC001_SHELL_X64_BIN="$shell_bin"
+else
+  export MC001_NODE_ARM64_TAR="$host_archive"
 fi
 
 npm ci --prefix backend --omit=dev --no-audit --no-fund
@@ -82,12 +84,22 @@ dmg="MC-001-$version-macos-$arch.dmg"
 mkdir "$scratch/image" "$scratch/mount" "$scratch/artifact"
 ditto "$app" "$scratch/image/$app_name"
 ln -s /Applications "$scratch/image/Applications"
-hdiutil create -volname "MC-001 $version ($arch)" -srcfolder "$scratch/image" \
+cat > "$scratch/image/安装说明.txt" <<EOF
+MC-001 $version ($arch) · macOS 13 或更高版本
+
+1. 如果旧版仍在运行，请先通知玩家离线，在旧版应用菜单选择「停止服务并退出」，等待保存和停服完成。仅关闭窗口或按 ⌘Q 会让后台继续运行。
+2. 将 $app_name 拖到旁边的 Applications（应用程序）文件夹。
+3. 推出此磁盘映像，从「应用程序」打开 MC-001。
+
+这是本地候选版，未使用 Developer ID 签名，未经 Apple 公证。
+EOF
+hdiutil create -volname "MC-001 $version · 拖至应用程序" -srcfolder "$scratch/image" \
   -format UDZO -ov "$scratch/artifact/$dmg"
 hdiutil verify "$scratch/artifact/$dmg"
 hdiutil attach "$scratch/artifact/$dmg" -readonly -nobrowse -mountpoint "$scratch/mount"
 mounted=1
 test "$(readlink "$scratch/mount/Applications")" = /Applications
+cmp "$scratch/image/安装说明.txt" "$scratch/mount/安装说明.txt"
 diff -qr "$app" "$scratch/mount/$app_name"
 hdiutil detach "$scratch/mount"
 mounted=0

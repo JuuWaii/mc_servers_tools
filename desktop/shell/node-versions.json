@@ -8,7 +8,8 @@
   "darwin-arm64": {
     "tar": "node-v22.23.4-darwin-arm64.tar.xz",
     "tarSha256": "037650d0839f457747396f052073fb48333d31bf5abd3c98b74da20d89ebb1ad",
-    "binPathInTar": "bin/node"
+    "binPathInTar": "bin/node",
+    "binSha256": "2cc28a1880d0774616959f2210ee739bffa6ac695c887e8988a496a21271f6c0"
   },
   "darwin-x64": {
     "tar": "node-v22.23.4-darwin-x64.tar.xz",
