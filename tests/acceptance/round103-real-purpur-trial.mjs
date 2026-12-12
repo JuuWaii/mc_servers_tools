@@ -21,6 +21,8 @@ import { isPortAvailable } from '../../backend/runtime/isolation.js';
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MIGRATIONS = path.join(ROOT, 'backend/db/migrations');
 const PAPER = path.join(ROOT, '.local/acceptance/artifacts/paper-1.21.4-232/server.jar');
+const VANILLA = path.join(ROOT, '.local/acceptance/artifacts/vanilla-1.21.4/server.jar');
+const VANILLA_SHA = '1066970b09e9c671844572291c4a871cc1ac2b85838bf7004fa0e778e10f1358';
 const PURPUR = path.join(ROOT, '.local/r88-purpur-1.21.4/cache/5d5e7fbac52581f468768260a6ca3fa5879dcb7839ecf2bfbba342a1c639793d/blob');
 const JAVA = path.join(ROOT, '.local/managed-jdks/temurin-21/Contents/Home/bin/java');
 const EVIDENCE = path.join(ROOT, '.local/acceptance/round103-real-purpur-trial.json');
@@ -29,6 +31,17 @@ const ATTESTED_EVIDENCE=path.join(ROOT,'tests/acceptance/evidence/round104-real-
 const U = (n) => `01a00000-0000-7000-8000-${String(n).padStart(12, '0')}`;
 const SHA = (x) => createHash('sha256').update(x).digest('hex');
 function fileSha(p) { return SHA(fs.readFileSync(p)); }
+// Paperclip must still patch and launch the real candidate. Missing caches
+// keep its normal download path. Never use a supplied file with the wrong hash.
+export function stageVanillaCache(candidateDir, source = VANILLA) {
+  if (!fs.existsSync(source)) return false;
+  const bytes = fs.readFileSync(source);
+  if (SHA(bytes) !== VANILLA_SHA) throw new Error('R103 Vanilla 1.21.4 SHA-256 mismatch');
+  const cache = path.join(candidateDir, 'cache');
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'mojang_1.21.4.jar'), bytes, { flag: 'wx' });
+  return true;
+}
 function cleanupDir(dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
 function writeProps(root) {
   const lines = ['server-ip=127.0.0.1', 'online-mode=false', 'level-name=world', 'level-type=flat', 'spawn-protection=0', 'max-players=1', 'view-distance=4', 'simulation-distance=4', 'enable-command-block=false', 'enable-rcon=false'];
@@ -64,6 +77,7 @@ export async function runRound103RealPurpurTrial({attest=false}={}) {
   try {
     migration = svc.begin(instanceId, { targetMcVersion: '1.21.4', targetCore: 'purpur', targetCoreVersion: '1.21.4-2416', targetArtifactSha256: purpurSha, targetArtifactSource: 'purpur', artifactCachePath: cachePath }, { actor: 'r103-real-trial' });
     fs.writeFileSync(path.join(migration.candidateDir, 'eula.txt'), 'eula=true\n');
+    stageVanillaCache(migration.candidateDir);
     const input={eulaAccepted:true,trustJar:true,holdMs:3000,readyTimeoutMs:120000};
     if(attest){
       held=await locks.acquire(instanceId,{purpose:'core-write',operationId});

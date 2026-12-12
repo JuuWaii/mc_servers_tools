@@ -3,7 +3,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { round103Available, runRound103RealPurpurTrial } from './round103-real-purpur-trial.mjs';
+import os from 'node:os';
+import { stageVanillaCache, round103Available, runRound103RealPurpurTrial } from './round103-real-purpur-trial.mjs';
+
+test('R103 does not stage an absent or unverified base game', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r103-base-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'server.jar');
+  assert.equal(stageVanillaCache(dir, file), false);
+  fs.writeFileSync(file, 'wrong version');
+  assert.throws(() => stageVanillaCache(dir, file), /SHA-256 mismatch/);
+  assert.equal(fs.existsSync(path.join(dir, 'cache')), false);
+});
 
 test('R103 REAL Paper 1.21.4 -> Purpur 1.21.4 candidate trial via MigrationService; isolated loopback/no publish', { timeout: 180000 }, async (t) => {
   if (!round103Available()) { t.skip('missing .local real Paper/Purpur/Java21 cache'); return; }
