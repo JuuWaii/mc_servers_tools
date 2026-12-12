@@ -112,6 +112,8 @@
 - 远程（显式 opt-in）：默认 `remote=false`，`/api/v1/auth/pair` 返回 501；`MC001_REMOTE=1` + `MC001_REMOTE_ORIGINS` 白名单启用一次性配对码（5min）→ 12h session（DB 仅存 hash）→ revoke；CORS preflight 仅白名单；TLS 由反代终止，daemon 不自行监听公网。
 Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管安装。先绑定 Java 25，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。
 
+`core.installer.install` 仅在 `download` 阶段提供安装器传输字节数。随后依次进入 `verifying-installer`、`installing`（官方安装器准备依赖）、`checking-libraries` 和 `publishing`。这些阶段不提供完成百分比，以任务终态确认结果。安装器执行失败时只提供归类后的错误码与安全提示，无法判断原因时返回 `INSTALLER_EXECUTION_FAILED`。重新执行需要用户重新确认，查询任务不会触发执行。
+
 受管发布使用 `POST /api/v1/instances/{id}/migrations/publish`。需要实例范围的 `read` 和 `operate` 权限。当前范围为 macOS arm64，源实例必须是已停止、已初始化主世界的 Vanilla 1.21.3–1.21.5，且已记录本地 EULA 同意。目标为同版本或更高版本的 Purpur 1.21.4 / 1.21.5。
 
 ```json

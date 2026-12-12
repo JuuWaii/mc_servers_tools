@@ -102,3 +102,31 @@ it("keeps summaries on paginated history and resets the cursor when filtering", 
   expect(api.listInstanceTasks).toHaveBeenLastCalledWith("instance-a",
     { limit: 20, state: "cancelled", cursor: undefined }, expect.any(AbortSignal));
 });
+
+it("shows installer transfer sizes only during download and describes the subsequent unmeasured stages", () => {
+  const pending = { kind: "core.installer.install", state: "running", transfer: { bytes: 1048576, totalBytes: 1048576 } } as const;
+  const view = render(<TaskSummary task={task({ ...pending, phase: "download" })} />);
+  expect(view.container).toHaveTextContent(/正在下载官方安装器.*\//);
+  for (const [phase, label] of [
+    ["verifying-installer", "正在校验安装器和 Java"], ["installing", "正在运行官方安装器并准备依赖"],
+    ["checking-libraries", "正在校验依赖和启动文件"], ["publishing", "正在写入服务端文件"],
+  ] as const) {
+    view.rerender(<TaskSummary task={task({ ...pending, phase })} />);
+    expect(view.container).toHaveTextContent(label);
+    expect(view.container).not.toHaveTextContent(/%|\/|MiB|1048576/);
+  }
+});
+
+it.each([
+  ["INSTALLER_DEPENDENCY_DOWNLOAD_FAILED", "检查网络和依赖源"],
+  ["INSTALLER_NETWORK_FAILED", "域名解析"], ["INSTALLER_TLS_FAILED", "证书"],
+  ["INSTALLER_PERMISSION_DENIED", "写入权限"], ["INSTALLER_DISK_FULL", "释放"],
+  ["INSTALLER_TIMEOUT", "系统负载"], ["INSTALLER_EXECUTION_FAILED", "原因未确定"],
+])("includes safe actionable guidance for %s in both summary and detail", async (errorCode, hint) => {
+  const failure = task({ kind: "core.installer.install", state: "failed", phase: "installing", errorCode });
+  const row = render(<TaskSummary task={failure} />);
+  expect(row.container).toHaveTextContent(hint);
+  row.unmount();
+  const detail = panel(failure);
+  expect(await detail.findByText(new RegExp(hint))).toBeVisible();
+});

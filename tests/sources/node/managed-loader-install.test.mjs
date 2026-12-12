@@ -8,7 +8,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
-import { executeManagedInstaller, installManagedLoader, preferredLoaderBuild, registeredLoaderJava } from '../../../backend/sources/managed-loader.mjs';
+import { InstallerDiagnostics } from '../../../backend/sources/installer-diagnostics.mjs';
+import { executeManagedInstaller, installManagedLoader, publicInstallerError, preferredLoaderBuild, registeredLoaderJava } from '../../../backend/sources/managed-loader.mjs';
 import { handle } from '../../../backend/sources/routes.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -61,7 +62,8 @@ async function fixture(t, source) {
     services, dataDir, instanceId, root, spec, artifact, operationId: 'operation-one',
     reviewedJava: registeredLoaderJava(services, instanceId, spec.javaMajor),
     beginCommit: () => calls.push('commit'),
-    downloadImpl: async ({ artifact: download }) => {
+    downloadImpl: async ({ artifact: download, onProgress }) => {
+      onProgress(spec.installerSize, spec.installerSize, 2);
       assert.deepEqual(download.hashes, { sha1: spec.installerSha1, sha256: spec.installerSha256 });
       assert.equal(download.size, spec.installerSize);
       calls.push('download');
@@ -96,7 +98,14 @@ for (const source of ['forge', 'neoforge']) {
   test(`${source} publishes only the validated closure and binds an independent manifest receipt`, async (t) => {
     const { options, root, target, calls, receipts, stageEmpty } = await fixture(t, source);
     const { spec } = options;
-    assert.deepEqual(await installManagedLoader(options), { status: 'installed' });
+    const updates = [];
+    assert.deepEqual(await installManagedLoader({ ...options, progress: p => updates.push(p) }), { status: 'installed' });
+    assert.deepEqual(updates.map(p => p.phase), ['download', 'download', 'verifying-installer', 'installing', 'checking-libraries', 'publishing', 'installed']);
+    assert.equal(updates[1].bytes, spec.installerSize);
+    assert.equal(updates[1].attempt, 2);
+    for (const update of updates.slice(2, -1)) {
+      assert.deepEqual([update.done, update.total, update.bytes, update.attempt], [0, 0, 0, 0]);
+    }
     assert.deepEqual(calls, ['download', 'probe', 'execute', 'lock', 'commit', 'receipt']);
     const manifestBytes = await readFile(join(root, MANAGED_LOADER_MANIFEST));
     const manifest = JSON.parse(manifestBytes);
@@ -283,3 +292,74 @@ test('cancelling the isolated installer reaps its substitute process', { skip: p
   assert.ok(pid > 1);
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
+
+test('installer classification keeps bounded evidence from separate streams and prioritizes specific causes', () => {
+  for (const [cause, expected] of [
+    ['Download failed', 'INSTALLER_DEPENDENCY_DOWNLOAD_FAILED'],
+    ['java.net.UnknownHostException', 'INSTALLER_NETWORK_FAILED'],
+    ['Connection reset by peer', 'INSTALLER_NETWORK_FAILED'],
+    ['SocketTimeoutException: Read timed out', 'INSTALLER_NETWORK_FAILED'],
+    ['Failed to download\nSSLHandshakeException: PKIX path', 'INSTALLER_TLS_FAILED'],
+    ['Connection reset\nNo space left on device', 'INSTALLER_DISK_FULL'],
+    ['java.nio.file.AccessDeniedException', 'INSTALLER_PERMISSION_DENIED'],
+    ['Failed to download\nChecksum mismatch', 'INSTALLER_INTEGRITY_FAILED'],
+    ['Permission denied\nsandbox-exec: denied', 'INSTALLER_SANDBOX_UNAVAILABLE'],
+    ['exit code 1, no further evidence', 'INSTALLER_EXECUTION_FAILED'],
+  ]) {
+    const output = new InstallerDiagnostics();
+    output.observe('stdout', Buffer.from('UnknownHost'));
+    output.observe('stderr', Buffer.from('Exception\n'));
+    for (const byte of Buffer.from(cause)) output.observe('stderr', Buffer.from([byte]));
+    output.observe('stderr', Buffer.alloc(192 * 1024, 120));
+    assert.equal(output.code, expected);
+    assert.equal(JSON.stringify(output), '{}');
+  }
+});
+
+test('filesystem and download failures do not expose paths, URLs or arbitrary codes in operation records', () => {
+  for (const [input, code] of [
+    ['ENOSPC', 'INSTALLER_DISK_FULL'], ['EPERM', 'INSTALLER_PERMISSION_DENIED'],
+    ['TIMEOUT', 'TIMEOUT'], ['HASH_MISMATCH', 'HASH_MISMATCH'], ['CANCELED', 'CANCELLED'],
+    ['arbitrary/secret', 'INSTALLER_PREPARATION_FAILED'],
+  ]) {
+    const failure = publicInstallerError(Object.assign(Error('/tmp/private https://example.invalid/?key=secret'), { code: input }));
+    assert.equal(failure.code, code);
+    assert.doesNotMatch(failure.message, /private|https|secret|tmp/);
+  }
+});
+
+test('installer failure does not execute twice, publish files or keep staging', async t => {
+  const { options, calls, destEmpty, receipts } = await fixture(t, 'neoforge');
+  await assert.rejects(installManagedLoader({ ...options, runInstaller: async () => {
+    calls.push('execute');
+    throw new Error('synthetic');
+  } }), /synthetic/);
+  assert.deepEqual(calls, ['download', 'probe', 'execute']);
+  assert.equal(receipts.length, 0);
+  await destEmpty();
+});
+
+for (const [scenario, script, code, hint] of [
+  ['early dependency error', 'echo "Failed to download https://example.invalid/?key=secret" >&2\nprintf "%20000s" "noise" >&2', 'INSTALLER_DEPENDENCY_DOWNLOAD_FAILED', /下载所需依赖/],
+  ['unknown error', 'echo "unexpected failure /tmp/private" >&2', 'INSTALLER_EXECUTION_FAILED', /原因未确定/],
+  ['timeout', 'sleep 2', 'INSTALLER_TIMEOUT', /超过 10 分钟/],
+]) {
+  test('isolated launcher reports a safe ' + scenario, { skip: process.platform !== 'darwin' }, async t => {
+    const job = await mkdtemp(join(await realpath(tmpdir()), 'mc001-installer-diagnostic-'));
+    t.after(() => rm(job, { recursive: true, force: true }));
+    const work = join(job, 'work');
+    await mkdir(work);
+    const java = join(job, 'fake-launcher');
+    await writeFile(java, '#!/bin/sh\n' + script + '\nexit 1\n', { mode: 0o700 });
+    if (scenario === 'timeout') {
+      const original = globalThis.setTimeout;
+      t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => original(fn, ms === 600_000 ? 50 : ms, ...args));
+    }
+    await assert.rejects(executeManagedInstaller({ job, work, java, installer: 'unused.jar' }), e => {
+      assert.equal(e.code, code);
+      assert.match(e.message, hint);
+      assert.doesNotMatch(e.message, /private|secret|https|noise|退出码/);
+      return true;
+    });
+  });
+}

@@ -17,7 +17,7 @@ import { coreLibraryBuilds, coreLibraryPlan, downloadCoreArtifact, listCoreLibra
 import { runOperation, OperationQueueError } from "./operations.mjs";
 import { stageInstaller } from "./installers.mjs";
 import {
-  installManagedLoader, installerMatchesRelease, isForgeFamily, preferredLoaderBuild, registeredLoaderJava,
+  installManagedLoader, publicInstallerError, installerMatchesRelease, isForgeFamily, preferredLoaderBuild, registeredLoaderJava,
 } from "./managed-loader.mjs";
 import { managedLoaderSpec } from "../runtime/managed-loader-spec.js";
 import { writeCoreArtifact } from "./core-write.mjs";
@@ -373,7 +373,7 @@ async function handleCore({ req, res, session, services, config, instanceId, tai
         services, kind: "core.installer.install", instanceId,
         run: (ctx) => installManagedLoader({
           ...ctx, services, dataDir: config.dataDir, instanceId, root, spec, artifact: resolved.artifact, reviewedJava, downloadImpl: downloadCoreArtifact,
-        }),
+        }).catch(error => { throw publicInstallerError(error); }),
       });
       return send(res, 202, { operation: services.operations.view(op), kind: "core.installer.install" }), true;
     }

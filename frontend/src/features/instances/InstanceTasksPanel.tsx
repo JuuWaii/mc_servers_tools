@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
+import { installerFailure, installerStage } from "../core/installerFeedback";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
@@ -71,6 +72,8 @@ function isPending(task: InstanceTask | null) {
 }
 
 function taskPhase(task: InstanceTask) {
+  const stage = installerStage(task.kind, task.phase);
+  if (stage) return stage;
   return task.phase && Object.hasOwn(PHASES, task.phase) ? PHASES[task.phase] : "正在处理";
 }
 
@@ -113,7 +116,7 @@ function taskMessage(task: InstanceTask) {
     case "running": return [taskPhase(task), taskProgress(task)].filter(Boolean).join(" · ");
     case "succeeded": return taskDefinition(task)?.success ?? "操作已完成";
     case "cancelled": return "操作已取消";
-    case "failed": return (task.errorCode && ERROR_LABELS[task.errorCode]) || "任务执行失败";
+    case "failed": return installerFailure(task.kind, task.errorCode) ?? ((task.errorCode && ERROR_LABELS[task.errorCode]) || "任务执行失败");
   }
 }
 

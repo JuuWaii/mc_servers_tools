@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreInfo, CorePlan, InstanceDetail, Meta, OperationRecord } from "../../api/types";
 import { transferText, uncertainResponse, useDownloadPoll } from "../library/downloadTracking";
+import { installerFailure, installerStage } from "./installerFeedback";
 import { ResourceFileActions } from "../library/ResourceFileActions";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
@@ -72,7 +73,9 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
       reloadCore();
     }
     else if (next.state === "failed" || next.state === "cancelled") {
-      const message = `核心安装${next.state === "failed" ? "失败" : "已取消"}：${next.error?.message ?? next.state}`;
+      if (next.kind === INSTALLER_INSTALL) setInstallerTrusted(false);
+      const message = next.state === "cancelled" ? "核心安装已取消"
+        : installerFailure(next.kind, next.error?.code) ?? next.error?.message ?? "核心安装失败";
       setPlanError(next.error?.code ? new ApiError({ code: next.error.code, status: 409, message }) : new Error(message));
     }
   }
@@ -121,7 +124,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
   const code = planError instanceof ApiError ? planError.code : null;
   const needsNewPlan = executeInstaller && [
     "INSTALLER_PLAN_STALE", "INSTALLER_CONFIRM_REQUIRED", "INSTALLER_JAVA_REQUIRED",
-    "INSTALLER_EXECUTION_UNSUPPORTED", "INSTALLER_INSTANCE_MISMATCH",
+    "INSTALLER_EXECUTION_UNSUPPORTED", "INSTALLER_INSTANCE_MISMATCH", "INSTALLER_RECOVERY_REQUIRED",
   ].includes(code ?? "");
   const installerBlocker = !executeInstaller ? null
     : !installerProof ? "计划缺少经过校验的安装器构建或官方 SHA-1，请重新生成计划。"
@@ -165,6 +168,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
       if (TERMINAL.has(created.operation.state)) { applyOperationResult(created.operation); return; }
     } catch (e) {
       if (!mounted.current) return;
+      if (executeInstaller) setInstallerTrusted(false);
       const unconfirmed = !createdOp && (uncertainResponse(e) || (e instanceof Error && /abort/i.test(e.message)));
       if (unconfirmed) {
         setSubmissionUnknown(true);
@@ -175,6 +179,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
     } finally { if (mounted.current) setInstalling(false); }
   }
 
+  const stage = op && installerStage(op.kind, op.progress?.phase);
   const supportedVersions = planError instanceof ApiError && Array.isArray((planError.details as { supportedVersions?: unknown } | null)?.supportedVersions)
     ? ((planError.details as { supportedVersions: unknown[] }).supportedVersions as unknown[]).map(String)
     : null;
@@ -325,8 +330,8 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
           </Button>
           {op ? (
             <p className="inline-note" role="status">
-              {op.state === "queued" ? "等待准备核心" : op.state === "succeeded" ? "任务已完成" : op.state === "failed" ? "任务失败" : op.state === "cancelled" ? "任务已取消" : "正在准备核心"}
-              {operationActive && (transferText(op.progress) || (op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""))}
+              {op.state === "queued" ? "等待准备核心" : op.state === "succeeded" ? "任务已完成" : op.state === "failed" ? "任务失败" : op.state === "cancelled" ? "任务已取消" : stage ?? "正在准备核心"}
+              {operationActive && (transferText(op.progress) || (!stage && op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""))}
               {operationActive && op.cancellable === false ? "（当前阶段不可取消）" : ""}
               {poll.message}
             </p>

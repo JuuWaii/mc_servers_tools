@@ -149,3 +149,50 @@ describe("official Forge-family installer preparation", () => {
     expect(getOperation.mock.calls).toEqual([["op-1"], ["op-1"]]);
   });
 });
+
+it("separates installer bytes and dependency work, requires fresh trust after failure without replaying the request", async () => {
+  const user = userEvent.setup();
+  const { installCore, getOperation, onNotify } = setup(executablePlan("neoforge"));
+  const running = { id: "first", instanceId: "fixture-a", kind: installKind, state: "running" };
+  const counts = { done: 1048576, bytes: 1048576, total: 1048576 };
+  installCore.mockResolvedValueOnce({ operation: { ...running, progress: { ...counts, phase: "download" } } });
+  getOperation.mockResolvedValueOnce({ operation: { ...running, progress: { ...counts, phase: "installing" } } })
+    .mockResolvedValueOnce({ operation: { ...running, state: "failed", error: {
+      code: "INSTALLER_DEPENDENCY_DOWNLOAD_FAILED", message: "private https://example.invalid/?key=secret",
+    } } });
+  await user.click(planButton());
+  const run = await runButton();
+  await user.click(trust());
+  await user.click(run);
+  expect(screen.getByText(/正在下载官方安装器/)).toHaveTextContent("100%");
+  const phase = await screen.findByText(/正在运行官方安装器并准备依赖/, {}, { timeout: 2000 });
+  expect(phase).not.toHaveTextContent(/%|1048576|MiB/);
+  expect(run).toBeDisabled();
+  expect(await screen.findByText(/安装器未能下载依赖/, {}, { timeout: 2000 })).toHaveTextContent("稍后再确认安装");
+  expect(screen.queryByText(/private|secret|example.invalid/)).toBeNull();
+  expect(trust()).not.toBeChecked();
+  expect(run).toBeDisabled();
+  expect(installCore).toHaveBeenCalledTimes(1);
+  expect(getOperation).toHaveBeenCalledTimes(2);
+  expect(onNotify).not.toHaveBeenCalled();
+  await user.click(trust());
+  expect(run).toBeEnabled();
+  expect(installCore).toHaveBeenCalledTimes(1);
+  await user.click(run);
+  expect(installCore).toHaveBeenCalledTimes(2);
+});
+
+it("does not guess that an unexplained installer exit was caused by the network", async () => {
+  const user = userEvent.setup();
+  const { installCore } = setup(executablePlan("forge"));
+  installCore.mockResolvedValueOnce({ operation: { id: "exit", kind: installKind, state: "failed",
+    error: { code: "INSTALLER_EXECUTION_FAILED", message: "官方安装器退出码 1" } } });
+  await user.click(planButton());
+  const run = await runButton();
+  await user.click(trust());
+  await user.click(run);
+  const reason = await screen.findByText(/原因未确定/);
+  expect(reason).toHaveTextContent("Java");
+  expect(reason).not.toHaveTextContent(/网络|退出码/);
+  expect(run).toBeDisabled();
+});

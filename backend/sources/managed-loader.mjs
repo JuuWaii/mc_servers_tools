@@ -10,6 +10,7 @@ import { fsyncDir, fsyncTree, writeFileDurable } from '../imports/durable.mjs';
 import { buildJavaEnv, probeJava, resolveJavaExecutable } from '../runtime/java.js';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
 import { downloadArtifact } from './download.mjs';
+import { InstallerDiagnostics, INSTALLER_GUIDANCE } from './installer-diagnostics.mjs';
 
 const MAX_INSTALL_MS = 10 * 60 * 1000;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -38,6 +39,30 @@ export class ManagedLoaderError extends Error {
     this.name = 'ManagedLoaderError';
     this.code = code;
   }
+}
+
+// Only fixed user-facing diagnostics may cross into an operation record.
+// Filesystem, launcher and download exceptions can contain local paths or URLs.
+export function publicInstallerError(error) {
+  if (error instanceof ManagedLoaderError) return error;
+  const code = error?.code;
+  if (code === 'CANCELED' || code === 'CANCELLED') return new ManagedLoaderError('CANCELLED', '安装已取消');
+  if (['ENOSPC', 'EDQUOT'].includes(code)) return diagnostic('INSTALLER_DISK_FULL');
+  if (['EACCES', 'EROFS', 'EPERM'].includes(code)) return diagnostic('INSTALLER_PERMISSION_DENIED');
+  if (['HASH_MISMATCH', 'SIZE_MISMATCH', 'RANGE_INVALID', 'PARTIAL_INVALID'].includes(code)) {
+    return new ManagedLoaderError(code, INSTALLER_GUIDANCE.INSTALLER_INTEGRITY_FAILED);
+  }
+  if (['DNS_FAILED', 'TIMEOUT', 'NETWORK_ERROR', 'HTTP_ERROR', 'DOWNLOAD_FAILED'].includes(code)) {
+    return new ManagedLoaderError(code, '下载官方安装器失败。请检查网络和官方来源，稍后重新生成计划。');
+  }
+  if (['LOCK_TIMEOUT', 'INSTANCE_BUSY', 'LOCK_UNAVAILABLE'].includes(code)) {
+    return new ManagedLoaderError(code, '实例暂时无法写入，请等待其他任务完成再试。');
+  }
+  return diagnostic('INSTALLER_PREPARATION_FAILED');
+}
+
+function diagnostic(code) {
+  return new ManagedLoaderError(code, INSTALLER_GUIDANCE[code]);
 }
 
 function fail(code, message) {
@@ -120,10 +145,9 @@ export async function executeManagedInstaller({ job, work, java, installer, sign
     `-Djava.io.tmpdir=${tmp}`, '-jar', installer, '--installServer'];
   await new Promise((resolve, reject) => {
     const child = spawnOwnedTask('loader-installer', SANDBOX, args, { cwd: work, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let tail = '';
-    const remember = (chunk) => { tail = (tail + chunk.toString()).slice(-8192); };
-    child.stdout.on('data', remember);
-    child.stderr.on('data', remember);
+    const diagnostics = new InstallerDiagnostics();
+    child.stdout.on('data', chunk => diagnostics.observe('stdout', chunk));
+    child.stderr.on('data', chunk => diagnostics.observe('stderr', chunk));
     let interrupted = null;
     const killGroup = () => {
       if (child.pid) {
@@ -141,16 +165,12 @@ export async function executeManagedInstaller({ job, work, java, installer, sign
     const timeout = setTimeout(() => interrupt('INSTALLER_TIMEOUT'), MAX_INSTALL_MS);
     signal?.addEventListener('abort', cancel, { once: true });
     if (signal?.aborted) cancel();
-    child.once('error', () => reject(new ManagedLoaderError('INSTALLER_SPAWN_FAILED', '无法启动隔离的官方安装器')));
+    child.once('error', () => reject(diagnostic('INSTALLER_SPAWN_FAILED')));
     child.once('close', (code) => {
-      if (interrupted) reject(new ManagedLoaderError(interrupted, interrupted === 'CANCELLED' ? '安装已取消' : '安装器执行超时'));
+      if (interrupted === 'CANCELLED') reject(new ManagedLoaderError('CANCELLED', '安装已取消'));
+      else if (interrupted) reject(diagnostic(interrupted));
       else if (code === 0) resolve();
-      else {
-        const error = /SSLHandshakeException|PKIX path/i.test(tail) ? 'INSTALLER_TLS_FAILED' :
-          /Failed to download|Download failed|UnknownHostException|Connection timed out/i.test(tail) ? 'INSTALLER_DEPENDENCY_DOWNLOAD_FAILED' :
-          /sandbox-exec:|Sandbox initialization failed/i.test(tail) ? 'INSTALLER_SANDBOX_UNAVAILABLE' : 'INSTALLER_EXECUTION_FAILED';
-        reject(new ManagedLoaderError(error, `官方安装器退出码 ${code ?? 'unknown'}`));
-      }
+      else reject(diagnostic(diagnostics.code));
     });
     child.once('close', () => {
       clearTimeout(timeout);
@@ -308,8 +328,12 @@ export async function installManagedLoader({
         hashes: { sha1: spec.installerSha1, sha256: spec.installerSha256 } },
       cacheRoot: join(managerRoot, 'cache', 'artifacts'),
       downloadsRoot: join(managerRoot, 'cache', 'downloads'), signal,
-      onProgress: (bytes, total) => progress?.({ phase: 'download', done: bytes, total, bytes }),
+      onProgress: (bytes, total, attempt) => progress?.({ phase: 'download', done: bytes, total: total || spec.installerSize, bytes, attempt }),
     });
+    // Progress is merged by OperationService. Clear completed download counts
+    // before entering stages whose remaining work is not measurable.
+    const stage = phase => progress?.({ phase, done: 0, total: 0, bytes: 0, attempt: 0 });
+    stage('verifying-installer');
     if (!downloaded.verified || downloaded.sha256 !== spec.installerSha256 ||
         downloaded.size !== spec.installerSize || downloaded.finalUrl !== spec.installerUrl) {
       fail('INSTALLER_PLAN_STALE', '下载的安装器与已确认构建不一致');
@@ -336,9 +360,10 @@ export async function installManagedLoader({
         !sameFile(javaIdentity, await lstat(java))) {
       fail('INSTALLER_JAVA_REQUIRED', '实际 Java 启动器的版本或架构与登记信息不一致');
     }
-    progress?.({ phase: 'installing', done: 0, total: 1 });
+    stage('installing');
     await runInstaller({ job, work, java, installer, signal });
     signal?.throwIfAborted();
+    stage('checking-libraries');
     await requireDirectory(work);
     await requireDirectory(join(work, 'libraries'));
     await rename(join(work, 'libraries'), join(payload, 'libraries'));
@@ -364,6 +389,7 @@ export async function installManagedLoader({
         }
         checkedJava();
         if (!sameFile(javaIdentity, await lstat(java))) fail('INSTALLER_JAVA_REQUIRED', '安装期间 Java 启动器发生变化');
+        stage('publishing');
         beginCommit();
         const rollback = [];
         try {
