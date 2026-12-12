@@ -1,7 +1,7 @@
 // task43 本地启动面板：只读 startup eligibility + 当前 DB receipt 显式确认；
 // fail-closed：无 startupEligibility 能力时不回退到 EULA 布尔，也不允许本面板启动。
 // EULA 同意通过桌面原生确认提交，启动仍由原有门禁独立核验。
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, JavaBinding, Meta, StartupEligibility } from "../../api/types";
@@ -22,38 +22,34 @@ const CHECK_LABEL: Record<string, string> = {
   MIGRATION_NOT_ACTIVE: "无进行中的迁移",
   PORT_CONFIGURED: "端口配置有效",
   COMPONENT_JOURNAL_CLEAR: "组件更新记录正常",
-  GENERATION_NOT_PENDING: "无未完成的生成事务",
+  GENERATION_NOT_PENDING: "迁移检查通过",
 };
 
 function generationBlockReason(code: unknown): string {
   switch (code) {
     case "GENERATION_GATE_SOURCE_UNAVAILABLE":
-      return "无法读取生成事务日志来源；启动已保守阻止。";
     case "GENERATION_GATE_UNAVAILABLE":
-      return "生成事务日志读取失败；启动已保守阻止。";
+    case "JOURNAL_UNREADABLE":
+      return "管理器无法读取迁移记录，无法确认服务器文件的状态。";
     case "JOURNAL_ROOT_UNSAFE":
     case "JOURNAL_UNSAFE":
-      return "生成事务日志状态不安全，无法确认；启动已阻止。";
+      return "迁移记录异常，无法确认服务器文件的状态。";
     case "JOURNAL_MISSING_UNPROVEN":
-      return "存在未证明完成的迁移，但缺少可确认的生成日志；启动已阻止。";
+      return "有一次迁移尚未确认完成，所需的记录缺失。";
     case "EVIDENCE_WITHOUT_INTENT":
     case "EVIDENCE_INTENT_MISMATCH":
-      return "迁移证据缺少匹配的事务意图；启动已阻止，请不要手工删除证据。";
-    case "PENDING_NO_DB_MIGRATION":
-      return "检测到未完成的生成事务意图，但没有可确认的数据库迁移记录；启动已阻止。";
-    case "AMBIGUOUS_DB_MIGRATION":
-      return "生成事务关联到多条数据库迁移，无法唯一确认；启动已阻止。";
-    case "FINALIZED_UNPROVEN":
-      return "生成事务已写入数据库，但缺少完整的文件系统证明；启动已阻止。";
-    case "PENDING_GENERATION":
-      return "生成事务仍在进行或未完成；启动已阻止。";
     case "JOURNAL_WITHOUT_INTENT":
-    case "JOURNAL_UNREADABLE":
-    case "DB_CANDIDATE_LOOKUP_FAILED":
-    case "GENERATION_NOT_PENDING":
-      return "无法确认生成事务状态；启动已保守阻止。";
+      return "迁移记录对不上，无法确认哪些服务器文件已就绪。";
+    case "PENDING_NO_DB_MIGRATION":
+      return "发现一次未完成的迁移，管理器找不到对应的任务记录。";
+    case "AMBIGUOUS_DB_MIGRATION":
+      return "多条迁移记录对应同一次变更，无法确认最终结果。";
+    case "FINALIZED_UNPROVEN":
+      return "迁移已登记完成，但还无法确认服务器文件已就绪。";
+    case "PENDING_GENERATION":
+      return "迁移仍在进行或尚未完成。";
     default:
-      return "生成事务状态未完成或无法确认；启动已保守阻止。";
+      return "无法确认迁移是否完成。";
   }
 }
 
@@ -86,6 +82,7 @@ export function InstanceActions({
   onOpenDelete,
   check,
   repairs,
+  children,
 }: {
   api: ApiClient;
   instance: InstanceDetail;
@@ -97,6 +94,7 @@ export function InstanceActions({
   onOpenDelete?: () => void;
   check?: StartupCheck;
   repairs?: Repairs;
+  children?: ReactNode;
 }) {
   const [dialog, setDialog] = useState<"start" | "stop" | "restart" | null>(null);
   const [busy, setBusy] = useState(false);
@@ -217,36 +215,49 @@ export function InstanceActions({
 
   return (
     <>
-      <Button variant="primary"
-        onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
-        disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || restoreBlocked || Boolean(generationBlock))}
-        disabledReason={
-          !operate ? "当前会话没有操作权限" : stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)
-            : !canOpenStart ? "当前实例状态无法启动"
-              : restoreBlocked ? "请先在概览核对世界恢复结果"
-              : generationBlock ? generationBlockReason(generationBlock.reasonCode)
-                : !startEnabled || !startupCapability ? "后端未提供启动能力" : undefined
-        }>
-        {canStop || stopping ? <IconStop size={14} /> : <IconPlay size={14} />}
-        {stopping ? "正在停止…" : canStop ? "停止" : "启动"}
-      </Button>
-      {onOpenDelete && meta?.canDeleteInstance !== false && operate ? <Button variant="danger" onClick={onOpenDelete} disabled={instance.state !== "stopped" || busy}
-        disabledReason="停服后可删除实例">删除实例…</Button> : null}
-      {running ? <Button variant="secondary" onClick={() => openLaunch("restart")} disabled={!restartEnabled || restoreBlocked || busy}
-        disabledReason={!restartEnabled ? "后端未提供重启能力" : undefined}><IconRefresh size={14} /> 重启</Button> : null}
+      <div className="instance-header__actions">
+        {children}
+        <Button variant="primary"
+          onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
+          disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || restoreBlocked || Boolean(generationBlock))}
+          disabledReason={
+            !operate ? "当前会话没有操作权限" : stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)
+              : !canOpenStart ? "当前实例状态无法启动"
+                : restoreBlocked ? "请先在概览核对世界恢复结果"
+                : generationBlock ? generationBlockReason(generationBlock.reasonCode)
+                  : !startEnabled || !startupCapability ? "后端未提供启动能力" : undefined
+          }>
+          {canStop || stopping ? <IconStop size={14} /> : <IconPlay size={14} />}
+          {stopping ? "正在停止…" : canStop ? "停止" : "启动"}
+        </Button>
+        {running ? <Button variant="secondary" onClick={() => openLaunch("restart")} disabled={!restartEnabled || restoreBlocked || busy}
+          disabledReason={!restartEnabled ? "后端未提供重启能力" : undefined}><IconRefresh size={14} /> 重启</Button> : null}
+        {onOpenDelete && meta?.canDeleteInstance !== false && operate ? <Button variant="danger" onClick={onOpenDelete} disabled={instance.state !== "stopped" || busy}
+          disabledReason="停服后可删除实例">删除实例…</Button> : null}
+      </div>
 
-      {generationBlock ? (
-        <Banner tone="warning" role="status">
-          {generationBlockReason(generationBlock.reasonCode)}
-          实例停止/运行控制不受影响。{" "}
-          <Button variant="ghost" disabled={eligibilityLoading} onClick={() => void loadEligibility()}>刷新启动资格</Button>
-        </Banner>
-      ) : null}
-
-      {!startupCapability ? (
-        <Banner tone="warning">
-          当前后端未提供启动资格接口。请升级管理器后再启动。
-        </Banner>
+      {generationBlock || !startupCapability ? (
+        <div className="instance-header__notice">
+          {generationBlock ? <Banner tone="warning" role="status">
+            <div className="instance-startup-notice">
+              <div className="instance-startup-notice__copy">
+                <p><strong>{running ? "暂时无法重启。" : "暂时无法启动。"}</strong>{" "}
+                  {generationBlockReason(generationBlock.reasonCode)}
+                  {canStop && stopEnabled ? "仍可正常停服。" : ""}</p>
+                <p>{generationBlock.reasonCode === "PENDING_GENERATION"
+                  ? "请等迁移完成后重新检查启动条件。"
+                  : "如果重新检查后仍有此提示，请保留迁移记录和备份，联系管理这台服务器的人。"}</p>
+                {generationBlock.reasonCode && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(generationBlock.reasonCode) ? (
+                  <details><summary>诊断信息</summary><code>{generationBlock.reasonCode}</code></details>
+                ) : null}
+              </div>
+              <Button disabled={eligibilityLoading} onClick={() => void loadEligibility()}>重新检查启动条件</Button>
+            </div>
+          </Banner> : null}
+          {!startupCapability ? <Banner tone="warning">
+            当前版本无法检查启动条件。请升级管理器后再启动或重启。
+          </Banner> : null}
+        </div>
       ) : null}
 
       <Dialog

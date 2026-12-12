@@ -60,6 +60,7 @@ logs.get(b.id).append("stdout", "PEER_ONLY_LOG");
 
 const token = randomBytes(32).toString("hex");
 const processManager = {
+  restart: () => assert.fail("A blocked startup check must never submit a restart"),
   logBuffer: id => logs.get(id),
   playerRoster: id => {
     rosterRequests.push(id);
@@ -144,6 +145,44 @@ try {
     await send("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
     await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
+  const headerLayouts = [];
+  async function checkHeader(width, mobile) {
+    await send("Emulation.setDeviceMetricsOverride", { mobile, width, height: mobile ? 720 : 800, deviceScaleFactor: 1 });
+    await until(() => evaluate(`document.documentElement.clientWidth === ${width}`), "header viewport");
+    await until(() => text("重新检查启动条件"), "startup warning");
+    const layout = await evaluate(`(() => {
+      const header = document.querySelector(".instance-header");
+      const title = header.querySelector("h1");
+      const facts = header.querySelector(".instance-header__facts");
+      const status = header.querySelector(".instance-header__title-row .pill");
+      const button = label => [...header.querySelectorAll("button")].find(el => el.textContent.trim() === label);
+      const warning = button("重新检查启动条件").closest(".banner");
+      const actions = header.querySelector(".instance-header__actions");
+      const port = [...facts.children].find(el => el.textContent.trim() === "端口 35601");
+      const box = el => {
+        const { left, right, top, bottom, width, height } = el.getBoundingClientRect();
+        return { left, right, top, bottom, width, height };
+      };
+      const fits = el => {
+        const { left, right } = el.getBoundingClientRect();
+        return left >= 0 && right <= innerWidth + 1 && el.scrollWidth <= el.clientWidth + 1;
+      };
+      return { header: box(header), title: box(title), lineHeight: parseFloat(getComputedStyle(title).lineHeight),
+        facts: box(facts), port: box(port), status: box(status), warning: box(warning), actions: box(actions),
+        stop: box(button("停止")), restart: box(button("重启")),
+        stopEnabled: !button("停止").disabled,
+        fits: [header, title, status, facts, port, warning, ...header.querySelectorAll("button")].every(fits),
+      };
+    })()`);
+    assert.ok(layout.title.height <= layout.lineHeight + 1, `instance name wraps at ${width}: ${JSON.stringify(layout)}`);
+    assert.ok(Math.abs(layout.title.top - layout.status.top) < layout.lineHeight / 2, `status split from the title at ${width}`);
+    assert.ok(layout.port.height < 24, `port wraps at ${width}`);
+    assert.ok(layout.warning.top >= Math.max(layout.facts.bottom, layout.actions.bottom) - 1, `warning overlaps the header row at ${width}: ${JSON.stringify(layout)}`);
+    assert.ok(Math.abs(layout.warning.width - layout.header.width) < 2, `warning must span the header at ${width}`);
+    assert.ok(layout.stopEnabled && layout.fits, `header controls do not fit at ${width}: ${JSON.stringify(layout)}`);
+    assert.ok(Math.abs(layout.stop.top - layout.restart.top) < 2, `runtime controls split at ${width}`);
+    headerLayouts.push({ width, titleWidth: layout.title.width, portWidth: layout.port.width, warningWidth: layout.warning.width });
+  }
   await send("Page.navigate", { url: `${base}/app/#/instance/${a.id}/overview` });
   await until(async () => await fill('input[placeholder="粘贴 runtime/session-token 文件内容"]', token) ||
     (await click("会话令牌"), false), "fixture login");
@@ -197,8 +236,9 @@ try {
        [...rows].some(row => row.textContent.includes("FIXTURE_CHECKSUM")) &&
        [...rows].some(row => row.textContent.includes("1.0 MiB / 4.0 MiB"));
   })()`), "message rows show instance, timestamp, error and byte progress");
+  await checkHeader(1024, false);
+  await checkHeader(1280, false);
   if (process.env.MC001_TASKS_DESKTOP_SCREENSHOT) {
-    await send("Emulation.setDeviceMetricsOverride", { mobile: false, width: 1280, height: 800, deviceScaleFactor: 1 });
     const { data } = await send("Page.captureScreenshot", { format: "png" });
     writeFileSync(process.env.MC001_TASKS_DESKTOP_SCREENSHOT, Buffer.from(data, "base64"));
   }
@@ -238,21 +278,24 @@ try {
   await evaluate(`location.hash = ${q(`#/instance/${a.id}/console/logs/3`)}`);
   await until(() => text("当前日志缓冲没有第 3 行。"), "expired line status");
 
-  await send("Emulation.setDeviceMetricsOverride", { mobile: true, width: 375, height: 720, deviceScaleFactor: 1 });
-  await until(() => evaluate("document.documentElement.clientWidth === 375"), "narrow viewport");
+  await checkHeader(360, true);
+  await checkHeader(375, true);
   const tabLayout = await evaluate(`[...document.querySelectorAll("[role=tab]")].map(e => {
     const { left, right, top } = e.getBoundingClientRect(); return { left, right, top };
   })`);
   assert.ok(tabLayout.every(({ left, right }) => left >= 0 && right <= 376), JSON.stringify(tabLayout));
   assert.ok(new Set(tabLayout.map(tab => tab.top)).size > 1, JSON.stringify(tabLayout));
-  const headerFits = await evaluate('[...document.querySelectorAll(".instance-header button")].every(el => el.getBoundingClientRect().right <= 375)');
-  assert.equal(headerFits, true);
   await evaluate('document.getElementById("tab-console").focus()');
   await key("End", 35);
   await until(() => evaluate('document.activeElement.id === "tab-tasks" && document.activeElement.getAttribute("aria-selected") === "true"'), "End selects last enabled tab");
   await until(() => evaluate(`[...document.querySelectorAll(".instance-task-row")].length === 2 &&
     [...document.querySelectorAll(".instance-task-row")].every(row =>
     row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right <= 375)`), "compact task rows fit a narrow viewport");
+  if (process.env.MC001_INSTANCE_HEADER_NARROW_SCREENSHOT) {
+    await evaluate('document.querySelector("main").scrollTop = 0');
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(process.env.MC001_INSTANCE_HEADER_NARROW_SCREENSHOT, Buffer.from(data, "base64"));
+  }
   if (process.env.MC001_TASKS_NARROW_SCREENSHOT) {
     await evaluate('document.getElementById("instance-task-list-title").scrollIntoView({ block: "center" })');
     const { data } = await send("Page.captureScreenshot", { format: "png" });
@@ -274,6 +317,13 @@ try {
   await until(() => evaluate('document.getElementById("instance-core-title")?.focus() || document.activeElement?.id === "instance-core-title"'), "core summary keyboard focus");
   await key("Enter", 13);
   await until(() => evaluate('document.getElementById("instance-core-title")?.closest("details")?.open'), "open core by keyboard");
+  // The overview exposes core preparation for a stopped server. Keep testing that
+  // existing web entry after using a running fixture for the header measurements.
+  instances.setState(a.id, "stopped", null, Date.now());
+  await until(() => click("刷新"), "refresh stopped fixture");
+  await until(() => text("开服准备"), "stopped overview");
+  await until(() => click("准备核心"), "jump to core section");
+  await until(() => focused("instance-core-title"), "core heading focus");
   await evaluate(`location.hash = ${q(`#/instance/${b.id}/overview`)}`);
   await until(() => evaluate('document.querySelector("#instance-title")?.textContent === "Navigation B"'), "stopped peer overview");
   await evaluate('document.getElementById("tab-overview").focus()');
@@ -287,7 +337,7 @@ try {
   await evaluate(`location.hash = ${q(`#/instance/${b.id}/tasks`)}`);
   await until(() => text("恢复备份"), "switch to peer instance task history");
   assert.equal(await text("FIXTURE_CHECKSUM"), false);
-  console.log(JSON.stringify({ browser, viewport: 375, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", commands: true, pauseResume: true, stoppedPeer: true, messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
+  console.log(JSON.stringify({ browser, viewport: 375, headerLayouts, crossInstanceTasksDenied: true, oldLogLocated: true, keyboardTabs: "End/ArrowRight", commands: true, pauseResume: true, stoppedPeer: true, messageRows: true, taskStateFilter: true, narrowDetailKeyboard: true }));
 } finally {
   socket?.close();
   try {

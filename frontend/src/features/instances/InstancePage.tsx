@@ -232,29 +232,28 @@ export function InstancePage({
           <p className="instance-header__facts">
             <span>{coreLabel(instance)}</span>
             <span>Minecraft {instance.mcVersion}</span>
-            <span>端口 {instance.port ?? "未分配"}</span>
+            <span className="instance-header__port">端口 {instance.port ?? "未分配"}</span>
             {operate && capabilityOf("properties") && tab !== "properties" ? <button className="linkish" type="button" onClick={() => onTabChange("properties")}>{running ? "查看端口" : "修改端口"}</button> : null}
             <span>更新于 {formatRelative(instance.updatedAtMs)}</span>
           </p>
         </div>
-        <div className="instance-header__actions">
+        <InstanceActions
+          check={check}
+          repairs={repairs}
+          onOpenCore={repairs.core}
+          api={api}
+          instance={instance}
+          meta={meta}
+          onChanged={reload}
+          onNotify={onNotify}
+          onOpenBinding={() => setBindingOpen(true)}
+          onOpenDelete={restoreBlocked || meta?.canDeleteInstance === false ? undefined : () => setDeleteOpen(true)}
+        >
           <Button onClick={refresh} variant="ghost" title="重新读取详情（不会重启实例）">
             <IconRefresh size={14} /> 刷新
           </Button>
           {meta?.canCloneInstance && !restoreBlocked && <CloneInstance key={instance.id} api={api} instance={instance} />}
-          <InstanceActions
-            check={check}
-            repairs={repairs}
-            onOpenCore={repairs.core}
-            api={api}
-            instance={instance}
-            meta={meta}
-            onChanged={reload}
-            onNotify={onNotify}
-            onOpenBinding={() => setBindingOpen(true)}
-            onOpenDelete={restoreBlocked || meta?.canDeleteInstance === false ? undefined : () => setDeleteOpen(true)}
-          />
-        </div>
+        </InstanceActions>
       </header>
 
       <Tabs items={tabItems} activeId={tab} onChange={(next) => onTabChange(next as TabId)} />
