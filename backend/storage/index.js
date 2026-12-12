@@ -56,7 +56,7 @@ export class StorageService {
   }
 
   listWorlds(instanceId) {
-    let worlds = this.repo.listWorlds(instanceId);
+    let worlds = this.snapshots.registeredWorlds(instanceId);
     let warnings = [];
     if (worlds.length === 0) {
       const result = this.snapshots.discover(instanceId);

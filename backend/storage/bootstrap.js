@@ -1,9 +1,10 @@
 // storage 服务单例装配：routes（HTTP）与 runtime 调度器（in-process）共用同一实例，
 // 这样 isBusy/active operation 对两边可见。storage 不建 HTTP server、不建库/迁移。
 import { ERRORS } from '../core/errors.js';
-import { InMemoryStorageRepository, SqliteStorageRepository } from './repo.js';
+import { SqliteStorageRepository } from './repo.js';
 import { createStorageService } from './index.js';
 import { STORAGE_ERRORS } from './errors.js';
+import { hasUnresolvedGenerationLaunch } from '../runtime/generation-launch.js';
 
 let cache = { services: null, service: null };
 
@@ -39,6 +40,13 @@ export function buildRuntimePort(services) {
       const row = instances.get(instanceId);
       return Boolean(row && row.state === 'running');
     },
+    ...(instances.db ? { isRestoreStopped(instanceId) {
+      const row = instances.get(instanceId);
+      const db = instances.db;
+      return Boolean(row && row.deletedAtMs == null && ['stopped', 'crashed'].includes(row.state) &&
+        !db.prepare('SELECT 1 FROM instance_process WHERE instance_id=?').get(instanceId) &&
+        !hasUnresolvedGenerationLaunch(db, instanceId));
+    } } : {}),
     adapterFor(instanceId) {
       const pm = services.processManager;
       if (typeof pm?.adapterFor === 'function') return pm.adapterFor(instanceId);

@@ -20,6 +20,7 @@ import { acquireLock } from './locks.js';
 import { scanTreeAsync, copyTreePortable, cloneTreeViaCp, normalizeIgnorePatterns } from './copy.js';
 import { buildManifest, manifestFromEntries, writeManifest, writeMeta, readMeta, readManifest, verifySnapshotData, fsyncDir, META_FILE, MANIFEST_FILE } from './manifest.js';
 import { discoverWorlds, registerDiscoveredWorlds, readServerProperties, primaryWorldRelPath } from './worlds.js';
+import { legacyArchivePaths } from './restore-recovery.js';
 import { uuidv7 } from '../core/ids.js';
 
 export const SNAPSHOT_KINDS = Object.freeze(['manual', 'scheduled', 'pre_restore', 'pre_upgrade', 'post_stop']);
@@ -78,13 +79,15 @@ export class SnapshotService {
   discover(instanceId) {
     const { instance } = this.layoutFor(instanceId);
     const props = readServerProperties(instance.rootDir);
-    const discovered = discoverWorlds(instance.rootDir, { serverPropertiesText: props });
+    const discovered = discoverWorlds(instance.rootDir, {
+      serverPropertiesText: props, excludedWorldPaths: legacyArchivePaths(this.repo, instanceId),
+    });
     const registered = registerDiscoveredWorlds(this.repo, instanceId, discovered, { now: this.now(), uuid: () => this.uuid() });
     return registered;
   }
 
   resolveWorld(instanceId, { worldId = null, worldRelPath = null } = {}) {
-    let worlds = this.repo.listWorlds(instanceId);
+    let worlds = this.registeredWorlds(instanceId);
     if (worlds.length === 0) worlds = this.discover(instanceId).worlds;
     if (worldId) {
       const world = worlds.find((w) => w.id === worldId);
@@ -101,6 +104,11 @@ export class SnapshotService {
     const primary = worlds.find((w) => (primaryRel && w.relPath === primaryRel) || w.kind === 'primary') ?? worlds[0];
     if (!primary) throw STORAGE_ERRORS.INVALID_WORLD('实例内未发现世界（缺少 level.dat）', { instanceId });
     return primary;
+  }
+
+  registeredWorlds(instanceId) {
+    const archives = legacyArchivePaths(this.repo, instanceId);
+    return this.repo.listWorlds(instanceId).filter(world => !archives.has(world.relPath));
   }
 
   instanceMeta(instance) {
