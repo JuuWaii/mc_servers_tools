@@ -39,3 +39,56 @@
     color: var(--color-text-primary);
   }
 }
+
+.library-page .page__subtitle { overflow-wrap: anywhere; }
+.library-section, .library-disclosures, .library-actions, .library-file-list {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+
+.library-section {
+  padding: clamp(12px, 2vw, 20px);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+
+.library-section > .btn, .library-section .form > .btn { justify-self: start; }
+.library-section .section-title { margin: 0; }
+.library-section__heading, .library-file-row, .library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.library-section__heading, .library-file-row { justify-content: space-between; }
+.library-file-list { gap: 0; }
+.library-file-row { padding-block: 10px; border-bottom: 1px solid var(--color-divider); }
+.library-file-row:last-child { border-bottom: 0; }
+.library-file-row > * { min-width: 0; }
+.library-file-row > .btn { white-space: normal; }
+.library-details { min-width: 0; overflow-wrap: anywhere; }
+.library-details > summary { color: var(--color-accent); cursor: pointer; padding-block: 5px; font-size: var(--text-sm); }
+.library-details > :not(summary) { margin-block: 6px; }
+.library-disclosures { gap: 0; }
+.library-disclosures > details + details { border-top: 1px solid var(--color-divider); }
+.library-disclosures > details > summary { color: var(--color-text-primary); font-size: var(--text-base); padding-block: 8px; }
+.library-disclosures form { padding-block: 8px; max-width: 610px; }
+.library-disclosures form .btn { align-self: start; }
+.library-runtime-table { table-layout: fixed; }
+.library-runtime-table td { overflow-wrap: anywhere; }
+.library-runtime-table :is(p, button) { margin-bottom: 4px; }
+.library-runtime-table .cell-strong { margin-bottom: 2px; }
+.library-section .table-actions { flex-wrap: wrap; align-items: center; }
+.library-section .facts-grid { grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); }
+.library-import-confirm { background: var(--color-surface-subtle); }
+.library-section .empty { padding-block: 20px; }
+
+@media (max-width: 580px) {
+  .library-runtime-table th, .library-runtime-table td { padding-inline: 6px; }
+  .library-runtime-table .btn { white-space: normal; }
+  .library-section .ai-plan-form { grid-template-columns: minmax(0, 1fr); }
+}

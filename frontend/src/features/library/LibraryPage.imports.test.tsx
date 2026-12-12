@@ -31,10 +31,10 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     await user.type(screen.getByPlaceholderText("pack.mrpack"), "pack.mrpack");
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
     await waitFor(() => expect(api.inspectImport).toHaveBeenCalledWith("pack.mrpack"));
-    expect(await screen.findByText(/已预检 · 仅计划，未安装\/未写入/)).toBeInTheDocument();
-    expect(screen.getByText(/receiptPresent=null/)).toBeInTheDocument();
-    expect(screen.getByText(/receiptPresent=null 不等于 false\/未安装/)).toBeInTheDocument();
-    expect(screen.getByText(/inventory=plan-only/)).toBeInTheDocument();
+    expect(await screen.findByText(/已完成预检/)).toBeInTheDocument();
+    expect(screen.getByText(/内容清单 plan-only/)).not.toBeVisible();
+    await user.click(screen.getByText("计划与校验详情"));
+    expect(screen.getByText(/内容清单 plan-only/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /^(安装|commit|启动|执行)/ })).not.toBeInTheDocument();
   });
 
@@ -45,7 +45,7 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     expect(api.listImportInbox).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "加载收件箱列表" }));
     await waitFor(() => expect(api.listImportInbox).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText(/收件箱短名单/)).toBeInTheDocument();
+    expect(await screen.findByText(/收件箱 · 2 项/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "folder" }));
     expect(screen.getByPlaceholderText("pack.mrpack")).toHaveValue("folder");
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
@@ -58,7 +58,7 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     const api = makeApi(undefined, listImportInbox);
     render(<LibraryPage section="imports" api={api} meta={meta} onNotify={() => {}} />);
     await user.click(screen.getByRole("button", { name: "加载收件箱列表" }));
-    expect(await screen.findByText(/当前后端没有收件箱列表 API/)).toBeInTheDocument();
+    expect(await screen.findByText(/收件箱列表不可用/)).toBeInTheDocument();
     await user.type(screen.getByPlaceholderText("pack.mrpack"), "manual.mrpack");
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
     await waitFor(() => expect(api.inspectImport).toHaveBeenCalledWith("manual.mrpack"));
@@ -70,7 +70,7 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     const api = makeApi(undefined, listImportInbox);
     render(<LibraryPage section="imports" api={api} meta={meta} onNotify={() => {}} />);
     await user.click(screen.getByRole("button", { name: "加载收件箱列表" }));
-    expect(await screen.findByText(/读取收件箱需要 operate 权限/)).toBeInTheDocument();
+    expect(await screen.findByText(/需要实例操作权限才能读取收件箱/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "pack.mrpack" })).not.toBeInTheDocument();
   });
 
@@ -80,7 +80,7 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     render(<LibraryPage section="imports" api={api} meta={meta} onNotify={() => {}} />);
     await user.type(screen.getByPlaceholderText("pack.mrpack"), "pack");
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
-    expect(await screen.findByText(/receipt、inventory、ready 状态未知/)).toBeInTheDocument();
+    expect(await screen.findByText(/暂无可识别的准备状态/)).toBeInTheDocument();
     expect(screen.queryByText(/receiptPresent=null/)).not.toBeInTheDocument();
   });
 
@@ -90,8 +90,8 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     render(<LibraryPage section="imports" api={api} meta={meta} onNotify={() => {}} />);
     await user.type(screen.getByPlaceholderText("pack.mrpack"), "pack");
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
-    expect(await screen.findByText(/需要 operate 权限/)).toBeInTheDocument();
-    expect(screen.queryByText(/已预检 · 仅计划/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/需要实例操作权限才能预检/)).toBeInTheDocument();
+    expect(screen.queryByText(/已完成预检/)).not.toBeInTheDocument();
   });
 
   it("drops a late inspect response when path changes", async () => {
@@ -106,7 +106,7 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     fireEvent.change(input, { target: { value: "b" } });
     resolveInspect({ planId: "late-plan", plan: { format: "modrinth-mrpack", files: [] }, setup });
     await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(screen.queryByText(/已预检 · 仅计划/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已完成预检/)).not.toBeInTheDocument();
     expect(screen.queryByText(/late-plan/)).not.toBeInTheDocument();
   });
 });

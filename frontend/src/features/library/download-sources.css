@@ -17,11 +17,11 @@
 .download-sources__catalog {
   list-style: none;
   display: grid;
-  gap: var(--space-2);
+  gap: 0;
 }
 
 .download-sources__catalog {
-  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .download-sources__catalog li,
@@ -29,9 +29,7 @@
   min-width: 0;
   overflow-wrap: anywhere;
   padding: var(--space-3);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-divider);
 }
 
 .download-sources__catalog li span,
@@ -58,3 +56,8 @@
 .download-record .fact {
   min-width: 0;
 }
+
+.download-sources__catalog li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 2px 12px; }
+.download-sources__catalog li > :nth-child(2) { text-align: end; }
+.download-sources__catalog li > :nth-child(n+3) { grid-column: 1 / -1; }
+.download-sources__records > li:last-child details, .download-sources__catalog li:last-child { border-bottom: 0; }

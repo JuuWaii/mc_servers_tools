@@ -24,26 +24,30 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
     finally { setVerifying(""); }
   }
   return <>
-    <section className="binding-card" aria-labelledby="download-core-library">
+    <section className="library-section" aria-labelledby="download-core-library">
       <h2 className="section-title" id="download-core-library">下载到核心缓存</h2>
       {source === "fabric" ? <p className="field-hint">Fabric 生成的启动器缺少官方校验值，此入口仅接收可核验的工件。</p>
         : !version ? <p className="field-hint">先选择 Minecraft 版本，再核对具体构建。</p>
         : <CoreBuildPicker key={`${source}:${version}`} source={source} version={version} api={api} task={task} />}
       {task.feedback}
     </section>
-    <section className="binding-card" aria-labelledby="downloaded-cores">
+    <section className="library-section" aria-labelledby="downloaded-cores">
       <h2 className="section-title" id="downloaded-cores">已下载核心</h2>
       {records.status === "loading" ? <Spinner label="读取核心缓存" /> : null}
       {records.status === "error" ? <ErrorState error={records.error} onRetry={reload} compact /> : null}
       {records.status === "success" && !records.data?.items.length ? <EmptyState title="暂无已下载核心" /> : null}
-      <ul className="plan__warnings">
-        {records.data?.items.map(item => <li key={item.key}>
-          <p>{item.source === "mojang" ? "Vanilla" : item.source} · Minecraft {item.gameVersion} · 构建 {item.build}</p>
-          <p>{item.fileName} · {downloadSize(item.size)}{item.available ? "" : " · 文件缺失或状态异常"}</p>
-          <p>SHA-256 <code className="mono">{item.sha256}</code></p>
+      <ul className="library-file-list">
+        {records.data?.items.map(item => <li className="library-file-row" key={item.key}>
+          <div><strong>{item.source === "mojang" ? "Vanilla" : item.source} · Minecraft {item.gameVersion} · 构建 {item.build}</strong>
+          <p className="field-hint">{item.fileName} · {downloadSize(item.size)}{item.available ? "" : " · 文件缺失或状态异常"}</p>
+          <details className="library-details"><summary>文件校验</summary>
+            <p>SHA-256 <code className="mono">{item.sha256}</code></p>
+          </details></div>
+          <div className="library-actions">
           <Button variant="secondary" disabled={!item.available || Boolean(verifying)} onClick={() => void verify(item.key)}>重新校验</Button>
           {manage ? <ResourceFileActions api={api} resource={{ kind: "core-cache", id: item.key }} onRemoved={reload} /> : null}
           {verified === item.key ? <span role="status">校验通过</span> : null}
+          </div>
         </li>)}
       </ul>
       {error ? <ErrorState error={error} compact /> : null}
@@ -85,7 +89,9 @@ function CoreBuildPicker({ api, source, version, task }: {
     </> : null}
     {plan ? <>
       <p>{plan.artifact.fileName}{plan.artifact.size ? ` · ${downloadSize(plan.artifact.size)}` : ""}</p>
-      {Object.entries(plan.artifact.hashes ?? {}).map(([algorithm, digest]) => <p key={algorithm}>{algorithm.toUpperCase()} <code className="mono">{digest}</code></p>)}
+      <details className="library-details"><summary>发行校验</summary>
+        {Object.entries(plan.artifact.hashes ?? {}).map(([algorithm, digest]) => <p key={algorithm}>{algorithm.toUpperCase()} <code className="mono">{digest}</code></p>)}
+      </details>
       {plan.source === "purpur" ? <p>上游提供 MD5，下载后会另外计算缓存的 SHA-256。</p> : null}
       {(plan.source === "forge" || plan.source === "neoforge") ? <p>缓存的是官方安装器。可在实例中确认运行。</p> : null}
       <Button variant="primary" disabled={locked} onClick={() => void task.start(() => api.downloadCoreLibrary({
