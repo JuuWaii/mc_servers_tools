@@ -206,9 +206,9 @@ async function commitMarketplacePack({ resolved, config, services, session, body
     artifact: resolved.artifact, allowedHosts: ["cdn.modrinth.com"],
     cacheRoot: join(config.dataDir, "cache", "artifacts"),
     downloadsRoot: join(config.dataDir, "cache", "downloads"),
-    signal, onProgress: (bytes, total) => progress({ phase: "pack-download", bytes, total }),
+    signal, onProgress: (bytes, total, attempt) => progress({ phase: "pack-download", bytes, total, attempt }),
   });
-  progress({ phase: "pack-inspect" });
+  progress({ phase: "pack-inspect", bytes: 0, total: undefined, attempt: undefined });
   const plan = await inspectMrpack(archive.cachePath);
   if (plan.blockers.length) fail(409, "MARKETPLACE_PACK_BLOCKED", plan.blockers.map(({ code }) => code).slice(0, 12).join(", "));
   const core = PACK_LOADERS[plan.loader?.kind] ?? plan.loader?.kind;
@@ -220,7 +220,8 @@ async function commitMarketplacePack({ resolved, config, services, session, body
   return commitImport({
     plan: { ...plan, planId: randomUUID() }, confirmed: true, name: body.name.trim(), services, session, signal, beginCommit,
     managedLaunch: true,
-    onProgress: ({ phase, done, total, bytes }) => progress({ phase, done, total, bytes }),
+    onProgress: ({ phase, done, total, bytes, fileTotalBytes, attempt }) =>
+      progress({ phase, done, total, bytes, fileTotalBytes, attempt }),
   });
 }
 

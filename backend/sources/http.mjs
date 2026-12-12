@@ -15,8 +15,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { constants as fsConstants } from "node:fs";
-import { createReadStream } from "node:fs";
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import https from "node:https";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
@@ -429,9 +428,9 @@ export async function downloadVerified(rawUrl, {
   await mkdir(dirname(dest), { recursive: true });
   const tmp = partialPath || join(dirname(dest), `.partial-${randomUUID()}`);
   let start = 0;
-  if (resumeFrom?.path) {
-    const st = await stat(resumeFrom.path).catch(() => null);
-    if (st?.isFile() && Number(resumeFrom.bytes ?? st.size) === st.size) {
+  if (resumeFrom?.path === tmp) {
+    const st = await lstat(tmp).catch(() => null);
+    if (st?.isFile() && st.nlink === 1 && Number(resumeFrom.bytes ?? st.size) === st.size) {
       start = st.size;
     }
   }
@@ -457,11 +456,16 @@ export async function downloadVerified(rawUrl, {
   if (append) {
     const cr = headerValue(responseHeaders, "content-range");
     const m = cr && /^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(cr));
-    if (!m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) + 1 !== Number(m[3])
+    if (!m || !Number.isSafeInteger(Number(m[3])) || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) + 1 !== Number(m[3])
         || (expected.size !== undefined && Number(m[3]) !== expected.size)) {
       stream?.destroy?.();
       throw new SourcePolicyError("RANGE_INVALID", `invalid Content-Range: ${cr}`);
     }
+    if (Number(m[3]) > maxBytes) {
+      stream?.destroy?.();
+      throw new SourcePolicyError("RESPONSE_TOO_LARGE", "range exceeds the download limit");
+    }
+    expected.size ??= Number(m[3]);
   }
   const declared = headerValue(responseHeaders, "content-length");
   if (declared !== null && declared !== undefined) {
@@ -492,14 +496,21 @@ export async function downloadVerified(rawUrl, {
   try {
     signal?.addEventListener("abort", interrupt, { once: true });
     throwIfSourceAborted(signal);
+    // Validate before truncating even when the server ignored Range. Rehash and
+    // append on one descriptor so reopening a replaced path cannot mix files.
+    const flags = append ? fsConstants.O_RDWR | fsConstants.O_APPEND : fsConstants.O_WRONLY | fsConstants.O_CREAT;
+    fh = await open(tmp, flags | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK, 0o600);
+    const partial = await fh.stat();
+    if (!partial.isFile() || partial.nlink !== 1 || (append && partial.size !== start)) {
+      throw new SourcePolicyError("PARTIAL_INVALID", "invalid download prefix");
+    }
     if (append) {
-      for await (const chunk of createReadStream(tmp)) {
+      for await (const chunk of fh.createReadStream({ autoClose: false })) {
         throwIfSourceAborted(signal);
         for (const d of Object.values(digests)) d.update(chunk);
       }
-      fh = await open(tmp, fsConstants.O_WRONLY | fsConstants.O_APPEND);
     } else {
-      fh = await open(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600);
+      await fh.truncate(0);
     }
     if (idleTimeoutMs !== undefined) {
       idleTimer = setTimeout(() => {

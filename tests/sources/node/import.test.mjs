@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { inspectMrpack } from "../../../backend/imports/mrpack.mjs";
+import { commitImport } from "../../../backend/imports/commit.mjs";
+import { downloadVerified } from "../../../backend/sources/http.mjs";
 import { importMrpack } from "../../../backend/imports/import.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -272,3 +274,68 @@ test("real mrpack sample inspects with 11 files and EULA warning", async (t) => 
   assert.equal(plan.loader.version, "0.20.1");
   assert.ok(plan.warnings.some((w) => w.code === "PACK_EULA_TRUE"));
 });
+
+for (const outcome of ["recover", "corrupt", "offline"]) {
+  test("mrpack disconnect at 5/11 retries only the current file: " + outcome, async t => {
+    const plan = await inspectMrpack(fixture("valid.mrpack"));
+    const dataDir = await mkdtemp(join(tmpdir(), "mc-import-stream-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const mod = plan.files.find(file => file.action === "install");
+    plan.files = Array.from({ length: 11 }, (_, i) => ({ ...mod, path: "mods/" + i + ".jar" }));
+    const progress = [];
+    const requests = [];
+    const downloadImpl = (url, opts) => downloadVerified(url, {
+      ...opts, resolver: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestImpl: async (_, { headers }) => {
+        const index = plan.files.findIndex(f => opts.dest.endsWith("/" + f.path));
+        requests.push([index, headers.range]);
+        const offset = headers.range ? 5 : 0;
+        const n = DEMO_BODY.length;
+        return {
+          status: offset ? 206 : 200,
+          headers: offset ? { "content-range": "bytes 5-" + (n - 1) + "/" + n } : {},
+          stream: (async function* () {
+            if (index === 5 && (!offset || outcome === "offline")) {
+              if (!offset) yield DEMO_BODY.subarray(0, 5);
+              throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+            }
+            yield offset && outcome === "corrupt" ? Buffer.alloc(n - offset) : DEMO_BODY.subarray(offset);
+          })(),
+        };
+      },
+    });
+    const instances = join(dataDir, "instances");
+    const lifecycle = [];
+    const instanceService = {
+      beginImport: () => assert.fail("expected managed import"),
+      beginImportWithPort() {
+        lifecycle.push("create");
+        return { instance: { id: "only", port: 38991 }, rootDir: join(instances, "only") };
+      },
+      finalizeImport: () => lifecycle.push("finalize"),
+      failImport: () => lifecycle.push("fail"),
+    };
+    const task = commitImport({ plan: { ...plan, planId: "fixture" }, services: { instanceService },
+      managedLaunch: true, confirmed: true, downloadImpl, journalDir: join(dataDir, "journal"),
+      beginCommit: () => lifecycle.push("commit"), onProgress: p => progress.push(p) });
+    if (outcome === "recover") {
+      const result = await task;
+      assert.deepEqual((await readdir(instances)).sort(), [".staging", "only"]);
+      assert.deepEqual(lifecycle, ["commit", "create", "finalize"]);
+      for (const f of plan.files) assert.deepEqual(await readFile(join(result.rootDir, f.path)), DEMO_BODY);
+      assert.deepEqual(requests.map(([i]) => i), [0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10]);
+      assert.ok(progress.some(p => p.done === 5 && p.attempt === 2 && p.bytes === DEMO_BODY.length));
+      assert.ok(progress.some(p => p.done === 11 && p.total === 11));
+    } else {
+      await assert.rejects(task, { code: outcome === "corrupt" ? "HASH_MISMATCH" : "ECONNRESET" });
+      assert.deepEqual(await readdir(instances), [".staging"]);
+      assert.deepEqual(lifecycle, ["commit", "create", "fail"]);
+      assert.equal(requests.length, outcome === "corrupt" ? 7 : 8);
+      if (outcome === "offline") assert.equal(progress.at(-1).attempt, 3);
+    }
+    assert.deepEqual(requests[6], [5, "bytes=5-"]);
+    assert.deepEqual(await readdir(join(instances, ".staging")), []);
+    assert.ok(progress.some(p => p.done === 5 && p.total === 11 && p.bytes === 5 && p.fileTotalBytes === DEMO_BODY.length));
+    assert.ok(progress.every(p => !("file" in p)));
+  });
+}

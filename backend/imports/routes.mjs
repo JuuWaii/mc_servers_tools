@@ -286,6 +286,8 @@ async function handleCommit(req, res, session, config, services) {
             done: p.done ?? 0,
             total: p.total ?? 0,
             bytes: p.bytes ?? 0,
+            fileTotalBytes: p.fileTotalBytes,
+            attempt: p.attempt,
             ...(Array.isArray(p.warnings) && p.warnings.length ? { warningCount: Math.min(p.warnings.length, 1000) } : {}),
           }),
         });

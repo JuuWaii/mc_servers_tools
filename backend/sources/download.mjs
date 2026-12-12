@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { allowedHostsFor } from "./catalog.mjs";
+import { downloadWithRetries } from "./verified-transfer.mjs";
+import { SOURCE_CATALOG, allowedHostsFor } from "./catalog.mjs";
 import { downloadVerified, throwIfSourceAborted } from "./http.mjs";
 import { storeArtifact } from "./cache.mjs";
 
@@ -22,10 +23,10 @@ export async function downloadArtifact({
   beforeStore = undefined,
   requestImpl = undefined,
   resolver = undefined,
-  timeoutMs = 300_000,
+  timeoutMs,
   idleTimeoutMs = undefined,
   maxBytes = undefined,
-  retries = 2,
+  retries,
   retryDelayMs = 250,
   downloadImpl = downloadVerified,
 }) {
@@ -43,41 +44,17 @@ export async function downloadArtifact({
   throwIfSourceAborted(signal);
   await mkdir(downloadsRoot, { recursive: true });
   const tmpDest = join(downloadsRoot, `${randomUUID()}.download`);
-  const retryable = (e) => ["NETWORK_ERROR", "TIMEOUT", "ECONNRESET", "HTTP_ERROR"].includes(e?.code);
-  let result;
-  let attempts = 0;
-  let resumeFrom = null;
+  const upstream = Object.hasOwn(SOURCE_CATALOG, artifact.source) && allowedHostsFor([artifact.source]);
+  const adaptive = !!upstream && [...hosts].every(host => upstream.has(host));
   try {
-    for (;;) {
-      throwIfSourceAborted(signal);
-      attempts += 1;
-      try {
-        result = await downloadImpl(artifact.url, {
-          dest: tmpDest,
-          allowedHosts: hosts,
-          hashes: artifact.hashes || {},
-          size: artifact.size ?? undefined,
-          signal,
-          onProgress: onProgress && ((bytes, total) => onProgress(bytes, total, attempts)),
-          requestImpl,
-          resolver,
-          timeoutMs,
-          idleTimeoutMs,
-          ...(maxBytes === undefined ? {} : { maxBytes }),
-          partialPath: tmpDest,
-          keepPartial: true,
-          resumeFrom,
-        });
-        break;
-      } catch (e) {
-        throwIfSourceAborted(signal);
-        if (e.partialPath && e.partialBytes > 0) {
-          resumeFrom = { path: e.partialPath, bytes: e.partialBytes };
-        }
-        if (attempts > retries || !retryable(e)) throw e;
-        await new Promise((r) => setTimeout(r, retryDelayMs));
-      }
-    }
+    const result = await downloadWithRetries(artifact.url, {
+      dest: tmpDest, allowedHosts: hosts,
+      hashes: { ...(artifact.sha256 && { sha256: artifact.sha256 }), ...artifact.hashes },
+      size: artifact.size ?? undefined,
+      signal, onProgress, requestImpl, resolver, maxBytes,
+      timeoutMs, idleTimeoutMs,
+      adaptive, retries, retryDelayMs, downloadImpl,
+    });
     const sha256 = result.hashes.sha256;
     if (artifact.sha256 && artifact.sha256 !== sha256) {
       const err = new Error(`sha256 ${sha256} != expected ${artifact.sha256}`);
@@ -115,7 +92,7 @@ export async function downloadArtifact({
       cacheMetadata: stored.metadata,
       finalUrl: result.finalUrl,
       verifiedAt: result.verifiedAt,
-      attempts,
+      attempts: result.attempts,
     };
   } catch (e) {
     await rm(tmpDest, { force: true }).catch(() => {});

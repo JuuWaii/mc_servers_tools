@@ -17,7 +17,7 @@ import { constants, createReadStream } from "node:fs";
 import { mkdir, open, readdir, rename, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { downloadVerified } from "../sources/http.mjs";
+import { downloadWithRetries } from "../sources/verified-transfer.mjs";
 import { managedServerProperties } from "../runtime/managed-server-properties.js";
 import {
   assertDiskSpace,
@@ -124,7 +124,7 @@ export async function importMrpack({
   signal = undefined,
   includeOptional = new Set(),
   onProgress = undefined,
-  downloadImpl = downloadVerified,
+  downloadImpl,
   limits = {},
   allowExistingEmptyRoot = false,
   fsyncDirImpl = fsyncDir,
@@ -216,21 +216,31 @@ export async function importMrpack({
         throw new ImportError("ARCHIVE_UNSAFE_PATH", `path escapes staging: ${file.path}`);
       }
       await mkdir(dirname(dest), { recursive: true });
-      onProgress?.({
-        phase: "download",
-        file: file.path,
-        done: i,
-        total: files.length,
-      });
-      await downloadImpl(pickUrl(file), {
-        dest,
+      const fileTotalBytes = file.size ?? undefined;
+      let last = 0;
+      let lastAttempt = 1;
+      let reportedAt = Date.now();
+      const report = (bytes, attempt) => {
+        last = bytes;
+        lastAttempt = attempt;
+        reportedAt = Date.now();
+        onProgress?.({ phase: "download", done: i, total: files.length, bytes, fileTotalBytes, attempt });
+      };
+      report(0, 1);
+      await downloadWithRetries(pickUrl(file), {
+        dest, downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
         allowedHosts: MODRINTH_HOSTS,
         hashes: { sha1: file.sha1, sha512: file.sha512 },
-        size: file.size ?? undefined,
-        signal,
+        size: fileTotalBytes, signal,
+        onProgress: (bytes, _total, attempt) => {
+          if (!last || attempt !== lastAttempt || bytes < last || bytes - last >= 1024 * 1024 ||
+              Date.now() - reportedAt >= 2000 || bytes === fileTotalBytes) report(bytes, attempt);
+        },
       });
       const actual = await hashActual(dest);
       installedFiles.push({ path: file.path, ...actual });
+      onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
+        fileTotalBytes: undefined, attempt: undefined });
     }
 
     // Overrides: base first, then server-overrides (later wins). client-overrides is ignored.
@@ -268,7 +278,7 @@ export async function importMrpack({
         if (!isPathInside(staging, dest)) {
           throw new ImportError("ARCHIVE_UNSAFE_PATH", `override escapes staging: ${rel}`);
         }
-        onProgress?.({ phase: "overrides", file: rel });
+        onProgress?.({ phase: "overrides" });
         const out = await extractEntryToFile(privateArchive, entry.fileName, staging, rel, { signal, limits });
         overrideFiles.set(rel, { path: rel, size: out.size, sha1: out.sha1, sha256: out.sha256, sha512: out.sha512 });
       }

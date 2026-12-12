@@ -312,12 +312,12 @@ async function installFromResolved({
     cacheRoot,
     downloadsRoot,
     signal,
-    onProgress: (bytes, total) => progress({
-      phase: "downloading", done: bytes, total: total || artifact.size || 0, bytes,
+    onProgress: (bytes, total, attempt) => progress({
+      phase: "downloading", done: bytes, total: total || artifact.size || 0, bytes, attempt,
     }),
   });
   const finalSha = sha256 || downloaded.sha256;
-  progress({ phase: "installing", done: 0, total: 1, bytes: 0 });
+  progress({ phase: "installing", done: 0, total: 1, bytes: 0, attempt: undefined });
   return withComponentLock(services, instanceId, {
     operationId, signal, expectedRoot: instanceRoot, dataDir,
   }, async () => {
