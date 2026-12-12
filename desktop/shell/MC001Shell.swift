@@ -1844,7 +1844,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             return true;
             """)
         try await wait("""
-            const link = document.querySelector('.library-import-confirm a[href^="#/instance/"]');
+            const link = document.querySelector('[aria-label="导入进度"] a[href^="#/instance/"]');
             if (!link || link.textContent.trim() !== '打开实例') return false;
             const response = await fetch('/api/v1/instances');
             const {items} = await response.json();

@@ -166,10 +166,16 @@ try {
     await page.getByRole('button', { name: '会话令牌', exact: true }).click();
     await page.getByLabel('会话令牌', { exact: true }).fill(reimport.token);
     await page.getByRole('button', { name: '使用此令牌', exact: true }).click();
-    const download = page.waitForEvent('download');
-    const originalRow = page.getByRole('row').filter({ has: page.locator(`[title="${snapshot.id}"]`) });
-    await originalRow.getByRole('button', { name: '下载备份', exact: true }).click();
-    const browserFile = await download;
+    const instancePanel = page.getByRole('region', { name: a.instance.name, exact: true });
+    const history = instancePanel.getByRole('region', { name: '备份列表', exact: true });
+    // Only the original snapshot is manual. The other records come from import and pre-restore.
+    const originalBackup = history.getByRole('article').filter({
+      has: page.getByText('手动备份', { exact: true }),
+    });
+    const [browserFile] = await Promise.all([
+      page.waitForEvent('download'),
+      originalBackup.getByRole('button', { name: '下载备份', exact: true }).click(),
+    ]);
     assert.equal(browserFile.suggestedFilename(), `mc001-backup-${snapshot.id}.tar.gz`);
     const local = path.join(data, 'browser-download.tar.gz');
     await browserFile.saveAs(local);
