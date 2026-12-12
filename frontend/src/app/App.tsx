@@ -3,6 +3,7 @@
 //  - 未认证不发起实例轮询、不建立 SSE、不允许新建实例（meta 成功后才挂载业务 Shell）；
 //  - 令牌只在内存中；可由本页输入（独立浏览器 /app）或由桌面壳/联调代理在请求层注入。
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { InstallSession } from "../features/useInstallTask";
 import { ConfigSession, useConfigSession } from "../features/config/drafts";
 import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
 import { ConsoleMark } from "../components/WorldArt";
@@ -43,6 +44,7 @@ export function App() {
   const [token, setToken] = useState<string | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
   const configSession = useConfigSession(authRevision);
+  const installSession = useMemo<InstallSession>(() => new Map(), [authRevision]);
   const [authDialog, setAuthDialog] = useState(false);
   const [sessionError, setSessionError] = useState<unknown>(null);
 
@@ -102,20 +104,22 @@ export function App() {
   }
 
   return (
-    <ConfigSession.Provider value={configSession}>
-      <AppShell
-        api={api}
-        meta={metaState.data.meta}
-        token={token}
-        themeChoice={theme.choice}
-        onThemeChange={theme.setChoice}
-        onOpenToken={() => setAuthDialog(true)}
-        onAuthExpired={(error) => setSessionError(error)}
-        onClearToken={clearToken}
-        onAiSettingsChanged={metaReload}
-        health={healthState.data}
-      />
-    </ConfigSession.Provider>
+    <InstallSession.Provider key={authRevision} value={installSession}>
+      <ConfigSession.Provider value={configSession}>
+        <AppShell
+          api={api}
+          meta={metaState.data.meta}
+          token={token}
+          themeChoice={theme.choice}
+          onThemeChange={theme.setChoice}
+          onOpenToken={() => setAuthDialog(true)}
+          onAuthExpired={(error) => setSessionError(error)}
+          onClearToken={clearToken}
+          onAiSettingsChanged={metaReload}
+          health={healthState.data}
+        />
+      </ConfigSession.Provider>
+    </InstallSession.Provider>
   );
 }
 

@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { InstallSession } from "../useInstallTask";
 import { LibraryPage } from "./LibraryPage";
 import type { ApiClient } from "../../api/client";
 import type { ImportCommitNewInstanceCapability, ImportInspectResponse, Meta, OperationRecord } from "../../api/types";
@@ -140,6 +141,113 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     await user.click(screen.getByRole("button", { name: "确认创建新实例" }));
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/任务完成，暂时无法确认新实例/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Operation|sanitized|instanceId|selection|manifest|succeeded/);
+    expect(screen.queryByRole("button", { name: "确认创建新实例" })).toBeNull();
     expect(screen.queryByText(/已创建新实例/)).not.toBeInTheDocument();
+  });
+});
+
+describe("original import receipt", () => {
+  afterEach(() => vi.useRealTimers());
+  const queued = { id: "op-import", kind: "import.commit", state: "queued", instanceId: null };
+  const success = { ...queued, state: "succeeded", result: { instanceId: successId } };
+  async function prepare() {
+    const user = userEvent.setup();
+    const api = makeApi(inspected(capability), ["succeeded"]);
+    const onNotify = vi.fn();
+    const reloadInstances = vi.fn();
+    const session: InstallSession = new Map();
+    const view = (open: boolean) => <InstallSession.Provider value={session}>
+      {open && <LibraryPage section="imports" api={api} meta={meta} onNotify={onNotify} reloadInstances={reloadInstances} />}
+    </InstallSession.Provider>;
+    const { rerender } = render(view(true));
+    await user.type(screen.getByPlaceholderText("pack.mrpack"), "fixture.mrpack");
+    await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
+    await user.click(await screen.findByRole("checkbox", { name: /我确认用该预检计划/ }));
+    onNotify.mockClear();
+    vi.useFakeTimers();
+    async function submit() {
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "确认创建新实例" })); });
+    }
+    return { api, onNotify, reloadInstances, submit, toggle: (open: boolean) => rerender(view(open)) };
+  }
+
+  it("keeps the original request beyond two minutes and reports counts, bytes, phases and a stopped result", async () => {
+    const { api, submit, reloadInstances, onNotify } = await prepare();
+    api.getOperation.mockResolvedValue({ operation: { ...queued, state: "running",
+      progress: { phase: "download", done: 5, total: 11, bytes: 4096, fileTotalBytes: 8192, attempt: 2 } } });
+    await submit();
+    expect(screen.getByText(/正在排队/)).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(125_000));
+    expect(api.getOperation.mock.calls.length).toBeGreaterThan(160);
+    expect(screen.getByText(/正在创建.*5 \/ 11 个文件.*4.0 KiB \/ 8.0 KiB.*第 2 次连接/)).toBeVisible();
+    expect(screen.queryByPlaceholderText("pack.mrpack")).toBeNull();
+    expect(screen.queryByText("清除结果")).toBeNull();
+    api.getOperation.mockResolvedValueOnce({ operation: { ...queued, state: "running", progress: { phase: "overrides" } } })
+      .mockResolvedValueOnce({ operation: success });
+    await act(() => vi.advanceTimersByTimeAsync(750));
+    expect(screen.getByText(/应用整合包配置/)).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.getByText(/已创建新实例。尚未启动/)).toBeVisible();
+    expect(onNotify).toHaveBeenCalledExactlyOnceWith("新实例已创建，尚未启动。请在实例概览完成开服准备。");
+    expect(reloadInstances).toHaveBeenCalledOnce();
+    expect(api.commitImport).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ id: "other" }, { kind: "components.install" }, { instanceId: successId }, { instanceId: undefined }])(
+    "rejects mismatched GET %j before displaying anything, then recovers by original ID", async mismatch => {
+      const { api, submit, onNotify } = await prepare();
+      api.getOperation.mockResolvedValueOnce({ operation: { ...success, ...mismatch } });
+      await submit();
+      await act(() => vi.advanceTimersByTimeAsync(750));
+      expect(onNotify).not.toHaveBeenCalled();
+      expect(screen.queryByText("打开实例")).toBeNull();
+      expect(screen.getByText(/暂时查不到原任务/)).toBeVisible();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /继续查询导入任务/ })); });
+      expect(screen.getByRole("link", { name: "打开实例" })).toHaveAttribute("href", "#/instance/" + successId + "/overview");
+      expect(api.getOperation.mock.calls).toEqual([["op-import"], ["op-import"]]);
+      expect(api.commitImport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps an invalid initial receipt out of polling and never retries the consumed plan", async () => {
+    const { api, submit, onNotify } = await prepare();
+    api.commitImport.mockResolvedValueOnce({ ok: true, meta: true, planId: "other", operation: success });
+    await submit();
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByText(/无法确认提交结果/)).toBeVisible();
+    expect(api.getOperation).not.toHaveBeenCalled();
+    expect(api.commitImport).toHaveBeenCalledOnce();
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(screen.queryByText("确认创建新实例")).toBeNull();
+  });
+
+  it("ignores a late result after leaving, then resumes with GET and never submits again", async () => {
+    const { api, submit, toggle, onNotify, reloadInstances } = await prepare();
+    let resolve!: (value: unknown) => void;
+    api.getOperation.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    await submit();
+    await act(() => vi.advanceTimersByTimeAsync(750));
+    toggle(false);
+    await act(async () => resolve({ operation: success }));
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(reloadInstances).not.toHaveBeenCalled();
+    toggle(true);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(screen.getByText("打开实例")).toBeVisible();
+    expect(api.getOperation).toHaveBeenCalledTimes(2);
+    expect(api.commitImport).toHaveBeenCalledOnce();
+  });
+
+  it("reports terminal failures without exposing transport text or polling further", async () => {
+    const { api, submit } = await prepare();
+    api.getOperation.mockResolvedValueOnce({ operation: { ...queued, state: "failed",
+      error: { code: "ECONNRESET", message: "Operation selection/manifest /private/file" } } });
+    await submit();
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByText(/创建失败.*下载连接中断/)).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/Operation|selection|private/);
+    expect(api.getOperation).toHaveBeenCalledOnce();
+    expect(api.commitImport).toHaveBeenCalledOnce();
   });
 });

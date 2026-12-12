@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { ComponentPlan, ComponentRecord, InstanceDetail, Meta, OperationRecord } from "../../api/types";
 import type { MarketplaceSearchResponse } from "../marketplace/types";
+import { useInstallTask } from "../useInstallTask";
+import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
@@ -54,8 +56,8 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const [planning, setPlanning] = useState(false);
   const [planError, setPlanError] = useState<unknown>(null);
   const [reviewedPlan, setReviewedPlan] = useState<ReviewedPlan | null>(null);
-  const [installing, setInstalling] = useState(false);
-  const [operation, setOperation] = useState<OperationRecord | null>(null);
+  const task = useInstallTask(api, upgrading ? "components.upgrade" : "components.install", instance.id, component?.id);
+  const { operation } = task;
   const [localPath, setLocalPath] = useState("");
   const [trustLocal, setTrustLocal] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -70,7 +72,6 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     setPlanError(null);
     setPlanning(false);
     setNotice(null);
-    setOperation(null);
   }
   function clearSearch() {
     ++readEpoch.current;
@@ -84,7 +85,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
 
   async function search(offset = 0) {
     const query = q.trim();
-    if (!query || !projectType || installing || searching) return;
+    if (!query || !projectType || searching) return;
     const current = ++readEpoch.current;
     const prior = offset === 0 ? [] : searchData?.results ?? [];
     clearReview();
@@ -107,6 +108,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     let effective = body;
     if (upgrading && component) {
       if (component.source === "local") {
+        if (!trustLocal || !localPath.trim()) return;
         effective = { source: "local", path: localPath.trim(), kind: component.kind ?? undefined, trustConfirmed: true };
       } else {
         const projectIdOrSlug = component.project?.id ?? component.project?.slug;
@@ -120,7 +122,6 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     setPlanError(null);
     setPlan(null);
     setReviewedPlan(null);
-    setOperation(null);
     try {
       const response = await api.planComponent(instanceIdAtStart, effective);
       if (epochAtStart !== epoch.current) return;
@@ -165,7 +166,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   }
 
   async function submit() {
-    if (!plan || !reviewedPlan || installing || meta?.canOperateInstances === false) return;
+    if (!plan?.installable || !reviewedPlan || task.started || !(upgrading ? canUpgrade : canSearch) || meta?.canOperateInstances === false) return;
     if (!stopped) { setNotice("请先停服再更改组件。"); return; }
     if (!reviewedInputMatches(reviewedPlan)) {
       setNotice("计划生成后输入/实例/组件已变化；已使旧计划失效，请重新生成计划，旧计划不会升级。");
@@ -190,45 +191,48 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         versionId: reviewedPlan.versionId, expectedSha512: reviewedPlan.sha512, confirm: true,
       };
     }
-    const epochAtStart = ++epoch.current;
-    const instanceIdAtStart = instance.id;
-    setInstalling(true);
-    setPlanError(null);
-    try {
+    ++epoch.current;
+    ++readEpoch.current;
+    task.submit(async () => {
       const created = upgrading && component
-        ? await api.upgradeComponent(instanceIdAtStart, component.id, body)
-        : await api.installComponent(instanceIdAtStart, body);
-      // Gate 202 itself: a late response after close/switch must not create or poll an operation.
-      if (epochAtStart !== epoch.current) return;
-      const id = created.operation.id;
-      if (!id || (created.operation.instanceId && created.operation.instanceId !== instanceIdAtStart)) throw new Error("安装响应与当前实例不匹配");
-      setOperation(created.operation as OperationRecord);
-      let terminal: string | null = null;
-      for (let i = 0; i < 80; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        if (epochAtStart !== epoch.current) return;
-        const polled = await api.getOperation(id);
-        if (epochAtStart !== epoch.current) return;
-        if (polled.operation.id !== id || (polled.operation.instanceId && polled.operation.instanceId !== instanceIdAtStart)) throw new Error("安装操作与当前实例不匹配");
-        setOperation(polled.operation);
-        terminal = polled.operation.state;
-        if (terminal === "succeeded") {
-          onInstalled(upgrading ? "组件升级完成，下次开服时生效。" : "组件安装完成，下次开服时生效。");
-          close();
-          return;
-        }
-        if (terminal === "failed" || terminal === "cancelled") {
-          setNotice(`${upgrading ? "升级" : "安装"}${terminal === "failed" ? "失败" : "已取消"}：${polled.operation.error?.message ?? "请查看实例任务"}`);
-          return;
-        }
-        // queued/running/unknown nonterminal: continue, never present success early.
-      }
-      setNotice(`${upgrading ? "升级" : "安装"}仍待确认，请在本实例的「任务」中查看进度。`);
-    } catch (error) {
-      if (epochAtStart === epoch.current) setPlanError(error);
-    } finally {
-      if (epochAtStart === epoch.current) setInstalling(false);
-    }
+        ? await api.upgradeComponent(instance.id, component.id, body)
+        : await api.installComponent(instance.id, body);
+      return created.operation as OperationRecord;
+    });
+  }
+
+  const notified = useRef(false);
+  useEffect(() => {
+    if (operation?.state !== "succeeded" || notified.current) return;
+    notified.current = true;
+    onInstalled(upgrading ? "组件升级完成，下次开服时生效。" : "组件安装完成，下次开服时生效。");
+    onClose();
+  }, [operation, upgrading, onInstalled, onClose]);
+
+  if (task.started) {
+    const action = upgrading ? "升级" : "安装";
+    const href = routeToHash({ kind: "instance", id: instance.id, tab: "tasks",
+      focus: operation ? { kind: "task", id: operation.id } : undefined });
+    return <Dialog open title={action + "组件"} onClose={close} footer={<>
+      <Button variant="secondary" onClick={close}>关闭</Button>
+      {meta?.capabilities.instanceTasks && <a className="btn btn--secondary" href={href} onClick={close}>查看实例任务</a>}
+      {task.unavailable && <Button variant="primary" onClick={task.retry}>重新查询进度</Button>}
+    </>}>
+      <div className="form">
+        <p className="cell-strong">{instance.name} · {action}组件</p>
+        {task.problem ? <Banner tone="warning">{task.problem === "rejected"
+          ? "提交未通过，请检查操作权限、停服状态和所选文件。"
+          : "无法确认提交结果。请先查看该实例的任务和已安装组件，避免重复操作。"}</Banner>
+        : task.unavailable ? <Banner tone="warning">暂时查不到原任务。请重新查询进度，无需再次提交。</Banner>
+        : task.done ? <Banner tone={operation?.state === "succeeded" ? "success" : "warning"}>
+          {operation?.state === "succeeded" ? action + "完成，下次开服时生效。"
+            : operation?.state === "cancelled" ? action + "已取消。" : action + "失败。" + installFailure(operation?.error?.code)}
+        </Banner>
+        : <p role="status">{operation ? installProgress(operation) : "正在提交，请稍候…"}</p>}
+        {task.unavailable && operation && <p className="field-hint">上次进度 · {installProgress(operation)}</p>}
+        {!task.done && !task.problem && <p className="field-hint">关闭窗口不会取消任务。{meta?.capabilities.instanceTasks ? "可在本实例的「任务」中查看结果。" : "可重新打开窗口查看进度。"}</p>}
+      </div>
+    </Dialog>;
   }
 
   const canSearch = meta?.capabilities.components?.install === true;
@@ -241,16 +245,16 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       onClose={close}
       footer={
         <>
-          <Button variant="secondary" onClick={close} disabled={installing}>
+          <Button variant="secondary" onClick={close}>
             关闭
           </Button>
           <Button
             variant="primary"
             onClick={() => void submit()}
-            disabled={meta?.canOperateInstances === false || !plan?.installable || !reviewedPlan || !reviewedInputMatches(reviewedPlan) || !stopped || installing || (upgrading && !canUpgrade)}
+            disabled={meta?.canOperateInstances === false || !plan?.installable || !reviewedPlan || !reviewedInputMatches(reviewedPlan) || !stopped || (upgrading && !canUpgrade)}
             disabledReason={!stopped ? "请先停服" : !plan?.installable ? `${upgrading ? "升级" : "安装"}前请完成检查` : (upgrading && !canUpgrade ? "当前会话无法升级" : undefined)}
           >
-            {installing ? (upgrading ? "升级中…" : "安装中…") : (upgrading ? "确认升级" : "确认安装")}
+            {upgrading ? "确认升级" : "确认安装"}
           </Button>
         </>
       }
@@ -269,10 +273,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                 <>
                   <label className="field">
                     <span className="field__label">本地升级 JAR 路径（实例可访问路径）</span>
-                    <input className="field__input mono" value={localPath} disabled={installing} onChange={(e) => { setLocalPath(e.target.value); clearReview(); }} placeholder="<data>/imports/foo-new.jar" />
+                    <input className="field__input mono" value={localPath} onChange={(e) => { setLocalPath(e.target.value); setTrustLocal(false); clearReview(); }} placeholder="<data>/imports/foo-new.jar" />
                   </label>
                   <label className="checkline">
-                    <input type="checkbox" checked={trustLocal} disabled={installing} onChange={(e) => { setTrustLocal(e.target.checked); clearReview(); }} />
+                    <input type="checkbox" checked={trustLocal} onChange={(e) => { setTrustLocal(e.target.checked); clearReview(); }} />
                     <span>我确认信任该本地 JAR 的来源。</span>
                   </label>
                   <Button variant="secondary" disabled={!trustLocal || !localPath.trim() || planning || !canUpgrade} onClick={() => void makePlan({ source: "local", path: localPath.trim(), kind: component.kind ?? undefined, trustConfirmed: true })}>
@@ -290,10 +294,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           ) : (
             <>
           <div className="segmented" role="tablist" aria-label="组件来源">
-            <button type="button" role="tab" disabled={installing} aria-selected={tab === "search"} className={tab === "search" ? "segmented__item segmented__item--active" : "segmented__item"} onClick={() => { if (tab !== "search") { setTab("search"); clearSearch(); } }}>
+            <button type="button" role="tab" aria-selected={tab === "search"} className={tab === "search" ? "segmented__item segmented__item--active" : "segmented__item"} onClick={() => { if (tab !== "search") { setTab("search"); clearSearch(); } }}>
               来源搜索
             </button>
-            <button type="button" role="tab" disabled={installing} aria-selected={tab === "local"} className={tab === "local" ? "segmented__item segmented__item--active" : "segmented__item"} onClick={() => { if (tab !== "local") { setTab("local"); clearSearch(); } }}>
+            <button type="button" role="tab" aria-selected={tab === "local"} className={tab === "local" ? "segmented__item segmented__item--active" : "segmented__item"} onClick={() => { if (tab !== "local") { setTab("local"); clearSearch(); } }}>
               本地 JAR
             </button>
           </div>
@@ -301,13 +305,13 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           {tab === "search" ? (
             <div className="form">
               <div className="search-row">
-                <input className="field__input" value={q} maxLength={120} disabled={installing} onChange={(e) => { setQ(e.target.value); clearSearch(); }} placeholder="搜索项目（如 spark）" aria-label="搜索项目" onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void search(); }} />
-                <Button variant="secondary" onClick={() => void search()} disabled={searching || installing || !q.trim()}>
+                <input className="field__input" value={q} maxLength={120} onChange={(e) => { setQ(e.target.value); clearSearch(); }} placeholder="搜索项目（如 spark）" aria-label="搜索项目" onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void search(); }} />
+                <Button variant="secondary" onClick={() => void search()} disabled={searching || !q.trim()}>
                   {searching ? "搜索中…" : "搜索"}
                 </Button>
               </div>
               <p className="field-hint">{projectType === "plugin" ? "服务器插件" : "服务端模组"} · Minecraft {instance.mcVersion} · {projectType === "mod" ? `${loader}${instance.core.loaderVersion ? ` ${instance.core.loaderVersion}` : ""}` : core}{core === "folia" ? " · 要求明确发布 Folia 发行文件" : ""}</p>
-              {meta?.capabilities.marketplace && !installing ? <div><a onClick={close} href={routeToHash({ kind: "marketplace", custom: { kind: projectType, instanceId: instance.id } })}>
+              {meta?.capabilities.marketplace ? <div><a onClick={close} href={routeToHash({ kind: "marketplace", custom: { kind: projectType, instanceId: instance.id } })}>
                 {projectType === "plugin" ? "从自定义来源查找插件" : "从自定义来源查找模组"}
               </a></div> : null}
               {lookup.status === "error" ? <ErrorState error={lookup.error} onRetry={() => void search()} compact /> : null}
@@ -328,7 +332,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                         onClick={() => {
                           void makePlan({ source: "modrinth", projectIdOrSlug: item.id, kind: projectType, ...(item.compatibleVersionId ? { versionId: item.compatibleVersionId } : {}) });
                         }}
-                        disabled={planning || installing || !searchData.canInstall}
+                        disabled={planning || !searchData.canInstall}
                         disabledReason={!searchData.canInstall ? "需要操作权限和已停止的实例" : undefined}
                       >
                         生成安装计划
@@ -337,21 +341,21 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                   ))}
                 </div>
               ) : null}
-              {searchData?.nextOffset ? <div><Button onClick={() => void search(searchData.nextOffset ?? 0)} disabled={installing}>查看更多搜索结果</Button></div> : null}
+              {searchData?.nextOffset ? <div><Button onClick={() => void search(searchData.nextOffset ?? 0)}>查看更多搜索结果</Button></div> : null}
             </div>
           ) : (
             <div className="form">
               <label className="field">
                 <span className="field__label">本地 JAR 路径（实例可访问路径）</span>
-                <input className="field__input mono" value={localPath} disabled={installing} onChange={(e) => { setLocalPath(e.target.value); clearReview(); }} placeholder="<data>/imports/foo.jar" />
+                <input className="field__input mono" value={localPath} onChange={(e) => { setLocalPath(e.target.value); setTrustLocal(false); clearReview(); }} placeholder="<data>/imports/foo.jar" />
               </label>
               <label className="checkline">
-                <input type="checkbox" checked={trustLocal} disabled={installing} onChange={(e) => { setTrustLocal(e.target.checked); clearReview(); }} />
+                <input type="checkbox" checked={trustLocal} onChange={(e) => { setTrustLocal(e.target.checked); clearReview(); }} />
                 <span>我确认信任该本地 JAR 的来源（不会执行 JAR；不勾选不能生成计划/安装）。</span>
               </label>
               <Button
                 variant="secondary"
-                disabled={!trustLocal || !localPath.trim() || planning || installing || !stopped}
+                disabled={!trustLocal || !localPath.trim() || planning || !stopped}
                 disabledReason={!trustLocal ? "必须先勾选信任来源" : undefined}
                 onClick={() => void makePlan({ source: "local", path: localPath.trim(), kind: projectType, trustConfirmed: true })}
               >
@@ -387,12 +391,6 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
               {!stopped ? <Banner tone="warning">请先停服再安装组件。</Banner> : null}
               {plan.installable && stopped ? <Banner tone="info">检查通过。请确认文件来源，下次开服时将加载组件。</Banner> : null}
             </div>
-          ) : null}
-          {operation ? (
-            <p className="inline-note" role="status">
-              任务{({ running: "进行中", queued: "排队中", succeeded: "已完成", failed: "失败", cancelled: "已取消" } as Record<string, string>)[operation.state] ?? "等待更新"}
-              {operation.progress?.total ? ` ${operation.progress.done ?? 0}/${operation.progress.total}` : ""}
-            </p>
           ) : null}
           {notice ? <Banner tone="warning">{notice}</Banner> : null}
         </div>

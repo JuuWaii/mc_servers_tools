@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiClient } from "../../api/client";
-import type { ImportInboxResponse, ImportInspectResponse, ImportSetupEnvelope, InstanceListResponse, Meta, OperationRecord, RuntimeDeletePreview, RuntimeListResponse } from "../../api/types";
+import type { ImportInboxResponse, ImportInspectResponse, ImportSetupEnvelope, InstanceListResponse, Meta, RuntimeDeletePreview, RuntimeListResponse } from "../../api/types";
 import { ApiError } from "../../api/errors";
 import type { AsyncState } from "../../app/hooks";
 import { useAsync } from "../../app/hooks";
@@ -9,6 +9,8 @@ import { LIBRARY_SECTIONS, routeToHash, type LibrarySection } from "../../app/ro
 import { Banner, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import { Button } from "../../components/primitives";
 import { IconRefresh } from "../../components/icons";
+import { useInstallTask } from "../useInstallTask";
+import { installFailure, installProgress } from "../marketplace/installProgress";
 import { JavaRuntimeSetup } from "./JavaRuntimeSetup";
 import { JavaLibraryDownload } from "./JavaLibraryDownload";
 import { CoreLibraryPanel } from "./CoreLibraryPanel";
@@ -51,7 +53,7 @@ export function LibraryPage({
     ) : section === "sources" ? (
       meta && <DownloadSourcesPanel key={downloadInstanceId} api={api} meta={meta} downloadInstanceId={downloadInstanceId} />
     ) : section === "imports" ? (
-      <ImportInspectPanel api={api} onNotify={onNotify} manageFiles={meta?.canInspectDownloadResources} />
+      <ImportInspectPanel api={api} reloadInstances={reloadInstances} onNotify={onNotify} manageFiles={meta?.canInspectDownloadResources} />
     ) : <ProjectNoticesPanel />}
   </LibraryFrame>;
 }
@@ -112,7 +114,7 @@ type DirectoryPickerWindow = Window & {
   webkit?: { messageHandlers?: { chooseImportDirectory?: { postMessage(choice: null): Promise<DirectoryPickerReply> } } };
 };
 
-export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiClient; onNotify: (message: string) => void; manageFiles?: boolean }) {
+export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances }: { reloadInstances?: () => void; api: ApiClient; onNotify: (message: string) => void; manageFiles?: boolean }) {
   const [path, setPath] = useState("");
   const [inspecting, setInspecting] = useState(false);
   const [pickingDirectory, setPickingDirectory] = useState(false);
@@ -128,24 +130,24 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
   const [explicitCore, setExplicitCore] = useState("vanilla");
   const [commitPort, setCommitPort] = useState(() => String(30000 + Math.floor(Math.random() * 9000)));
   const [commitConfirmed, setCommitConfirmed] = useState(false);
-  const [committing, setCommitting] = useState(false);
-  const [commitStarted, setCommitStarted] = useState(false);
-  const [commitOp, setCommitOp] = useState<OperationRecord | null>(null);
-  const [commitError, setCommitError] = useState<unknown>(null);
-  const [createdInstanceId, setCreatedInstanceId] = useState<string | null>(null);
-  const [commitResultMissing, setCommitResultMissing] = useState(false);
+  const task = useInstallTask(api, "import.commit", null);
+  const notified = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!task.created || notified.current === task.created) return;
+    notified.current = task.created;
+    reloadInstances?.();
+    onNotify("新实例已创建，尚未启动。请在实例概览完成开服准备。");
+  }, [task.created, reloadInstances, onNotify]);
   const epoch = useRef(0);
   const inboxEpoch = useRef(0);
-  const commitEpoch = useRef(0);
+  useEffect(() => () => { ++epoch.current; ++inboxEpoch.current; }, []);
 
   function updatePath(next: string) {
     epoch.current += 1; // changing path invalidates any late inspect response
-    commitEpoch.current += 1;
     setPath(next);
     setResult(null);
     setError(null);
     setInspecting(false);
-    setCommitStarted(false); setCommitOp(null); setCommitError(null); setCreatedInstanceId(null); setCommitResultMissing(false);
     setExplicitMcVersion(""); setExplicitCore("vanilla"); setCommitConfirmed(false);
   }
 
@@ -179,39 +181,39 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
       if (epochAtStart !== epoch.current) return;
       acceptInspection(next);
     } catch (caught) {
-      if (epochAtStart === epoch.current) setError(caught);
+      if (epochAtStart === epoch.current) setError(caught instanceof ApiError ? caught : "预检未完成，请检查网络连接和导入包后重试。");
     } finally {
       if (epochAtStart === epoch.current) setInspecting(false);
     }
   }
 
   function acceptInspection(next: ImportInspectResponse) {
-    commitEpoch.current += 1;
     setResult(next);
-    setCommitStarted(false); setCommitOp(null); setCommitError(null); setCreatedInstanceId(null); setCommitResultMissing(false);
     setExplicitMcVersion(""); setExplicitCore("vanilla"); setCommitConfirmed(false);
     onNotify("导入包已预检。确认创建前不会写入实例。");
   }
 
   async function chooseDirectory() {
-    if (!picker || pickingDirectory || inspecting || committing) return;
+    if (!picker || pickingDirectory || inspecting || task.started) return;
+    const current = ++epoch.current;
     setPickingDirectory(true);
     try {
       const reply = await picker.postMessage(null);
-      if (reply.state === "cancelled") return;
+      if (current !== epoch.current || reply.state === "cancelled") return;
       if (reply.state !== "inspected") {
         const reason = reply.reason;
-        throw new Error(reason === "DIRECTORY_UNREADABLE_OR_UNSAFE"
+        setError(reason === "DIRECTORY_UNREADABLE_OR_UNSAFE"
           ? "无法读取或安全暂存所选目录。请检查权限、链接、大小和可用磁盘空间。"
           : "桌面目录预检未完成。请重试，或将整合包放入导入收件箱。");
+        return;
       }
       setPath("");
       setError(null);
       acceptInspection(reply.inspection);
-    } catch (caught) {
-      setError(caught);
+    } catch {
+      if (current === epoch.current) setError("目录预检未完成，请检查目录访问权限后重试。");
     } finally {
-      setPickingDirectory(false);
+      if (current === epoch.current) setPickingDirectory(false);
     }
   }
 
@@ -225,58 +227,13 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
     const n = Number(value);
     return Number.isSafeInteger(n) && n >= 1 && n <= 65535 ? n : undefined;
   }
-  async function pollImportOperation(opId: string, epochAtStart: number): Promise<void> {
-    for (let i = 0; i < 160; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 750));
-      if (epochAtStart !== commitEpoch.current) return;
-      let polled;
-      try { polled = await api.getOperation(opId); }
-      catch (caught) {
-        if (epochAtStart !== commitEpoch.current) return;
-        setCommitError(caught);
-        return;
-      }
-      if (epochAtStart !== commitEpoch.current) return;
-      if (polled.operation.id !== opId) return;
-      setCommitOp(polled.operation);
-      if (polled.operation.kind !== "import.commit") return;
-      if (polled.operation.state === "succeeded") {
-        const id = polled.operation.result?.instanceId;
-        if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
-          setCommitResultMissing(true);
-          onNotify("导入 Operation 已 succeeded，但没有可用的 sanitized instanceId；不猜测 instance，需人工刷新核对");
-          return;
-        }
-        setCreatedInstanceId(id);
-        onNotify(`已创建新实例 ${id}（仅 selection/manifest；未安装 core/Java、未复制 EULA、未启动）`);
-        return;
-      }
-      if (polled.operation.state === "failed" || polled.operation.state === "cancelled") {
-        setCommitError(new Error(`导入${polled.operation.state === "failed" ? "失败" : "已取消"}：${polled.operation.error?.message ?? "后端 Operation 终止"}；未自动重试`));
-        return;
-      }
-      // queued/running/committing/nonterminal: keep polling, never claim success.
-    }
-    setCommitError(new Error("导入 Operation 状态未知（轮询窗口结束）；不会把未知当成功，也不会自动重试。"));
-  }
-
-  async function resumeImportOperation() {
-    if (!commitOp || committing || createdInstanceId) return;
-    const epochAtStart = ++commitEpoch.current;
-    setCommitting(true); setCommitError(null);
-    try { await pollImportOperation(commitOp.id, epochAtStart); }
-    finally { if (epochAtStart === commitEpoch.current) setCommitting(false); }
-  }
-
-  async function commitImport() {
-    if (!result || !canCommitNewInstance || !planEligibleForCommit || committing || commitStarted) return;
+  function commitImport() {
+    if (!result || !canCommitNewInstance || !planEligibleForCommit || task.started || pickingDirectory) return;
     const planIdAtStart = result.planId;
     const name = commitName.trim();
     const port = parsePort(commitPort);
     if (!isValidName(name) || port === undefined || !commitConfirmed) return;
-    const epochAtStart = ++commitEpoch.current;
-    setCommitting(true); setCommitError(null); setCommitOp(null); setCreatedInstanceId(null); setCommitResultMissing(false);
-    try {
+    task.submit(async () => {
       const created = await api.commitImport({
         planId: planIdAtStart,
         confirm: true,
@@ -284,20 +241,11 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
         port,
         ...(planVersion ? {} : { mcVersion: explicitMcVersion.trim(), core: explicitCore }),
       });
-      if (epochAtStart !== commitEpoch.current) return;
-      if (created.ok !== true || created.meta !== true || created.planId !== planIdAtStart || created.operation?.kind !== "import.commit" || created.operation?.instanceId !== null) {
-        setCommitError(new Error("导入提交响应身份不匹配，未确认创建。"));
-        return;
+      if (created.ok !== true || created.meta !== true || created.planId !== planIdAtStart) {
+        throw new Error("无法确认本次导入");
       }
-      setCommitStarted(true);
-      const opId = created.operation.id;
-      setCommitOp(created.operation);
-      await pollImportOperation(opId, epochAtStart);
-    } catch (caught) {
-      if (epochAtStart === commitEpoch.current) setCommitError(caught);
-    } finally {
-      if (epochAtStart === commitEpoch.current) setCommitting(false);
-    }
+      return created.operation;
+    });
   }
 
   const pathDenied = error instanceof ApiError && error.code === "PATH_FORBIDDEN";
@@ -323,12 +271,42 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
   const versionSatisfied = Boolean(planVersion) || explicitVersionValid;
   const parsedPort = parsePort(commitPort);
 
+  if (task.started) {
+    const { operation, created } = task;
+    return <section className="library-section import-flow" aria-label="导入进度">
+      <h2 className="section-title">导入进度</h2>
+      {task.problem ? <Banner tone="warning">{task.problem === "rejected"
+        ? "提交未通过，请检查操作权限和预检结果。"
+        : "无法确认提交结果。请先核对实例列表，避免重复导入。"}</Banner>
+      : task.unavailable ? <Banner tone="warning">暂时查不到原任务。可以继续查询，切勿重复导入。</Banner>
+      : task.missing ? <Banner tone="warning">任务完成，暂时无法确认新实例。请重新查询结果，或到实例列表核对名称和端口。</Banner>
+      : created ? <Banner tone="success">已创建新实例。尚未启动。开服前仍需安装核心、绑定 Java 并单独确认 EULA。</Banner>
+      : task.done ? <Banner tone="warning">{operation?.state === "cancelled" ? "创建已取消。" :
+          "创建失败。" + (operation?.error?.code ? installFailure(operation.error.code) : "")} 请先到实例列表核对结果。</Banner>
+      : <p role="status">{operation ? "正在创建 · " + installProgress(operation) : "正在提交创建请求…"}</p>}
+      {task.unavailable && operation && !task.done && <p className="field-hint">上次进度 · {installProgress(operation)}</p>}
+      <div className="table-actions">
+        {(task.unavailable || task.missing) && <Button onClick={task.retry} disabled={task.reading}>
+          {task.reading ? "查询中…" : "继续查询导入任务"}
+        </Button>}
+        {created ? <>
+          <a className="btn btn--primary" href={routeToHash({ kind: "instance", id: created, tab: "overview" })}>打开实例</a>
+          <a href={routeToHash({ kind: "library", section: "sources", instanceId: created })}>查看导入文件记录</a>
+        </> : <a href={routeToHash({ kind: "instances" })}>查看实例列表</a>}
+        {(task.done || task.problem) && <Button variant="secondary" onClick={() => {
+          task.reset();
+          updatePath("");
+        }}>{task.problem === "unknown" || task.missing ? "已核对，返回预检" : "返回预检"}</Button>}
+      </div>
+    </section>;
+  }
+
   return (
     <div className="library-panels import-flow">
       {hasNativePicker ? <section className="library-section" aria-labelledby="native-import-title">
         <h2 className="section-title" id="native-import-title">从本机选择目录</h2>
         <p className="section-hint">选择目录后先检查内容。确认前只生成预检计划。</p>
-        <Button variant="primary" onClick={() => void chooseDirectory()} disabled={pickingDirectory || inspecting || committing}>
+        <Button variant="primary" onClick={() => void chooseDirectory()} disabled={pickingDirectory || inspecting}>
           {pickingDirectory ? "正在选择或预检…" : "选择目录…"}
         </Button>
       </section> : null}
@@ -345,7 +323,7 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
       ) : inboxError instanceof ApiError && inboxError.status === 404 ? (
         <Banner tone="warning">收件箱列表不可用。可直接输入收件箱内的包名进行预检。</Banner>
       ) : inboxError ? (
-        <ErrorState error={inboxError} compact />
+        <Banner tone="warning">暂时无法读取收件箱，请检查连接并重试。</Banner>
       ) : null}
       {inbox ? (
         <div>
@@ -373,9 +351,11 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
       {inspecting ? <Spinner label="正在预检导入包" /> : null}
       {error ? (
         <div>
-          <ErrorState error={error} compact />
+          {!permissionDenied && !pathDenied && !routeUnavailable && <Banner tone="warning">
+            {typeof error === "string" ? error : "预检失败，请核对收件箱中的文件名称、格式和大小。"}
+          </Banner>}
           {permissionDenied ? <Banner tone="warning">需要实例操作权限才能预检。</Banner> : null}
-          {pathDenied ? <Banner tone="warning">路径不在后端允许的导入收件箱内。</Banner> : null}
+          {pathDenied ? <Banner tone="warning">请选择导入收件箱中的文件。</Banner> : null}
           {routeUnavailable ? <Banner tone="warning">此版本暂不提供导入预检。</Banner> : null}
         </div>
       ) : null}
@@ -405,7 +385,7 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
               </Banner>
               <label className="field">
                 <span className="field__label">新实例名称（1–80 字符）</span>
-                <input className="field__input" value={commitName} onChange={(e) => setCommitName(e.target.value)} disabled={commitStarted || committing} maxLength={80} />
+                <input className="field__input" value={commitName} onChange={(e) => setCommitName(e.target.value)} maxLength={80} />
               </label>
               {needsExplicitVersion ? (
                 <div>
@@ -414,12 +394,12 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
                   </Banner>
                   <label className="field">
                     <span className="field__label">Minecraft 版本（必填，按实际来源填写）</span>
-                    <input className="field__input mono" value={explicitMcVersion} onChange={(e) => setExplicitMcVersion(e.target.value)} disabled={commitStarted || committing} placeholder="1.21.4" inputMode="numeric" />
+                    <input className="field__input mono" value={explicitMcVersion} onChange={(e) => setExplicitMcVersion(e.target.value)} placeholder="1.21.4" inputMode="numeric" />
                   </label>
                   {!explicitVersionValid && explicitMcVersion.trim() ? <p className="form-error" role="alert">请填写类似 1.21 或 1.21.4 的版本。</p> : null}
                   <label className="field">
                     <span className="field__label">核心（可选）</span>
-                    <select className="field__input" value={explicitCore} onChange={(e) => setExplicitCore(e.target.value)} disabled={commitStarted || committing}>
+                    <select className="field__input" value={explicitCore} onChange={(e) => setExplicitCore(e.target.value)}>
                       {["vanilla", "paper", "purpur", "folia", "fabric", "forge", "neoforge"].map((core) => <option key={core} value={core}>{core}</option>)}
                     </select>
                   </label>
@@ -428,27 +408,16 @@ export function ImportInspectPanel({ api, onNotify, manageFiles }: { api: ApiCli
               ) : null}
               <label className="field">
                 <span className="field__label">监听端口（1–65535；默认随机，可改为空）</span>
-                <input className="field__input mono" value={commitPort} onChange={(e) => setCommitPort(e.target.value)} disabled={commitStarted || committing} inputMode="numeric" />
+                <input className="field__input mono" value={commitPort} onChange={(e) => setCommitPort(e.target.value)} inputMode="numeric" />
               </label>
               <label className="checkline">
-                <input type="checkbox" checked={commitConfirmed} onChange={(e) => setCommitConfirmed(e.target.checked)} disabled={commitStarted || committing} />
+                <input type="checkbox" checked={commitConfirmed} onChange={(e) => setCommitConfirmed(e.target.checked)} />
                 <span>我确认用该预检计划创建独立的新实例。</span>
               </label>
-              <Button variant="danger" onClick={() => void commitImport()} disabled={pickingDirectory || !commitConfirmed || committing || commitStarted || !isValidName(commitName) || parsedPort === undefined || !versionSatisfied}>
-                {committing ? "创建中…" : commitStarted ? "已提交，等待完成" : "确认创建新实例"}
+              <Button variant="danger" onClick={() => void commitImport()} disabled={pickingDirectory || !commitConfirmed || !isValidName(commitName) || parsedPort === undefined || !versionSatisfied}>
+                确认创建新实例
               </Button>
               {parsedPort === undefined ? <p className="form-error">端口必须是 1–65535 的整数，或留空。</p> : null}
-              {commitOp ? <p className="inline-note" role="status">{({ queued: "等待创建", running: "正在创建", succeeded: "创建步骤已完成", failed: "创建失败", cancelled: "创建已取消" } as Record<string, string>)[commitOp.state] ?? "正在核对导入状态"}</p> : null}
-              {commitStarted && commitOp && !createdInstanceId && commitOp.state !== "failed" && commitOp.state !== "cancelled" ? (
-                <Button variant="secondary" onClick={() => void resumeImportOperation()} disabled={committing}>{committing ? "查询中…" : "继续查询导入任务（不重新提交）"}</Button>
-              ) : null}
-              {commitError ? <ErrorState error={commitError} compact /> : null}
-              {commitResultMissing ? <Banner tone="warning">Operation 已 succeeded，但既有 API 任务完成，暂时无法确认新实例；不猜实例，请人工刷新实例列表/核对。没有声明 core/Java/EULA 已安装。</Banner> : null}
-              {createdInstanceId ? <Banner tone="success">
-                已创建新实例。{" "}
-                <a href={routeToHash({ kind: "instance", id: createdInstanceId, tab: "overview" })}>打开实例</a>{" "}
-                <a href={routeToHash({ kind: "library", section: "sources", instanceId: createdInstanceId })}>查看导入文件记录</a>
-              </Banner> : null}
             </section>
           ) : null}
           {!canCommitNewInstance ? <Banner tone="warning">当前会话仅可预检。请使用具备导入权限的会话创建实例。</Banner> : !planEligibleForCommit ? <Banner tone="warning">当前计划无法提交。请检查预检结果并解决阻止导入的问题。</Banner> : null}
@@ -462,18 +431,13 @@ function ImportSetupSummary({ setup }: { setup: ImportSetupEnvelope | null }) {
   if (!setup || setup.schema !== 'mc001.import-setup-envelope/v1' || !setup.installation || !setup.selection || !setup.inventory) return <p className="section-hint">暂无可识别的准备状态。</p>;
   return (
     <div>
-      <p className="field-hint">准备状态 {setup.installation.status} · 内容清单 {setup.inventory.status}</p>
+      <p className="field-hint">预检仅检查文件和版本。导入后请在实例概览核对 Java、核心和协议。</p>
       <dl className="facts-grid">
         <div className="fact"><dt>选择核心</dt><dd>{setup.selection.core ?? "未提供"}</dd></div>
         <div className="fact"><dt>Minecraft</dt><dd>{setup.selection.mcVersion ?? "未提供"}</dd></div>
         <div className="fact"><dt>加载器</dt><dd>{[setup.selection.loader, setup.selection.loaderVersion].filter(Boolean).join(" ") || "未提供"}</dd></div>
-        <div className="fact"><dt>目标类型</dt><dd>{setup.installation.targetKind}</dd></div>
       </dl>
-      {setup.confirmations?.length ? (
-        <ul className="plan__warnings">
-          {setup.confirmations.map((c) => <li key={c.code}>{c.code}：{c.status}{c.requiredBeforeStart ? "（启动前要求）" : ""}</li>)}
-        </ul>
-      ) : null}
+      {setup.fabricOfflineSetup?.applicable && <p className="field-hint">Fabric 整合包还需准备对应版本的加载器。</p>}
     </div>
   );
 }

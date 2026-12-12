@@ -11,7 +11,8 @@ function bytes(done?: number, total?: number) {
 export function installProgress(operation?: OperationRecord) {
   const p = operation?.progress;
   if (operation?.state === "committing" && !p?.phase) return "正在写入安装结果";
-  if (!p || p.phase === "queued") return "等待安装";
+  if (operation?.state === "queued" || p?.phase === "queued") return "正在排队";
+  if (!p) return "正在处理";
   const retry = count(p.attempt) && p.attempt > 1 ? ` · 第 ${p.attempt} 次连接` : "";
   switch (p.phase) {
     case "pack-download": return "下载整合包" + bytes(p.bytes, p.total) + retry;
@@ -28,7 +29,15 @@ export function installProgress(operation?: OperationRecord) {
       return "下载整合包文件" + files + current;
     }
     case "overrides": return "应用整合包配置";
-    case "installing": return "安装组件";
+    case "copy":
+    case "extract": {
+      const action = p.phase === "copy" ? "复制文件" : "解压文件";
+      return action + (count(p.done) ? ` · 已完成 ${p.done}${count(p.total) && p.total > 0 ? " / " + p.total : ""} 个文件` : "");
+    }
+    case "installing": return "正在写入组件";
+    case "upgrading": return "正在更新组件文件";
+    case "committing": return "正在写入安装结果";
+    case "running": return operation.kind === "import.commit" ? "准备导入文件" : "正在核对组件";
     default: return "正在处理";
   }
 }
@@ -43,6 +52,8 @@ export function installFailure(code?: string) {
     case "HASH_MISMATCH": case "SIZE_MISMATCH": return "文件校验失败，请重新核对来源和版本。";
     case "ENOSPC": case "EDQUOT": return "磁盘空间不足，请先释放空间。";
     case "INSTANCE_RUNNING": case "INSTANCE_NOT_STOPPED": return "请先停止目标实例。";
-    default: return "请核对安装条件和任务结果。" + (code && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? `（${code}）` : "");
+    case "INSTANCE_PORT_IN_USE": case "PORT_IN_USE": return "端口已被占用，请检查端口分配。";
+    case "COMPONENT_SOURCE_CHANGED": return "所选文件已更改，请重新检查文件。";
+    default: return "请核对文件、操作权限和任务结果。";
   }
 }

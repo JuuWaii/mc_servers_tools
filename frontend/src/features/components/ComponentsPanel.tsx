@@ -67,6 +67,8 @@ export function ComponentsPanel({
     setRemoveTarget(null);
     setRemoveError(null);
     setSettingsTarget(null);
+    setInstallOpen(false);
+    setUpgradeTarget(null);
   }, [instance.id]);
   const closeRemove = useCallback(() => {
     if (busyId) return;

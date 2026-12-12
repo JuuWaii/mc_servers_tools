@@ -32,9 +32,9 @@ describe("LibraryPage import inspect (bounded read-only)", () => {
     await user.click(screen.getByRole("button", { name: "仅预检（不安装）" }));
     await waitFor(() => expect(api.inspectImport).toHaveBeenCalledWith("pack.mrpack"));
     expect(await screen.findByText(/已完成预检/)).toBeInTheDocument();
-    expect(screen.getByText(/内容清单 plan-only/)).not.toBeVisible();
+    expect(screen.getByText(/预检仅检查文件和版本/)).not.toBeVisible();
     await user.click(screen.getByText("计划与校验详情"));
-    expect(screen.getByText(/内容清单 plan-only/)).toBeVisible();
+    expect(screen.getByText(/预检仅检查文件和版本/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /^(安装|commit|启动|执行)/ })).not.toBeInTheDocument();
   });
 

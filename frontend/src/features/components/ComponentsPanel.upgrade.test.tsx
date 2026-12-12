@@ -28,11 +28,11 @@ function makeApi(component: ComponentRecord, opts: { operationStates?: string[];
     listComponents: vi.fn(async () => ({ components: [component], restartRequired: false })),
     getImportedComponentInventory: vi.fn(async () => ({ imported: { status: "absent", readOnly: true, managed: false, archiveSha256: null, entries: [] } })),
     planComponent: vi.fn(async () => ({ plan })),
-    upgradeComponent: vi.fn(async () => ({ operation: { id: "op-upgrade", kind: "components.upgrade", state: "queued" }, restartRequired: false })),
+    upgradeComponent: vi.fn(async () => ({ operation: { id: "op-upgrade", kind: "components.upgrade", instanceId: "inst-1", state: "queued" }, restartRequired: false })),
     installComponent: vi.fn(),
     getOperation: opts.getOperationImpl ?? vi.fn(async () => {
       const state = states[Math.min(call++, states.length - 1)];
-      return { operation: { id: "op-upgrade", kind: "components.upgrade", state, error: state === "failed" ? { message: "upgrade failed" } : null } };
+      return { operation: { id: "op-upgrade", kind: "components.upgrade", instanceId: "inst-1", state, error: state === "failed" ? { message: "upgrade failed" } : null } };
     }),
   } as unknown as ApiClient & {
     listComponents: ReturnType<typeof vi.fn>; planComponent: ReturnType<typeof vi.fn>;
@@ -88,7 +88,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     const local = { ...baseComponent, source: "local", project: null, kind: "plugin", file: "old.jar", fileName: "old.jar" };
     const api = makeApi(local);
     api.planComponent.mockResolvedValueOnce({ plan: { source: "local", installable: true, kind: "plugin", blockers: [], warnings: [], dependencies: null, file: { sha256: "a".repeat(64), size: 10 }, autoInstall: false } });
-    api.getOperation.mockResolvedValueOnce({ operation: { id: "op-upgrade", kind: "components.upgrade", state: "succeeded", error: null } });
+    api.getOperation.mockResolvedValueOnce({ operation: { id: "op-upgrade", kind: "components.upgrade", instanceId: "inst-1", state: "succeeded", error: null } });
     const onNotify = vi.fn();
     render(<ComponentsPanel api={api} meta={meta(true)} instance={instance} onNotify={onNotify} />);
     await user.click(await screen.findByRole("button", { name: "升级…" }));
@@ -114,6 +114,8 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     await user.click(screen.getByRole("button", { name: "生成升级计划" }));
     await screen.findByText(/升级计划：可升级/);
     fireEvent.change(pathInput, { target: { value: "data/imports/changed-after-plan.jar" } });
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "生成升级计划" })).toBeDisabled();
     expect(screen.queryByText(/升级计划：可升级/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "确认升级" })).toBeDisabled();
     expect(api.upgradeComponent).not.toHaveBeenCalled();
@@ -149,7 +151,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     await user.click(screen.getByRole("button", { name: "确认升级" }));
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledTimes(1));
     rerender(<ComponentsPanel api={api} meta={meta(true)} instance={instanceB} onNotify={onNotify} />);
-    resolve202({ operation: { id: "op-upgrade", kind: "components.upgrade", state: "queued", error: null } });
+    resolve202({ operation: { id: "op-upgrade", kind: "components.upgrade", instanceId: "inst-1", state: "queued", error: null } });
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(api.getOperation).not.toHaveBeenCalled();
     expect(onNotify).not.toHaveBeenCalledWith(expect.stringContaining("升级完成"));
@@ -168,7 +170,7 @@ describe("ComponentsPanel upgrade readiness and terminal operation", () => {
     await waitFor(() => expect(api.upgradeComponent).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(1), { timeout: 3000 });
     rerender(<ComponentsPanel api={api} meta={meta(true)} instance={instanceB} onNotify={onNotify} />);
-    resolveOperation({ operation: { id: "op-upgrade", kind: "components.upgrade", state: "succeeded", error: null } });
+    resolveOperation({ operation: { id: "op-upgrade", kind: "components.upgrade", instanceId: "inst-1", state: "succeeded", error: null } });
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(onNotify).not.toHaveBeenCalledWith(expect.stringContaining("升级完成"));
   });
