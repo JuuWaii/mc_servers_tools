@@ -20,7 +20,30 @@ const GIB = 1024 * 1024 * 1024;
 const MAX_PACKAGE_BYTES = GIB / 2;
 const METADATA_TIMEOUT_MS = 120_000;
 const IDLE_TIMEOUT_MS = 60_000;
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = 24;
+const MAX_STALLED_ATTEMPTS = 3;
+const MIN_ADVANCE = 1024 * 1024;
+
+// Only a new, reusable prefix earns another block of retries. A server that
+// ignores Range and repeatedly sends the same bytes cannot reset this budget.
+export class JavaDownloadBudget {
+  attempt = 1;
+  #creditedBytes = 0;
+  #stalled = 0;
+
+  nextDelay(prefixBytes) {
+    if (this.attempt >= MAX_ATTEMPTS) return null;
+    if (prefixBytes >= this.#creditedBytes + MIN_ADVANCE) {
+      this.#creditedBytes = prefixBytes;
+      this.#stalled = 0;
+    } else if (++this.#stalled >= MAX_STALLED_ATTEMPTS) {
+      return null;
+    }
+    this.attempt++;
+    return 250 * Math.max(1, this.#stalled);
+  }
+}
+
 const TRANSIENT = new Set(['NETWORK_ERROR', 'DNS_FAILED', 'ECONNRESET', 'EPIPE', 'ENETUNREACH',
   'EHOSTUNREACH', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN', 'ETIMEDOUT', 'TIMEOUT']);
 
@@ -284,12 +307,13 @@ export class JavaProvisioner {
       // Every attempt starts at the reviewed GitHub URL and rechecks redirects.
       const partialPath = path.join(staging, '.partial');
       let resumeFrom = null;
-      for (let attempt = 1; ; attempt++) {
+      const budget = new JavaDownloadBudget();
+      for (;;) {
         signal.throwIfAborted();
         let reportedBytes = resumeFrom?.bytes ?? 0;
         let reportedAt = Date.now();
         const report = bytes => {
-          progress({ phase: 'download', done: bytes, total: asset.size, bytes, attempt });
+          progress({ phase: 'download', done: bytes, total: asset.size, bytes, attempt: budget.attempt });
           reportedAt = Date.now();
           reportedBytes = bytes;
         };
@@ -310,7 +334,7 @@ export class JavaProvisioner {
           signal.throwIfAborted();
           const reset = resumeFrom && (error.code === 'RANGE_INVALID'
             || (error.code === 'HTTP_ERROR' && error.detail?.status === 416));
-          if (attempt >= MAX_ATTEMPTS || (!reset && !transient(error))) throw error;
+          if (!reset && !transient(error)) throw error;
           const partial = await lstat(partialPath).catch(error => {
             if (error.code !== 'ENOENT') throw error;
             return null;
@@ -318,8 +342,10 @@ export class JavaProvisioner {
           if (partial && !partial.isFile()) throw ERRORS.PATH_ESCAPE();
           resumeFrom = !reset && partial?.size > 0 && partial.size < asset.size
             ? { path: partialPath, bytes: partial.size } : null;
+          const waitMs = budget.nextDelay(resumeFrom?.bytes ?? 0);
+          if (waitMs === null) throw error;
           if (!resumeFrom) await rm(partialPath, { force: true });
-          await delay(250 * attempt, undefined, { signal });
+          await delay(waitMs, undefined, { signal });
         }
       }
       return { staging, archivePath };

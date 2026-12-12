@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +16,7 @@ import { AuditRepository, InstanceRepository, JavaBindingRepository, RuntimeRepo
 import { InstanceLocks } from '../runtime/instance-locks.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { JavaInstaller } from '../runtime/java-installer.js';
-import { JavaProvisioner } from '../runtime/java-provisioner.js';
+import { JavaDownloadBudget, JavaProvisioner } from '../runtime/java-provisioner.js';
 import { JavaService } from '../runtime/java-service.js';
 import { nativeJavaArch } from '../runtime/java.js';
 import { OperationService } from '../runtime/operations.js';
@@ -97,7 +97,7 @@ async function setup(t, transport, overrides = {}) {
     locks, javaService, bindings, operations };
 }
 
-async function buildArchive(root) {
+async function buildArchive(root, padding = 0) {
   const cPath = path.join(root, 'fixture.c');
   const executable = path.join(root, 'fixture-java');
   fs.writeFileSync(cPath, `#include <stdio.h>
@@ -111,6 +111,7 @@ int main(void) {
   execFileSync('/usr/bin/cc', ['-arch', architecture, cPath, '-o', executable]);
   const archive = tar.pack();
   archive.entry({ name: 'jdk/bin/java', mode: 0o755 }, fs.readFileSync(executable));
+  if (padding) archive.entry({ name: 'jdk/lib/fixture', mode: 0o644 }, randomBytes(padding));
   archive.finalize();
   const chunks = [];
   for await (const chunk of archive) chunks.push(chunk);
@@ -524,5 +525,61 @@ test('cancel closes a stalled Java body with partial bytes and never retries', {
   assert.equal(result.error.code, 'CANCELLED');
   assert.equal(stream.destroyed, true);
   assert.deepEqual(ranges, [null]);
+  assertDownloadCleanup(f);
+});
+
+const MiB = 1024 * 1024;
+
+test('Java retry ceiling and progress are measured against the highest useful prefix', () => {
+  const advancing = new JavaDownloadBudget();
+  for (let i = 1; i < 24; ++i) {
+    assert.equal(advancing.attempt, i);
+    assert.equal(advancing.nextDelay(i * MiB), 250);
+  }
+  assert.equal(advancing.attempt, 24);
+  assert.equal(advancing.nextDelay(24 * MiB), null);
+  const repeated = new JavaDownloadBudget();
+  assert.equal(repeated.nextDelay(8 * MiB), 250);
+  assert.equal(repeated.nextDelay(0), 250);
+  assert.equal(repeated.nextDelay(7 * MiB), 500);
+  assert.equal(repeated.nextDelay(8 * MiB + 1), null);
+  const cumulative = new JavaDownloadBudget();
+  for (const n of [0.5, 1, 1.5, 2, 2.5]) assert.notEqual(cumulative.nextDelay(n * MiB), null);
+});
+
+test('four advancing disconnections resume on the fifth request and install the complete verified JDK', {
+  skip: platform !== 'darwin',
+}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-advancing-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = await buildArchive(root, 4 * MiB);
+  assert.ok(bytes.length > 4 * MiB);
+  const { transport, ranges } = archiveTransport(bytes, attempt => {
+    const start = (attempt - 1) * MiB;
+    const headers = { 'content-length': String(bytes.length - start),
+      'content-range': `bytes ${start}-${bytes.length - 1}/${bytes.length}` };
+    if (attempt === 5) return responseBytes(bytes.subarray(start), 206, headers);
+    return { ...interrupted(bytes.subarray(start, start + MiB)), status: start ? 206 : 200,
+      headers: start ? headers : { 'content-length': String(bytes.length) } };
+  });
+  const f = await setup(t, transport);
+  const result = await f.settled(await installTestArchive(f, bytes, false));
+  assert.equal(result.state, 'succeeded', JSON.stringify(result.error));
+  assert.deepEqual(ranges, [null, ...[1, 2, 3, 4].map(n => `bytes=${n * MiB}-`)]);
+  assert.equal(f.runtimes.list()[0].sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(f.bindings.activeForInstance(f.a.id).runtimeId, f.runtimes.list()[0].id);
+  assertDownloadCleanup(f);
+});
+
+test('repeated full responses cut at the same offset consume the no-progress budget and clean up', {
+  skip: platform !== 'darwin',
+}, async t => {
+  const bytes = Buffer.alloc(2 * MiB, 1);
+  const { transport, ranges } = archiveTransport(bytes, () => interrupted(bytes.subarray(0, MiB)));
+  const f = await setup(t, transport);
+  const result = await f.settled(await installTestArchive(f, bytes, true));
+  assert.equal(result.error.code, 'JAVA_DOWNLOAD_NETWORK');
+  assert.deepEqual(ranges, [null, ...Array(3).fill(`bytes=${MiB}-`)]);
+  assert.deepEqual(f.runtimes.list(), []);
   assertDownloadCleanup(f);
 });
