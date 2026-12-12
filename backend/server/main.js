@@ -336,6 +336,10 @@ async function main() {
   const downloadManagement = createDownloadManagement({ dataDir: config.dataDir, db, instances, runtimes, coreReceipts, audit, operations });
   const services = { instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks, coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationService, managedMigrations, configService, translator, panelCredentials, scheduler, instanceMaintenance, downloadManagement, isClosing: () => closing };
   runtimeServices = services;
+  const restoreRecoveryLocks = new InstanceLocks({ db, staleGraceMs: 0 });
+  await (await storageProvider()).restores.recover((instanceId, recover) => restoreRecoveryLocks.withLock(instanceId, {
+    purpose: 'storage-write', waitMs: 0,
+  }, recover));
 
   let panelReady = false;
   if (panelTls !== null) {

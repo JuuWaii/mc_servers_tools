@@ -56,6 +56,7 @@ export class InMemoryStorageRepository extends StorageRepository {
     this.worlds = new Map(); // id -> world
     this.snapshots = new Map(); // id -> snapshot
     this.restoreJobs = new Map(); // id -> job
+    this.restoreRecovery = new Map();
   }
   upsertWorld(world) {
     const existing = [...this.worlds.values()].find((w) => w.instanceId === world.instanceId && w.relPath === world.relPath);
@@ -115,6 +116,35 @@ export class InMemoryStorageRepository extends StorageRepository {
     this.restoreJobs.set(job.id, { ...job });
     return job;
   }
+  beginRestoreJob(job, operationId) {
+    if (job.mode === 'production' && this.pendingProductionRestore(job.instanceId)) throw STORAGE_ERRORS.RESTORE_RECOVERY_REQUIRED();
+    const row = this.insertRestoreJob(job);
+    this.restoreRecovery.set(job.id, { operationId, swapJson: null });
+    return row;
+  }
+  pendingProductionRestore(instanceId) {
+    return [...this.restoreJobs.values()].find(job => job.instanceId === instanceId && job.mode === 'production' && ACTIVE_RESTORES.has(job.state));
+  }
+  recordRestoreSwap(job, intent) {
+    this.restoreRecovery.get(job.id).swapJson = JSON.stringify(intent);
+    return this.updateRestoreJob(job.instanceId, job.id, { state: 'swapping' });
+  }
+  finishRestore(job, patch) {
+    return this.updateRestoreJob(job.instanceId, job.id, patch);
+  }
+  restoresToRecover() {
+    return [...this.restoreJobs.values()].flatMap(job => {
+      const recovery = this.restoreRecovery.get(job.id);
+      return ACTIVE_RESTORES.has(job.state) || (!recovery && job.mode === 'production' && job.state === 'failed')
+        ? [{ ...job, ...recovery, tracked: Boolean(recovery) }] : [];
+    });
+  }
+  legacyRestoreArchives(instanceId) {
+    return [...this.restoreJobs.values()].filter(job => job.instanceId === instanceId &&
+      job.mode === 'production' && !this.restoreRecovery.has(job.id))
+      .map(job => ({ id: job.id, relPath: this.getWorld(instanceId, job.targetWorldId).relPath }));
+  }
+  reconcileRestoreOperations() {}
   updateRestoreJob(instanceId, jobId, patch) {
     const current = this.getRestoreJob(instanceId, jobId);
     const next = { ...current, ...patch, id: current.id, instanceId: current.instanceId };
@@ -143,6 +173,29 @@ const WORLD_COLUMNS = `id, instance_id, rel_path, level_name, data_version, vers
   status, first_seen_at_ms, last_seen_at_ms`;
 const JOB_COLUMNS = `id, instance_id, snapshot_id, target_world_id, mode, state, pre_restore_snapshot_id,
   started_at_ms, finished_at_ms, checks_json, error_code, error_message`;
+const ACTIVE_RESTORE_SQL = "('pending','running','verifying','swapping')";
+const ACTIVE_RESTORES = new Set(['pending', 'running', 'verifying', 'swapping']);
+
+export function pendingProductionRestore(db, instanceId) {
+  return db.prepare(`SELECT id, state, error_code AS errorCode FROM storage_restore_jobs
+    WHERE instance_id=? AND mode='production' AND state IN ${ACTIVE_RESTORE_SQL} ORDER BY started_at_ms LIMIT 1`).get(instanceId);
+}
+
+function durableTransaction(db, run) {
+  const { synchronous } = db.prepare('PRAGMA synchronous').get();
+  db.exec('PRAGMA synchronous=FULL');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  } finally { db.exec(`PRAGMA synchronous=${synchronous}`); }
+}
 
 function mapWorldRow(row) {
   if (!row) return null;
@@ -435,6 +488,65 @@ export class SqliteStorageRepository extends StorageRepository {
       this.db.prepare(`UPDATE storage_restore_jobs SET ${sets.join(', ')} WHERE id = ? AND instance_id = ?`).run(...values);
     }
     return this.getRestoreJob(instanceId, jobId);
+  }
+
+  beginRestoreJob(job, operationId) {
+    return durableTransaction(this.db, () => {
+      if (job.mode === 'production' && this.pendingProductionRestore(job.instanceId)) throw STORAGE_ERRORS.RESTORE_RECOVERY_REQUIRED();
+      const row = this.insertRestoreJob(job);
+      this.db.prepare('INSERT INTO storage_restore_recovery(job_id,operation_id) VALUES (?,?)').run(job.id, operationId);
+      return row;
+    });
+  }
+
+  pendingProductionRestore(instanceId) { return pendingProductionRestore(this.db, instanceId); }
+
+  recordRestoreSwap(job, intent) {
+    return durableTransaction(this.db, () => {
+      const staged = this.db.prepare('UPDATE storage_restore_recovery SET swap_json=? WHERE job_id=? AND swap_json IS NULL')
+        .run(JSON.stringify(intent), job.id);
+      if (staged.changes !== 1 || this.getRestoreJob(job.instanceId, job.id).state !== 'running') throw Error('restore intent already recorded');
+      return this.updateRestoreJob(job.instanceId, job.id, { state: 'swapping' });
+    });
+  }
+
+  finishRestore(job, patch) {
+    return durableTransaction(this.db, () => this.updateRestoreJob(job.instanceId, job.id, patch));
+  }
+
+  restoresToRecover() {
+    const rows = this.db.prepare(`SELECT j.*, r.job_id AS tracked, r.swap_json, o.state AS operation_state FROM storage_restore_jobs j
+      LEFT JOIN storage_restore_recovery r ON r.job_id = j.id
+      LEFT JOIN operation o ON o.id=r.operation_id AND o.instance_id=j.instance_id AND o.kind='storage.restore'
+      WHERE j.state IN ${ACTIVE_RESTORE_SQL} OR (r.job_id IS NULL AND j.mode='production' AND j.state='failed')
+      ORDER BY j.started_at_ms, j.id`).all();
+    return rows.map(row => ({ ...mapJobRow(row), tracked: row.tracked !== null, swapJson: row.swap_json, operationState: row.operation_state }));
+  }
+
+  legacyRestoreArchives(instanceId) {
+    return this.db.prepare(`SELECT j.id, w.rel_path AS relPath FROM storage_restore_jobs j
+      JOIN storage_worlds w ON w.id=j.target_world_id AND w.instance_id=j.instance_id
+      LEFT JOIN storage_restore_recovery r ON r.job_id=j.id
+      WHERE j.instance_id=? AND j.mode='production' AND r.job_id IS NULL`).all(instanceId);
+  }
+
+  reconcileRestoreOperations(now) {
+    durableTransaction(this.db, () => {
+      const rows = this.db.prepare(`SELECT o.id, o.instance_id, j.state, j.error_code, j.error_message
+        FROM operation o LEFT JOIN storage_restore_recovery r ON r.operation_id=o.id
+        LEFT JOIN storage_restore_jobs j ON j.id=r.job_id AND j.instance_id=o.instance_id
+        WHERE o.kind='storage.restore' AND (o.state IN ('queued','running')
+          OR (o.state='failed' AND json_valid(o.error_json) AND json_extract(o.error_json,'$.code')='STORAGE_RESTORE_RECOVERY_REQUIRED'))`).all();
+      const update = this.db.prepare("UPDATE operation SET state=?,cancellable=0,error_json=?,updated_at_ms=? WHERE id=?");
+      for (const row of rows) {
+        const state = row.state === 'done' ? 'succeeded' : row.state === 'cancelled' ? 'cancelled' : 'failed';
+        const blocked = this.pendingProductionRestore(row.instance_id);
+        const error = state === 'succeeded' ? null : blocked ? STORAGE_ERRORS.RESTORE_RECOVERY_REQUIRED()
+          : row.error_code ? { code: row.error_code, message: row.error_message }
+            : STORAGE_ERRORS.RESTORE_INTERRUPTED();
+        update.run(state, error && JSON.stringify({ code: error.code, message: error.message }), now, row.id);
+      }
+    });
   }
 
   getRestoreJob(instanceId, jobId) {

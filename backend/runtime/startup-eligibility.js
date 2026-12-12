@@ -9,6 +9,7 @@ import { MANAGED_LOADER_MANIFEST, managedLoaderSpec, validCoreReceiptPath } from
 import fs from 'node:fs';
 import path from 'node:path';
 import { verifyActiveConsent } from './eula-consent.js';
+import { restoreStartBlock } from '../storage/restore-recovery.js';
 
 const SOURCE_TO_CORE = {
   mojang: 'vanilla', paper: 'paper', folia: 'folia', purpur: 'purpur',
@@ -31,6 +32,8 @@ export async function buildStartupEligibility({ db, instances, bindings, coreRec
 
   const stopped = ['stopped', 'crashed'].includes(instance.state);
   checks.push(check('INSTANCE_STOPPED', stopped, stopped ? null : 'INSTANCE_RUNNING'));
+  const restore = restoreStartBlock(db, instanceId);
+  checks.push(check('STORAGE_RESTORE_CLEAR', !restore, restore?.reason ?? null));
 
   const binding = bindings?.activeForInstance?.(instanceId) ?? null;
   checks.push(check('JAVA_BINDING_READY', Boolean(binding), binding ? null : 'JAVA_BINDING_REQUIRED'));

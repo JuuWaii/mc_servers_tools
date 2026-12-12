@@ -26,6 +26,7 @@ import {
   recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
 } from './generation-launch.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
+import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import {
   acquireInstanceLock,
   buildStartToken,
@@ -584,6 +585,7 @@ export class ProcessManager {
     if (!instance) throw ERRORS.INSTANCE_NOT_FOUND();
     if (this.children.has(instanceId)) throw ERRORS.INSTANCE_ALREADY_RUNNING();
     this.assertNoDetachedProcess(instanceId);
+    assertRestoreStartable(this.db, instanceId);
     if (!['stopped', 'crashed'].includes(instance.state) && !hasUnresolvedGenerationLaunch(this.db, instanceId)) {
       throw ERRORS.CONFLICT(`实例状态为 ${instance.state}，当前不可启动（导入/恢复/运行中）`);
     }
@@ -600,6 +602,7 @@ export class ProcessManager {
 
   async _resolveLaunchInputs(instance, input) {
     const instanceId = instance.id;
+    assertRestoreStartable(this.db, instanceId);
     const binding = this.bindings.activeForInstance(instanceId);
     assertLaunchBinding(binding);
     if (input.trustJar !== true) throw ERRORS.JAR_TRUST_REQUIRED();

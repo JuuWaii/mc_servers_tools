@@ -355,10 +355,10 @@ async function handleRestore({ ctx, res, services, service, instanceId, snapshot
   const { op, handle } = await beginLockedOperation({ services, instanceId, kind: 'storage.restore' });
   try {
     assertStorageStopped(service, instanceId);
-    services.operations.start(op, async ({ signal, progress }) => {
+    services.operations.start(op, async ({ signal, progress, beginCommit }) => {
       try {
         assertStorageStopped(service, instanceId);
-        return await service.restore(instanceId, { ...options, operationId: op.id, signal, onProgress: progress });
+        return await service.restore(instanceId, { ...options, operationId: op.id, signal, onProgress: progress, beginCommit });
       } finally {
         await handle.release().catch(() => {});
       }

@@ -46,7 +46,7 @@ export function readWorldMeta(worldAbs, { fingerprintBuffer = null } = {}) {
  * @param {{serverPropertiesText?: string, maxDepth?: number, includeDiscovered?: boolean}} [opts]
  */
 export function discoverWorlds(instanceRoot, opts = {}) {
-  const { serverPropertiesText = null, maxDepth = 3, includeDiscovered = true } = opts;
+  const { serverPropertiesText = null, maxDepth = 3, includeDiscovered = true, excludedWorldPaths = new Set() } = opts;
   const root = fs.realpathSync(instanceRoot);
   const warnings = [];
   let primaryRel = null;
@@ -72,6 +72,7 @@ export function discoverWorlds(instanceRoot, opts = {}) {
       if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
       if (ent.name.startsWith('.') || RESERVED_DIRS.has(ent.name)) continue;
       const abs = path.join(absDir, ent.name);
+      if (excludedWorldPaths.has(path.relative(root, abs).split(path.sep).join('/'))) continue;
       let real;
       try {
         real = fs.realpathSync(abs);
@@ -89,7 +90,8 @@ export function discoverWorlds(instanceRoot, opts = {}) {
       scanDir(abs, depth + 1);
     }
   };
-  if (primaryAbs && fs.existsSync(primaryAbs) && fs.existsSync(path.join(primaryAbs, 'level.dat'))) found.set(fs.realpathSync(primaryAbs), primaryAbs);
+  if (primaryAbs && !excludedWorldPaths.has(primaryRel) &&
+      fs.existsSync(primaryAbs) && fs.existsSync(path.join(primaryAbs, 'level.dat'))) found.set(fs.realpathSync(primaryAbs), primaryAbs);
   if (includeDiscovered) scanDir(root, 0);
 
   const worlds = [];

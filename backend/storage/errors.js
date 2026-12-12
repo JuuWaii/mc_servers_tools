@@ -27,6 +27,10 @@ export const STORAGE_ERRORS = {
   RESTORE_VERSION_INCOMPATIBLE: (details) =>
     new ApiError('STORAGE_RESTORE_VERSION_INCOMPATIBLE', '快照版本与当前实例不兼容；需要沙箱试恢复并显式确认', { status: 409, details }),
   RESTORE_FAILED: (msg, details) => new ApiError('STORAGE_RESTORE_FAILED', msg || '恢复失败，原世界已保持/回滚', { status: 500, details }),
+  RESTORE_INTERRUPTED: () =>
+    new ApiError('STORAGE_RESTORE_INTERRUPTED', '恢复在发布前中断，原世界目录已保留，可重新恢复。', { status: 409 }),
+  RESTORE_RECOVERY_REQUIRED: (details) =>
+    new ApiError('STORAGE_RESTORE_RECOVERY_REQUIRED', '世界恢复未能确认。请保留原世界和暂存目录，检查恢复记录后再开服或覆盖世界。', { status: 409, details }),
   PATH_ESCAPE: (details) => new ApiError('PATH_ESCAPE', '路径越界，已拒绝', { status: 400, details }),
   CANCELLED: (details) => new ApiError('STORAGE_CANCELLED', '操作已取消', { status: 409, details }),
   CONFIG_INVALID: (msg) => new ApiError('STORAGE_CONFIG_INVALID', msg || '存储配置不合法', { status: 400 }),

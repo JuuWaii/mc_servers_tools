@@ -1,25 +1,49 @@
 // 恢复：默认停机 → 先做 pre-restore 快照 → 校验 hash/空间/版本 → staging 完整复制并校验
 // → 原子替换目标世界目录（rename），失败回滚原世界。跨版本/降级默认要求沙箱 + 显式确认。
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { STORAGE_ERRORS } from './errors.js';
+import { snapshotDir, checkQuota } from './paths.js';
+import { copyTreePortable } from './copy.js';
+import { readMeta, readManifest, verifySnapshotData, fsyncDir } from './manifest.js';
+import { uuidv7 } from '../core/ids.js';
+import { captureIntent, directoryIdentity, publishSwap, swapPaths, treeDigest, verifyAndSyncTree } from './restore-swap.js';
+import { convergeRestoreSwap, finishPublishedRestore, legacyArchivePaths, markRestoreUncertain, recoverRestores } from './restore-recovery.js';
 
 const KNOWN_CORES = new Set(['vanilla', 'paper', 'purpur', 'folia', 'fabric', 'forge', 'neoforge']);
 const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
-import { snapshotDir, removeDirSafe, assertRealPathInside } from './paths.js';
-import { copyTreePortable } from './copy.js';
-import { readMeta, readManifest, verifySnapshotData, canonicalManifestHash, fsyncDir } from './manifest.js';
-import { uuidv7 } from '../core/ids.js';
-
 export class RestoreService {
-  constructor({ repo, runtime, snapshots, events = null, uuid = uuidv7, now = Date.now }) {
+  constructor({ repo, runtime, snapshots, events = null, uuid = uuidv7, now = Date.now,
+    statfsSync = fs.statfsSync, quotaMarginBytes, restoreCopy = copyTreePortable,
+    restoreRename = fs.renameSync, restoreSyncDir = fsyncDir }) {
     this.repo = repo;
     this.runtime = runtime;
     this.snapshots = snapshots;
     this.events = events;
     this.uuid = uuid;
     this.now = now;
+    this.copy = restoreCopy;
+    this.io = { rename: restoreRename, syncDir: restoreSyncDir };
+    this.quota = { marginBytes: quotaMarginBytes, statfsSync };
+  }
+
+  assertAvailable(instanceId, mode, world) {
+    if (mode === 'production') {
+      const pending = this.repo.pendingProductionRestore(instanceId);
+      if (pending) throw STORAGE_ERRORS.RESTORE_RECOVERY_REQUIRED({ jobId: pending.id });
+    }
+    if (legacyArchivePaths(this.repo, instanceId).has(world.relPath)) throw STORAGE_ERRORS.INVALID_WORLD('该目录是保留的旧世界副本。');
+  }
+
+  assertStopped(instanceId) {
+    if (this.runtime.isRunning?.(instanceId) ||
+        (this.runtime.isRestoreStopped && !this.runtime.isRestoreStopped(instanceId))) {
+      throw STORAGE_ERRORS.INSTANCE_RUNNING({ instanceId, hint: '请先证明实例已停止，再执行恢复。' });
+    }
+  }
+
+  recover(withInstanceLock) {
+    return recoverRestores({ repo: this.repo, runtime: this.runtime, io: this.io, now: this.now, withInstanceLock });
   }
 
   emit(topic, data, instanceId) {
@@ -149,6 +173,7 @@ export class RestoreService {
     const instance = this.snapshots.instance(instanceId);
     const { row } = this.snapshots.get(instanceId, options.snapshotId);
     const world = this.repo.getWorld(instanceId, row.worldId);
+    this.assertAvailable(instanceId, mode, world);
     const { layout } = this.snapshots.layoutFor(instanceId);
     const meta = await readMeta(snapshotDir(layout, options.snapshotId));
     const compat = this.versionCompatibility(row, meta, instance, world);
@@ -175,10 +200,10 @@ export class RestoreService {
       mode = 'production',
       confirmVersionChange = false,
       preRestoreSnapshot = true,
-      stopTimeoutMs = 120_000,
       verifySample = null,
       signal = null,
       onProgress = null,
+      beginCommit = null,
     } = options;
     const progress = (phase, extra = {}) => {
       try {
@@ -192,6 +217,7 @@ export class RestoreService {
     const instance = this.snapshots.instance(instanceId);
     const { row } = this.snapshots.get(instanceId, snapshotId);
     const world = this.repo.getWorld(instanceId, row.worldId);
+    this.assertAvailable(instanceId, mode, world);
     const { layout } = this.snapshots.layoutFor(instanceId);
     const dir = snapshotDir(layout, snapshotId);
     const meta = await readMeta(dir);
@@ -207,7 +233,7 @@ export class RestoreService {
       });
     }
     const jobId = this.uuid();
-    let job = this.repo.insertRestoreJob({
+    let job = this.repo.beginRestoreJob({
       id: jobId,
       instanceId,
       snapshotId,
@@ -220,102 +246,126 @@ export class RestoreService {
       checksJson: null,
       errorCode: null,
       errorMessage: null,
-    });
-    progress('verify');
-    this.emit('storage.restore.progress', { operationId, jobId, snapshotId, progress: { phase: 'verify', done: 0, total: 1, bytes: 0 } }, instanceId);
+    }, operationId);
+    let paths;
+    let workspace;
+    let workspaceIdentity;
+    let intent;
+    let swapMayBeJournaled = false;
+
+    const completed = (result, extra) => {
+      this.emit('storage.restore.completed', { operationId, jobId, snapshotId, state: result.state, mode, ...extra }, instanceId);
+      return { job: result, compat, ...extra };
+    };
+    const checkCancelled = () => {
+      if (signal?.aborted) throw STORAGE_ERRORS.CANCELLED();
+    };
+
     try {
-      // 恢复前完整性校验（默认全量；沙箱/大世界可抽样）
-      const verified = await verifySnapshotData(dir, { sample: verifySample, signal });
+      progress('verify');
+      if (verifySample != null && (!Number.isInteger(verifySample) || verifySample < 1 || verifySample > 10000)) {
+        throw STORAGE_ERRORS.CONFIG_INVALID('sample 必须为 1..10000 的整数或 null');
+      }
+      const sample = mode === 'production' ? null : verifySample;
+      const verified = await verifySnapshotData(dir, { sample, signal });
       if (!verified.ok) throw STORAGE_ERRORS.SNAPSHOT_VERIFY_FAILED({ snapshotId, missing: verified.missing.slice(0, 20), mismatches: verified.mismatches.slice(0, 20) });
+      const manifest = await readManifest(dir);
+      if (manifest.compressedSha256 !== row.manifestSha256 || manifest.compressedSha256 !== verified.compressedSha256) {
+        throw STORAGE_ERRORS.SNAPSHOT_VERIFY_FAILED({ snapshotId, reason: 'manifest-receipt-mismatch' });
+      }
+
+      let previous = null;
+      let preRestoreSnapshotId = null;
+      if (mode === 'production') {
+        this.assertStopped(instanceId);
+        paths = swapPaths(instance.rootDir, world.relPath, jobId);
+        previous = directoryIdentity(paths.world);
+        progress('pre_restore');
+        if (preRestoreSnapshot && previous !== null) {
+          const preRestore = await this.snapshots.create(instanceId, { worldId: row.worldId, kind: 'pre_restore', mode: 'stopped', clone: true, signal });
+          preRestoreSnapshotId = preRestore.id;
+          job = this.repo.updateRestoreJob(instanceId, jobId, { preRestoreSnapshotId });
+        }
+      }
+
+      workspace = paths?.work ?? path.join(fs.realpathSync(instance.rootDir), path.relative(layout.root, layout.sandbox), jobId);
+      const parent = path.dirname(workspace);
+      if (!directoryIdentity(parent)) throw STORAGE_ERRORS.PATH_ESCAPE({ reason: 'restore-parent-missing' });
+      const quota = checkQuota(parent, manifest.totalBytes, this.quota);
+      if (!quota.ok) throw STORAGE_ERRORS.QUOTA_EXCEEDED({ ...quota, phase: 'restore-copy' });
+      checkCancelled();
+      fs.mkdirSync(workspace, { mode: 0o700 });
+      workspaceIdentity = directoryIdentity(workspace);
+      const candidate = path.join(workspace, 'data');
+
+      progress('copy');
+      this.emit('storage.restore.progress', { operationId, jobId, snapshotId, progress: { phase: 'copy', done: 0, total: 1, bytes: 0 } }, instanceId);
+      const expectedTree = treeDigest(manifest.entries, candidate);
+      const copied = await this.copy(path.join(dir, 'data'), candidate, { signal, onProgress });
+      if (treeDigest(copied.entries, candidate) !== expectedTree) {
+        throw STORAGE_ERRORS.SNAPSHOT_VERIFY_FAILED({ snapshotId, reason: 'staging-tree-mismatch' });
+      }
+      await verifyAndSyncTree(candidate, expectedTree, signal);
+      await this.io.syncDir(workspace);
+      await this.io.syncDir(parent);
+      checkCancelled();
 
       if (mode === 'sandbox') {
-        const sandboxDir = path.join(layout.sandbox, jobId);
-        removeDirSafe(sandboxDir, { allowedRoots: [layout.sandbox] });
-        await copyTreePortable(path.join(dir, 'data'), path.join(sandboxDir, 'data'), { signal });
-        job = this.repo.updateRestoreJob(instanceId, jobId, {
-          state: 'done',
-          finishedAtMs: this.now(),
-          checksJson: JSON.stringify({ verified: verified.checkedCount, sandboxDir, compat }),
+        beginCommit?.();
+        job = this.repo.finishRestore(job, {
+          state: 'done', finishedAtMs: this.now(), checksJson: JSON.stringify({ verified: manifest.fileCount, sandboxDir: workspace, compat }),
         });
-        this.emit('storage.restore.completed', { operationId, jobId, snapshotId, state: 'done', mode, sandboxDir }, instanceId);
-        return { job, sandboxDir, compat };
-      }
-
-      // 本 slice：production restore 必须已 stopped，由用户显式 stop；不自动 stop
-      if (this.runtime.isRunning?.(instanceId)) {
-        throw STORAGE_ERRORS.INSTANCE_RUNNING({ instanceId, hint: '请先显式停止实例（stop），再执行恢复' });
-      }
-      // 先保存当前状态（pre-restore 快照）
-      let preRestore = null;
-      progress('pre_restore');
-      if (preRestoreSnapshot) {
-        preRestore = await this.snapshots.create(instanceId, { worldId: row.worldId, kind: 'pre_restore', mode: 'stopped', clone: true, signal });
-        job = this.repo.updateRestoreJob(instanceId, jobId, { preRestoreSnapshotId: preRestore?.id ?? null });
-      }
-
-      const worldRelPath = world.relPath;
-      const worldAbs = path.join(instance.rootDir, worldRelPath);
-      assertRealPathInside(instance.rootDir, worldAbs, { label: 'restore-world' });
-      const staging = path.join(layout.base, `restore-staging-${jobId}`);
-      const stagingData = path.join(staging, 'data');
-      removeDirSafe(staging, { allowedRoots: [layout.base] });
-      this.emit('storage.restore.progress', { operationId, jobId, snapshotId, progress: { phase: 'copy', done: 0, total: 1, bytes: 0 } }, instanceId);
-      progress('copy');
-      const copied = await copyTreePortable(path.join(dir, 'data'), stagingData, { signal });
-
-      // 复制后再次校验：staging 的清单 hash 必须与快照 manifest 一致
-      const stagingManifestHash = canonicalManifestHash(copied.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })));
-      const snapshotManifest = await readManifest(dir);
-      if (stagingManifestHash !== snapshotManifest.manifestHash) {
-        throw STORAGE_ERRORS.SNAPSHOT_VERIFY_FAILED({ snapshotId, reason: 'staging-manifest-mismatch' });
+        return completed(job, { sandboxDir: workspace });
       }
 
       progress('swap');
-      fs.mkdirSync(path.dirname(worldAbs), { recursive: true });
-      const worldExists = fs.existsSync(worldAbs);
-      const oldDir = `${worldAbs}.old-${jobId}`;
-      let swapped = false;
-      try {
-        if (worldExists) fs.renameSync(worldAbs, oldDir);
-        fs.renameSync(stagingData, worldAbs);
-        swapped = true;
-        await fsyncDir(path.dirname(worldAbs));
-      } catch (error) {
-        // 回滚：目标世界目录必须恢复
-        try {
-          if (swapped && fs.existsSync(worldAbs)) fs.renameSync(worldAbs, stagingData);
-          if (fs.existsSync(oldDir) && !fs.existsSync(worldAbs)) fs.renameSync(oldDir, worldAbs);
-        } catch {
-          /* 回滚失败：保留现场并在错误里说明 */
-        }
-        throw STORAGE_ERRORS.RESTORE_FAILED('恢复替换失败，已尝试回滚原世界', { instanceId, snapshotId, cause: String(error?.message ?? error), worldAbs });
-      }
-      await fsp.rm(staging, { recursive: true, force: true });
-      job = this.repo.updateRestoreJob(instanceId, jobId, {
-        state: 'done',
-        finishedAtMs: this.now(),
-        checksJson: JSON.stringify({
-          verified: verified.checkedCount,
-          manifestHash: snapshotManifest.manifestHash,
-          compat,
-          preRestoreSnapshotId: preRestore?.id ?? null,
-          oldWorldDir: oldDir,
-        }),
+      checkCancelled();
+      this.assertStopped(instanceId);
+      intent = captureIntent(paths, world.relPath, expectedTree, previous, {
+        verified: manifest.fileCount, manifestHash: manifest.manifestHash, compat, preRestoreSnapshotId,
       });
-      this.emit('storage.restore.completed', { operationId, jobId, snapshotId, state: 'done', mode, preRestoreSnapshotId: preRestore?.id ?? null }, instanceId);
-      return { job, oldWorldDir: oldDir, preRestoreSnapshotId: preRestore?.id ?? null, compat };
-    } catch (error) {
-      try {
-        job = this.repo.updateRestoreJob(instanceId, jobId, {
-          state: 'failed',
-          finishedAtMs: this.now(),
-          errorCode: error?.code ?? 'STORAGE_RESTORE_FAILED',
-          errorMessage: String(error?.message ?? error),
-        });
-      } catch {
-        /* 索引失败不覆盖原错误 */
+      beginCommit?.();
+      swapMayBeJournaled = true;
+      job = this.repo.recordRestoreSwap(job, intent);
+      await publishSwap(paths, intent, this.io);
+      job = finishPublishedRestore(this.repo, job, paths, intent, this.now);
+      return completed(job, { oldWorldDir: intent.previous === null ? null : paths.old, preRestoreSnapshotId });
+    } catch (cause) {
+      let error = cause?.code === 'ENOSPC' || cause?.code === 'EDQUOT'
+        ? STORAGE_ERRORS.QUOTA_EXCEEDED({ phase: 'restore' }) : cause;
+      if (swapMayBeJournaled) {
+        try {
+          job = this.repo.getRestoreJob(instanceId, jobId);
+          if (job.state === 'swapping') {
+            error = STORAGE_ERRORS.RESTORE_FAILED('未完成发布，已保留原世界目录。', { jobId });
+            job = await convergeRestoreSwap(this.repo, job, paths, intent, this.io, this.now, error);
+          }
+          if (job.state === 'done') {
+            return completed(job, { oldWorldDir: intent.previous === null ? null : paths.old, preRestoreSnapshotId: job.preRestoreSnapshotId });
+          }
+        } catch {
+          try { error = markRestoreUncertain(this.repo, job); }
+          catch { error = STORAGE_ERRORS.RESTORE_RECOVERY_REQUIRED({ jobId }); }
+        }
+      } else if (workspaceIdentity) {
+        try {
+          if (JSON.stringify(directoryIdentity(workspace)) === JSON.stringify(workspaceIdentity)) {
+            fs.rmSync(workspace, { recursive: true });
+          }
+        } catch { /* An unverified or inaccessible workspace is retained. */ }
       }
-      this.emit('storage.restore.completed', { operationId, jobId, snapshotId, state: 'failed', error: { code: error?.code ?? 'STORAGE_RESTORE_FAILED', message: String(error?.message ?? error) } }, instanceId);
+
+      const cancelled = error?.code === 'STORAGE_CANCELLED' || error?.code === 'CANCELLED' || (!swapMayBeJournaled && signal?.aborted);
+      if (cancelled) error = STORAGE_ERRORS.CANCELLED();
+      if (error?.code !== 'STORAGE_RESTORE_RECOVERY_REQUIRED') {
+        const safeError = error?.status ? error : STORAGE_ERRORS.RESTORE_FAILED('恢复发布前失败，未替换当前世界。', { jobId });
+        const state = cancelled ? 'cancelled' : 'failed';
+        if (job.state !== state || job.errorCode !== safeError.code) {
+          job = this.repo.finishRestore(job, { state, finishedAtMs: this.now(), errorCode: safeError.code, errorMessage: safeError.message });
+        }
+        error = safeError;
+      }
+      completed(job, { error: { code: error.code, message: error.message } });
       throw error;
     }
   }
