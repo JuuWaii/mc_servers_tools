@@ -65,7 +65,7 @@ describe("ArchivePanel historical snapshot UX", () => {
     expect(within(backupSection).getByText("2.0 KiB")).toBeInTheDocument();
     expect(within(backupSection).getByText(/历史元数据缺失；不回填当前世界名称/)).toBeInTheDocument();
     // Legacy row must not join the current world name; the current world only appears in the world list.
-    expect(within(backupSection).queryByText(/CURRENT-WORLD/)).not.toBeInTheDocument();
+    expect(within(within(backupSection).getByRole("region", { name: "备份列表" })).queryByText(/CURRENT-WORLD/)).not.toBeInTheDocument();
   });
 
   it("does not show success while operation is queued/running; only terminal succeeded succeeds", async () => {
@@ -340,5 +340,52 @@ describe("ArchivePanel verify generation A→B→A", () => {
     });
     expect(await within(backupSection).findByText(/未通过（抽样）/)).toBeInTheDocument();
     expect(within(backupSection).queryByText(/^通过（抽样）/)).not.toBeInTheDocument();
+  });
+});
+
+describe("ArchivePanel target and history scope", () => {
+  it("selects a sole present world and requires an explicit choice among several", async () => {
+    const api = makeApi();
+    const first = { id: "w-first", relPath: "first", levelName: "First" };
+    const second = { id: "w-second", relPath: "second", levelName: "Second" };
+    vi.mocked(api.listWorlds).mockResolvedValueOnce({ items: [first, { ...second, present: false }] })
+      .mockResolvedValueOnce({ items: [first, second] });
+    const props = { api, meta, instance, onNotify: vi.fn() };
+    const view = render(<ArchivePanel {...props} />);
+    expect(await screen.findByRole("radio", { name: "选择世界 first" })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: "选择世界 second" })).toBeNull();
+    expect(screen.getByRole("button", { name: "创建停服备份" })).toBeEnabled();
+
+    view.rerender(<ArchivePanel {...props} instance={{ ...instance, id: "other-instance" }} />);
+    const radio = await screen.findByRole("radio", { name: "选择世界 second" });
+    expect(radio).not.toBeChecked();
+    const button = screen.getByRole("button", { name: "创建停服备份" });
+    expect(button).toBeDisabled();
+    fireEvent.click(radio);
+    fireEvent.click(button);
+    expect(api.createBackup).toHaveBeenCalledExactlyOnceWith("other-instance", { worldId: "w-second", worldRelPath: "second", mode: "auto" });
+  });
+
+  it("sends both filters for later pages and ignores a delayed page after changing filters", async () => {
+    const api = makeApi();
+    const row = { id: "recent", worldId: "w-current", instanceId: instance.id, kind: "manual", state: "ready" };
+    let resolveOld: (page: unknown) => void = () => {};
+    api.listBackups.mockImplementation((_instanceId, query) => {
+      if (query.cursor) return new Promise(resolve => { resolveOld = resolve; });
+      if (query.category === "scheduled") return Promise.resolve({ items: [], nextCursor: null });
+      return Promise.resolve({ items: [row], nextCursor: "more" });
+    });
+    render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={() => {}} />);
+    await screen.findByRole("option", { name: "CURRENT-WORLD" });
+    fireEvent.change(screen.getByLabelText("历史世界"), { target: { value: "w-current" } });
+    fireEvent.change(screen.getByLabelText("备份分类"), { target: { value: "imported" } });
+    fireEvent.click(await screen.findByRole("button", { name: "加载更多备份" }));
+    expect(api.listBackups).toHaveBeenCalledWith(instance.id, { worldId: "w-current", category: "imported", cursor: "more" });
+
+    fireEvent.change(screen.getByLabelText("备份分类"), { target: { value: "scheduled" } });
+    expect(await screen.findByText("没有符合当前筛选条件的备份。")).toBeVisible();
+    await act(() => resolveOld({ items: [{ ...row, id: "old-late", world: { levelName: "过期结果" } }], nextCursor: "another" }));
+    expect(screen.queryByText("过期结果")).toBeNull();
+    expect(screen.queryByRole("button", { name: "加载更多备份" })).toBeNull();
   });
 });

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { exportBackup } from "./backup-export";
 import type { ApiClient } from "../../api/client";
-import type { BackupDeleteProtectionReason, BackupRecord, InstanceDetail, Meta, OperationRecord, WorldRecord } from "../../api/types";
+import type { BackupCategory, BackupDeleteProtectionReason, BackupRecord, InstanceDetail, Meta, OperationRecord, WorldRecord } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { ApiError } from "../../api/errors";
 import { Banner, Button, EmptyState, ErrorState, Spinner, formatBytes, formatRelative } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
 import { SchedulesPanel } from "../schedules/SchedulesPanel";
+import { useBackupHistory } from "./useBackupHistory";
 
 const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const VERIFY_SAMPLE_LIMIT = 20;
@@ -118,11 +119,10 @@ type ArchiveBackup = BackupRecord & {
   core?: { type?: string | null; version?: string | null; loader?: string | null; loaderVersion?: string | null } | null;
 };
 
-const backupCategories = { manual: "手动备份", scheduled: "自动备份", imported: "导入", pre_restore: "恢复前保全", pre_upgrade: "升级前保全", post_stop: "停服备份" } as const;
-type BackupCategory = keyof typeof backupCategories;
+const backupCategories: Record<BackupCategory, string> = { manual: "手动备份", scheduled: "自动备份", imported: "导入", pre_restore: "恢复前保全", pre_upgrade: "升级前保全", post_stop: "停服备份", unknown: "来源未记录" };
 
 function backupCategory(backup: ArchiveBackup): string {
-  return backup.source === "imported" ? "imported" : backup.kind ?? "";
+  return backup.category ?? (backup.source === "imported" ? "imported" : backup.kind ?? "");
 }
 
 function backupStatus(backup: ArchiveBackup): string {
@@ -175,12 +175,23 @@ function worldCaptureLabel(capture: string | null | undefined): string {
   return "历史元数据状态未知";
 }
 
-export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = false, onRestoreChange }: {
-  restoreBlocked?: boolean; onRestoreChange?: () => void; api: ApiClient; meta: Meta | null; instance: InstanceDetail; onNotify: (m: string) => void }) {
+type ArchiveProps = {
+  restoreBlocked?: boolean;
+  onRestoreChange?: () => void;
+  api: ApiClient;
+  meta: Meta | null;
+  instance: InstanceDetail;
+  onNotify: (message: string) => void;
+};
+
+export function ArchivePanel(props: ArchiveProps) {
+  return <ArchiveWorkflow key={props.instance.id} {...props} />;
+}
+
+function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false, onRestoreChange }: ArchiveProps) {
   const backupsEnabled = meta?.capabilities.backups === true;
   const [worlds, reloadWorlds] = useAsync<{ items: WorldRecord[] }>(() => backupsEnabled ? api.listWorlds(instance.id) : Promise.resolve({ items: [] }), [api, instance.id, backupsEnabled]);
-  const [backups, reloadBackups] = useAsync(() => backupsEnabled ? api.listBackups(instance.id) : Promise.resolve({ items: [], nextCursor: null }), [api, instance.id, backupsEnabled]);
-  const [world, setWorld] = useState<WorldRecord | null>(null);
+  const [targetId, setTargetId] = useState("");
   const [op, setOp] = useState<OperationRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [savingBackup, setSavingBackup] = useState<string | null>(null);
@@ -201,7 +212,8 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
   const canRemove = reviewedBackup?.state === "ready" && !blockedBy;
   const [importFile, setImportFile] = useState<File | null>(null);
   const [category, setCategory] = useState<BackupCategory | "all">("all");
-  const [extraPage, setExtraPage] = useState<{ items: BackupRecord[]; nextCursor?: string | null } | null>(null);
+  const [historyWorld, setHistoryWorld] = useState("");
+  const backups = useBackupHistory(api, instance.id, backupsEnabled, historyWorld, category);
   const importInput = useRef<HTMLInputElement>(null);
   const protectionNotice = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -225,30 +237,27 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
   const deletionMessage = deleting && blockedBy ? protectionMessage(blockedBy, deleting) : null;
   let deletionNextStep = deletionMessage?.next;
   if (blockedBy === "latest" && deleting?.worldId && worlds.status === "success") {
-    if (!worlds.data?.items.some(item => item.id === deleting.worldId)) {
+    if (!worlds.data?.items.some(item => item.id === deleting.worldId && item.present !== false)) {
       deletionNextStep = "当前未识别到对应世界。请保留这份历史备份，或下载另存。";
     } else if (!stopped && !hot) {
       deletionNextStep = "先停服，再为同一世界创建一份新备份。完成后可重新检查这份备份。";
     }
   }
-  const selectedWorld = worlds.data?.items.find(item => item.id === world?.id);
+  const currentWorlds = worlds.status === "success" ? (worlds.data?.items ?? []).filter(item => item.present !== false) : [];
+  const selectedWorld = currentWorlds.length === 1 ? currentWorlds[0] : currentWorlds.find(item => item.id === targetId);
   const canCreate = Boolean(selectedWorld && (stopped || hot));
-  const backupRows = [...(backups.data?.items ?? []), ...(extraPage?.items ?? [])] as ArchiveBackup[];
-  const filtered = backupRows.filter(backup => category === "all" || backupCategory(backup) === category);
-  const nextCursor = extraPage ? extraPage.nextCursor : backups.data?.nextCursor;
+  const backupRows = backups.items as ArchiveBackup[];
   const [verifyMode, setVerifyMode] = useState<VerifyMode>("sample");
   const [verifyStates, setVerifyStates] = useState<Record<string, VerifyRowState>>({});
-  const instanceIdRef = useRef(instance.id);
-  instanceIdRef.current = instance.id;
+  const active = useRef(false);
   const verifyTokens = useRef(new Map<string, number>());
   const verifyTokenSeq = useRef(0);
 
-  // 实例切换后丢弃旧实例的校验状态与 in-flight 结果；token 全局单调，A→B→A 也不复用旧 token。
   useEffect(() => {
-    verifyTokens.current.clear();
-    setVerifyStates({});
-    setExtraPage(null);
-  }, [instance.id]);
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const notify = (message: string) => { if (active.current) onNotify(message); };
   const verifyKey = (backupId: string) => `${instance.id}:${backupId}`;
 
   if (!backupsEnabled) return (
@@ -261,13 +270,13 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
   );
 
   function refreshBackups() {
-    setExtraPage(null);
-    reloadBackups();
+    backups.refresh();
   }
 
   async function poll(id: string, label: string): Promise<"succeeded" | "failed" | "cancelled" | "unknown"> {
     for (let i = 0; i < 60; i += 1) {
       await new Promise((r) => setTimeout(r, 750));
+      if (!active.current) return "unknown";
       let p: { operation: OperationRecord };
       try {
         p = await api.getOperation(id);
@@ -275,11 +284,12 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
         setError(new Error(`${label}状态未知：查询 Operation ${id} 失败（${(caught as Error)?.message ?? "unknown"}）；不会把超时当成功。`));
         return "unknown";
       }
+      if (!active.current) return "unknown";
       setOp(p.operation);
       if (TERMINAL_OPERATION_STATES.has(p.operation.state)) {
-        if (p.operation.state === "succeeded") onNotify(`${label}完成（后端 Operation 成功）`);
+        if (p.operation.state === "succeeded") notify(`${label}完成（后端 Operation 成功）`);
         else if (p.operation.state === "failed") setError(new Error(`${label}失败：${p.operation.error?.message ?? "unknown"}`));
-        else onNotify(`${label}已取消（后端 Operation 终态 cancelled）`);
+        else notify(`${label}已取消（后端 Operation 终态 cancelled）`);
         return p.operation.state as "succeeded" | "failed" | "cancelled";
       }
       // queued / running / 其它非终态：继续轮询，绝不提前展示成功。
@@ -309,11 +319,11 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
     setBusy(true); setError(null);
     try {
       const r = await api.restoreBackup(instance.id, restore.id);
-      onRestoreChange?.();
+      if (active.current) onRestoreChange?.();
       setOp(r.operation);
       const result = await poll(r.operation.id, "恢复");
       if (result === "succeeded") { setRestore(null); refreshBackups(); reloadWorlds(); }
-    } catch (e) { setError(e); } finally { setBusy(false); onRestoreChange?.(); }
+    } catch (e) { setError(e); } finally { setBusy(false); if (active.current) onRestoreChange?.(); }
   }
 
   async function runAction(action: () => Promise<void>) {
@@ -330,7 +340,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
     await runAction(async () => {
       const response = await api.saveWorld(instance.id);
       if (response.result?.saved !== true) throw new Error("游戏保存状态未知");
-      onNotify("游戏已确认保存");
+      notify("游戏已确认保存");
     });
   }
 
@@ -341,8 +351,9 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
       if (importInput.current) importInput.current.value = "";
       setImportFile(null);
       setCategory("imported");
+      setHistoryWorld(selectedWorld.id);
       refreshBackups();
-      onNotify("备份已导入历史。需要时可手动恢复。");
+      notify("备份已导入历史。需要时可手动恢复。");
     });
   }
 
@@ -351,7 +362,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
       setSavingBackup(backup.id);
       try {
         const result = await exportBackup(api, instance.id, backup.id);
-        onNotify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
+        notify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
       } finally {
         setSavingBackup(null);
       }
@@ -373,7 +384,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
       if (result.deleted !== true) throw new Error("备份删除状态未知");
       setDeleting(null);
       refreshBackups();
-      onNotify("备份已删除");
+      notify("备份已删除");
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "STORAGE_SNAPSHOT_PROTECTED") {
         setDeleteConflict(protectionReason(caught.details?.reason) ?? "unknown");
@@ -385,14 +396,6 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
     } finally {
       setBusy(false);
     }
-  }
-
-  async function loadMore() {
-    if (!nextCursor) return;
-    await runAction(async () => {
-      const page = await api.listBackups(instance.id, nextCursor);
-      setExtraPage(previous => ({ ...page, items: [...(previous?.items ?? []), ...page.items] }));
-    });
   }
 
   async function verifyBackup(backup: ArchiveBackup) {
@@ -407,7 +410,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
     try {
       const result = await api.verifyBackup(instanceAtStart, backupId, { sample });
       // 实例已切换或同一 backup 已有更新请求：丢弃旧结果，不落到新实例/新请求上。
-      if (instanceIdRef.current !== instanceAtStart) return;
+      if (!active.current) return;
       if ((verifyTokens.current.get(`${instanceAtStart}:${backupId}`) ?? 0) !== token) return;
       const parsed = parseVerifyResult(result, mode);
       if (parsed.kind === "invalid") {
@@ -416,7 +419,7 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
       }
       setVerifyStates((prev) => ({ ...prev, [key]: { status: parsed.kind === "ok" ? "ok" : "failed", mode, summary: parsed.summary } }));
     } catch (caught) {
-      if (instanceIdRef.current !== instanceAtStart) return;
+      if (!active.current) return;
       if ((verifyTokens.current.get(`${instanceAtStart}:${backupId}`) ?? 0) !== token) return;
       setVerifyStates((prev) => ({ ...prev, [key]: { status: "unknown", mode, error: verifyErrorMessage(caught) } }));
     }
@@ -432,10 +435,10 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
           <h2 className="section-title">世界</h2>
           {worlds.status === "loading" ? <Spinner label="读取世界" /> : null}
           {worlds.status === "error" ? <ErrorState error={worlds.error} onRetry={reloadWorlds} compact /> : null}
-          {worlds.status === "success" && (worlds.data?.items.length ?? 0) === 0 ? <p className="section-hint">暂无世界（后端真实返回空；不按文件夹名猜世界）。</p> : null}
-          {worlds.data?.items.length ? (
+          {worlds.status === "success" && currentWorlds.length === 0 ? <p className="section-hint">当前未找到可以备份的世界。</p> : null}
+          {currentWorlds.length ? (
             <table className="table"><thead><tr><th>世界</th><th>levelName</th><th>版本</th><th>指纹</th><th>选择</th></tr></thead>
-              <tbody>{worlds.data.items.map((w) => <tr key={w.id}><td className="mono">{w.relPath}</td><td>{w.levelName ?? "—"}</td><td>{w.versionName ?? w.dataVersion ?? "—"}</td><td className="mono">{w.levelFingerprint ? `${w.levelFingerprint.slice(0, 10)}…` : "—"}</td><td><input type="radio" name="world" aria-label={`选择世界 ${w.relPath}`} checked={world?.id === w.id} onChange={() => setWorld(w)} /></td></tr>)}</tbody>
+              <tbody>{currentWorlds.map((w) => <tr key={w.id}><td className="mono">{w.relPath}</td><td>{w.levelName ?? "—"}</td><td>{w.versionName ?? w.dataVersion ?? "—"}</td><td className="mono">{w.levelFingerprint ? `${w.levelFingerprint.slice(0, 10)}…` : "—"}</td><td><input type="radio" name="world" aria-label={`选择世界 ${w.relPath}`} checked={selectedWorld?.id === w.id} disabled={busy} onChange={() => setTargetId(w.id)} /></td></tr>)}</tbody>
             </table>
           ) : null}
           <div className="table-actions">
@@ -454,6 +457,14 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
         <section className="ai-pane">
           <h2 className="section-title">备份</h2>
           <div className="components__toolbar">
+            <label className="field"><span className="field__label">历史世界</span>
+              <select className="field__input" value={historyWorld} onChange={event => setHistoryWorld(event.target.value)}>
+                <option value="">全部世界</option>
+                {(worlds.data?.items ?? []).map(item => <option key={item.id} value={item.id}>
+                  {item.levelName ?? item.relPath}{item.present === false ? "（当前缺失）" : ""}
+                </option>)}
+              </select>
+            </label>
             <label className="field"><span className="field__label">备份分类</span>
               <select className="field__input" value={category} onChange={event => setCategory(event.target.value as BackupCategory | "all")}>
                 <option value="all">全部备份</option>
@@ -469,12 +480,12 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
             <span className="field-hint">抽样最多 {VERIFY_SAMPLE_LIMIT} 个文件；校验为 POST（需 operate 权限），后端可能确保存储目录存在，但不修改快照/世界内容；UI 只显示计数，不展示文件路径。</span>
           </div>
           {backups.status === "loading" ? <Spinner label="读取备份" /> : null}
-          {backups.status === "error" ? <ErrorState error={backups.error} onRetry={reloadBackups} compact /> : null}
-          {backups.status === "success" && filtered.length === 0 ? <EmptyState title="暂无备份" description={category === "all" ? "创建备份后，快照会显示在这里。" : "已加载的历史中没有这个分类的备份。"} /> : null}
-          {filtered.length ? (
+          {backups.status === "error" ? <ErrorState error={backups.error} onRetry={backups.refresh} compact /> : null}
+          {backups.status === "success" && backupRows.length === 0 ? <EmptyState title="暂无备份" description={category === "all" && !historyWorld ? "创建或导入备份后，文件会显示在这里。" : "没有符合当前筛选条件的备份。"} /> : null}
+          {backupRows.length ? (
             <div className="table-wrap" role="region" aria-label="备份列表" tabIndex={0}>
               <table className="table"><thead><tr><th>时间</th><th>类型/捕获</th><th>历史世界</th><th>核心/版本</th><th>大小</th><th>ID</th><th>操作</th></tr></thead>
-              <tbody>{filtered.map((b) => {
+              <tbody>{backupRows.map((b) => {
                 const world = b.world;
                 const core = b.core;
                 const ready = b.state === "ready";
@@ -531,11 +542,14 @@ export function ArchivePanel({ api, meta, instance, onNotify, restoreBlocked = f
               </table>
             </div>
           ) : null}
-          {nextCursor ? <Button variant="ghost" disabled={busy} onClick={() => void loadMore()}>加载更多备份</Button> : null}
+          {backups.moreError ? <ErrorState error={backups.moreError} onRetry={() => void backups.loadMore()} compact /> : null}
+          {backups.nextCursor ? <Button variant="ghost" disabled={busy || backups.loadingMore} onClick={() => void backups.loadMore()}>
+            {backups.loadingMore ? "正在加载…" : "加载更多备份"}
+          </Button> : null}
           {op ? <p className="inline-note" role="status">Operation {op.id}：{op.state}{op.progress?.phase ? ` · ${op.progress.phase}` : ""}{op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""}</p> : null}
         </section>
       {error ? <ErrorState error={error} compact /> : null}
-      <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={onNotify} worlds={worlds.data?.items} />
+      <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} />
       <Dialog open={restore !== null} title="恢复备份" destructive description="请先停止实例。正式恢复会校验哈希、空间和版本，并在替换世界前备份当前状态。版本或核心不兼容的备份不能在这里覆盖原世界。"
         onClose={() => setRestore(null)}
         footer={<><Button variant="secondary" onClick={() => setRestore(null)} data-cancel="true" disabled={busy}>取消</Button><Button variant="danger" onClick={() => void doRestore()} disabled={restoreBlocked || busy || !stopped}>{busy ? "恢复中…" : "确认恢复"}</Button></>}>

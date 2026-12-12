@@ -56,13 +56,9 @@ export class StorageService {
   }
 
   listWorlds(instanceId) {
-    let worlds = this.snapshots.registeredWorlds(instanceId);
-    let warnings = [];
-    if (worlds.length === 0) {
-      const result = this.snapshots.discover(instanceId);
-      worlds = result.worlds;
-      warnings = result.warnings;
-    }
+    const result = this.snapshots.discover(instanceId);
+    const present = new Map(result.worlds.map(world => [world.id, world]));
+    let worlds = this.snapshots.registeredWorlds(instanceId).map(world => present.get(world.id) ?? world);
     if (worlds.some((w) => !w.kind)) {
       const { instance } = this.snapshots.layoutFor(instanceId);
       const primary = primaryWorldRelPath(instance.rootDir, readServerProperties(instance.rootDir));
@@ -78,8 +74,9 @@ export class StorageService {
         versionName: w.versionName ?? null,
         levelFingerprint: w.levelFingerprint ?? null,
         lastSeenAtMs: w.lastSeenAtMs ?? null,
+        present: present.has(w.id),
       })),
-      warnings,
+      warnings: result.warnings,
     };
   }
 

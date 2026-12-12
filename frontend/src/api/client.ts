@@ -75,6 +75,7 @@ import type {
   ScheduleRecord,
   WorldRecord,
   BackupRecord,
+  BackupHistoryQuery,
   BackupVerifyResult,
   LogsPage,
   ActionRequest,
@@ -494,9 +495,12 @@ export class ApiClient {
   }
 
   /** R4 备份列表。 */
-  listBackups(instanceId: string, cursor?: string): Promise<{ items: BackupRecord[]; nextCursor?: string | null }> {
-    const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups${query}`, { method: "GET" }, true);
+  listBackups(instanceId: string, filters: BackupHistoryQuery | string = {}): Promise<{ items: BackupRecord[]; nextCursor?: string | null }> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(typeof filters === "string" ? { cursor: filters } : filters)) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/backups${params.size ? `?${params}` : ""}`, { method: "GET" }, true);
   }
 
   getBackup(instanceId: string, backupId: string): Promise<{ snapshot: BackupRecord }> {

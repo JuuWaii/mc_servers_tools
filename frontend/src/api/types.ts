@@ -811,15 +811,24 @@ export interface WorldRecord {
   versionName?: string | null;
   levelFingerprint?: string | null;
   lastSeenAtMs?: number | null;
+  present?: boolean;
 }
 
 export type BackupDeleteProtectionReason = "latest" | "pre-restore" | "referenced-by-restore";
+export type BackupCategory = "manual" | "scheduled" | "imported" | "pre_restore" | "pre_upgrade" | "post_stop" | "unknown";
+export interface BackupHistoryQuery {
+  cursor?: string;
+  worldId?: string;
+  category?: BackupCategory;
+  limit?: number;
+}
 
 export interface BackupRecord {
   id: string;
   instanceId?: string;
   worldId?: string | null;
   kind?: string | null;
+  category?: BackupCategory;
   state?: string | null;
   createdAtMs?: number | null;
   sizeBytes?: number | null;

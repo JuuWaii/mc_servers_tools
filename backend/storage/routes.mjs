@@ -172,6 +172,7 @@ export async function handle(ctx) {
     if (req.method === 'GET') {
       return send(res, 200, await service.listSnapshotsWithWorld(instanceId, {
         worldId: url.searchParams.get('worldId') ?? undefined,
+        category: url.searchParams.get('category'),
         cursor: url.searchParams.get('cursor') ?? null,
         limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
       }));
