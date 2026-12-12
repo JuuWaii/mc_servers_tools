@@ -238,10 +238,10 @@ try {
     await login(credential);
   }
   async function openReview(item, kind, chooseTarget) {
-    await wait("select marketplace type", () => fill(".page form select:nth-child(2)", kind));
+    await wait("select marketplace type", () => fill(".marketplace-filters select:first-of-type", kind));
     if (chooseTarget) {
       await wait("select stopped target", () => evaluate(`(() => {
-        const el = document.querySelectorAll(".page form select")[1];
+        const el = document.querySelectorAll(".marketplace-filters select")[1];
         if (!el || ![...el.options].some(option => option.value === ${q(target.id)})) return false;
         el.value = ${q(target.id)}; el.dispatchEvent(new Event("change", { bubbles: true })); return true;
       })()`));

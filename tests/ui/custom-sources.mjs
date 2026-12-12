@@ -137,6 +137,13 @@ try {
   await until(() => focusButton("安装预检"), "compatible plugin result");
   assert.equal(await evaluate('document.querySelector(".custom-sources .marketplace-filters label:nth-of-type(3) select").value'), paper.id);
   assert.equal(await evaluate('document.querySelector(".custom-sources__list").scrollWidth <= document.querySelector(".custom-sources__list").clientWidth + 1'), true);
+  await setInput(".custom-sources form input[maxlength='100']", "fresh local query");
+  assert.equal(await focusButton("安装预检"), false, "typing clears stale custom results");
+  await setInput(".custom-sources form input[maxlength='100']", "");
+  assert.equal(await focusButton("安装预检"), false, "typing alone does not search");
+  await until(() => focusButton("搜索所选来源"), "explicit refreshed search");
+  await enter();
+  await until(() => focusButton("安装预检"), "compatible result returns");
   await enter();
   await until(() => evaluate('Boolean(document.querySelector(".custom-sources__hash"))'), "pinned check shown");
   await until(dialogFits, "320px install dialog");

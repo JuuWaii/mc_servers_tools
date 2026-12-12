@@ -160,6 +160,8 @@ try {
   await cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
   await cdp("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   await evaluate(`setTimeout(() => location.assign(${quoted(`${base}/app/#/instances`)}), 0); true`);
+  await until(() => focus(".nav-trigger"), "keyboard focus on main navigation");
+  await enter();
   await until(() => focusButton("资源市场"), "keyboard focus on the mobile market link");
   await enter();
   await until(() => headingByHash("#/marketplace"), "mobile market route");
@@ -169,7 +171,7 @@ try {
   await key("Tab", "Tab", 9);
   assert.ok(await evaluate(`document.activeElement.innerText === "自定义来源"`));
   await key("Tab", "Tab", 9);
-  assert.ok(await evaluate(`document.activeElement.matches(".marketplace-filters select:first-child") || document.activeElement === document.querySelector(".marketplace-filters select")`));
+  assert.ok(await evaluate(`document.activeElement.matches(".marketplace-query input")`));
   await setField(".marketplace-filters select", "HTMLSelectElement", "plugin");
   await setField(".marketplace-filters label:nth-child(2) select", "HTMLSelectElement", target.id);
   await setField(".marketplace-query input", "HTMLInputElement", "permissions");
