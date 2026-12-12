@@ -183,3 +183,35 @@ export function IconExternal(props: IconProps) {
     </svg>
   );
 }
+
+export function IconServers(props: IconProps) {
+  return <svg {...base(props)}>
+    <rect x="1.5" y="2" width="13" height="5" rx="1.5" />
+    <rect x="1.5" y="9" width="13" height="5" rx="1.5" />
+    <path d="M4 4.5h.5M4 11.5h.5M8 4.5h4M8 11.5h4" />
+  </svg>;
+}
+
+export function IconImport(props: IconProps) {
+  return <svg {...base(props)}><path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2 10v3a1 1 0 001 1h10a1 1 0 001-1v-3" /></svg>;
+}
+
+export function IconCoffee(props: IconProps) {
+  return <svg {...base(props)}><path d="M2 6h9v3a4 4 0 01-4 4H6a4 4 0 01-4-4zM11 6h1.5a2 2 0 010 4H11M4 2v1.5M7 2v1.5M10 2v1.5" /></svg>;
+}
+
+export function IconStore(props: IconProps) {
+  return <svg {...base(props)}><path d="M2 6l1.5-4h9L14 6a2 2 0 01-4 0 2 2 0 01-4 0 2 2 0 01-4 0zM3 8v6h10V8M6 14v-4h4v4" /></svg>;
+}
+
+export function IconTranslate(props: IconProps) {
+  return <svg {...base(props)}><path d="M1 4h8M5 2v2m2 0q-1 5-5 7M3 6q1 2 3 3M8 14l3.5-9 3.5 9m-5.7-3h4.4" /></svg>;
+}
+
+export function IconMenu(props: IconProps) {
+  return <svg {...base(props)}><path d="M2 3.5h12M2 8h12M2 12.5h12" /></svg>;
+}
+
+export function IconMonitor(props: IconProps) {
+  return <svg {...base(props)}><rect x="1.5" y="2" width="13" height="9" rx="1.5" /><path d="M8 11v3m-3 0h6" /></svg>;
+}

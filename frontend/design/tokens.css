@@ -15,9 +15,9 @@
     "Noto Sans Mono CJK SC", monospace;
 
   /* ---- 字号与行高（控制台密度，非营销页） ---- */
-  --text-xs: 11px;
+  --text-xs: 12px;
   --text-sm: 12px;
-  --text-base: 13px;
+  --text-base: 14px;
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 20px;
@@ -41,16 +41,16 @@
 
   /* ---- 圆角 ---- */
   --radius-xs: 3px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
+  --radius-sm: 7px;
+  --radius-md: 9px;
   --radius-lg: 12px;
   --radius-pill: 999px;
 
   /* ---- 布局尺寸 ---- */
-  --sidebar-width: 248px;
+  --sidebar-width: 220px;
   --sidebar-width-collapsed: 56px;
-  --toolbar-height: 44px;
-  --statusbar-height: 24px;
+  --toolbar-height: 60px;
+  --statusbar-height: 32px;
   --row-height: 32px;
   --row-height-compact: 26px;
   --content-max-width: 1120px;
@@ -80,27 +80,31 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  --color-bg: #F4F6F9;
+  --color-bg: #FFFFFF;
+  --color-sidebar: #F2F5F9;
+  --color-nav-selected: #DDEBFB;
+  --color-row-hover: #F5F9FE;
+  --color-cloud: #DFEDFA;
   --color-surface: #FFFFFF;
   --color-surface-raised: #FFFFFF;
-  --color-surface-subtle: #EEF1F5;
-  --color-surface-hover: #E7EBF2;
+  --color-surface-subtle: #F3F6FA;
+  --color-surface-hover: #E7EDF4;
 
   --color-border: #D7DDE6;
-  --color-border-strong: #7E8A9B;
+  --color-border-strong: #8997AA;
   --color-divider: #E6EAF0;
 
-  --color-text-primary: #18202B;
+  --color-text-primary: #17283E;
   --color-text-secondary: #4A5666;
   --color-text-muted: #5E6B7C;
   --color-text-disabled: #8A94A3;
 
-  --color-accent: #1F63D6;
-  --color-accent-hover: #1A55B8;
-  --color-accent-subtle: #E7EFFC;
+  --color-accent: #1167C5;
+  --color-accent-hover: #0A56A9;
+  --color-accent-subtle: #E7F1FD;
   --color-on-accent: #FFFFFF;
 
-  --color-focus: #1F63D6;
+  --color-focus: #1167C5;
 
   --color-success: #1A6B45;
   --color-success-subtle: #E3F4EA;
@@ -108,8 +112,8 @@
   --color-warning-subtle: #FBEED2;
   --color-danger: #A82A20;
   --color-danger-subtle: #FCE7E5;
-  --color-info: #1F63D6;
-  --color-info-subtle: #E7EFFC;
+  --color-info: #1167C5;
+  --color-info-subtle: #E7F1FD;
 
   --color-status-running: #1A6B45;
   --color-status-starting: #7D4C00;
@@ -122,27 +126,31 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --color-bg: #10141A;
-  --color-surface: #181E27;
-  --color-surface-raised: #1E2530;
-  --color-surface-subtle: #222A36;
+  --color-bg: #101721;
+  --color-sidebar: #141E2B;
+  --color-nav-selected: #1E3B59;
+  --color-row-hover: #1A2D40;
+  --color-cloud: #263B53;
+  --color-surface: #17212D;
+  --color-surface-raised: #1D2A38;
+  --color-surface-subtle: #1D2937;
   --color-surface-hover: #28323F;
 
   --color-border: #2E3846;
   --color-border-strong: #64748A;
-  --color-divider: #242C38;
+  --color-divider: #2A3747;
 
   --color-text-primary: #E9EEF5;
   --color-text-secondary: #B4BFCD;
   --color-text-muted: #9AA6B5;
   --color-text-disabled: #6C7889;
 
-  --color-accent: #7FB2FF;
+  --color-accent: #78BBFF;
   --color-accent-hover: #A2C7FF;
-  --color-accent-subtle: #1C2A40;
+  --color-accent-subtle: #193654;
   --color-on-accent: #0A111C;
 
-  --color-focus: #7FB2FF;
+  --color-focus: #78BBFF;
 
   --color-success: #57D197;
   --color-success-subtle: #17311F;
@@ -150,8 +158,8 @@
   --color-warning-subtle: #332613;
   --color-danger: #FF9288;
   --color-danger-subtle: #3A1D1A;
-  --color-info: #7FB2FF;
-  --color-info-subtle: #1C2A40;
+  --color-info: #78BBFF;
+  --color-info-subtle: #193654;
 
   --color-status-running: #57D197;
   --color-status-starting: #F0B64E;

@@ -4,9 +4,10 @@
 // 配对码/token 只在本页 React 内存短暂存在：不写 localStorage/sessionStorage、不进 URL/日志、不渲染成功后的 token。
 import { useEffect, useRef, useState } from "react";
 import { ApiError, describeApiError } from "../../api/errors";
+import { ConsoleMark } from "../../components/WorldArt";
 import type { PairSession } from "../../api/types";
 import { Banner, Button } from "../../components/primitives";
-import { IconCube, IconShield } from "../../components/icons";
+import { IconShield } from "../../components/icons";
 
 export type PairLocation = { protocol: string; hostname: string; username?: string; password?: string };
 
@@ -16,14 +17,14 @@ export function pairingAllowed(loc: PairLocation): { ok: boolean; reason: string
   if (loc.protocol === "https:") return { ok: true, reason: "" };
   const loopback = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
   if (loc.protocol === "http:" && loopback.has(loc.hostname)) return { ok: true, reason: "" };
-  return { ok: false, reason: "配对码仅允许同源 HTTPS 或本机 loopback HTTP" };
+  return { ok: false, reason: "配对码仅允许同源 HTTPS 或本机回环地址的 HTTP 连接" };
 }
 
 function safePairError(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 501) return "当前后端未启用远程配对（501）。请改用会话令牌，或让本机管理员启用远程配对。";
     if (error.status === 401) return "配对码无效、已过期或已被使用。请向管理员获取新配对码；本页不会自动重试。";
-    if (error.status === 403) return "当前来源/权限不允许配对。仅允许同源 HTTPS 或本机 loopback 的显式允许来源。";
+    if (error.status === 403) return "当前来源/权限不允许配对。仅允许同源 HTTPS 或本机浏览器。";
     if (error.status === 429) return "尝试过于频繁，请稍后再获取新配对码；本页不会自动重试。";
     if (error.status === 409) return "配对码当前不可用；请获取新配对码，不要重复提交。";
     return `配对失败（${error.status || "网络"}）；请检查来源/网络后重新获取配对码，不自动重试。`;
@@ -107,18 +108,14 @@ export function TokenGate({
     }
   }
 
-  const title = mode === "pair" ? "使用一次性配对码登录" : "需要本机会话令牌";
-
   return (
     <div className="token-gate">
       <div className="token-gate__card">
         <div className="token-gate__brand">
-          <span className="brand-mark" aria-hidden="true">
-            <IconCube size={18} />
-          </span>
+          <ConsoleMark />
           <span>MC-001 控制台</span>
         </div>
-        <h1 className="token-gate__title">{title}</h1>
+        <h1 className="token-gate__title">登录控制台</h1>
         {pairAvailable ? (
           <div className="token-gate__actions" role="tablist" aria-label="登录方式">
             <Button variant={mode === "pair" ? "primary" : "ghost"} onClick={() => { if (!pairing) { setMode("pair"); setPairError(null); } }} disabled={pairing} aria-selected={mode === "pair"}>
@@ -133,8 +130,7 @@ export function TokenGate({
         {mode === "pair" && pairAvailable ? (
           <>
             <p className="token-gate__description">
-              配对码由本机管理员生成，一次性有效；仅允许同源 HTTPS 或本机 loopback HTTP。
-              兑换成功后进入现有会话；本页不会展示、保存或转发配对码/会话令牌。
+              向管理员获取一次性配对码，连接这台服务器。
             </p>
             {rateLimited ? (
               <Banner tone="warning" role="alert">
@@ -142,7 +138,7 @@ export function TokenGate({
                 {waitSeconds > 0 ? `请等待约 ${waitSeconds} 秒后再试。` : "现在可以重试。"}
               </Banner>
             ) : info ? (
-              <Banner tone="warning">{info.title}{info.code ? `（${info.code}）` : ""}</Banner>
+              <Banner tone="warning">{info.title}</Banner>
             ) : null}
             <label className="field">
               <span className="field__label">一次性配对码</span>
@@ -169,15 +165,14 @@ export function TokenGate({
               </Button>
             </div>
             <p className="token-gate__note" id="pair-help">
-              <IconShield size={12} /> 配对码只在此表单短暂使用，提交后立即清空；失败不会自动重试或重放；不写入 localStorage/URL。
+              <IconShield size={12} /> 配对码仅可使用一次，提交后自动清空。
             </p>
-            <p className="token-gate__note">也可切换到“会话令牌”手动输入（兼容）。</p>
+
           </>
         ) : (
           <>
             <p className="token-gate__description">
-              后端只接受带 Bearer 的 API 请求。令牌由本机守护进程生成，保存在数据目录的
-              <code>runtime/session-token</code>（0600）。令牌只会保存在本页内存中，刷新后需要重新输入；桌面壳会自动注入，无需此步骤。
+              在管理服务的数据目录中打开 <code>runtime/session-token</code>，复制令牌登录。
             </p>
             {!allowed.ok ? <Banner tone="warning">{allowed.reason}；当前仅可使用会话令牌。</Banner> : null}
             {rateLimited ? (
@@ -186,7 +181,7 @@ export function TokenGate({
                 {waitSeconds > 0 ? `请等待约 ${waitSeconds} 秒后再使用正确令牌。` : "现在可以重试。"}
               </Banner>
             ) : info ? (
-              <Banner tone="warning">{info.title}{info.code ? `（${info.code}）` : ""}</Banner>
+              <Banner tone="warning">{info.title}</Banner>
             ) : null}
             <label className="field">
               <span className="field__label">会话令牌</span>
@@ -212,7 +207,7 @@ export function TokenGate({
               </Button>
             </div>
             <p className="token-gate__note" id="token-help">
-              <IconShield size={12} /> 令牌不会出现在 URL、日志、localStorage 或构建产物中；只在本页内存与服务端之间传输。
+              <IconShield size={12} /> 令牌仅保存在当前页面，刷新后需重新登录。
             </p>
           </>
         )}

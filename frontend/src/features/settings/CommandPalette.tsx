@@ -1,6 +1,6 @@
 // 命令面板（⌘K / Ctrl+K）：键盘可完成实例与页面跳转；暗色/亮色共用。
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { InstanceSummary } from "../../api/types";
+import type { InstanceSummary, Meta } from "../../api/types";
 import { LIBRARY_SECTIONS, type Route } from "../../app/router";
 import { LIBRARY_TITLES } from "../library/library-sections";
 
@@ -13,11 +13,13 @@ interface CommandItem {
 
 export function CommandPalette({
   open,
+  meta,
   instances,
   onClose,
   onNavigate,
 }: {
   open: boolean;
+  meta: Meta;
   instances: InstanceSummary[];
   onClose: () => void;
   onNavigate: (route: Route) => void;
@@ -33,14 +35,19 @@ export function CommandPalette({
       ...LIBRARY_SECTIONS.map((section): CommandItem => ({ id: `nav-${section}`, label: LIBRARY_TITLES[section], hint: "资源库", route: { kind: "library", section } })),
       { id: "nav-settings", label: "设置", hint: "页面", route: { kind: "settings" } },
     ];
+    if (meta.capabilities.marketplace) base.push({ id: "nav-market", label: "资源市场", hint: "资源库", route: { kind: "marketplace" } });
+    const ai = meta.capabilities.ai;
+    if (ai?.overlay || ai?.rollbackFile || (ai?.planFile && ai.applyFile)) {
+      base.push({ id: "nav-ai", label: "汉化（AI）", hint: "工具", route: { kind: "ai" } });
+    }
     const instanceItems = instances.map((instance) => ({
       id: `instance-${instance.id}`,
       label: instance.name,
-      hint: `实例 · ${instance.state}`,
+      hint: `实例 · ${instance.mcVersion} · ${instance.port ?? "—"}`,
       route: { kind: "instance", id: instance.id, tab: "overview" } as Route,
     }));
     return [...instanceItems, ...base];
-  }, [instances]);
+  }, [instances, meta]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -52,13 +59,18 @@ export function CommandPalette({
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
-    const timer = setTimeout(() => inputRef.current?.focus(), 0);
-    return () => clearTimeout(timer);
+    const previous = document.activeElement;
+    inputRef.current?.focus();
+    return () => { if (previous instanceof HTMLElement) previous.focus(); };
   }, [open]);
 
   useEffect(() => {
     setActiveIndex((current) => (current >= filtered.length ? 0 : current));
   }, [filtered.length]);
+
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, query]);
 
   if (!open) return null;
 
@@ -79,17 +91,20 @@ export function CommandPalette({
           className="palette__input"
           placeholder="搜索实例、页面…"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
           aria-label="搜索实例或页面"
           aria-controls="palette-list"
           aria-activedescendant={filtered[activeIndex] ? `palette-item-${filtered[activeIndex]?.id}` : undefined}
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Tab") {
+              event.preventDefault();
+            } else if (event.key === "Escape") {
               event.preventDefault();
               onClose();
             } else if (event.key === "ArrowDown") {
               event.preventDefault();
-              setActiveIndex((current) => Math.min(current + 1, filtered.length - 1));
+              setActiveIndex((current) => Math.max(0, Math.min(current + 1, filtered.length - 1)));
             } else if (event.key === "ArrowUp") {
               event.preventDefault();
               setActiveIndex((current) => Math.max(current - 1, 0));
