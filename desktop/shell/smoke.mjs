@@ -82,6 +82,31 @@ if (!sa.some((s) => s.stage === "smoke-check" && s.eulaBridge === true)) fail("n
 log(JSON.stringify({ stage: "desktop-eula-bridge", registered: true }));
 safeRemove(dataA, "mc001-smoke-data-");
 
+// A2) Only modify our temporary copy. Even a valid environment override must
+// not allow a corrupt or symlinked bundled runtime to spawn a daemon.
+const bundled = path.join(copyApp, "Contents/Resources/runtime/node");
+const expected = fs.readFileSync(bundled + ".sha256", "utf8").trim();
+if (spawnStage.nodeSha256 !== expected) fail("unexpected bundled Node digest");
+const saved = bundled + ".original";
+fs.renameSync(bundled, saved);
+for (const kind of ["corrupt", "symlink"]) {
+  if (kind === "corrupt") {
+    fs.copyFileSync(saved, bundled, fs.constants.COPYFILE_EXCL);
+    fs.appendFileSync(bundled, "!");
+  } else fs.symlinkSync(saved, bundled);
+  const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-node-check-"));
+  const result = await run(bin, isolated, { MC001_NODE_BIN: saved, MC001_NODE_SHA256: expected });
+  const events = stages(result.out);
+  if (result.code !== 8 || !events.some(s => s.stage === "node-verify" && s.ok === false) ||
+      events.some(s => s.stage === "daemon-spawn" && s.ok) || fs.existsSync(path.join(isolated, "daemon.json"))) {
+    fail(`bundled node ${kind} was not rejected before launch`);
+  }
+  log(JSON.stringify({ stage: "node-verify-rejected", kind, exit: result.code }));
+  safeRemove(isolated, "mc001-node-check-");
+  fs.unlinkSync(bundled);
+}
+fs.renameSync(saved, bundled);
+
 // B) lock + attach + admin shutdown
 const dataB = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-lock-data-"));
 // Deliberately seed an old append-only log line with a wrong port. The shell must

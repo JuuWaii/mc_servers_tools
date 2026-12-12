@@ -554,9 +554,15 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func resolveNode() -> (String, String)? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: bundledNodePath) {
-            guard let expected = try? String(contentsOfFile: bundledNodeHashPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+        func absent(_ path: String) -> Bool {
+            var st = stat()
+            return lstat(path, &st) != 0 && errno == ENOENT
+        }
+        // A broken or incomplete bundle must not fall back to an environment override.
+        if !absent(bundledNodePath) || !absent(bundledNodeHashPath) {
+            var digest = [UInt8]()
+            guard readRuntimeFile(bundledNodeHashPath, maxBytes: 128, consume: { digest.append(contentsOf: $0) }),
+                  let expected = String(bytes: digest, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   let actual = sha256File(bundledNodePath), actual == expected else {
                 emit(["stage": "node-verify", "ok": false, "reason": "bundled node hash mismatch"])
                 return nil
@@ -756,9 +762,37 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return text
     }
 
+    // Reuse one buffer. No file-sized Data or per-chunk autoreleased objects
+    // survive the main-thread launch callback.
+    private func readRuntimeFile(_ path: String, maxBytes: off_t = .max,
+                                 consume: (UnsafeRawBufferPointer) -> Void) -> Bool {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var before = stat()
+        guard fstat(fd, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG,
+              before.st_size > 0, before.st_size <= maxBytes else { return false }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: min(64 * 1024, Int(before.st_size)), alignment: 16)
+        defer { buffer.deallocate() }
+        var remaining = before.st_size
+        while true {
+            let count = read(fd, buffer.baseAddress, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0, count <= remaining else { return false }
+            if count == 0 { break }
+            consume(UnsafeRawBufferPointer(start: buffer.baseAddress, count: count))
+            remaining -= off_t(count)
+        }
+        var after = stat()
+        return remaining == 0 && lstat(path, &after) == 0 &&
+            after.st_dev == before.st_dev && after.st_ino == before.st_ino && after.st_size == before.st_size &&
+            after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec && after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec
+    }
+
     private func sha256File(_ path: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        var hash = SHA256()
+        guard readRuntimeFile(path, consume: { hash.update(bufferPointer: $0) }) else { return nil }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// stdout-safe health summary: never emit nonce or the full /health identity.
