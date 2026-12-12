@@ -149,6 +149,8 @@ safeRemove(dataB, "mc001-lock-data-");
 
 // C) Live identity but unhealthy: must fail closed and MUST NOT spawn a duplicate daemon.
 const dataC = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-attachfail-"));
+fs.mkdirSync(path.join(dataC, "runtime"), { mode: 0o700 });
+fs.writeFileSync(path.join(dataC, "runtime", "daemon.lock"), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
 const fakeHealth = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ ok: true, app: "mc001-backend", version: "fake", nonce: "wrong-nonce" }));

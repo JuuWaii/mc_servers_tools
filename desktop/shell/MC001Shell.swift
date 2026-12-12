@@ -648,6 +648,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return readPrivateJSON(daemonJsonPath) as? [String: Any]
     }
 
+    private func daemonLockMatches(_ pid: pid_t) -> Bool {
+        guard let marker = readPrivateJSON(runtimeDir + "/daemon.lock") as? [String: Any] else { return false }
+        return marker["pid"] as? Int == Int(pid)
+    }
+
     /// A corrupt/unreadable daemon.lock that exists is treated as owning the dataDir;
     /// only a strictly readable lock with a dead PID permits spawning a new daemon.
     private func daemonLockOwnsLiveProcess() -> Bool {
@@ -828,6 +833,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             finish(code: 8)
             return true
         }
+        guard daemonLockMatches(pid_t(pid)) else {
+            emit(["stage": "attach", "ok": false, "reason": "daemon lock does not confirm live owner"])
+            finish(code: 8)
+            return true
+        }
         // Identity is live (pid/lstart). Do not spawn a second daemon while health is
         // temporarily unavailable: bounded total deadline, then fail closed.
         waitForHealth(port: savedPort, expectedNonce: savedNonce, budgetSeconds: 10) { ok, health in
@@ -884,7 +894,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         readToken(budgetSeconds: 5) { tokenOk in
             guard tokenOk else { self.finish(code: 3); return }
             self.waitForHealth(port: daemonPort, expectedNonce: owner.nonce, budgetSeconds: 3) { ok, current in
-                guard ok, current["version"] as? String == running,
+                guard ok, current["version"] as? String == running, self.daemonLockMatches(owner.pid),
                       let saved = self.readDaemonIdentity(),
                       saved["port"] as? Int == daemonPort, saved["pid"] as? Int == Int(owner.pid),
                       saved["nonce"] as? String == owner.nonce, saved["lstart"] as? String == owner.start,

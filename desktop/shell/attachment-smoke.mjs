@@ -86,18 +86,23 @@ async function exercise(root) {
     assert.equal(readJSON(idFile).pid, identity.pid);
     assert.ok((await health()).nonce === nonce);
     if (mismatched) {
-      for (const change of [{ nonce: randomUUID() }, { lstart: "changed" }, { pid: 2 ** 32 }]) {
-        fs.writeFileSync(idFile, JSON.stringify({ ...identity, ...change }));
+      const markerFile = path.join(data, "runtime/daemon.lock");
+      const marker = readJSON(markerFile);
+      for (const [file, value] of [
+        [idFile, { ...identity, nonce: randomUUID() }], [idFile, { ...identity, lstart: "changed" }],
+        [idFile, { ...identity, pid: 2 ** 32 }], [markerFile, { ...marker, pid: process.pid }], [markerFile, {}],
+      ]) {
+        fs.writeFileSync(file, JSON.stringify(value));
         const rejected = await launch(shell, [], data, smoke).exit;
         assert.equal(rejected.code, 8);
         assert.ok(rejected.stages.some(stage => stage.stage === "attach" && stage.ok === false));
         assert.ok(!rejected.stages.some(stage => ["daemon-spawn", "version-mismatch", "stop-daemon", "webview-load"].includes(stage.stage)));
         assert.ok((await health()).nonce === nonce);
+        fs.writeFileSync(file, JSON.stringify(file === idFile ? identity : marker));
       }
-      fs.writeFileSync(idFile, JSON.stringify(identity));
     }
     console.log(JSON.stringify({ running: version(root), bundled: currentVersion, mismatchNotice: mismatched,
-      samePid: true, webView: true, lock: true, userInteraction: false, rejectedIdentityCases: mismatched ? 3 : 0 }));
+      samePid: true, webView: true, lock: true, userInteraction: false, rejectedIdentityCases: mismatched ? 5 : 0 }));
     // A separate, explicit smoke invocation requests the desktop IPC shutdown.
     const shutdown = await launch(shell, [], data, { ...smoke, MC001_SHELL_SMOKE_STOP_AND_QUIT: "1" }).exit;
     assert.equal(shutdown.code, 0);
