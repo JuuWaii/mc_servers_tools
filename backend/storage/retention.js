@@ -35,27 +35,27 @@ export function evaluateRetention(snapshots, policy = {}, { now = Date.now() } =
   const eligible = snapshots.filter((s) => s.state === 'ready' || s.state === undefined);
   const sorted = [...eligible].sort((a, b) => b.createdAtMs - a.createdAtMs || (b.id < a.id ? -1 : 1));
   const keep = new Map();
-  const del = [];
+  const del = new Map();
   const protectedIds = new Set(p.protectIds);
-  const latestByWorld = new Map();
+  const seenWorlds = new Set();
   for (const s of sorted) {
-    const key = s.worldId ?? '__all__';
-    if (!latestByWorld.has(key)) latestByWorld.set(key, s.id);
-  }
-  for (const s of sorted) {
-    const isLatest = [...latestByWorld.values()].includes(s.id);
-    const isPreRestore = s.kind === 'pre_restore';
-    if (protectedIds.has(s.id) || isLatest || (p.keepPreRestore && isPreRestore)) {
-      keep.set(s.id, { snapshot: s, reason: 'protected' });
+    const key = s.worldId ?? null;
+    if (!seenWorlds.has(key)) {
+      seenWorlds.add(key);
+      protectedIds.add(s.id);
     }
+    if (s.kind === 'pre_restore') protectedIds.add(s.id);
+    if (protectedIds.has(s.id)) keep.set(s.id, { snapshot: s, reason: 'protected' });
   }
-  // 数量：最新的 keepLast 个（含已保护）优先保留
-  sorted.slice(0, p.keepLast).forEach((s) => keep.set(s.id, { snapshot: s, reason: 'keep-last' }));
+  // The count window includes protected entries and preserves their protection.
+  for (const s of sorted.slice(0, p.keepLast)) {
+    if (!keep.has(s.id)) keep.set(s.id, { snapshot: s, reason: 'keep-last' });
+  }
   // 年龄：配置了 maxAgeMs 才按年龄保留/过期；未配置时剩余交给容量/数量决定
   if (p.maxAgeMs != null) {
     for (const s of sorted) {
       if (keep.has(s.id)) continue;
-      if (now - s.createdAtMs > p.maxAgeMs) del.push({ snapshot: s, reason: 'expired' });
+      if (now - s.createdAtMs > p.maxAgeMs) del.set(s.id, { snapshot: s, reason: 'expired' });
       else keep.set(s.id, { snapshot: s, reason: 'within-age' });
     }
   }
@@ -65,16 +65,16 @@ export function evaluateRetention(snapshots, policy = {}, { now = Date.now() } =
     const stillKept = [...keep.values()].sort((a, b) => a.snapshot.createdAtMs - b.snapshot.createdAtMs);
     for (const entry of stillKept) {
       if (total <= p.maxTotalBytes) break;
-      if (entry.reason === 'protected') continue;
+      if (protectedIds.has(entry.snapshot.id)) continue;
       total -= Number(entry.snapshot.totalBytes || 0);
       keep.delete(entry.snapshot.id);
-      del.push({ snapshot: entry.snapshot, reason: 'over-capacity' });
+      del.set(entry.snapshot.id, { snapshot: entry.snapshot, reason: 'over-capacity' });
     }
   }
   // 其余（超出 keepLast 且未被年龄/容量保留）按数量超限删除
   for (const s of sorted) {
     if (keep.has(s.id)) continue;
-    if (!del.some((d) => d.snapshot.id === s.id)) del.push({ snapshot: s, reason: 'excess-count' });
+    if (!del.has(s.id)) del.set(s.id, { snapshot: s, reason: 'excess-count' });
   }
-  return { keep: [...keep.values()].sort((a, b) => b.snapshot.createdAtMs - a.snapshot.createdAtMs), delete: del };
+  return { keep: [...keep.values()].sort((a, b) => b.snapshot.createdAtMs - a.snapshot.createdAtMs), delete: [...del.values()] };
 }

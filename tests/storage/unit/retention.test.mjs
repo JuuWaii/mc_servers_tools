@@ -45,3 +45,16 @@ test('normalizeRetention 对非法输入取安全默认', () => {
   assert.deepEqual(p.protectIds, ['a']);
   assert.equal(DEFAULT_RETENTION.keepLast, 24);
 });
+
+test('count never downgrades explicit, per-world latest, or restore protections before byte limits', () => {
+  const list = [
+    snap('latest', 0), snap('latest-other', 100, { worldId: 'w2' }),
+    snap('explicit', 200), snap('pre', 300, { kind: 'pre_restore' }),
+    snap('remove', 400), snap('remove-other', 500, { worldId: 'w2' }),
+  ];
+  const plan = evaluateRetention(list, { keepLast: 6, maxTotalBytes: 1, keepPreRestore: false, protectIds: ['explicit'] });
+  assert.deepEqual(plan.keep.map(entry => [entry.snapshot.id, entry.reason]), [
+    ['latest', 'protected'], ['latest-other', 'protected'], ['explicit', 'protected'], ['pre', 'protected'],
+  ]);
+  assert.deepEqual(plan.delete.map(entry => entry.snapshot.id), ['remove-other', 'remove']);
+});

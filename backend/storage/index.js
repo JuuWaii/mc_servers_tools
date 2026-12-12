@@ -97,6 +97,8 @@ export class StorageService {
     }
     return this.createSnapshot(instanceId, {
       kind: 'scheduled',
+      worldId: options.worldId,
+      worldRelPath: options.worldRelPath,
       mode: options.mode ?? 'auto',
       stopIfRunning: options.stopIfRunning === true,
       clone: options.clone !== false,
@@ -170,15 +172,19 @@ export class StorageService {
 
   /** 保留策略预览（不删除）。 */
   previewRetention(instanceId, policy = {}, { now = Date.now(), kind = null, worldId = null } = {}) {
+    this.snapshots.instance(instanceId);
     const all = [];
+    const normalized = normalizeRetention(policy);
+    const protectIds = new Set(normalized.protectIds);
     let cursor = null;
     for (;;) {
-      const page = this.repo.listSnapshots(instanceId, { cursor, limit: 200, worldId });
-      all.push(...page.items.filter(snapshot => !kind || snapshot.kind === kind));
+      const page = this.repo.listSnapshots(instanceId, { cursor, limit: 200, kind, worldId, readyOnly: true });
+      all.push(...page.items);
+      for (const id of this.snapshots.deletionProtections(instanceId, page.items).keys()) protectIds.add(id);
       if (!page.nextCursor) break;
       cursor = page.nextCursor;
     }
-    return evaluateRetention(all, normalizeRetention(policy), { now });
+    return evaluateRetention(all, { ...normalized, protectIds: [...protectIds] }, { now });
   }
 
   /**
@@ -190,27 +196,25 @@ export class StorageService {
    * @returns {Promise<{deleted: Array, kept: Array, skipped: Array, preview: boolean}>}
    */
   async applyRetention(instanceId, policy = {}, { preview = false, dryRun = false, now = Date.now(), kind = null, worldId = null } = {}) {
-    const isPreview = Boolean(preview || dryRun);
-    const operationId = this.uuid();
-    const token = this._begin(instanceId, 'retention', operationId);
+    const summarize = entry => ({ snapshotId: entry.snapshot.id, reason: entry.reason });
+    if (preview || dryRun) {
+      const plan = this.previewRetention(instanceId, policy, { now, kind, worldId });
+      return { preview: true, deleted: plan.delete.map(entry => ({ ...summarize(entry), preview: true })), kept: plan.keep.map(summarize), skipped: [] };
+    }
+    const token = this._begin(instanceId, 'retention', this.uuid());
     try {
       const plan = this.previewRetention(instanceId, policy, { now, kind, worldId });
       const deleted = [];
       const skipped = [];
       for (const entry of plan.delete) {
-        if (isPreview) {
-          deleted.push({ snapshotId: entry.snapshot.id, reason: entry.reason, preview: true });
-          continue;
-        }
         try {
           await this.snapshots.remove(instanceId, entry.snapshot.id);
-          deleted.push({ snapshotId: entry.snapshot.id, reason: entry.reason });
+          deleted.push(summarize(entry));
         } catch (error) {
           skipped.push({ snapshotId: entry.snapshot.id, reason: entry.reason, code: error?.code ?? null, message: String(error?.message ?? error) });
         }
       }
-      const kept = plan.keep.map((k) => ({ snapshotId: k.snapshot.id, reason: k.reason }));
-      return { preview: isPreview, deleted, kept, skipped };
+      return { preview: false, deleted, kept: plan.keep.map(summarize), skipped };
     } finally {
       this._end(token);
     }

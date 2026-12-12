@@ -43,7 +43,7 @@ before(() => {
       storageCalls.scheduled += 1;
       assert.equal(options.kind, 'scheduled');
       assert.equal('retention' in options, false, 'retention must not be passed to createScheduledSnapshot');
-      return { id: 'snap-1', state: 'ready' };
+      return { id: 'snap-1', worldId: 'world-1', state: 'ready' };
     },
     async applyRetention() {
       storageCalls.retention += 1;

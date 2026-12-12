@@ -395,9 +395,9 @@ export class SchedulerService {
       throw error;
     }
     let retention = null;
-    if (retentionPolicy && storage.applyRetention && currentPlan()) {
+    if (retentionPolicy && snapshot?.worldId && storage.applyRetention && currentPlan()) {
       retention = await storage.applyRetention(schedule.instanceId, { ...retentionPolicy, keepPreRestore: true },
-        { kind: 'scheduled', worldId: snapshot?.worldId });
+        { kind: 'scheduled', worldId: snapshot.worldId });
     }
     return { state: 'succeeded', snapshotId: snapshot?.id ?? null, consistency: snapshot?.consistency ?? null, retention };
   }

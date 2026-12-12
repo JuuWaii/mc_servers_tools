@@ -308,7 +308,7 @@ export async function handle(ctx) {
   if (resource === 'retention' && (resourceId === null || resourceId === 'preview' || resourceId === 'apply')) {
     if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
     const body = await readBody();
-    const apply = resourceId === 'apply' || body.apply === true;
+    const apply = resourceId === 'apply' || (resourceId === null && body.apply === true);
     if (!apply) {
       const result = await service.applyRetention(instanceId, body.policy ?? body, { preview: true });
       return send(res, 200, { retention: result });
