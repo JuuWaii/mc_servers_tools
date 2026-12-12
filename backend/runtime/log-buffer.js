@@ -49,6 +49,8 @@ export class LogLineFramer {
   #used = 0;
   #overflow = false;
 
+  get hasPendingLine() { return this.#used > 0; }
+
   read(chunk) {
     const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     const lines = [];

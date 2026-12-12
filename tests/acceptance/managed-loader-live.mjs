@@ -84,7 +84,7 @@ async function acceptance(source) {
   async function request(route, method = 'GET', input, status = 200) {
     const response = await fetch('http://127.0.0.1:' + apiPort + '/api/v1' + route, {
       method, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: input === undefined ? undefined : JSON.stringify(input), signal: AbortSignal.timeout(input?.action === 'stop' ? 70_000 : 45_000), redirect: 'error',
+      body: input === undefined ? undefined : JSON.stringify(input), signal: AbortSignal.timeout(input?.action === 'restart' ? 110_000 : input?.action === 'stop' ? 70_000 : 45_000), redirect: 'error',
     });
     const value = await response.json();
     if (status !== null) assert.equal(response.status, status, route + ' ' + JSON.stringify(value.error ?? {}));
@@ -203,35 +203,62 @@ async function acceptance(source) {
     info.phase = 'managed server start and readiness';
     gamePid = (await request(prefix + '/actions', 'POST', launchInput)).result.pid;
     assert.ok(Number.isInteger(gamePid));
-    const ready = await until('actual Minecraft Ready', async () => {
-      const { items } = await request(prefix + '/logs?limit=200');
-      if ((await request(prefix)).instance.state === 'crashed') {
-        throw Error('server crashed ' + items.slice(-12).map(entry => entry.line).join('\n'));
-      }
-      return items.find(entry => RIPE.test(entry.line));
-    }, 105_000);
-    const listeners = execFileSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(gamePid), '-iTCP', '-sTCP:LISTEN', '-Fn'], { encoding: 'utf8' });
-    assert.deepEqual(listeners.split('\n').filter(line => line.startsWith('n')), ['n127.0.0.1:' + gamePort]);
-    const status = await until('real Minecraft status', async () => {
-      const { metrics } = await request(prefix + '/metrics');
-      return metrics.players?.online === 0 && metrics.players.max > 0 ? metrics.players : null;
-    }, 25_000);
-    info.ready = { line: ready.line, pid: gamePid, port: gamePort, players: status };
+    async function waitForGame(afterSeq) {
+      const ready = await until('actual Minecraft Ready', async () => {
+        const { items } = await request(prefix + '/logs?limit=200');
+        if ((await request(prefix)).instance.state === 'crashed') {
+          throw Error('server crashed ' + items.slice(-12).map(entry => entry.line).join('\n'));
+        }
+        return items.find(entry => entry.seq > afterSeq && entry.stream === 'stdout'
+          && !entry.truncated && RIPE.test(entry.line));
+      }, 105_000);
+      const listeners = execFileSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(gamePid), '-iTCP', '-sTCP:LISTEN', '-Fn'], { encoding: 'utf8' });
+      assert.deepEqual(listeners.split('\n').filter(line => line.startsWith('n')), ['n127.0.0.1:' + gamePort]);
+      const status = await until('real Minecraft status', async () => {
+        const { metrics } = await request(prefix + '/metrics');
+        return metrics.players?.online === 0 && metrics.players.max > 0 ? metrics.players : null;
+      }, 25_000);
+      return { seq: ready.seq, line: ready.line, pid: gamePid, port: gamePort, players: status };
+    }
+    info.ready = await waitForGame(0);
+    info.phase = 'manual save';
+    info.manualSave = (await request(prefix + '/actions', 'POST', { action: 'save' })).result;
+    assert.equal(info.manualSave.saved, true);
+
+    info.phase = 'managed restart';
+    const { lastSeq } = await request(prefix + '/logs?limit=1');
+    assert.ok(lastSeq >= info.ready.seq);
+    const previousPid = gamePid;
+    const { result: restart } = await request(prefix + '/actions', 'POST', { ...launchInput, action: 'restart' });
+    info.restart = { previousPid: restart.previousPid, pid: restart.pid, save: restart.save, state: restart.state };
+    assert.equal(restart.previousPid, previousPid);
+    assert.equal(restart.save, 'confirmed');
+    assert.equal(restart.state, 'running');
+    assert.ok(Number.isInteger(restart.pid) && restart.pid !== previousPid);
+    gamePid = restart.pid;
+    info.restarted = await waitForGame(lastSeq);
+
+    info.phase = 'confirmed shutdown';
     const { result: stop } = await request(prefix + '/actions', 'POST', { action: 'stop', timeoutMs: 60_000 });
-    assert.ok(stop.stopped && stop.graceful && stop.save === 'confirmed');
     info.stop = stop;
+    assert.ok(stop.stopped && stop.graceful && stop.save === 'confirmed');
+    assert.equal(stop.pid, gamePid);
     stopped = true;
-    assert.equal((await request(prefix)).instance.state, 'stopped');
+    const final = (await request(prefix)).instance;
+    assert.equal(final.state, 'stopped');
+    assert.equal(final.stateReason, 'stop-save-confirmed');
+    assert.ok(portHasNoListener(gamePort));
     assert.equal(sha256(peerMarker), peerHash);
     assert.equal((await request('/instances/' + peer.id)).instance.state, 'stopped');
     info.peerUnchanged = true;
     info.phase = 'complete';
   } catch (error) {
-    info.error = String(error?.message ?? error).replaceAll(data, '<fixture>');
+    const redact = line => line.replaceAll(data, '<fixture>').replace(/mc001:save_[0-9a-f]{32}/g, '<save-marker>');
+    info.error = redact(String(error?.message ?? error));
     if (gamePid && prefix) {
       try {
         const { items } = await request(prefix + '/logs?limit=30');
-        info.logTail = items.map(entry => entry.line.replaceAll(data, '<fixture>'));
+        info.logTail = items.map(entry => redact(entry.line));
       } catch { /* retain the original error */ }
     }
   } finally {

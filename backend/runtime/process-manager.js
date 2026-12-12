@@ -26,6 +26,7 @@ import {
   recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
 } from './generation-launch.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
+import { SaveConfirmation, isSaveReady, saveFormatFor } from './save-confirmation.js';
 import { StopAttempt, stopTimeout } from './stop-attempt.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import {
@@ -845,6 +846,7 @@ export class ProcessManager {
     const processRecord = {
       child, args, jarSha256, stopping: false, startedAtMs: startedAt, runId, startToken, procStartText, listenPort: instance.port,
       rootDir: instance.rootDir,
+      saveFormat: saveFormatFor(instance, verified),
       hotBackupEligible: this.hotBackupsEnabled() && instance.core === 'vanilla' && jarSha256 === HOT_VANILLA_SHA256
         && verified.receipt.provider === 'mojang' && verified.receipt.gameVersion === '1.20.4'
         && binding.resolvedVendor === 'Eclipse Adoptium' && binding.resolvedVersion === '17.0.21+9' && binding.resolvedArch === 'arm64',
@@ -881,12 +883,15 @@ export class ProcessManager {
         this.bus.publish('process.console_unavailable', { instanceId, code: error.code ?? 'STREAM_ERROR' }, { instanceId });
       }
     });
+    // A partial line from a previous child cannot prefix this child's stdout.
+    this.logFramers.delete(instanceId + ':stdout');
+    this.logFramers.delete(instanceId + ':stderr');
     const onOutput = (stream, chunk) => {
-      if (this.children.get(instanceId)?.child === child) this.onChunk(instanceId, stream, chunk);
+      if (this.children.get(instanceId) === processRecord) this.onChunk(instanceId, stream, chunk, processRecord);
     };
     child.stdout.on('data', (chunk) => {
       const stop = processRecord.stopAttempt;
-      if (stop && !stop.forced && !stop.saved) {
+      if (stop?.framer && !stop.forced && !stop.saved) {
         stop.saved = stop.framer.read(chunk).some(({ text, truncated }) => !truncated &&
           (isServerInfoMessage(text, STOP_SAVE_ACK)
             || /^\[\d{2}:\d{2}:\d{2} INFO\]: ThreadedAnvilChunkStorage: All dimensions are saved$/.test(text)));
@@ -948,7 +953,10 @@ export class ProcessManager {
     if (rec.stopAttempt) return rec.stopAttempt;
     const unavailable = () => new ApiError('INSTANCE_STOP_WRITE_FAILED', '未能向游戏发送停服命令，请检查控制台连接和实例状态', { status: 409 });
     if (!rec.child.stdin?.writable || rec.child.stdin.destroyed) throw unavailable();
-    const attempt = new StopAttempt(rec.child.pid, new LogLineFramer());
+    const attempt = new StopAttempt(rec.child.pid, rec.saveFormat ? null : new LogLineFramer());
+    if (rec.saveFormat && rec.saveReady) {
+      attempt.flush = new SaveConfirmation(rec.saveFormat, this.logFramers.get(instanceId + ':stdout')?.hasPendingLine);
+    }
     const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
     this.instances.setState(instanceId, 'stopping', 'stop-requested', Date.now());
     rec.stopAttempt = attempt;
@@ -970,7 +978,7 @@ export class ProcessManager {
       this.bus.publish('instance.state', { instanceId, state: 'running', reason: 'stop-write-failed' }, { instanceId });
     };
     this.bus.publish('instance.state', { instanceId, state: 'stopping' }, { instanceId });
-    try { rec.child.stdin.write('stop\n', written); }
+    try { rec.child.stdin.write((attempt.flush?.commands ?? '') + 'stop\n', written); }
     catch (error) { written(error); throw unavailable(); }
     this.audit.append({ instanceId, actor, action: 'instance.stop', detail: { pid: attempt.pid, graceful: true }, requestId });
     return attempt;
@@ -1168,9 +1176,38 @@ export class ProcessManager {
     return adapter;
   }
 
+  async #confirmedSave(instanceId, rec, timeoutMs, signal) {
+    const missing = { matched: false, timedOut: false, output: '' };
+    const input = this.#consoleInput(instanceId, { expectedRec: rec });
+    if (!rec.saveReady || rec.manualFlush) return missing;
+    const proof = new SaveConfirmation(rec.saveFormat, this.logFramers.get(instanceId + ':stdout')?.hasPendingLine);
+    const deadline = Date.now() + timeoutMs;
+    let written = false;
+    let failed = false;
+    rec.manualFlush = proof;
+    try {
+      input.write(proof.commands, error => { written = !error; failed = Boolean(error); });
+      this.audit.append({ instanceId, actor: 'local-shell', action: 'instance.console', detail: { command: 'save-all flush' } });
+      while (Date.now() < deadline) {
+        signal?.throwIfAborted();
+        if (this.children.get(instanceId) !== rec || rec.stopping || rec.child.exitCode !== null ||
+            rec.child.signalCode !== null || failed || proof.failed) return missing;
+        if (written && proof.confirmed) return { matched: true, timedOut: false, output: proof.receipt };
+        await new Promise(resolve => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+      }
+      return { ...missing, timedOut: true };
+    } finally {
+      if (rec.manualFlush === proof) rec.manualFlush = null;
+    }
+  }
+
   async consoleCommand(instanceId, line, { expect = null, timeoutMs = 10000, expectedRec = null, hotOwner = null, signal = null } = {}) {
-    const buffer = this.logBuffer(instanceId);
     signal?.throwIfAborted();
+    if (!hotOwner && line === 'save-all flush') {
+      expectedRec ??= this.requireChildren(instanceId);
+      if (expectedRec.saveFormat) return this.#confirmedSave(instanceId, expectedRec, timeoutMs, signal);
+    }
+    const buffer = this.logBuffer(instanceId);
     // A burst may evict an ACK before the next process/abort check. Observe
     // only this buffer, retaining at most the reply tail and the first match.
     const collected = [];
@@ -1180,7 +1217,7 @@ export class ProcessManager {
       if (match || failure) return;
       collected.push(entry.line);
       if (collected.length > MAX_CONSOLE_REPLY_LINES) collected.shift();
-      if (!expect || entry.truncated || (hotOwner && entry.stream !== 'stdout')) return;
+      if (!expect || entry.truncated || entry.stream !== 'stdout') return;
       try {
         if (typeof expect === 'function' ? expect(entry.line) : expect.test(entry.line)) match = entry;
       } catch (error) {
@@ -1193,6 +1230,7 @@ export class ProcessManager {
       while (Date.now() < deadline) {
         signal?.throwIfAborted();
         if (expectedRec && this.children.get(instanceId) !== expectedRec) {
+          if (!hotOwner) return { matched: false, timedOut: false, output: '' };
           throw new ApiError('STORAGE_HOT_PROCESS_CHANGED', '实例进程已替换，拒绝确认 console 命令', { status: 409 });
         }
         if (failure) throw failure;
@@ -1223,7 +1261,7 @@ export class ProcessManager {
     }
   }
 
-  onChunk(instanceId, stream, chunk) {
+  onChunk(instanceId, stream, chunk, record = null) {
     const key = `${instanceId}:${stream}`;
     let framer = this.logFramers.get(key);
     if (!framer) {
@@ -1232,6 +1270,17 @@ export class ProcessManager {
     }
     const lines = framer.read(chunk);
     if (lines.length === 0) return;
+    if (stream === 'stdout' && record?.saveFormat) {
+      const stop = record.stopAttempt;
+      const proof = stop ? (!stop.forced && stop.flush) : record.manualFlush;
+      if (!record.saveReady && !record.stopping) {
+        record.saveReady = lines.some(line => !line.truncated && isSaveReady(record.saveFormat, line.text));
+      }
+      if (proof) {
+        for (const line of lines) proof.observe(line);
+        if (stop) stop.saved = proof.confirmed;
+      }
+    }
     // Persist once per stdout chunk (or rotation boundary) before publishing.
     const entries = this.logBuffer(instanceId).appendBatch(stream, lines);
     for (const entry of entries) this.publishLog(instanceId, entry);
@@ -1270,7 +1319,8 @@ export class ProcessManager {
     const exitLine = `process exited code=${code} signal=${signal ?? 'none'} state=${state}`;
     let logged = false;
     let cleanStop = null;
-    if (rec?.runId && rec.procStartText && rec.generationStop?.delivered && code === 0 && signal === null && wasStopping) {
+    if (rec?.runId && rec.procStartText && rec.generationStop?.delivered && code === 0 && signal === null && wasStopping
+        && (!rec.saveFormat || outcome?.save === 'confirmed')) {
       // The final console append is the last manager write into the tree. Its
       // filesystem ctime gives a fence without scanning worlds at shutdown.
       const diskBefore = this.logBuffer(instanceId).info().disk;

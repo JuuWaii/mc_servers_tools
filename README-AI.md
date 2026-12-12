@@ -68,7 +68,7 @@ git status --short
 
 [Paper 到 Purpur 试服](tests/acceptance/round103-real-purpur-trial.mjs)使用本地 Paper 1.21.4 build 232、Purpur 1.21.4 build 2416 和 Temurin 21。可预置 `.local/acceptance/artifacts/vanilla-1.21.4/server.jar`，脚本先校验 SHA-256 再注入临时目录。缺失时启动器可能自行联网。试服证明写入 `tests/acceptance/evidence/round104-real-purpur-attestation.json`，Git 仅忽略这一份生成文件。用全新检出防止覆盖以往结果。
 
-另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
+另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
 
 ## 下载验证
 
