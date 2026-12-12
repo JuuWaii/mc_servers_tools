@@ -222,6 +222,37 @@ test('log limit returns the tail, or the next page when a cursor is supplied', a
   assert.equal((await read('limit=201')).status, 400);
 });
 
+test('log byte window reports the exact HTTP and SSE gap after a stale cursor', { timeout: 8000 }, async (t) => {
+  const created = await createInstance({ name: '日志字节窗口', mcVersion: '1.20.4', core: 'vanilla' });
+  assert.equal(created.status, 201);
+  const id = created.body.instance.id;
+  const endpoint = ctx.base + '/api/v1/instances/' + id + '/logs';
+  const batch = Buffer.from(('🧱'.repeat(2049) + '\n').repeat(128));
+  for (let i = 0; i < 9; i++) ctx.processManager.onChunk(id, 'stdout', batch);
+  const page = (await json(await fetch(endpoint + '?cursor=11&limit=2', { headers: AUTH }))).body;
+  assert.equal(page.bytes, 8 * 1024 * 1024);
+  assert.equal(page.maxBytes, page.bytes);
+  assert.equal(page.dropped, 128);
+  assert.equal(page.truncated, 1152);
+  assert.equal(page.firstSeq, 129);
+  assert.equal(page.lastSeq, 1152);
+  assert.deepEqual(page.items.map(item => item.seq), [129, 130]);
+  const tail = (await json(await fetch(endpoint + '?limit=2', { headers: AUTH }))).body;
+  assert.deepEqual(tail.items.map(item => item.seq), [1151, 1152]);
+
+  const request = http.get(endpoint + '/stream?fromSeq=0', { headers: { ...AUTH, 'last-event-id': '11' } });
+  t.after(() => request.destroy());
+  const [response] = await once(request, 'response');
+  assert.equal(response.statusCode, 200);
+  response.setEncoding('utf8');
+  let start = '';
+  for await (const chunk of response) {
+    start += chunk;
+    if (start.includes('event: log.line\n')) break;
+  }
+  assert.match(start, /event: stream\.dropped\ndata: {"dropped":117}\n\nid: 129\nevent: log\.line\n/);
+});
+
 test('instance log SSE bounds blocked writes and replays the retained tail using instance cursors', { timeout: 8000 }, async (t) => {
   const created = await createInstance({ name: '日志背压', mcVersion: '1.20.4', core: 'vanilla' });
   assert.equal(created.status, 201);

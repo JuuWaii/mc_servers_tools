@@ -2,64 +2,80 @@
 // endpoints and SSE, with optional rotating disk persistence.
 import fs from 'node:fs';
 import path from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 
 const DISK_WRITE_BUFFER_BYTES = 64 * 1024;
 export const MAX_LOG_LINE_BYTES = 8 * 1024;
+export const MAX_LOG_BUFFER_BYTES = 8 * 1024 * 1024;
 const TRUNCATED = ' [truncated]';
-
-function utf8Prefix(text, budget) {
-  if (Buffer.byteLength(text) <= budget) return text;
-  let offset = 0;
-  for (const char of text) {
-    budget -= Buffer.byteLength(char);
-    if (budget < 0) break;
-    offset += char.length;
-  }
-  return text.slice(0, offset);
-}
+// Synchronous scratch space. Buffer.write stops before an incomplete UTF-8
+// character, and toString creates a detached string even for a short prefix.
+const scratchPrefix = Buffer.allocUnsafe(MAX_LOG_LINE_BYTES);
 
 function truncate(text, budget) {
-  return budget < TRUNCATED.length
-    ? utf8Prefix(text, budget)
-    : utf8Prefix(text, budget - TRUNCATED.length) + TRUNCATED;
+  const suffix = budget < TRUNCATED.length ? '' : TRUNCATED;
+  const written = scratchPrefix.write(text, 0, budget - suffix.length, 'utf8');
+  return { text: scratchPrefix.toString('utf8', 0, written) + suffix, bytes: written + suffix.length };
+}
+
+class FramedLine {
+  constructor(text, overflow = false, detach = false) {
+    // Count the decoded payload once, including any UTF-8 replacement characters.
+    const bytes = overflow ? 0 : Buffer.byteLength(text);
+    this.truncated = overflow || bytes > MAX_LOG_LINE_BYTES;
+    if (this.truncated) {
+      const prefix = truncate(text, MAX_LOG_LINE_BYTES);
+      this.text = prefix.text;
+      this.bytes = prefix.bytes;
+    } else {
+      // Direct callers can pass a slice of a very large string. The stream
+      // framer already decodes each line separately and skips this copy.
+      if (detach) scratchPrefix.write(text, 0, bytes, 'utf8');
+      this.text = detach ? scratchPrefix.toString('utf8', 0, bytes) : text;
+      this.bytes = bytes;
+    }
+  }
 }
 
 function normalizeLine(value) {
+  if (value instanceof FramedLine) return value;
   const { text, truncated } = typeof value === 'string' ? { text: value } : value;
-  return truncated || Buffer.byteLength(text) > MAX_LOG_LINE_BYTES
-    ? { text: truncate(text, MAX_LOG_LINE_BYTES), truncated: true }
-    : { text };
+  return new FramedLine(text, truncated || text.length > MAX_LOG_LINE_BYTES, true);
 }
 
-/** One bounded prefix per stream. Discard the remainder of an overlong line
- * until its delimiter so the suffix cannot appear as a new logical line. */
+/** Scan delimiters in the original bytes. Only an incomplete line needs a
+ * copy across chunks. Never retain a slice referencing an entire chunk. */
 export class LogLineFramer {
-  #decoder = new StringDecoder('utf8');
-  #tail = '';
-  #bytes = 0;
+  #tail = Buffer.allocUnsafe(MAX_LOG_LINE_BYTES + 1); // extra byte for CRLF
+  #used = 0;
   #overflow = false;
 
   read(chunk) {
-    const text = this.#decoder.write(chunk);
+    const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     const lines = [];
     let start = 0;
-    while (start < text.length) {
-      const newline = text.indexOf('\n', start);
-      const end = newline < 0 ? text.length : newline;
-      if (!this.#overflow) {
-        // One extra byte lets an exact-size CRLF line keep its CR delimiter.
-        const fragment = text.slice(start, end);
-        const prefix = utf8Prefix(fragment, MAX_LOG_LINE_BYTES + 1 - this.#bytes);
-        this.#tail += prefix;
-        this.#bytes += Buffer.byteLength(prefix);
-        this.#overflow = prefix.length < fragment.length;
+    while (start < input.length) {
+      const newline = input.indexOf(0x0a, start);
+      const end = newline < 0 ? input.length : newline;
+      let source = input;
+      let from = start;
+      let to = end;
+      if (this.#used || newline < 0) {
+        const count = Math.min(end - start, this.#tail.length - this.#used);
+        if (count) input.copy(this.#tail, this.#used, start, start + count);
+        this.#used += count;
+        if (count < end - start) this.#overflow = true;
+        if (newline < 0) break;
+        source = this.#tail;
+        from = 0;
+        to = this.#used;
       }
-      if (newline < 0) break;
-      const complete = !this.#overflow && this.#tail.endsWith('\r') ? this.#tail.slice(0, -1) : this.#tail;
-      if (complete) lines.push({ text: complete, truncated: this.#overflow || Buffer.byteLength(complete) > MAX_LOG_LINE_BYTES });
-      this.#tail = '';
-      this.#bytes = 0;
+      if (!this.#overflow && to > from && source[to - 1] === 0x0d) to -= 1;
+      if (to > from) {
+        const overflow = this.#overflow || to - from > MAX_LOG_LINE_BYTES;
+        // Any partial codepoint at the cap is inside the suffix's reserved space.
+        lines.push(new FramedLine(source.toString('utf8', from, Math.min(to, from + MAX_LOG_LINE_BYTES)), overflow));
+      }
+      this.#used = 0;
       this.#overflow = false;
       start = end + 1;
     }
@@ -68,10 +84,17 @@ export class LogLineFramer {
 }
 
 export class LogBuffer {
+  #observers = new Set();
+  #slots = [];
+  #sizes = [];
+  #head = 0;
+  #count = 0;
+  #bytes = 0;
+
   constructor({ capacity = 2000 } = {}) {
+    if (!Number.isSafeInteger(capacity) || capacity < 0) throw new RangeError('Invalid log capacity');
     this.capacity = capacity;
     this.seq = 0;
-    this.lines = [];
     this.dropped = 0;
     this.truncated = 0;
     this.disk = null;
@@ -104,6 +127,12 @@ export class LogBuffer {
     }
   }
 
+  /** Observe only new entries while a console command is awaiting its reply. */
+  observe(listener) {
+    this.#observers.add(listener);
+    return () => this.#observers.delete(listener);
+  }
+
   append(stream, text, tsMs = Date.now()) {
     return this.appendBatch(stream, [text], tsMs)[0];
   }
@@ -111,7 +140,12 @@ export class LogBuffer {
   appendBatch(stream, texts, tsMs = Date.now()) {
     const lines = texts.map(normalizeLine);
     this.writeDisk(stream, lines, tsMs);
-    return lines.map((line) => this.push(stream, line, tsMs));
+    for (let i = 0; i < lines.length; i++) {
+      const entry = this.#push(stream, lines[i], tsMs);
+      lines[i] = entry;
+      if (this.#observers.size) for (const listener of this.#observers) listener(entry);
+    }
+    return lines;
   }
 
   writeDisk(stream, texts, tsMs) {
@@ -136,13 +170,12 @@ export class LogBuffer {
       pendingLines = 0;
     };
     const textBudget = this.disk.maxBytes - framingBytes;
-    for (const { text: line } of texts) {
+    for (const line of texts) {
       if (textBudget < 0) {
         this.disk.dropped += 1;
         continue;
       }
-      const text = Buffer.byteLength(line) > textBudget ? truncate(line, textBudget) : line;
-      const textBytes = Buffer.byteLength(text);
+      const { text, bytes: textBytes } = line.bytes > textBudget ? truncate(line.text, textBudget) : line;
       const bytes = textBytes + framingBytes;
       if (this.disk.bytes + pendingBytes + bytes > this.disk.maxBytes) {
         flush();
@@ -166,24 +199,44 @@ export class LogBuffer {
     flush();
   }
 
-  push(stream, { text, truncated }, tsMs) {
+  #push(stream, { text, truncated, bytes }, tsMs) {
     if (truncated) this.truncated += 1;
     const line = { seq: ++this.seq, tsMs, stream, line: text, ...(truncated ? { truncated } : {}) };
-    this.lines.push(line);
-    if (this.lines.length > this.capacity) {
-      this.lines.shift();
+    if (this.capacity === 0) {
+      this.dropped += 1;
+      return line;
+    }
+    while (this.#count && (this.#count >= this.capacity || this.#bytes + bytes > MAX_LOG_BUFFER_BYTES)) {
+      this.#bytes -= this.#sizes[this.#head];
+      this.#slots[this.#head] = undefined;
+      this.#head = (this.#head + 1) % this.capacity;
+      this.#count -= 1;
       this.dropped += 1;
     }
+    const index = (this.#head + this.#count) % this.capacity;
+    this.#slots[index] = line;
+    this.#sizes[index] = bytes;
+    this.#bytes += bytes;
+    this.#count += 1;
     return line;
   }
 
+  get lines() { return this.since(); }
+
   since(cursor = 0) {
-    return this.lines.filter((l) => l.seq > cursor);
+    const count = Math.min(this.#count, this.seq - Math.floor(cursor));
+    if (!(count > 0)) return [];
+    const start = (this.#head + this.#count - count) % this.capacity;
+    const end = start + count;
+    if (end <= this.capacity) return this.#slots.slice(start, end);
+    return this.#slots.slice(start).concat(this.#slots.slice(0, end - this.capacity));
   }
 
   info() {
     return {
-      firstSeq: this.lines.length ? this.lines[0].seq : this.seq + 1,
+      firstSeq: this.seq - this.#count + 1,
+      bytes: this.#bytes,
+      maxBytes: MAX_LOG_BUFFER_BYTES,
       lastSeq: this.seq,
       dropped: this.dropped,
       truncated: this.truncated,
