@@ -193,7 +193,7 @@ it("keeps confirmed game saves and save plans reachable when backup APIs are dis
   fireEvent.click(screen.getByRole("button", { name: "立即保存" }));
   await waitFor(() => expect(onNotify).toHaveBeenCalledWith("游戏已确认保存"));
   expect(saveWorld).toHaveBeenCalledWith(instance.id);
-  expect(listSchedules).toHaveBeenCalledWith(instance.id);
+  expect(listSchedules).toHaveBeenCalledWith(instance.id, expect.any(AbortSignal));
   expect(api.listWorlds).not.toHaveBeenCalled();
   expect(api.listBackups).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "导入备份" })).not.toBeInTheDocument();

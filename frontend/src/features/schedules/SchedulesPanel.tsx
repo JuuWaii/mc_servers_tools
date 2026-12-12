@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta, ScheduleRecord, ScheduleRun, WorldRecord } from "../../api/types";
-import { useAsync } from "../../app/hooks";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, ErrorState, Spinner } from "../../components/primitives";
 
 const DAY_MS = 86_400_000;
@@ -50,7 +50,8 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   const canSave = cap?.save === true;
   const canBackup = cap?.snapshot === true && meta?.capabilities.backups === true;
   const enabled = canSave || canBackup;
-  const [list, reload] = useAsync(() => enabled ? api.listSchedules(instance.id) : Promise.resolve({ items: [] }), [api, instance.id, enabled]);
+  const [list, reload] = useVisibleRead(signal => api.listSchedules(instance.id, signal), [api, instance.id],
+    { enabled, interval: 30_000 });
   const [editing, setEditing] = useState<ScheduleRecord | null>(null);
   const [kind, setKind] = useState<"save" | "snapshot">(canSave ? "save" : "snapshot");
   const [frequency, setFrequency] = useState<Frequency>("DAILY");
@@ -67,11 +68,6 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   const [age, setAge] = useState("30");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  useEffect(() => {
-    if (!enabled) return;
-    const timer = setInterval(reload, 30_000);
-    return () => clearInterval(timer);
-  }, [enabled, reload]);
   if (!enabled) return null;
 
   function edit(item: ScheduleRecord) {

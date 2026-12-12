@@ -131,6 +131,7 @@ export class ApiClient {
     let lastError: unknown = null;
     const attempts = retryable ? this.retries + 1 : 1;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (init.signal?.aborted) throw init.signal.reason;
       try {
         const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
           ...init,
@@ -140,6 +141,7 @@ export class ApiClient {
         if (response.status === 204) return undefined as T;
         return (await response.json()) as T;
       } catch (error) {
+        if (init.signal?.aborted) throw error;
         lastError = error;
         const retriable = retryable && !(error instanceof Response);
         // 网络错误/5xx 才重试；4xx 业务错误重试没有意义。
@@ -188,18 +190,18 @@ export class ApiClient {
     return this.request<Meta>("/meta", { method: "GET" }, true);
   }
 
-  listInstances(params: { limit?: number; state?: string; cursor?: string } = {}): Promise<InstanceListResponse> {
+  listInstances(params: { limit?: number; state?: string; cursor?: string } = {}, signal?: AbortSignal): Promise<InstanceListResponse> {
     const search = new URLSearchParams();
     if (params.limit !== undefined) search.set("limit", String(params.limit));
     if (params.state) search.set("state", params.state);
     if (params.cursor) search.set("cursor", params.cursor);
     const qs = search.toString();
-    return this.request<InstanceListResponse>(`/instances${qs ? `?${qs}` : ""}`, { method: "GET" }, true);
+    return this.request<InstanceListResponse>(`/instances${qs ? `?${qs}` : ""}`, { method: "GET", signal }, true);
   }
 
   /** R11：路径显式携带 instanceId。 */
-  getInstance(instanceId: string): Promise<InstanceResponse> {
-    return this.request<InstanceResponse>(`/instances/${encodeURIComponent(instanceId)}`, { method: "GET" }, true);
+  getInstance(instanceId: string, signal?: AbortSignal): Promise<InstanceResponse> {
+    return this.request<InstanceResponse>(`/instances/${encodeURIComponent(instanceId)}`, { method: "GET", signal }, true);
   }
 
   renameInstance(id: string, name: string, etag: string): Promise<InstanceResponse> {
@@ -393,22 +395,22 @@ export class ApiClient {
     return this.request(`/operations/${encodeURIComponent(operationId)}`, { method: "GET" }, true);
   }
 
-  listInstanceTasks(instanceId: string, query: { limit?: number; state?: InstanceTaskState; cursor?: string } = {}): Promise<InstanceTaskPage> {
+  listInstanceTasks(instanceId: string, query: { limit?: number; state?: InstanceTaskState; cursor?: string } = {}, signal?: AbortSignal): Promise<InstanceTaskPage> {
     const search = new URLSearchParams();
     if (query.limit !== undefined) search.set("limit", String(query.limit));
     if (query.state) search.set("state", query.state);
     if (query.cursor) search.set("cursor", query.cursor);
     const qs = search.toString();
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations${qs ? `?${qs}` : ""}`, { method: "GET" }, true);
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations${qs ? `?${qs}` : ""}`, { method: "GET", signal }, true);
   }
 
-  getInstanceTask(instanceId: string, operationId: string): Promise<{ operation: InstanceTask }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations/${encodeURIComponent(operationId)}`, { method: "GET" }, true);
+  getInstanceTask(instanceId: string, operationId: string, signal?: AbortSignal): Promise<{ operation: InstanceTask }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/operations/${encodeURIComponent(operationId)}`, { method: "GET", signal }, true);
   }
 
   /** 存取调度列表（R4；rrule 支持子集，见后端错误信息）。 */
-  listSchedules(instanceId: string): Promise<{ items: ScheduleRecord[] }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules`, { method: "GET" }, true);
+  listSchedules(instanceId: string, signal?: AbortSignal): Promise<{ items: ScheduleRecord[] }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/schedules`, { method: "GET", signal }, true);
   }
 
   createSchedule(instanceId: string, body: { kind: "save" | "snapshot"; rrule: string; timezone: string; enabled?: boolean; snapshotOptions?: Record<string, unknown> }): Promise<{ schedule: ScheduleRecord }> {
@@ -441,8 +443,8 @@ export class ApiClient {
     }, true);
   }
 
-  getInstanceMetrics(instanceId: string): Promise<{ metrics: InstanceMetrics }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/metrics`, { method: "GET" }, true);
+  getInstanceMetrics(instanceId: string, signal?: AbortSignal): Promise<{ metrics: InstanceMetrics }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/metrics`, { method: "GET", signal }, true);
   }
 
   listCoreVersions(source: CoreSource): Promise<{ source: CoreSource; versions: string[] }> {
@@ -700,8 +702,8 @@ export class ApiClient {
   }
 
   /** task43：启动资格只读投影；不返回路径/EULA/token；ready 不是启动保证。 */
-  getPortStatus(instanceId: string): Promise<{ configuredPort: number | null; listenPort: number | null; listener: string }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/port-status`, { method: "GET" }, true);
+  getPortStatus(instanceId: string, signal?: AbortSignal): Promise<{ configuredPort: number | null; listenPort: number | null; listener: string }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/port-status`, { method: "GET", signal }, true);
   }
 
   getStartupEligibility(instanceId: string): Promise<StartupEligibility> {

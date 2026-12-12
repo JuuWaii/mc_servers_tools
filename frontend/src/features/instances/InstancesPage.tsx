@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ApiClient } from "../../api/client";
-import type { InstanceListResponse, InstanceMetrics, InstanceSummary, Meta } from "../../api/types";
+import type { InstanceListResponse, InstanceSummary, Meta } from "../../api/types";
 import type { AsyncState } from "../../app/hooks";
+import { useVisibleRead } from "../../app/useVisibleRead";
 import { navigate } from "../../app/router";
 import { Button, ErrorState, StatusPill, Spinner } from "../../components/primitives";
 import { IconChevronRight, IconImport, IconPlus, IconRefresh, IconTerminal } from "../../components/icons";
@@ -25,23 +26,10 @@ function matches(item: InstanceSummary, filter: Filter) {
 }
 
 function Players({ api, instance, enabled }: { api: ApiClient; instance: InstanceSummary; enabled: boolean }) {
-  const [sample, setSample] = useState<InstanceMetrics["players"]>(null);
-  useEffect(() => {
-    if (!enabled || instance.state !== "running" || instance.players) return;
-    let cancelled = false;
-    let timer: number;
-    async function read() {
-      if (!document.hidden) {
-        const data = await api.getInstanceMetrics(instance.id).catch(() => null);
-        if (cancelled) return;
-        setSample(data?.metrics.instanceId === instance.id ? data.metrics.players : null);
-      }
-      timer = window.setTimeout(read, 15000);
-    }
-    void read();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [api, enabled, instance.id, instance.state, instance.players]);
-  const players = instance.players ?? (instance.state === "running" && enabled ? sample : null);
+  const shouldSample = enabled && instance.state === "running" && !instance.players;
+  const [{ data }] = useVisibleRead(signal => api.getInstanceMetrics(instance.id, signal),
+    [api, instance.id], { enabled: shouldSample, interval: 15_000 });
+  const players = instance.players ?? (data?.metrics.instanceId === instance.id ? data.metrics.players : null);
   return <span className="fleet-players" title="在线玩家 / 人数上限">
     <span className="fleet-mobile-label">玩家 </span>
     {players?.online == null ? "—" : `${players.online} / ${players.max ?? "—"}`}
