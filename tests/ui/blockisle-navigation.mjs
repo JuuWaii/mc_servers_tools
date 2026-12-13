@@ -110,11 +110,19 @@ try {
   await page.waitForURL("**/overview/client");
   await page.locator("#instance-client-title:focus").waitFor();
   assert.equal(requests, 0);
+  const preview = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/client-pack"));
   await button("查看清单").click();
+  const { versionId } = await (await preview).json();
+  assert.match(versionId, /^[0-9a-f]{64}$/);
   await page.getByRole("region", { name: "玩家客户端" }).getByText(/Minecraft 1\.21\.4 · 原版$/, { exact: false }).waitFor();
   const [download] = await Promise.all([page.waitForEvent("download"), button("下载客户端包").click()]);
-  assert.equal(download.suggestedFilename(), "blockisle-" + instance.id + ".mrpack");
+  const suggested = "BlockIsle-client-" + versionId.slice(0, 12) + ".mrpack";
+  assert.equal(download.suggestedFilename(), suggested);
   assert.equal(await download.failure(), null);
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), button("比较旧客户端包").click()]);
+  await chooser.setFiles({ name: suggested, mimeType: "application/zip", buffer: readFileSync(await download.path()) });
+  await page.getByText("清单一致，无需因本次比较换包").waitFor();
+  await button("关闭比较").click();
   await download.delete();
   assert.equal(requests, 2);
   assert.ok(await page.locator("main").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
@@ -134,7 +142,7 @@ try {
   assert.deepEqual(pageErrors, []);
   assert.equal(await page.getByRole("region", { name: "玩家客户端" }).count(), 0);
   assert.equal(requests, 2);
-  console.log("BlockIsle gzip parity, first launch gates, keyboard navigation, authenticated queue, client pack download and simulated read-only UI passed.");
+  console.log("BlockIsle gzip parity, first launch gates, keyboard navigation, authenticated queue, client pack round-trip comparison and simulated read-only UI passed.");
 } catch (error) {
   console.error(error.message.replaceAll(token, "[filtered]").slice(0, 400));
   process.exitCode = 1;
