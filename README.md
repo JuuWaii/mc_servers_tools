@@ -53,7 +53,7 @@
 
 | 想做什么 | 在哪里操作 |
 | --- | --- |
-| 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。可[克隆实例](docs/INSTANCE_CLONE.md)、[更改端口](docs/INSTANCE_PORT_CHANGE.md)或调整 Java 内存。 |
+| 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。可[克隆实例](docs/INSTANCE_CLONE.md)、[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
 | 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)把急用的任务移到队首，查看整合包进度和剩余时间，按开服状态限速。支持的文件可用 1、2 或 4 个连接下载，空闲连接会分担慢速尾段。 |
 | 开服前检查模组 | 在 Fabric 实例的「组件」里[检查前置依赖和版本](docs/USER_GUIDE.md#开服前检查-fabric-模组)，缺少前置时可把 ID 带到安装窗口。 |
 | 找模组和插件 | 从资源市场浏览，或在「组件」按当前核心与游戏版本筛选。可[检查兼容更新](docs/USER_GUIDE.md#检查模组和插件更新)，或用中文和原字段名对照编辑[插件设置](docs/PLUGIN_SETTINGS.md)。 |

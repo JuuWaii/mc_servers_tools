@@ -23,6 +23,8 @@
 
 ## 主要修改路径
 
+- [启动内存](backend/runtime/instance-memory.js) 的 `capacity` 是只读快照，未绑定 Java 可为 `null`，旧后台可缺字段。[实例内存面板](frontend/src/features/instances/InstanceMemoryPanel.tsx) 分开展示已保存设置与草稿。修改估算公式时覆盖手动堆、自动最低需求、取整、同机其他实例预留和 1 MiB 边界。保留启动前再次采样，禁止把预览当作内存预留。参见 [HTTP 用例](backend/tests/instance-memory-http.test.js)。
+
 - [队列顺序](backend/sources/operations.mjs)只在当前可见、可调度的任务之间变动。新增下载类型时同时测试不可见任务的位置、取消、排队暂停和恢复。[整合包进度](tests/sources/node/pack-progress.test.mjs)分文件与整包两层，两者共用写入量，不能相加。新建在线包先在私有目录准备内容，校验完成才进入[实例提交阶段](backend/imports/commit.mjs)。修改边界时请跑[中断、归档替换和回滚测试](tests/sources/node/deferred-pack.test.mjs)。
 - 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
 - [组件更新](docs/API.md#检查已安装组件更新)仅由用户触发。后端 [updates.mjs](backend/components/updates.mjs) 复核安装记录与实际文件，前端 [updateReview.ts](frontend/src/features/components/updateReview.ts) 对齐检查结果与升级计划。保持权限、停服、锁内再次核对和原有升级方式兼容。测试入口见 [后端](backend/tests/component-updates.test.js) 与 [组件页](frontend/src/features/components/ComponentUpdates.test.tsx)。
