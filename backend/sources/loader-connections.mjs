@@ -1,0 +1,65 @@
+import { Agent } from 'node:https';
+import { checkServerIdentity } from 'node:tls';
+import { USER_AGENT } from './catalog.mjs';
+import { isPublicAddress, SourcePolicyError } from './http.mjs';
+
+const repositories = new Set(['maven.minecraftforge.net', 'maven.neoforged.net', 'libraries.minecraft.net']);
+
+function reusable(socket, host, address) {
+  if (socket.destroyed || !socket.encrypted || !socket.authorized || socket.remotePort !== 443 ||
+      socket.remoteAddress !== address || socket.servername !== host) return false;
+  // A pooled connection does not repeat the handshake. Check its authenticated
+  // peer identity and certificate validity again before handing it to Node.
+  const leaf = socket.getPeerCertificate(true);
+  if (!leaf?.raw || checkServerIdentity(host, leaf)) return false;
+  const now = Date.now();
+  const seen = new Set();
+  for (let cert = leaf; cert && !seen.has(cert); cert = cert.issuerCertificate) {
+    if (!(Date.parse(cert.valid_from) <= now && now <= Date.parse(cert.valid_to))) return false;
+    seen.add(cert);
+  }
+  return true;
+}
+
+// A short-lived scope for a single serial dependency plan. Each Agent belongs
+// to one HTTPS origin and one DNS pin. Never use Node's global Agent or its
+// TLS session cache, and never queue requests behind a previous DNS decision.
+export class LoaderConnections {
+  #urls;
+  #peers = new Map();
+
+  constructor(entries) {
+    this.#urls = new Set(entries.map(entry => entry.url).filter(Boolean));
+  }
+
+  agentFor(url, address, method, headers, body, userAgent) {
+    const host = url.hostname;
+    if (!this.#urls.has(url.href) || !repositories.has(host) || url.protocol !== 'https:' || url.port ||
+        url.username || url.password || url.search || url.hash || !isPublicAddress(address) ||
+        method !== 'GET' || body !== undefined || userAgent !== USER_AGENT ||
+        Object.keys(headers).some(key => key !== 'range' || !/^bytes=\d+-\d*$/.test(headers[key]))) {
+      throw new SourcePolicyError('URL_NOT_ALLOWED', '依赖请求与固定清单不一致');
+    }
+    const peer = this.#peers.get(host);
+    if (peer) {
+      const { agent } = peer;
+      if (peer.address === address && !Object.values(agent.sockets).some(group => group.length) &&
+          Object.values(agent.freeSockets).flat().every(socket => reusable(socket, host, address))) {
+        return agent;
+      }
+      agent.destroy();
+    }
+    const agent = new Agent({
+      keepAlive: true, maxSockets: 1, maxFreeSockets: 1, maxCachedSessions: 0, rejectUnauthorized: true,
+    });
+    agent.on('free', socket => socket.setTimeout(5000));
+    this.#peers.set(host, { address, agent });
+    return agent;
+  }
+
+  close() {
+    this.#urls.clear();
+    for (const { agent } of this.#peers.values()) agent.destroy();
+    this.#peers.clear();
+  }
+}

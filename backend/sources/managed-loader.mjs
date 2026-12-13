@@ -10,6 +10,8 @@ import { copyFileDurable, fsyncDir, fsyncTree, writeFileDurable } from '../impor
 import { assertNativeJava, buildJavaEnv, probeJava, resolveJavaExecutable } from '../runtime/java.js';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
 import { downloadCoreArtifact } from './core-library.mjs';
+import { isTransientDownload } from './verified-transfer.mjs';
+import { prepareLoaderLibraries } from './loader-libraries.mjs';
 import { fetchLoaderServer } from './loader-server.mjs';
 import { InstallerDiagnostics, INSTALLER_GUIDANCE } from './installer-diagnostics.mjs';
 
@@ -348,6 +350,7 @@ function coreMetadata(spec, artifact, seal) {
 export async function installManagedLoader({
   services, dataDir, instanceId, root, spec, artifact, reviewedJava, operationId, beginCommit,
   signal, progress, commitWarning,
+  prepareLibraries = prepareLoaderLibraries,
   downloadImpl = downloadCoreArtifact, runInstaller = executeManagedInstaller, probeImpl = probeJava,
 }) {
   if (!installerMatchesRelease(artifact, spec)) fail('INSTALLER_PLAN_STALE', '官方安装器信息已变化');
@@ -376,7 +379,7 @@ export async function installManagedLoader({
     });
     // Progress is merged by OperationService. Clear completed download counts
     // before entering stages whose remaining work is not measurable.
-    const stage = phase => progress?.({ phase, done: 0, total: 0, bytes: 0, attempt: 0 });
+    const stage = phase => progress?.({ phase, done: 0, total: 0, bytes: 0, attempt: 0, libraryIndex: 0, libraryCount: 0 });
     stage('verifying-installer');
     if (!downloaded.verified || downloaded.sha256 !== spec.installerSha256 ||
         downloaded.size !== spec.installerSize || downloaded.finalUrl !== spec.installerUrl) {
@@ -399,7 +402,35 @@ export async function installManagedLoader({
     checkedJava();
     const installerIdentity = await lstat(installer);
     const vanilla = await prepareServerInput({ managerRoot, spec, work, signal, downloadImpl, progress, stage });
+    const serverPath = join(work, spec.serverJarPath);
+    const serverIdentity = await lstat(serverPath);
+    let libraries;
+    try {
+      libraries = await prepareLibraries({ managerRoot, job, work, spec, signal, progress });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (['SIZE_MISMATCH', 'RESPONSE_TOO_LARGE'].includes(error.code)) {
+        fail('INSTALLER_INTEGRITY_FAILED', '官方依赖文件长度与固定构建不一致，已停止安装。');
+      }
+      if (['HASH_MISMATCH', 'RANGE_INVALID', 'PARTIAL_INVALID', 'REDIRECT_BLOCKED', 'URL_NOT_ALLOWED'].includes(error.code)) {
+        throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+      }
+      if (isTransientDownload(error) || ['HTTP_ERROR', 'DOWNLOAD_FAILED'].includes(error.code)) {
+        fail('INSTALLER_DEPENDENCY_DOWNLOAD_FAILED', '官方依赖下载失败。恢复网络后请重新确认安装，已校验的依赖可复用。');
+      }
+      throw error;
+    }
+    if (libraries.length) stage('checking-libraries');
+    for (const entry of libraries) {
+      const path = join(work, entry.path);
+      if (await realpath(path) !== path) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+      const checked = await hashRegularFile(path, signal, entry.size, entry.sha1);
+      if (checked.size !== entry.size || checked.sha256 !== entry.sha256) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+    }
     signal?.throwIfAborted();
+    if (await realpath(serverPath) !== serverPath || !sameFile(serverIdentity, await lstat(serverPath))) {
+      throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+    }
     if (!sameFile(installerIdentity, await lstat(installer))) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
     const { java, arch, version, vendor } = checkedJava();
     const javaIdentity = await lstat(java);
@@ -420,9 +451,10 @@ export async function installManagedLoader({
     if (spec.shim) await rename(join(work, spec.shim.path), join(payload, spec.shim.path));
 
     const files = await publishableFiles(payload, spec, signal);
-    const server = files.find(file => file.path === spec.serverJarPath);
-    if (server?.sha256 !== vanilla.sha256 || server.size !== vanilla.size) {
-      throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+    const sealed = new Map(files.map(file => [file.path, file]));
+    for (const input of [{ path: spec.serverJarPath, ...vanilla }, ...libraries]) {
+      const output = sealed.get(input.path);
+      if (output?.sha256 !== input.sha256 || output.size !== input.size) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
     }
     const manifest = {
       schemaVersion: 1, source: spec.source, gameVersion: spec.gameVersion, loaderVersion: spec.build,
