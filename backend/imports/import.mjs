@@ -244,8 +244,10 @@ export async function importMrpack({
           onProgress?.({ phase: "download", done: i, total: files.length, bytes, fileTotalBytes, attempt });
         };
         report(0, 1);
-        await downloadWithRetries(pickUrl(file), {
-          dest, downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
+        const url = pickUrl(file);
+        const reuse = task?.center.packCache?.wrap(file, task, staging, plan.estimated?.diskRequired, downloadImpl);
+        const result = await downloadWithRetries(url, {
+          dest, downloadImpl: reuse ?? downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
           requestImpl: pool?.requestFor(file),
           allowedHosts: MODRINTH_HOSTS,
           hashes: { sha1: file.sha1, sha512: file.sha512 },
@@ -256,8 +258,13 @@ export async function importMrpack({
           },
         });
         const actual = await hashActual(dest);
+        if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
+        if (reuse && result.reused && (actual.size !== file.size || actual.sha1 !== file.sha1 ||
+            actual.sha512 !== file.sha512)) {
+          throw new ImportError("HASH_MISMATCH", "整合包文件在校验后发生变化");
+        }
         installedFiles.push({ path: file.path, ...actual });
-        task?.verifyPackFile(actual.size);
+        task?.verifyPackFile(actual.size, Boolean(reuse && result.reused));
         onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
           fileTotalBytes: undefined, attempt: undefined });
       }
@@ -365,6 +372,7 @@ export async function importMrpack({
     });
     initializeEulaFile(staging);
     await fsyncTree(staging);
+    if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
 
     // Atomic commit on the same filesystem; if runtime already created an empty
     // skeleton root, swap it aside and restore it if the rename fails.

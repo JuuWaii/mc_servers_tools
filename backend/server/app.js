@@ -917,6 +917,43 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       return services.operations?.transfers === center && center.available &&
         typeof center.listPartials === 'function' && typeof center.removePartial === 'function';
     }
+    if (parts[3] === 'pack-cache') {
+      if (!canConfigure) throw ERRORS.FORBIDDEN();
+      if (typeof center.packCacheStatus !== 'function') throw ERRORS.NOT_FOUND('当前后台不支持整合包小文件复用');
+      const base = '/api/v1/transfers/pack-cache';
+      const clear = req.url === base + '/clear';
+      if (!clear && req.url !== base) throw ERRORS.BAD_REQUEST('不能附加路径或查询参数。');
+      if (clear ? req.method !== 'POST' : !['GET', 'PUT'].includes(req.method)) throw ERRORS.METHOD_NOT_ALLOWED();
+      const recheck = () => {
+        authorize();
+        if (services.operations?.transfers !== center || center.closing || services.isClosing?.()) {
+          throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
+        }
+      };
+      let enabled;
+      if (req.method === 'GET') {
+        if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
+          throw ERRORS.BAD_REQUEST('此请求不能带正文。');
+        }
+      } else {
+        const input = await readJson(req, Math.min(config.limits.maxBodyBytes ?? 1024, 1024));
+        if (Object.keys(input).length !== 1 || (clear ? input.confirm !== true : typeof input.enabled !== 'boolean')) {
+          throw ERRORS.BAD_REQUEST(clear ? '请明确确认清理整合包小文件。' : '仅接受 enabled 布尔值。');
+        }
+        enabled = input.enabled;
+      }
+      recheck();
+      try {
+        const status = clear ? await center.clearPackCache(recheck)
+          : req.method === 'GET' ? await center.packCacheStatus(recheck)
+            : await center.configurePackCache(enabled, recheck);
+        recheck();
+        return sendJson(res, 200, status, requestId);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        throw ERRORS.CONFLICT('无法访问整合包缓存，请检查磁盘空间与数据目录权限后重试。');
+      }
+    }
     if (parts[3] === 'partials') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
       if (!partialsAvailable()) throw ERRORS.NOT_FOUND('当前后台不支持管理下载断点');
@@ -1461,6 +1498,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       backups: config.backupsEnabled,
       fabricAudit: true,
       componentUpdates: true,
+      ...(typeof services.operations?.transfers?.packCacheStatus === 'function' ? { packReuse: true } : {}),
       components: { list: true, install: true, lifecycle: true, upgrade: true, remove: true,
         settings: Boolean(services.configService?.readEditableSnapshot) },
       marketplace: true,

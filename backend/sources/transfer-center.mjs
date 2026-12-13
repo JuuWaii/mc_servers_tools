@@ -96,11 +96,21 @@ class Task {
     this.#pack = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
   }
 
-  verifyPackFile(size) {
+  verifyPackFile(size, reused = false) {
+    // Preserve the single-file response for ordinary downloads. A one-file
+    // cache hit also needs to explain why no network traffic was measured.
+    if (reused && !this.#pack && this.op.kind === 'import.commit') {
+      this.#pack = { completed: 0, total: 1, verifiedBytes: 0, totalBytes: size };
+      this.#packFileActive = true;
+    }
     if (!this.#packFileActive) return;
     this.#packFileActive = false;
     this.#pack.completed++;
     this.#pack.verifiedBytes += size;
+    if (reused) {
+      this.#pack.reusedFiles = (this.#pack.reusedFiles ?? 0) + 1;
+      this.#pack.reusedBytes = (this.#pack.reusedBytes ?? 0) + size;
+    }
   }
 
   endPack() {
@@ -110,11 +120,11 @@ class Task {
   view() {
     const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
     const finished = terminal.has(this.op.state);
-    const state = finished ? this.op.state : this.pause ? 'paused' : this.status;
+    const state = finished ? this.op.state : this.pause ? 'paused' : this.cacheIO ? 'verifying' : this.status;
     const timing = state === 'downloading' ? this.meter.read(this.total - this.bytes)
       : { speed: 0, eta: null, meter: null };
     const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
-    const pausable = cancellable && ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state);
+    const pausable = cancellable && (this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
     const files = kind === 'import.commit' && progress.phase === 'download' && Number.isSafeInteger(progress.total)
       ? { completed: progress.done, total: progress.total } : null;
     const phase = /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
@@ -171,6 +181,7 @@ class Task {
     this.attempt = this.#lastSampleAttempt = 1;
     const { signal, center } = this;
     this.reservation = key && center.available ? await center.store.reserve(key) : null;
+    let completed;
     try {
       for (;;) {
         throwIfSourceAborted(signal);
@@ -178,6 +189,7 @@ class Task {
           await this.waitWhilePaused();
           continue;
         }
+        if (completed) return completed;
         this.status = 'queued';
         this.round = new AbortController();
         const local = AbortSignal.any([signal, this.round.signal]);
@@ -192,6 +204,12 @@ class Task {
           const result = await transfer(local, this);
           this.bytes = result.size;
           this.total = result.size;
+          // Pausing a best-effort cache write must park the worker, but the
+          // network file already passed verification and belongs to staging.
+          if (this.pause) {
+            completed = result;
+            continue;
+          }
           return result;
         } catch (error) {
           throwIfSourceAborted(signal);
@@ -241,6 +259,10 @@ export class TransferCenter {
     this.#applyLimit();
     await this.store.sweep();
     this.available = true;
+    if (saved?.packReuse === true) {
+      const cache = await this.#cache();
+      await cache.restore();
+    }
   }
 
   // The legacy field always means the configured normal rate. Never persist
@@ -284,6 +306,7 @@ export class TransferCenter {
     const next = { parallelism: input.parallelism ?? this.parallelism, limitKiBps: input.limitKiBps ?? this.limitKiBps };
     const gameLimit = input.gameLimitKiBps ?? this.#gameLimitKiBps;
     if (gameLimit) next.gameLimitKiBps = gameLimit;
+    if (this.packCache?.enabled) next.packReuse = true;
     this.#saving = true;
     try {
       await this.store.write(preferences, next, authorize);
@@ -295,6 +318,32 @@ export class TransferCenter {
       this.#applyLimit();
       this.available = true;
     } finally { this.#saving = false; }
+  }
+
+  async #cache() {
+    const { PackCache } = await import('./pack-cache.mjs');
+    return this.packCache ??= new PackCache(this.store);
+  }
+
+  async packCacheStatus(authorize) {
+    return (await this.#cache()).status(authorize);
+  }
+
+  async configurePackCache(enabled, authorize) {
+    if (typeof enabled !== 'boolean') throw ERRORS.BAD_REQUEST('请选择是否保留整合包小文件。');
+    if (this.#saving) throw ERRORS.CONFLICT('正在保存下载设置，请稍后重试。');
+    this.#saving = true;
+    try {
+      const cache = await this.#cache();
+      const next = this.preferences(false);
+      if (this.#gameLimitKiBps) next.gameLimitKiBps = this.#gameLimitKiBps;
+      if (enabled) next.packReuse = true;
+      return await cache.configure(enabled, authorize, guard => this.store.write(preferences, next, guard));
+    } finally { this.#saving = false; }
+  }
+
+  async clearPackCache(authorize) {
+    return (await this.#cache()).clear(authorize);
   }
 
   async listPartials() {

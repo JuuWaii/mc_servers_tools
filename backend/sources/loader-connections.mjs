@@ -76,7 +76,7 @@ export class LoaderConnections extends PlanConnections {
 // Restrict reuse to public, individually pinned small files. Requests with a
 // query, another origin or a range worker retain the regular isolated transport.
 const cdn = new Set(['cdn.modrinth.com']);
-function smallFileUrl(file) {
+export function smallFileUrl(file) {
   if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size >= MIN_RANGE_BYTES ||
       typeof file.sha512 !== 'string' || !/^[a-f0-9]{128}$/i.test(file.sha512)) return null;
   const raw = file.downloads?.[0];
