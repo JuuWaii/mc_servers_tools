@@ -1,0 +1,70 @@
+.watch {
+  height: 100%;
+  overflow: auto;
+  background: var(--color-bg);
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.watch-bar, .watch-bar > div, .watch-heading, .watch-identity {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+.watch-bar {
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-divider);
+  padding: 12px max(16px, (100% - 960px) / 2);
+  flex-wrap: wrap;
+}
+.watch-bar .brand-mark { width: 38px; height: 38px; }
+.watch-bar strong { font-size: 17px; }
+.watch-bar strong span { color: var(--color-accent); font-size: 14px; }
+.watch p, .watch [role=timer], .watch dt, .watch small { color: var(--color-text-secondary); font-size: 13px; }
+.watch-invite {
+  margin: clamp(20px, 11vh, 136px) auto 24px;
+  padding: clamp(20px, 5vw, 34px);
+  width: min(calc(100% - 28px), 420px);
+  text-align: center;
+}
+.watch h1 { font-size: 24px; }
+.watch-invite, .watch-server {
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+}
+.watch-invite .server-island { width: 86px; display: inline-block; }
+.watch-invite > p { margin: 8px auto 0; max-width: 25ch; }
+.watch-invite form { display: grid; gap: 10px; text-align: start; margin-top: 24px; }
+.watch-invite label { font-weight: 600; }
+.watch-invite .field__input, .watch-invite .btn { min-height: 42px; width: 100%; font-size: 16px; }
+.watch-invite form svg { vertical-align: -2px; }
+.watch-invite p[role] { color: var(--color-warning); }
+.watch-board { width: min(calc(100% - 32px), 960px); margin: 28px auto; }
+.watch-heading { margin-bottom: 20px; }
+.watch-heading h1 { width: fit-content; border-radius: 4px; margin-bottom: 6px; }
+.watch-board ul { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); }
+.watch-server { min-width: 0; padding: clamp(14px, 3vw, 21px); }
+.watch-server:only-child { max-width: 620px; }
+.watch-identity { justify-content: start; gap: 10px; }
+.watch-identity h2 { font-size: 17px; line-height: 1.35; }
+.watch-identity .server-island { flex: 0 0 42px; width: 42px; }
+.watch-state { flex: none; margin-inline-start: auto; padding: 4px 8px; font-size: 13px; font-weight: 600; border-radius: var(--radius-sm); background: var(--color-surface-hover); }
+.watch-state[data-state=running] { color: var(--color-success); background: var(--color-success-subtle); }
+.watch-state:is([data-state=starting],[data-state=stopping]) { color: var(--color-accent); background: var(--color-accent-subtle); }
+.watch-state[data-state=unknown], .watch .watch-warning { color: var(--color-warning); background: var(--color-warning-subtle); }
+.watch-warning { padding: 12px; border-radius: var(--radius-md); margin-block: 12px; }
+.watch-server dl { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 8px; border-top: 1px solid var(--color-divider); padding-top: 12px; margin-top: 14px; }
+.watch-server dd { font-size: 17px; font-weight: 600; margin-top: 3px; }
+.watch-server small { font-weight: normal; }
+.watch-note { margin-top: 16px; }
+@media (max-width: 520px) {
+  .watch-bar strong span, .watch-identity .server-island { display: none; }
+  .watch-bar, .watch-bar > div { gap: 6px; }
+  .watch-bar .brand-mark { width: 30px; height: 30px; }
+  .watch-bar .btn, .watch-heading .btn { min-height: 38px; }
+  .watch-board { margin-block: 18px; }
+  .watch-server dd { font-size: 16px; }
+}

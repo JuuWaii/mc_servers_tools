@@ -1,0 +1,38 @@
+.watch-settings { min-width: 0; }
+.watch-manage { display: grid; gap: 12px; padding: 12px 0; min-width: 0; }
+.watch-manage p { color: var(--color-text-secondary); font-size: 13px; line-height: 1.65; }
+.watch-manage h3, .watch-select legend { font-size: 14px; font-weight: 600; }
+.watch-manage p[role=status], .watch-manage li strong { color: var(--color-accent); }
+.watch-manage p[role=alert] { color: var(--color-danger); }
+.watch-url, .watch-issue, .watch-issued, .watch-manage li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.watch-issued, .watch-select {
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  min-width: 0;
+  padding: 12px;
+  margin: 0;
+}
+.watch-select > div:first-of-type {
+  max-height: 210px;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  padding: 2px;
+  gap: 4px;
+}
+.watch-select > input { width: 100%; margin-bottom: 8px; }
+.watch-select label { display: flex; align-items: center; gap: 8px; min-height: 34px; cursor: pointer; }
+.watch-select label input { accent-color: var(--color-accent); width: 16px; height: 16px; flex: none; }
+.watch-select .watch-issue { border-top: 1px solid var(--color-divider); padding-top: 10px; margin-top: 10px; }
+.watch-issued { background: var(--color-accent-subtle); }
+.watch-issued strong { font: 600 18px var(--font-mono); color: var(--color-accent); user-select: all; }
+.watch-manage li { padding: 10px 0; border-top: 1px solid var(--color-divider); }
+.watch-manage li > div { min-width: 0; flex: 1 1 140px; }
+.watch-manage li strong { margin-inline-end: 8px; }

@@ -390,6 +390,7 @@ function AppShell({
           ) : null}
           {route.kind === "settings" ? (
             <SettingsPage
+              instances={instanceItems}
               api={api}
               meta={meta}
               themeChoice={themeChoice}

@@ -188,6 +188,7 @@ export interface Capabilities {
 }
 
 export interface Meta {
+  canManageWatch?: boolean;
   canInspectDownloadResources?: boolean;
   canDownloadCore?: boolean;
   version: string;

@@ -4,6 +4,7 @@
 //  - 不使用 localStorage/sessionStorage 存凭证；
 //  - 所有实例相关请求路径都带显式 instanceId（R11），不依赖「当前选中实例」；
 //  - 只有 GET 自动重试（幂等），写操作不自动重试，避免重复创建/重复执行。
+import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
@@ -192,6 +193,21 @@ export class ApiClient {
 
   getMeta(): Promise<Meta> {
     return this.request<Meta>("/meta", { method: "GET" }, true);
+  }
+
+  listWatchInvitations(signal: AbortSignal): Promise<{ items: Invitation[] }> {
+    return this.request("/watch/invitations", { method: "GET", cache: "no-store", redirect: "error", signal });
+  }
+
+  createWatchInvitation(instanceIds: string[], durationMinutes: WatchDuration): Promise<IssuedInvitation> {
+    return this.request("/watch/invitations", { method: "POST", cache: "no-store", redirect: "error",
+      body: JSON.stringify({ instanceIds, durationMinutes }) });
+  }
+
+  revokeWatchInvitation(id: string): Promise<{ revoked: true }> {
+    return this.request("/watch/invitations/" + encodeURIComponent(id), {
+      method: "DELETE", cache: "no-store", redirect: "error",
+    });
   }
 
   listInstances(params: { limit?: number; state?: string; cursor?: string } = {}, signal?: AbortSignal): Promise<InstanceListResponse> {

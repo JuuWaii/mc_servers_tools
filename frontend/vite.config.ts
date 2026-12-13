@@ -68,7 +68,9 @@ export default defineConfig({
         configure(proxy) {
           proxy.on("proxyReq", (proxyReq) => {
             proxyReq.setHeader("origin", target);
-            if (token) proxyReq.setHeader("authorization", `Bearer ${token}`);
+            // Guest requests have their own credentials, even in development.
+            const guest = /^\/api\/v1\/watch\/(redeem|status)(?:\?|$)/.test(proxyReq.path);
+            if (token && !guest) proxyReq.setHeader("authorization", `Bearer ${token}`);
           });
         },
       },
