@@ -15,6 +15,7 @@ import { openDatabase } from '../db/database.js';
 import { InstanceRepository } from '../db/repositories.js';
 import { ProcessManager } from '../runtime/process-manager.js';
 import { openDesktopControl } from '../server/desktop-control.js';
+import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
 
 const darwin = { skip: process.platform !== 'darwin' };
 const migrations = fileURLToPath(new URL('../db/migrations/', import.meta.url));
@@ -57,11 +58,12 @@ async function fixture(t) {
   });
   const control = JSON.parse(await readFile(join(runtime, 'desktop-control.json'), 'utf8'));
   const read = extra => ipc(control, admin, extra);
-  return { admin, db, instances, processManager, tokenStore, glance, read, calls };
+  return { dataDir, admin, db, instances, processManager, tokenStore, glance, read, calls };
 }
 
 test('glance checks both current secrets, global static scopes, closure and the exact request shape', darwin, async t => {
   const { admin, db, tokenStore, glance, read, calls } = await fixture(t);
+  glance.transfers = { list() { calls.push('transfers'); return []; } };
   assert.deepEqual(await read({ token: secret() }), { ok: false, reason: 'unauthorized' });
   for (const extra of [{ sessionToken: undefined }, { instanceIds: [] }, { limit: 1 }, { sessionToken: 1 }]) {
     assert.deepEqual(await read(extra), { ok: false, reason: 'invalid-request' });
@@ -90,6 +92,82 @@ test('glance checks both current secrets, global static scopes, closure and the 
     await read({ action });
   }
   assert.deepEqual(calls, ['eula.cancel', 'downloads.reveal', 'imports.inspect-directory', 'shutdown']);
+});
+
+const idleDownloads = { active: 0, waiting: 0, paused: 0, processing: 0, bytesPerSecond: null };
+
+test('glance counts unfinished tasks once and returns only global totals', darwin, async t => {
+  const { db, glance, read } = await fixture(t);
+  db.exec('PRAGMA query_only=ON');
+  const states = ['preparing', 'queued', 'waiting', 'paused', 'retrying', 'verifying', 'processing',
+    'failed', 'succeeded', 'cancelled'];
+  const tasks = states.map(state => ({ state, meter: 'active', speed: 999, id: secret(), instanceId: randomUUID(),
+    label: 'private', url: 'https://example.invalid/private', path: '/private/synthetic' }));
+  const list = t.mock.fn(() => tasks);
+  glance.transfers = { list };
+  const counts = { ...idleDownloads, waiting: 2, paused: 1, processing: 4 };
+  assert.deepEqual((await read()).downloads, counts);
+  tasks.push({ state: 'downloading', meter: 'active', speed: 1024, connections: 4 },
+    { state: 'downloading', meter: 'active', speed: 999, packRate: { speed: 500, meter: 'active' } });
+  const reply = await read();
+  assert.deepEqual(reply, { ok: true, daemonPid: process.pid, total: 0, items: [], sampledAtMs: reply.sampledAtMs,
+    downloads: { ...counts, active: 2, bytesPerSecond: 1524 } });
+  assert.equal(list.mock.callCount(), 2);
+  glance.transfers.list = () => tasks.filter(task => ['failed', 'cancelled', 'succeeded'].includes(task.state));
+  assert.deepEqual((await read()).downloads, idleDownloads);
+});
+
+test('glance uses the real pack meter across file boundaries and distinguishes startup from a stall', darwin, async t => {
+  const { dataDir, glance, read } = await fixture(t);
+  const center = new TransferCenter(dataDir);
+  glance.transfers = center;
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const op = { controller: new AbortController(), id: secret(), kind: 'import.commit', state: 'running',
+    instanceId: randomUUID(), progress: { phase: 'download', done: 0, total: 2 }, cancellable: true };
+  center.register(op);
+  const task = transferFor(op.controller.signal);
+  task.beginPack([{ size: 1000 }, { size: 2000 }], 'private file');
+  assert.deepEqual((await read()).downloads, idleDownloads); // Local-only until the first transfer.
+  await task.run(1000, null, async () => {
+    task.measure(1000, 1000);
+    assert.deepEqual((await read()).downloads, { ...idleDownloads, active: 1 });
+    return { size: 1000 };
+  });
+  task.verifyPackFile(1000);
+  now += 1000;
+  await task.run(2000, null, async () => {
+    task.measure(512, 2000);
+    assert.equal(center.list()[0].meter, 'starting');
+    assert.deepEqual((await read()).downloads, { ...idleDownloads, active: 1, bytesPerSecond: 512 });
+    now += 4000;
+    assert.deepEqual((await read()).downloads, { ...idleDownloads, active: 1, bytesPerSecond: 0 });
+    return { size: 2000 };
+  });
+  task.verifyPackFile(2000);
+  assert.deepEqual((await read()).downloads, { ...idleDownloads, processing: 1 });
+  op.state = 'succeeded';
+  center.finish(op);
+  assert.deepEqual((await read()).downloads, idleDownloads);
+});
+
+test('glance never sums incomplete or invalid speeds and isolates unavailable transfer snapshots', darwin, async t => {
+  const { glance, read, instances, admin } = await fixture(t);
+  instances.insert({ id: randomUUID(), name: '松林', state: 'stopped', core: 'paper', mcVersion: '1.21.4',
+    rootDir: '/private/synthetic', createdAtMs: 1, updatedAtMs: 1 });
+  const file = { state: 'downloading', meter: 'active', speed: 10 };
+  for (const invalid of [{ packRate: { meter: 'starting', speed: 0 } }, { meter: undefined }, { speed: -1 },
+    { speed: NaN }, { speed: 1.1 }, { speed: '1' }, { speed: Number.MAX_SAFE_INTEGER }, { packRate: {} }]) {
+    glance.transfers = { list: () => [{ ...file, ...invalid }, file] };
+    assert.deepEqual((await read()).downloads, { ...idleDownloads, active: 2 });
+  }
+  for (const list of [() => { throw Error(admin); }, () => null, () => [file, null]]) {
+    glance.transfers = { list };
+    const reply = await read();
+    assert.equal(reply.ok, true);
+    assert.equal(reply.items[0].name, '松林');
+    assert.ok(!Object.hasOwn(reply, 'downloads') && !JSON.stringify(reply).includes(admin));
+  }
 });
 
 test('a read-only snapshot counts the entire catalog and projects only eight stable, active-first rows', darwin, async t => {
@@ -164,6 +242,7 @@ test('production daemon serves glance only on the original private socket and is
     const summary = await ipc(control, admin);
     assert.equal(summary.daemonPid, child.pid);
     assert.equal(summary.total, 1);
+    assert.deepEqual(summary.downloads, idleDownloads);
     assert.deepEqual(summary.items, [{ name: '松林', core: 'vanilla', mcVersion: '26.3', state: 'stopped',
       playersOnline: null, playersMax: null, uptimeSeconds: null, tps: null }]);
     for (const path of ['desktop/glance', 'desktop.glance', 'admin/glance', 'watch/glance']) {
