@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -42,9 +42,15 @@ async function listen(t, server) {
 test('NeoForge metadata survives a real pre-TLS reset and mid-body disconnect with rotated pins, then checks SHA-1', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'metadata-tls-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  execFileSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-    '-keyout', 'fixture.key', '-out', 'fixture.crt', '-days', '1', '-subj', '/CN=localhost',
-    '-addext', 'subjectAltName=DNS:localhost'], { cwd: dir, stdio: 'pipe' });
+  // Both OpenSSL and the LibreSSL version on older macOS accept a config
+  // file. No system or browser trust store is modified.
+  await writeFile(join(dir, 'fixture.cnf'), [
+    '[req]', 'distinguished_name=dn', 'prompt=no', 'x509_extensions=ext',
+    '[dn]', 'CN=localhost', '[ext]', 'subjectAltName=DNS:localhost', '',
+  ].join('\n'));
+  execFileSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+    '-keyout', 'fixture.key', '-out', 'fixture.crt', '-days', '1', '-config', 'fixture.cnf'],
+  { cwd: dir, stdio: 'pipe' });
   const key = await readFile(join(dir, 'fixture.key'));
   const cert = await readFile(join(dir, 'fixture.crt'));
   const resetPort = await listen(t, createServer(socket => socket.destroy()));
