@@ -29,7 +29,7 @@ describe("R6 配对码 UI（Vitest，fixture/mock）", () => {
     await user.type(code, "PAIRCODE");
     await user.click(screen.getByRole("button", { name: "使用配对码登录" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith("scoped-token-123456"));
-    expect(pair).toHaveBeenCalledWith("PAIRCODE", "MC-001 Web（本机浏览器）");
+    expect(pair).toHaveBeenCalledWith("PAIRCODE", "方屿 Web（浏览器）");
     expect(code).toHaveValue("");
     expect(screen.queryByText("scoped-token-123456")).not.toBeInTheDocument();
   });

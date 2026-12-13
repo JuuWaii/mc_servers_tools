@@ -81,3 +81,15 @@ describe("Java runtime library", () => {
     expect(await screen.findByText("已取消安装")).toBeVisible();
   });
 });
+
+it("shows the manager's rebind reason and does not assume a system dispatcher on older managers", async () => {
+  const items = [
+    { ...runtime, needsRebind: true, rebindReason: "Intel 专用，请改用 arm64 Java。" },
+    { ...runtime, id: "old", needsRebind: true },
+  ];
+  const api = { listRuntimes: vi.fn(async () => ({ items, canManage: false })) };
+  render(<LibraryPage section="runtimes" api={api as unknown as ApiClient} meta={null} onNotify={vi.fn()} />);
+  expect(await screen.findByText("Intel 专用，请改用 arm64 Java。")).toBeVisible();
+  expect(screen.getByText(/该 Java 不再适合启动实例/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "选择官方 Java" })).toBeNull();
+});

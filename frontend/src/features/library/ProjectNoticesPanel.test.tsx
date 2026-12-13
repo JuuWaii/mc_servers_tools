@@ -11,7 +11,7 @@ it("describes project, distributed software, component publishers, and instance 
   render(<ProjectNoticesPanel />);
 
   const project = screen.getByRole("region", { name: "项目许可" });
-  expect(within(project).getByText("此版本的 MC-001 仓库没有单独的项目许可文件。")).toBeVisible();
+  expect(within(project).getByText("此版本的方屿源码仓库没有单独的项目许可文件。")).toBeVisible();
   const distributed = screen.getByRole("region", { name: "随应用分发的声明与许可" });
   expect(within(distributed).getByText("Contents/Resources/NOTICE")).toBeVisible();
   expect(within(distributed).getByText("Contents/Resources/runtime/LICENSE-node")).toBeVisible();

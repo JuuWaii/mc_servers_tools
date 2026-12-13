@@ -98,7 +98,7 @@ export function TokenGate({
     setPairing(true);
     setCode(""); // 立即清空一次性表单，避免在等待/失败时重放或误重试
     try {
-      const session = await pairSession(input, "MC-001 Web（本机浏览器）");
+      const session = await pairSession(input, "方屿 Web（浏览器）");
       onSubmit(session.token);
     } catch (caught) {
       setPairError(safePairError(caught));
@@ -113,7 +113,7 @@ export function TokenGate({
       <div className="token-gate__card">
         <div className="token-gate__brand">
           <ConsoleMark />
-          <span>MC-001 控制台</span>
+          <span>方屿 <span className="brand-english">BlockIsle</span></span>
         </div>
         <h1 className="token-gate__title">登录控制台</h1>
         {pairAvailable ? (

@@ -6,7 +6,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { InstallSession } from "../features/useInstallTask";
 import { ConfigSession, useConfigSession } from "../features/config/drafts";
 import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
-import { ConsoleMark } from "../components/WorldArt";
+import { ConsoleMark, Harbor } from "../components/WorldArt";
 import { Dialog } from "../components/dialog";
 import { ApiClient } from "../api/client";
 import { describeApiError } from "../api/errors";
@@ -20,6 +20,7 @@ import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage } from "../features/instances/InstancesPage";
 import { InstancePage } from "../features/instances/InstancePage";
+import { TransfersPage } from "../features/transfers/TransfersPage";
 import { LibraryPage } from "../features/library/LibraryPage";
 import { MarketplacePage } from "../features/marketplace/MarketplacePage";
 import { AiTranslationPanel, type AiFileReceipt } from "../features/ai/AiTranslationPanel";
@@ -27,7 +28,7 @@ import { SettingsPage } from "../features/settings/SettingsPage";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
 import { Button, Toast, type Tone } from "../components/primitives";
-import { IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
+import { IconDownload, IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
 import type { SseEventPayload } from "../api/types";
 
 const CONNECTION_LABEL: Record<string, string> = {
@@ -129,7 +130,7 @@ function BootScreen({ health }: { health: HealthResponse | null }) {
       <div className="gate-card">
         <div className="gate-card__brand">
           <ConsoleMark />
-          <span>MC-001 控制台</span>
+          <span>方屿 <span className="brand-english">BlockIsle</span></span>
         </div>
         <p className="gate-card__title">正在连接服务器管理服务…</p>
         <p className="gate-card__hint">
@@ -163,7 +164,7 @@ function ConnectionGate({
       <div className="gate-card">
         <div className="gate-card__brand">
           <ConsoleMark />
-          <span>MC-001 控制台</span>
+          <span>方屿 <span className="brand-english">BlockIsle</span></span>
         </div>
         <p className="gate-card__title">连接失败</p>
         <p className="gate-card__hint">
@@ -288,7 +289,7 @@ function AppShell({
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const modifier = event.metaKey || event.ctrlKey;
-      if (modifier && event.key.toLowerCase() === "k") {
+      if (!event.isComposing && !event.repeat && modifier && event.key.toLowerCase() === "k") {
         event.preventDefault();
         if (document.querySelector('[role="dialog"]:not(.palette)')) return;
         setPaletteOpen((open) => !open);
@@ -310,19 +311,24 @@ function AppShell({
       <header className="titlebar">
         <div className="titlebar__brand">
           <ConsoleMark />
-          <span className="brand-name">MC-001 控制台</span>
+          <span className="brand-name">方屿 <span className="brand-english">BlockIsle</span></span>
         </div>
         <div className="titlebar__center">
           <button className="nav-trigger icon-btn" type="button" aria-label="主导航" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
             <IconMenu size={19} />
           </button>
+          <span className="compact-brand" aria-hidden="true">方屿</span>
           <button type="button" className="search-trigger" aria-label="搜索实例、页面" onClick={() => setPaletteOpen(true)}>
             <IconSearch size={16} />
             <span>搜索实例、页面</span>
-            <kbd>⌘ K</kbd>
+            <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
           </button>
         </div>
         <div className="titlebar__actions">
+          <button type="button" className="transfer-trigger" aria-label="下载中心" title="下载中心"
+            aria-current={route.kind === "transfers" ? "page" : undefined} onClick={() => navigate({ kind: "transfers" })}>
+            <IconDownload size={18} /><span>下载中心</span>
+          </button>
           {emptyHome ? <Button variant="ghost" onClick={instancesReload}><IconRefresh size={15} /> 刷新</Button> :
             <Button variant="primary" onClick={() => setCreateOpen(true)} disabled={!canCreate || !loaded}
               disabledReason={!loaded ? "正在读取实例列表" : "当前会话无法创建实例"}>
@@ -331,7 +337,10 @@ function AppShell({
         </div>
       </header>
       <div className="body">
-        <aside className="sidebar" aria-label="侧栏">{navigation}</aside>
+        <aside className="sidebar" aria-label="侧栏">
+          {navigation}
+          <Harbor />
+        </aside>
         <Dialog open={menuOpen} title="主导航" onClose={() => setMenuOpen(false)}>
           <div className="mobile-navigation">{navigation}</div>
         </Dialog>
@@ -368,6 +377,7 @@ function AppShell({
               }}
             />
           ) : null}
+          {route.kind === "transfers" && <TransfersPage api={api} />}
           {route.kind === "library" ? (
             <LibraryPage section={route.section} downloadInstanceId={route.instanceId} api={api} meta={meta} instances={instancesState} reloadInstances={instancesReload} onNotify={(message) => notify(message)} />
           ) : null}
@@ -395,12 +405,15 @@ function AppShell({
       </div>
 
       <footer className="statusbar">
-        <span className="statusbar__item" title={health?.app}>MC-001 {meta.version ? `v${meta.version}` : ""}</span>
+        <span className="statusbar__item" title={health?.app}>方屿 {meta.version ? `v${meta.version}` : ""}</span>
         <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? (events.lastSeq != null ? `最近事件 #${events.lastSeq}` : undefined)}>
           <span className="conn-dot" aria-hidden="true" />
           {CONNECTION_LABEL[events.status] ?? events.status}
           {events.status === "reconnecting" ? `（第 ${events.attempt} 次）` : ""}
         </span>
+        {meta.localSession === true && <span className="statusbar__scope">
+          本机会话
+        </span>}
         <span className="statusbar__spacer" />
         <button
           type="button"
@@ -413,7 +426,7 @@ function AppShell({
         </button>
       </footer>
 
-      <CommandPalette meta={meta} open={paletteOpen} instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />
+      <CommandPalette currentId={route.kind === "instance" ? route.id : undefined} meta={meta} open={paletteOpen} instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />
       <CreateInstanceDialog
         open={createOpen}
         api={api}

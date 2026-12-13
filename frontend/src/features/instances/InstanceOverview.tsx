@@ -1,3 +1,4 @@
+import { javaRebindMessage } from "../library/javaRebind";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
 import { useEffect, useRef } from "react";
 import type { ApiClient } from "../../api/client";
@@ -45,9 +46,10 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
   </section>;
   const ready = data.eligibility === "ready" && !!data.receipt && missing.length === 0;
   const operate = canOperate(meta);
-  return <section className="launch-checks" aria-label="开服准备">
+  return <section className="launch-checks" data-ready={ready} aria-label="开服准备">
     <div className="instance-line">
       <h2 className="section-title">{ready ? "启动条件已核对" : "开服准备"}</h2>
+      {missing.length > 0 && <span className="launch-checks__count">{missing.length} 项待处理</span>}
       <Button variant="ghost" onClick={() => void refresh()}>重新检查</Button>
     </div>
     {!operate ? <p className="section-hint">当前会话为只读，请联系有操作权限的管理员。</p>
@@ -57,10 +59,11 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
     {missing.map(({ code }) => {
       if (code === "EULA_CONSENT_PRESENT") return <LocalEulaInstructions key={code} instanceId={instance.id}
         compact allowConfirmation={operate && meta.localSession !== false} busy={loading} onRefresh={refresh} />;
+      const rebind = code === "JAVA_BINDING_READY" ? javaRebindMessage(instance.javaBinding, missing) : null;
       const action = repairFor(code);
       const run = action && repairs[action];
       return <div className="instance-line launch-checks__step" key={code}>
-        <span>{requirements[code] ?? "另有启动条件尚未满足，请检查实例状态"}</span>
+        <span>{rebind ?? requirements[code] ?? "另有启动条件尚未满足，请检查实例状态"}</span>
         {action && run ? <Button onClick={run}>{repairLabel[action]}</Button>
           : operate && action ? <span className="section-hint">请在有权限的管理器中处理</span> : null}
       </div>;

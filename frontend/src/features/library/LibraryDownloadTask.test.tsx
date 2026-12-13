@@ -23,8 +23,10 @@ it("reconciles a lost POST, survives a lost status read and a long transfer with
   render(<JavaLibraryDownload api={api as unknown as ApiClient} reload={reload} />);
   await advance(0);
   fireEvent.change(screen.getByRole("combobox", { name: "Java 主版本" }), { target: { value: "17" } });
+  expect(screen.getByRole("combobox", { name: "macOS 架构" })).toHaveValue("arm64");
   const review = screen.getByRole("button", { name: "核对 Java 发行包" });
   fireEvent.click(review);
+  expect(api.planJavaLibrary).toHaveBeenCalledWith(17, "arm64");
   await advance(0);
   fireEvent.click(screen.getByRole("button", { name: "下载并安装 Java" }));
   await advance(0);

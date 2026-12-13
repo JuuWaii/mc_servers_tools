@@ -1,11 +1,9 @@
-// Original isometric artwork. The same three visible faces are used for
-// the toolbar mark, tiny server islands and the larger empty-state scene.
+// 方块地景与各实例标记共用等距投影。
 type Palette = readonly [string, string, string];
 const stone: Palette = ["#a6b6c3", "#8095aa", "#526883"];
 const earth: Palette = ["#d5aa72", "#bc8559", "#956041"];
 const grass: Palette = ["#a6d873", "#75b45b", "#4e9458"];
 const pine: Palette = ["#60b792", "#38997e", "#236d67"];
-const blue: Palette = ["#54acf8", "#247fe1", "#1454ac"];
 
 function Block({ x, y, radius, height, colors }: {
   x: number; y: number; radius: number; height: number; colors: Palette;
@@ -19,12 +17,7 @@ function Block({ x, y, radius, height, colors }: {
 }
 
 export function ConsoleMark() {
-  return <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
-    <Block x={18} y={20} radius={16} height={6} colors={blue} />
-    <Block x={18} y={11} radius={16} height={6} colors={blue} />
-    <path d="M9 10.5l9-4.5 9 4.5-4 2-5-2.5-5 2.5z" fill="#fff" />
-    <path d="M24 24.5l5-2.5" stroke="#b2f7dc" strokeWidth="2" />
-  </svg>;
+  return <img className="brand-mark" src="./blockisle.png" width="44" height="44" alt="" />;
 }
 
 function Tree({ x, y, scale = 1 }: { x: number; y: number; scale?: number }) {
@@ -107,5 +100,56 @@ export function WorldArt() {
     <Block x={79} y={171} radius={7} height={6} colors={stone} />
     <Block x={251} y={178} radius={5} height={5} colors={stone} />
     <g fill="#fff6ba"><path d="M122 107h4v4h-4zm7 4h4v4h-4zm85 5h4v4h-4zm-4-5h3v3h-3z" /></g>
+  </svg>;
+}
+
+// 导航底部的滨水小屋在空间不足时自然收起。
+export function Harbor() {
+  return <svg className="harbor" viewBox="0 0 240 112" aria-hidden="true">
+    <circle cx="170" cy="24" r="13" fill="#f8d48c" />
+    <path fill="#91d3c5" opacity=".54" d="M40 14h3v3h-3zm46 7h2v2h-2zm44-16h2v2h-2zm84 15h2v2h-2zM116 35h22v-3h-12v-3h-5v3h-5z" />
+    <path fill="#356864" d="M0 60l58-31 42 22 24-12 21 11 55-25 40 19v41H0z" />
+    <path fill="#1b5352" d="M0 48l26-12 68 33 35-18 28 12 83-41v60H0z" />
+    <path fill="#407d76" d="M0 74h240v38H0z" />
+    <path fill="#245d59" d="M0 78h88l21 7h106l25-5v32H0z" />
+    <path fill="#6eb6a4" d="M80 80h37v2H80zm29 13h16v2h-16zm16-5h35v1h-35zm-95 9h24v1H30zm35-6h5v2h-5z" />
+    <path fill="#ffd891" d="M163 76h14v2h-14zm4 4h14v2h-14zm-5 4h10v1h-10zm3 7h7v1h-7zm-8 6h9v1h-9z" />
+    <path fill="#123e3e" d="M0 62l61-5 34 16-22 9H0zm240 2-39 7-17 7 19 4h37z" />
+    <path fill="#77bd94" d="M34 59l32-4 29 14-29 7-34-11z" />
+    <path fill="#27615b" d="M32 65l34 11 29-7v5l-29 7-34-11z" />
+    <path fill="#d0935b" d="M43 48l18-8 16 10v14l-17 6-17-6z" />
+    <path fill="#8d5840" d="M60 57l17-7v14l-17 6z" />
+    <path fill="#0c3334" d="M38 49l13-14 19 6 12 12-22 6-10-12-6 6z" />
+    <path fill="#438578" d="M38 49l13-14 19 6-12 13z" />
+    <path fill="#ffe297" d="M64 59l5-2v6l-5 2zm7-3 4-1v6l-4 1zm-22 0 5 2v6l-5-2z" />
+    {[ [14, 75, 1.1], [31, 72, .74], [84, 63, .47], [206, 75, .5], [225, 74, .87], [178, 113, .55], [202, 113, .82], [233, 111, 1.3], [5, 114, .81] ].map(([x, y, scale], i) =>
+      <g key={i} transform={`translate(${x} ${y}) scale(${scale})`}>
+        <path fill={i < 5 ? "#103937" : "#092f30"} d="M-3 0v-8h-14l9-16h-6l9-15h-5L0-59l10 20H5l9 15H8l9 16H3v8z" />
+        <path fill="#317a69" d="M0-59v12l-10 8zm0 19v8l-14 8zm0 13v10l-17 9z" />
+      </g>)}
+    <path fill="#0a3031" d="M0 105l22-3 38 10H0zm122 7 67-11 51-10v21z" />
+  </svg>;
+}
+
+export function MarketArt() {
+  return <svg className="market-art" viewBox="0 0 184 118" aria-hidden="true">
+    <path fill="currentColor" d="M4 28h12v-8h16v5h9v5H4zm125-9h11v-8h14v5h15v6h-40zM5 87l77-39 98 44-64 25-69-11z" />
+    <Block x={92} y={72} radius={60} height={10} colors={stone} />
+    <Block x={92} y={68} radius={61} height={7} colors={pine} />
+    <Tree x={46} y={61} scale={0.87} />
+    <Tree x={143} y={63} scale={0.65} />
+    <Block x={95} y={62} radius={39} height={12} colors={earth} />
+    <path d="M60 65V36m36 46V53m34 11V36" fill="none" stroke="#694b3b" strokeWidth="5" />
+    <Block x={84} y={56} radius={9} height={8} colors={grass} />
+    <Block x={103} y={59} radius={9} height={8} colors={["#ffe594","#e5a542","#b8812e"]} />
+    <path d="M51 35l20-10 19-21 44 22 6 20-44 12z" fill="#1b655c" />
+    {[0, 1, 2, 3, 4].map(i => <g key={i} transform={`translate(${i * 9} ${i * 4.5})`}>
+      <path d="M51 35L90 4l9 4.5-39 31Z" fill={i % 2 ? "#fff3cf" : "#5ed6b3"} />
+      <path d="M51 35l9 4.5v7L51 42z" fill={i % 2 ? "#f1c783" : "#188a74"} />
+    </g>)}
+    <Block x={52} y={72} radius={12} height={13} colors={earth} />
+    <Block x={52} y={70} radius={13} height={5} colors={["#ffe2a8","#f6b867","#b57736"]} />
+    <Block x={138} y={76} radius={9} height={9} colors={pine} />
+    <path fill="#f4c469" d="M22 50h4v4h-4zm139 1h5v5h-5zM74 9h3v3h-3z" />
   </svg>;
 }

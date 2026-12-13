@@ -1,6 +1,8 @@
 // 单实例工作区：概览（真实数据）+ 页签能力门禁 + R10 Java 绑定 + R11 隔离与信任边界。
 import { coreLabel } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
+import { javaRebindMessage } from "../library/javaRebind";
+import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
 import { useStartupCheck, type Repairs } from "./useStartupCheck";
@@ -24,20 +26,12 @@ import type { ApiClient } from "../../api/client";
 import { useCallback, useEffect, useState } from "react";
 import { useInstanceMenu, type InstanceMenuAction } from "./instanceMenu";
 import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
-import { IconChevronRight, IconRefresh } from "../../components/icons";
+import { ServerIsland } from "../../components/WorldArt";
+import { IconArchive, IconCoffee, IconCube, IconRefresh, IconChevronRight, IconSliders, IconServers } from "../../components/icons";
 import { Tabs } from "../../components/tabs";
 import { Button } from "../../components/primitives";
+import { TAB_LABEL, canOpenTab } from "./instanceTabs";
 import "./instance-workspace.css";
-
-const TAB_LABEL: Record<TabId, string> = {
-  overview: "概览",
-  console: "玩家与终端",
-  components: "组件",
-  config: "配置",
-  properties: "服务器属性",
-  archive: "存档",
-  tasks: "任务",
-};
 
 const TAB_DISABLED_REASON: Record<TabId, string> = {
   overview: "",
@@ -52,6 +46,7 @@ const TAB_DISABLED_REASON: Record<TabId, string> = {
 const SECTION_TARGETS = {
   core: "instance-core-title",
   java: "instance-java-title",
+  client: "instance-client-title",
   players: "online-players-title",
   logs: "instance-logs-title",
 };
@@ -110,25 +105,7 @@ export function InstancePage({
     }
   }, [section, tab, onTabChange]);
 
-  const capabilityOf = (candidate: TabId): boolean => {
-    if (!meta) return false;
-    switch (candidate) {
-      case "console":
-        return meta.capabilities.logs || meta.capabilities.console;
-      case "properties":
-        return meta.capabilities.serverProperties === true;
-      case "config":
-        return meta.capabilities.config === true && meta.capabilities.files === true;
-      case "archive":
-        return Boolean(meta.capabilities.backups || meta.capabilities.actions?.save || meta.capabilities.schedules?.save);
-      case "components":
-        return meta.capabilities.components?.list === true;
-      case "tasks":
-        return meta.capabilities.instanceTasks === true;
-      default:
-        return false;
-    }
-  };
+  const capabilityOf = (candidate: TabId) => canOpenTab(meta, candidate);
 
   const menuActions: InstanceMenuAction[] = ["overview"];
   if (capabilityOf("console")) menuActions.push("players");
@@ -182,6 +159,7 @@ export function InstancePage({
   }
 
   const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
+  const rebind = javaRebindMessage(instance.javaBinding, check.loading ? undefined : check.data?.checks);
   const operate = canOperate(meta);
   const running = instance.state === "running";
   const launchable = instance.state === "stopped" || instance.state === "crashed";
@@ -215,6 +193,7 @@ export function InstancePage({
 
       <header className="instance-header">
         <div className="instance-header__main">
+          <ServerIsland id={instance.id} />
           <div className="instance-header__title-row">
             <h1 id="instance-title" className="page__title" title={instance.name}>
               {instance.name}
@@ -282,34 +261,37 @@ export function InstancePage({
             {repairs.tasks && <Button variant="ghost" onClick={repairs.tasks}>查看任务</Button>}
           </nav>}
           {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
+          {meta?.canOperateInstances && <div id={SECTION_TARGETS.client} tabIndex={-1}>
+            <ClientPack key={instance.id} instance={instance} />
+          </div>}
           <div className="instance-settings">
             {!restoreBlocked && meta?.capabilities.core?.plan && <details className="instance-fold">
-              <summary id={SECTION_TARGETS.core}>核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
+              <summary id={SECTION_TARGETS.core}><IconCube />核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
               <CorePanel hasReceipt={!!check.data?.receipt} api={api} meta={meta} instance={instance} onNotify={onNotify} onTask={task => {
                 setTaskRevision(task.id + task.state);
                 if (task.state === "succeeded") refresh();
               }} />
             </details>}
             <details className="instance-fold">
-              <summary id={SECTION_TARGETS.java}>Java 绑定 <span>{instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
-              <JavaBindingPanel meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
+              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{rebind ? "需重新绑定" : instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
+              <JavaBindingPanel rebind={rebind} meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
             </details>
             {meta?.capabilities.instanceMemory && <details className="instance-fold">
-              <summary id="instance-memory-fold">内存设置</summary>
+              <summary id="instance-memory-fold"><IconSliders />内存设置</summary>
               <InstanceMemoryPanel key={instance.id} api={api} instance={instance} />
             </details>}
             {!restoreBlocked && meta?.capabilities.migrations && <details className="instance-fold">
-              <summary id="instance-migration-fold">版本迁移与回退</summary>
+              <summary id="instance-migration-fold"><IconArchive />版本迁移与回退</summary>
               <MigrationPanel api={api} meta={meta} instance={instance}
                 onPublished={() => { refresh(); onNotify("核心迁移已发布"); }}
                 onRolledBack={() => { refresh(); onNotify("旧核心与存档已恢复"); }} />
             </details>}
             {!running && <details className="instance-fold">
-              <summary>运行指标</summary>
+              <summary><IconServers />运行指标</summary>
               <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />
             </details>}
             <details className="instance-fold">
-              <summary>实例信息与诊断</summary>
+              <summary><IconServers />实例信息与诊断</summary>
           <p className="instance-header__id">
             实例 ID：<code>{instance.id}</code>
             <Button variant="ghost" onClick={() => void copy(instance.id, "实例 ID")} title="复制实例 ID">
@@ -418,7 +400,8 @@ export function InstancePage({
       <DeleteInstanceDialog key={instance.nameEtag} open={deleteOpen} api={api} instance={instance}
         onClose={() => setDeleteOpen(false)}
         onDeleted={result => onDeleted(result.purged ? "实例与数据已永久删除。" : "实例已删除，数据保留在归档回收目录。")} />
-      <BindingDialog open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
+      <BindingDialog warning={rebind && instance.javaBinding ? { id: instance.javaBinding.runtimeId, message: rebind } : undefined}
+        open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
         onSaved={message => { onNotify(message); setTaskRevision(String(Date.now())); refresh(); }} />
     </section>
   );
@@ -434,6 +417,7 @@ function Fact({ label, value, mono = false }: { label: string; value: string; mo
 }
 
 function JavaBindingPanel({
+  rebind,
   meta,
   instance,
   onOpenDialog,
@@ -441,6 +425,7 @@ function JavaBindingPanel({
 }: {
   meta: Meta | null;
   instance: InstanceDetail;
+  rebind: string | null;
   onOpenDialog: () => void;
   onNotify: (message: string) => void;
 }) {
@@ -465,6 +450,9 @@ function JavaBindingPanel({
           运行中与下次启动不一致：运行中实例的 Java 版本固定，切换只影响下一次启动。
         </p>
       ) : null}
+      {rebind && <p className="binding-grid__note binding-grid__note--warning" role="status">
+        {rebind}
+      </p>}
       <div className="binding-grid__actions">
         <Button variant="secondary" onClick={onOpenDialog} disabled={!capability} disabledReason={"当前会话无法更改 Java 绑定"}>
           更改 Java 绑定

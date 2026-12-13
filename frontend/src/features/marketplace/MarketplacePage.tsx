@@ -4,7 +4,8 @@ import type { ApiClient } from "../../api/client";
 import type { ComponentPlan, InstanceSummary, SourceSearchResult } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
-import { IconArchive, IconSearch } from "../../components/icons";
+import { MarketArt, ServerIsland } from "../../components/WorldArt";
+import { IconSearch, IconStore, IconX } from "../../components/icons";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 import type { MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
@@ -65,6 +66,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
   const [loader, setLoader] = useState<MarketplacePackLoader | "">("");
   const [verifyRelease, setVerifyRelease] = useState(false);
   const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
+  const queryField = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState<MarketplaceSearch | null>(null);
   const [choice, setChoice] = useState<Choice | null>(null);
@@ -128,6 +130,15 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
     setPreviousOffsets([]);
   }
 
+  function resetFilters() {
+    clearSearch();
+    setQuery("");
+    setInstanceId("");
+    setGameVersion("");
+    setLoader("");
+    queryField.current?.focus();
+  }
+
   function requestSearch(event: FormEvent) {
     event.preventDefault();
     if (searchUnavailable) return;
@@ -145,7 +156,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
   return (
     <section ref={wrapper} hidden={!active} className="page marketplace-page" aria-labelledby="marketplace-title">
       <header className="page__header">
-        <h1 className="page__title" id="marketplace-title" ref={heading} tabIndex={-1}>资源市场</h1>
+        <h1 className="page__title" id="marketplace-title" ref={heading} tabIndex={-1}><IconStore size={22} />资源市场</h1>
         <div className="marketplace-modes" role="group" aria-label="市场来源">
           <button type="button" className="marketplace-mode"
             aria-pressed={sourceMode === "official"} onClick={() => setSourceMode("official")}>Modrinth</button>
@@ -175,11 +186,13 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
         ) : null}
         <form onSubmit={requestSearch} className="marketplace-search form">
           <div className="marketplace-searchbar">
-            <label className="marketplace-query">
+            <div className="marketplace-query">
               <IconSearch size={18} />
-              <span className="sr-only">搜索名称</span>
-              <input value={query} maxLength={120} onChange={event => { setQuery(event.target.value); clearSearch(); }} placeholder="输入资源名称，或留空浏览" />
-            </label>
+              <label htmlFor="marketplace-name" className="sr-only">搜索名称</label>
+              <input id="marketplace-name" ref={queryField} value={query} maxLength={120} onChange={event => { setQuery(event.target.value); clearSearch(); }} placeholder="输入资源名称，或留空浏览" />
+              {query && <button type="button" className="icon-btn" aria-label="清空搜索词"
+                onClick={() => { setQuery(""); clearSearch(); queryField.current?.focus(); }}><IconX /></button>}
+            </div>
             <Button type="submit" variant="primary" disabled={searchUnavailable}>搜索 Modrinth</Button>
           </div>
           <div className="marketplace-filters">
@@ -221,12 +234,16 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
               </>
             ) : null}
           </div>
-          <p className="field-hint">
-            {selectedInstance
-              ? `按 Minecraft ${selectedInstance.mcVersion} · ${instancePlatform(selectedInstance)} 筛选。`
-              : browsePack ? "" : "选择目标实例后按 Minecraft 版本和加载器筛选。"}
-            {kind === "modpack" ? " 整合包导入为独立新实例。" : " 安装时目标实例须已停止。"}
-          </p>
+          <div className="marketplace-context">
+            <p className="field-hint">
+              {selectedInstance
+                ? `按 Minecraft ${selectedInstance.mcVersion} · ${instancePlatform(selectedInstance)} 筛选。`
+                : browsePack ? "" : "选择目标实例后按 Minecraft 版本和加载器筛选。"}
+              {kind === "modpack" ? " 整合包导入为独立新实例。" : " 安装时目标实例须已停止。"}
+            </p>
+            {(query || instanceId || gameVersion || loader) &&
+              <button type="button" className="linkish" onClick={resetFilters}>清空搜索和筛选</button>}
+          </div>
           {invalidVersion ? <p className="form-error" id="marketplace-mcversion-hint">Minecraft 版本格式如 1.21.4。</p> : null}
           {kind !== "modpack" ? <label className="checkline marketplace-verify">
             <input type="checkbox" checked={verifyRelease} onChange={event => { setVerifyRelease(event.target.checked); clearSearch(); }} />
@@ -235,9 +252,19 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
         </form>
         {!search && !installs.attempts.length ? (
           <div className="marketplace-idle">
-            <IconArchive size={36} />
-            <h2>查找服务端资源</h2>
-            <p>{kind === "modpack" ? "选择兼容版本，或直接搜索整合包。" : "选择已有实例，再搜索适用的模组或插件。"}</p>
+            <MarketArt />
+            <h2>{kind === "modpack" ? "查找整合包" : `查找服务端${KIND_LABEL[kind]}`}</h2>
+            {selectedInstance ? <p>已选「{selectedInstance.name}」。点击搜索后查询 Modrinth，安装前可核对版本与来源。</p>
+              : <p>{kind === "modpack" ? "可按实例筛选兼容版本，也可留空搜索，浏览全部整合包。"
+                : instances.length ? "先选择要安装到的实例，再按版本和加载器查找。" : "请先创建实例，或向管理员申请已有实例的访问权限。"}</p>}
+            {!instanceId && instances.length > 0 && <div className="marketplace-targets" role="group" aria-label="快速选择实例">
+              {instances.slice(0, 3).map(item => <button type="button" key={item.id} title={item.name}
+                aria-label={`${kind === "modpack" ? "按实例筛选" : "选为安装目标"} ${item.name}`}
+                onClick={() => { setInstanceId(item.id); clearSearch(); queryField.current?.focus(); }}>
+                <ServerIsland id={item.id} />
+                <span><strong>{item.name}</strong>{instancePlatform(item)} · {item.mcVersion}</span>
+              </button>)}
+            </div>}
           </div>
         ) : null}
         {search && state.status === "success" && response && !result ? <Banner tone="warning">目标实例有变更，请重新搜索。</Banner> : null}

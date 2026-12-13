@@ -23,6 +23,7 @@ describe("hash 路由", () => {
     const routes = [
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "core" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "java" } },
+      { kind: "instance", id: "abc", tab: "overview", focus: { kind: "client" } },
       { kind: "instance", id: "abc", tab: "console", focus: { kind: "players" } },
       { kind: "instance", id: "abc", tab: "console", focus: { kind: "log", seq: 129 } },
       { kind: "instance", id: "abc", tab: "tasks", focus: { kind: "task", id: task } },
@@ -31,6 +32,12 @@ describe("hash 路由", () => {
     expect(parseHash("#/instance/abc/console/logs/0")).toEqual({ kind: "instance", id: "abc", tab: "console", focus: { kind: "logs" } });
     expect(parseHash("#/instance/abc/tasks/invalid")).toEqual({ kind: "instance", id: "abc", tab: "tasks" });
     expect(parseHash("#/instance/%invalid/tasks")).toEqual({ kind: "instances" });
+  });
+
+  it("下载中心固定入口不接受外部参数", () => {
+    expect(routeToHash({ kind: "transfers" })).toBe("#/transfers");
+    expect(parseHash("#/transfers")).toEqual({ kind: "transfers" });
+    expect(parseHash("#/transfers?target=anything")).toEqual({ kind: "transfers" });
   });
 
   it("资源库与设置", () => {

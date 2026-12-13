@@ -5,12 +5,13 @@ import type { ImportInboxResponse, ImportInspectResponse, ImportSetupEnvelope, I
 import { ApiError } from "../../api/errors";
 import type { AsyncState } from "../../app/hooks";
 import { useAsync } from "../../app/hooks";
-import { LIBRARY_SECTIONS, routeToHash, type LibrarySection } from "../../app/router";
+import { LIBRARY_SECTIONS, navigate, routeToHash, type LibrarySection } from "../../app/router";
 import { Banner, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import { Button } from "../../components/primitives";
-import { IconRefresh } from "../../components/icons";
+import { IconArchive, IconCoffee, IconCube, IconImport, IconRefresh, IconShield } from "../../components/icons";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
+import { javaRebindMessage } from "./javaRebind";
 import { JavaRuntimeSetup } from "./JavaRuntimeSetup";
 import { JavaLibraryDownload } from "./JavaLibraryDownload";
 import { CoreLibraryPanel } from "./CoreLibraryPanel";
@@ -20,10 +21,18 @@ import { ProjectNoticesPanel } from "./ProjectNoticesPanel";
 import { LIBRARY_TITLES } from "./library-sections";
 import "./library.css";
 
+const SECTION_ICONS = {
+  runtimes: IconCoffee,
+  cores: IconCube,
+  sources: IconArchive,
+  imports: IconImport,
+  licenses: IconShield,
+};
+
 const SECTION_DETAIL: Record<LibrarySection, string> = {
   runtimes: "下载、登记和管理供实例绑定的 Java 运行时。",
-  cores: "选择核心版本和构建，下载到共享缓存，也可前往匹配实例准备核心。",
-  sources: "查看程序使用的下载来源，以及当前实例已记录的文件与校验信息。",
+  cores: "下载到共享缓存，或前往匹配的实例安装核心。",
+  sources: "按实例查看已下载的文件、发布来源与校验信息。",
   imports: "从整合包或服务器目录创建实例。先预检，再确认导入。",
   licenses: "查看应用附带的声明、第三方许可证和使用条款。",
 };
@@ -59,6 +68,7 @@ export function LibraryPage({
 }
 
 function LibraryFrame({ section, actions, children }: { section: LibrarySection; actions?: ReactNode; children: ReactNode }) {
+  const TitleIcon = SECTION_ICONS[section];
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     title.current?.focus();
@@ -69,18 +79,21 @@ function LibraryFrame({ section, actions, children }: { section: LibrarySection;
       <header className="page__header">
         <div>
           <h1 id="library-title" className="page__title" ref={title} tabIndex={-1}>
-            {LIBRARY_TITLES[section]}
+            <TitleIcon size={22} />{LIBRARY_TITLES[section]}
           </h1>
           <p className="page__subtitle">{SECTION_DETAIL[section]}</p>
         </div>
-        {actions ? <div className="page__actions">{actions}</div> : null}
+        <div className="page__actions">
+          <label className="library-subnav">
+            资源库
+            <select className="field__input" aria-label="切换资源库页面" value={section}
+              onChange={event => navigate({ kind: "library", section: event.target.value as LibrarySection })}>
+              {LIBRARY_SECTIONS.map(item => <option key={item} value={item}>{LIBRARY_TITLES[item]}</option>)}
+            </select>
+          </label>
+          {actions}
+        </div>
       </header>
-
-      <nav className="library-subnav" aria-label="资源库页面">
-        {LIBRARY_SECTIONS.map(item => <a key={item} href={routeToHash({ kind: "library", section: item })}
-          aria-current={section === item ? "page" : undefined} className="btn btn--secondary">{LIBRARY_TITLES[item]}</a>)}
-      </nav>
-
       {children}
     </section>
   );
@@ -509,7 +522,8 @@ function RuntimeTable({
     return (
       <EmptyState
         title="尚未登记 Java 运行时"
-        description="可登记本机 Java 或从本地归档安装托管运行时。"
+        description={state.data?.canDownload ? "先在上方下载与服务器 Mac 架构匹配的官方 Java，再到实例中绑定。"
+          : state.data?.canManage ? "可登记匹配本机架构的 JDK，或从本地归档安装。" : "请联系管理员准备匹配服务器架构的 Java。"}
       />
     );
   }
@@ -544,7 +558,12 @@ function RuntimeTable({
                 </details>
               </td>
               <td>
-                {runtime.needsRebind ? "需重新登记并绑定" : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
+                {javaRebindMessage(runtime) ? <div className="rebind-notice">
+                  <strong>需重新绑定</strong>
+                  <p>{javaRebindMessage(runtime)}</p>
+                  {state.data?.canDownload && <button className="linkish" type="button"
+                    onClick={() => document.getElementById("library-java-download")?.focus()}>选择官方 Java</button>}
+                </div> : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
                   runtime.state ? RUNTIME_STATES[runtime.state] : "未提供"}
                 {runtime.pinnedByUser || runtime.pinned ? <span className="cell-sub">已锁定</span> : null}
                 <span className="cell-sub">引用 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>

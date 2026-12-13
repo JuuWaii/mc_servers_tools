@@ -62,3 +62,17 @@ it("resolves recent IDs only against the currently authorized instance list", ()
   rerender({ id: a.id, list: [] });
   expect(result.current).toEqual([]);
 });
+
+it("sorts only the visible list without refetching or reordering the source records", async () => {
+  const user = userEvent.setup();
+  const items = [item("二号", "running"), item("一号", "crashed"), item("三号", "stopped")];
+  const { getInstanceMetrics } = display(items);
+  const order = screen.getByRole("combobox", { name: "实例排序" });
+  await user.selectOptions(order, "attention");
+  expect(screen.getAllByRole("listitem")[0]).toHaveTextContent("一号");
+  await user.selectOptions(order, "running");
+  expect(screen.getAllByRole("listitem")[0]).toHaveTextContent("二号");
+  expect(getInstanceMetrics).toHaveBeenCalledTimes(1);
+  expect(items.map(value => value.name)).toEqual(["二号", "一号", "三号"]);
+  expect(screen.queryByRole("button", { name: /任务记录/ })).toBeNull();
+});

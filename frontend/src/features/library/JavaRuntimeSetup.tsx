@@ -119,7 +119,7 @@ export function JavaRuntimeSetup({ api, reload }: { api: ApiClient; reload: () =
         <form className="form" onSubmit={(event) => { event.preventDefault(); if (consent && javaPath.trim() && !importing) void importJava(); }}>
           <label className="field">
             <span className="field__label">Java 可执行文件的绝对路径</span>
-            <input className="field__input mono" required value={javaPath} placeholder="/usr/bin/java"
+            <input className="field__input mono" required value={javaPath} placeholder="…/Contents/Home/bin/java"
               disabled={importing} onChange={(event) => { setJavaPath(event.target.value); setConsent(false); }} />
           </label>
           <label className="checkline">
