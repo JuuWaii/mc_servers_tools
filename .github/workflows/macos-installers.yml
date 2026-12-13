@@ -43,6 +43,7 @@ jobs:
           test "$(uname -m)" = "$MC001_INSTALLER_ARCH"
           node --test --test-concurrency=1 \
             tests/release/public-docs.test.mjs tests/release/update.test.mjs tests/release/glance.test.mjs tests/release/file-selection.test.mjs \
+            tests/release/create-image.test.mjs \
             backend/tests/watch-http.test.js backend/tests/watch-sampling.test.js backend/tests/desktop-glance.test.js \
             backend/tests/migration-trial-port.test.js \
             backend/tests/client-pack.test.js backend/tests/transfers.test.js \

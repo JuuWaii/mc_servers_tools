@@ -28,11 +28,13 @@ if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
   exit 2
 fi
 
+source "$shell_dir/create-image.sh"
+image_tool="$(blockisle_image_tool)"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/mc001-installer.XXXXXX")"
 mounted=0
 cleanup() {
   if [ "$mounted" -eq 1 ]; then
-    hdiutil detach "$scratch/mount" >/dev/null || return
+    detach_blockisle_image "$scratch/mount" "$image_tool" >/dev/null || return
   fi
   rm -rf -- "$scratch"
 }
@@ -95,16 +97,15 @@ cat > "$scratch/image/安装说明.txt" <<EOF
 从 MC-001 升级时，方屿会沿用原来的本机数据目录。请先备份重要世界，避免交替启动两个版本。
 本构建仅使用临时签名（ad hoc），没有 Developer ID 签名，未经 Apple 公证。请从项目的 GitHub Releases 页面下载并核对 SHA-256。
 EOF
-hdiutil create -volname "方屿 BlockIsle $version · 拖至应用程序" -srcfolder "$scratch/image" \
-  -format UDZO -ov "$scratch/artifact/$dmg"
+create_blockisle_image "$scratch" "方屿 BlockIsle $version · 拖至应用程序" "$scratch/artifact/$dmg" "$image_tool"
 hdiutil verify "$scratch/artifact/$dmg"
-hdiutil attach "$scratch/artifact/$dmg" -readonly -nobrowse -mountpoint "$scratch/mount"
+attach_blockisle_image "$scratch/artifact/$dmg" "$scratch/mount" "$image_tool"
 mounted=1
 test "$(readlink "$scratch/mount/Applications")" = /Applications
 cmp "$scratch/image/安装说明.txt" "$scratch/mount/安装说明.txt"
 diff -qr "$app" "$scratch/mount/$app_name"
 node tests/release/verify-native-package.mjs "$scratch/mount/$app_name" "$arch"
-hdiutil detach "$scratch/mount"
+detach_blockisle_image "$scratch/mount" "$image_tool"
 mounted=0
 
 (cd "$scratch/artifact" && shasum -a 256 "$dmg" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
