@@ -27,17 +27,8 @@ import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, f
 import { IconChevronRight, IconRefresh } from "../../components/icons";
 import { Tabs } from "../../components/tabs";
 import { Button } from "../../components/primitives";
+import { TAB_LABEL, canOpenTab } from "./instanceTabs";
 import "./instance-workspace.css";
-
-const TAB_LABEL: Record<TabId, string> = {
-  overview: "概览",
-  console: "玩家与终端",
-  components: "组件",
-  config: "配置",
-  properties: "服务器属性",
-  archive: "存档",
-  tasks: "任务",
-};
 
 const TAB_DISABLED_REASON: Record<TabId, string> = {
   overview: "",
@@ -110,25 +101,7 @@ export function InstancePage({
     }
   }, [section, tab, onTabChange]);
 
-  const capabilityOf = (candidate: TabId): boolean => {
-    if (!meta) return false;
-    switch (candidate) {
-      case "console":
-        return meta.capabilities.logs || meta.capabilities.console;
-      case "properties":
-        return meta.capabilities.serverProperties === true;
-      case "config":
-        return meta.capabilities.config === true && meta.capabilities.files === true;
-      case "archive":
-        return Boolean(meta.capabilities.backups || meta.capabilities.actions?.save || meta.capabilities.schedules?.save);
-      case "components":
-        return meta.capabilities.components?.list === true;
-      case "tasks":
-        return meta.capabilities.instanceTasks === true;
-      default:
-        return false;
-    }
-  };
+  const capabilityOf = (candidate: TabId) => canOpenTab(meta, candidate);
 
   const menuActions: InstanceMenuAction[] = ["overview"];
   if (capabilityOf("console")) menuActions.push("players");

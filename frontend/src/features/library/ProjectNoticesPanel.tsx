@@ -17,7 +17,7 @@ export function ProjectNoticesPanel() {
     <div className="form">
       <section aria-labelledby="notices-project-title" className="form">
         <h2 id="notices-project-title" className="section-title">项目许可</h2>
-        <p>此版本的 MC-001 仓库没有单独的项目许可文件。</p>
+        <p>此版本的方屿源码仓库没有单独的项目许可文件。</p>
       </section>
 
       <section aria-labelledby="notices-distributed-title" className="form">

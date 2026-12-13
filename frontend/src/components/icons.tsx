@@ -215,3 +215,9 @@ export function IconMenu(props: IconProps) {
 export function IconMonitor(props: IconProps) {
   return <svg {...base(props)}><rect x="1.5" y="2" width="13" height="9" rx="1.5" /><path d="M8 11v3m-3 0h6" /></svg>;
 }
+
+export function IconDownload(props: IconProps) {
+  return <svg {...base(props)}>
+    <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5V11m-2.75-2.75L8 11l2.75-2.75" />
+  </svg>;
+}

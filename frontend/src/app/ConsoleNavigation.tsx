@@ -48,33 +48,36 @@ export function ConsoleNavigation({ route, meta, recent, close }: {
     </button>;
   }
   return <>
-    <nav className="sidebar__section" aria-label="服务器">
-      {link({ kind: "instances" }, "实例概览", <IconServers />)}
-      {link({ kind: "library", section: "imports" }, LIBRARY_TITLES.imports, <IconImport />)}
-    </nav>
-    {recent.length ? <nav className="sidebar__section" aria-label="最近使用">
-      <p className="sidebar__heading">最近使用</p>
-      {recent.map(item => <button type="button" key={item.id} className="side-item"
-        title={item.name} aria-current={currentId === item.id ? "page" : undefined}
-        onClick={() => { close(); navigate({ kind: "instance", id: item.id, tab: "overview" }); }}>
-        <span className={`side-item__dot side-item__dot--${item.state}`} aria-hidden="true" />
-        <span className="side-item__label">{item.name}</span>
-        <span className="side-item__meta">{item.port ?? "—"}</span>
-      </button>)}
-    </nav> : null}
-    <nav className="sidebar__section" aria-label="资源库">
-      <p className="sidebar__heading">资源库</p>
-      {meta.capabilities.marketplace ? link({ kind: "marketplace" }, "资源市场", <IconStore />) : null}
-      {link({ kind: "library", section: "cores" }, LIBRARY_TITLES.cores, <IconCube />)}
-      {link({ kind: "library", section: "runtimes" }, LIBRARY_TITLES.runtimes, <IconCoffee />)}
-      {link({ kind: "library", section: "sources" }, LIBRARY_TITLES.sources, <IconArchive />)}
-    </nav>
-    <nav className="sidebar__section" aria-label="工具与支持">
-      <p className="sidebar__heading">工具与支持</p>
-      {ai?.overlay || ai?.rollbackFile || (ai?.planFile && ai?.applyFile)
-        ? link({ kind: "ai" }, "汉化（AI）", <IconTranslate />) : null}
-      {link({ kind: "library", section: "licenses" }, LIBRARY_TITLES.licenses, <IconShield />)}
-    </nav>
+    <div className="sidebar__groups">
+      <nav className="sidebar__section" aria-label="服务器">
+        <p className="sidebar__heading">服务器</p>
+        {link({ kind: "instances" }, "实例概览", <IconServers />)}
+        {link({ kind: "library", section: "imports" }, LIBRARY_TITLES.imports, <IconImport />)}
+      </nav>
+      <nav className="sidebar__section" aria-label="资源库">
+        <p className="sidebar__heading">资源库</p>
+        {meta.capabilities.marketplace ? link({ kind: "marketplace" }, "资源市场", <IconStore />) : null}
+        {link({ kind: "library", section: "cores" }, LIBRARY_TITLES.cores, <IconCube />)}
+        {link({ kind: "library", section: "runtimes" }, LIBRARY_TITLES.runtimes, <IconCoffee />)}
+        {link({ kind: "library", section: "sources" }, LIBRARY_TITLES.sources, <IconArchive />)}
+      </nav>
+      <nav className="sidebar__section" aria-label="工具与支持">
+        <p className="sidebar__heading">工具与支持</p>
+        {ai?.overlay || ai?.rollbackFile || (ai?.planFile && ai?.applyFile)
+          ? link({ kind: "ai" }, "汉化（AI）", <IconTranslate />) : null}
+        {link({ kind: "library", section: "licenses" }, LIBRARY_TITLES.licenses, <IconShield />)}
+      </nav>
+      {recent.length ? <nav className="sidebar__section" aria-label="最近使用">
+        <p className="sidebar__heading">最近使用</p>
+        {recent.map(item => <button type="button" key={item.id} className="side-item"
+          title={item.name} aria-current={currentId === item.id ? "page" : undefined}
+          onClick={() => { close(); navigate({ kind: "instance", id: item.id, tab: "overview" }); }}>
+          <span className={`side-item__dot side-item__dot--${item.state}`} aria-hidden="true" />
+          <span className="side-item__label">{item.name}</span>
+          <span className="side-item__meta">{item.port ?? "—"}</span>
+        </button>)}
+      </nav> : null}
+    </div>
     <div className="sidebar__footer">{link({ kind: "settings" }, "设置", <IconGear />)}</div>
   </>;
 }

@@ -1,9 +1,9 @@
 /*
- * MC-001 原创 UI 设计令牌 v0.1（frontend，M0）
+ * 方屿 BlockIsle 界面设计令牌
  * 说明：
  *  - 与具体前端框架无关，直接映射 CSS 自定义属性；React 组件只消费这些变量。
  *  - 亮/暗双主题由 :root,[data-theme="light"] 与 [data-theme="dark"] 覆盖实现。
- *  - 文本/边框/状态色均需通过 tests/ui/check-contrast.mjs 的 WCAG 检查（证据见 tests/ui/evidence/）。
+ *  - 文字、控件与焦点色需要同时适配浅色与深色界面。
  *  - 颜色命名按语义（surface/text/status），不按明暗数值命名，便于主题切换与高对比模式扩展。
  */
 
@@ -41,15 +41,15 @@
 
   /* ---- 圆角 ---- */
   --radius-xs: 3px;
-  --radius-sm: 7px;
+  --radius-sm: 8px;
   --radius-md: 9px;
-  --radius-lg: 12px;
+  --radius-lg: 14px;
   --radius-pill: 999px;
 
   /* ---- 布局尺寸 ---- */
   --sidebar-width: 220px;
   --sidebar-width-collapsed: 56px;
-  --toolbar-height: 60px;
+  --toolbar-height: 64px;
   --statusbar-height: 32px;
   --row-height: 32px;
   --row-height-compact: 26px;
@@ -69,10 +69,10 @@
   --z-toast: 200;
 
   /* ---- 非文本装饰（不参与对比度硬性检查） ---- */
-  --color-overlay: rgba(12, 17, 24, 0.42);
+  --color-overlay: rgba(3, 22, 23, .47);
   --color-terminal-bg: #0E1116;
   --color-terminal-text: #D6DEE8;
-  --color-terminal-select: rgba(111, 168, 255, 0.28);
+  --color-terminal-select: rgba(92, 221, 192, 0.28);
 }
 
 /* ================= 亮色主题 ================= */
@@ -80,92 +80,104 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  --color-bg: #FFFFFF;
-  --color-sidebar: #F2F5F9;
-  --color-nav-selected: #DDEBFB;
-  --color-row-hover: #F5F9FE;
-  --color-cloud: #DFEDFA;
+  --color-bg: #F5F8F8;
+  --color-sidebar: #103F3F;
+  --rail-ink: #E8FBF7;
+  --rail-muted: #A4CBCA;
+  --rail-active: #C4F4E8;
+  --rail-active-ink: #064C44;
+  --shadow-panel: 0 2px 4px rgba(13, 62, 55, .035);
+  --shadow-button: 0 1px 2px rgba(13, 62, 55, .08);
+  --color-nav-selected: #D5EFE9;
+  --color-row-hover: #F0FAF7;
+  --color-cloud: #D4EAE8;
   --color-surface: #FFFFFF;
   --color-surface-raised: #FFFFFF;
-  --color-surface-subtle: #F3F6FA;
-  --color-surface-hover: #E7EDF4;
+  --color-surface-subtle: #F0F5F5;
+  --color-surface-hover: #E3EDEB;
 
-  --color-border: #D7DDE6;
-  --color-border-strong: #8997AA;
-  --color-divider: #E6EAF0;
+  --color-border: #CEDBD9;
+  --color-border-strong: #788F8C;
+  --color-divider: #DCE7E5;
 
-  --color-text-primary: #17283E;
-  --color-text-secondary: #4A5666;
-  --color-text-muted: #5E6B7C;
-  --color-text-disabled: #8A94A3;
+  --color-text-primary: #142F32;
+  --color-text-secondary: #3F5A5D;
+  --color-text-muted: #526B6D;
+  --color-text-disabled: #7A9191;
 
-  --color-accent: #1167C5;
-  --color-accent-hover: #0A56A9;
-  --color-accent-subtle: #E7F1FD;
+  --color-accent: #007466;
+  --color-accent-hover: #005D54;
+  --color-accent-subtle: #DFF4EF;
   --color-on-accent: #FFFFFF;
 
-  --color-focus: #1167C5;
+  --color-focus: #007466;
 
-  --color-success: #1A6B45;
-  --color-success-subtle: #E3F4EA;
-  --color-warning: #7D4C00;
-  --color-warning-subtle: #FBEED2;
-  --color-danger: #A82A20;
-  --color-danger-subtle: #FCE7E5;
-  --color-info: #1167C5;
-  --color-info-subtle: #E7F1FD;
+  --color-success: #167047;
+  --color-success-subtle: #DBF5E7;
+  --color-warning: #8B5105;
+  --color-warning-subtle: #FFF0D4;
+  --color-danger: #AF3029;
+  --color-danger-subtle: #FFE9E6;
+  --color-info: #007466;
+  --color-info-subtle: #DFF4EF;
 
-  --color-status-running: #1A6B45;
-  --color-status-starting: #7D4C00;
-  --color-status-stopped: #4A5666;
-  --color-status-crashed: #A82A20;
-  --color-status-unknown: #5E6B7C;
+  --color-status-running: #167047;
+  --color-status-starting: #8B5105;
+  --color-status-stopped: #3F5A5D;
+  --color-status-crashed: #AF3029;
+  --color-status-unknown: #526B6D;
 }
 
 /* ================= 暗色主题 ================= */
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --color-bg: #101721;
-  --color-sidebar: #141E2B;
-  --color-nav-selected: #1E3B59;
-  --color-row-hover: #1A2D40;
-  --color-cloud: #263B53;
-  --color-surface: #17212D;
-  --color-surface-raised: #1D2A38;
-  --color-surface-subtle: #1D2937;
-  --color-surface-hover: #28323F;
+  --color-bg: #0D191B;
+  --color-sidebar: #0A2224;
+  --rail-ink: #DCF4F2;
+  --rail-muted: #9BC1C0;
+  --rail-active: #16534E;
+  --rail-active-ink: #9FF4DE;
+  --shadow-panel: 0 2px 5px rgba(0, 0, 0, .1);
+  --shadow-button: 0 1px 2px rgba(0, 0, 0, .14);
+  --color-nav-selected: #1B4543;
+  --color-row-hover: #1D3737;
+  --color-cloud: #204044;
+  --color-surface: #152528;
+  --color-surface-raised: #192E30;
+  --color-surface-subtle: #1D3234;
+  --color-surface-hover: #2A4546;
 
-  --color-border: #2E3846;
-  --color-border-strong: #64748A;
-  --color-divider: #2A3747;
+  --color-border: #375254;
+  --color-border-strong: #719491;
+  --color-divider: #2B4346;
 
-  --color-text-primary: #E9EEF5;
-  --color-text-secondary: #B4BFCD;
-  --color-text-muted: #9AA6B5;
-  --color-text-disabled: #6C7889;
+  --color-text-primary: #ECF7F5;
+  --color-text-secondary: #B3CDCA;
+  --color-text-muted: #9AB6B4;
+  --color-text-disabled: #6B8888;
 
-  --color-accent: #78BBFF;
-  --color-accent-hover: #A2C7FF;
-  --color-accent-subtle: #193654;
-  --color-on-accent: #0A111C;
+  --color-accent: #68E0C7;
+  --color-accent-hover: #95EFDA;
+  --color-accent-subtle: #16423E;
+  --color-on-accent: #06342E;
 
-  --color-focus: #78BBFF;
+  --color-focus: #68E0C7;
 
-  --color-success: #57D197;
-  --color-success-subtle: #17311F;
-  --color-warning: #F0B64E;
-  --color-warning-subtle: #332613;
-  --color-danger: #FF9288;
-  --color-danger-subtle: #3A1D1A;
-  --color-info: #78BBFF;
-  --color-info-subtle: #193654;
+  --color-success: #72E2A9;
+  --color-success-subtle: #113E30;
+  --color-warning: #FFCA74;
+  --color-warning-subtle: #42321D;
+  --color-danger: #FF9A92;
+  --color-danger-subtle: #4A2526;
+  --color-info: #68E0C7;
+  --color-info-subtle: #16423E;
 
-  --color-status-running: #57D197;
-  --color-status-starting: #F0B64E;
-  --color-status-stopped: #B4BFCD;
-  --color-status-crashed: #FF9288;
-  --color-status-unknown: #9AA6B5;
+  --color-status-running: #72E2A9;
+  --color-status-starting: #FFCA74;
+  --color-status-stopped: #B3CDCA;
+  --color-status-crashed: #FF9A92;
+  --color-status-unknown: #9AB6B4;
 
   --color-terminal-bg: #0B0E13;
   --color-terminal-text: #D6DEE8;

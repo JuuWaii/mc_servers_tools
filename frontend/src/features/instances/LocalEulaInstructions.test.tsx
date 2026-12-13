@@ -7,7 +7,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it("provides the official link and directs browser users to the desktop", () => {
   render(<LocalEulaInstructions instanceId="fixture" busy={false} onRefresh={vi.fn()} />);
   expect(screen.getByRole("link", { name: "Minecraft 官方协议" })).toHaveAttribute("href", "https://www.minecraft.net/en-us/eula");
-  expect(screen.getByText(/用 MC-001 桌面应用确认/)).toBeInTheDocument();
+  expect(screen.getByText(/用 方屿桌面应用确认/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "确认 Minecraft EULA" })).not.toBeInTheDocument();
 });
 

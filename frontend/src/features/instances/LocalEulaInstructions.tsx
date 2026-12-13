@@ -10,7 +10,7 @@ const EULA_ERRORS: Partial<Record<string, string>> = {
   EULA_REQUIRED: "EULA 文件格式或位置无法核验。请检查实例目录后重试。",
   INSTANCE_BUSY: "实例正在执行其他操作。请稍候重试。",
   EULA_INSTANCE_BUSY: "请停止实例并完成正在进行的迁移，再确认协议。",
-  FORBIDDEN: "当前会话无法确认 EULA。请在运行该实例的 Mac 上打开 MC-001 桌面应用。",
+  FORBIDDEN: "当前会话无法确认 EULA。请在运行该实例的 Mac 上打开 方屿桌面应用。",
 };
 
 export function LocalEulaInstructions({ instanceId, onRefresh, busy, compact = false, allowConfirmation = true }: {
@@ -45,7 +45,7 @@ export function LocalEulaInstructions({ instanceId, onRefresh, busy, compact = f
   const content = <>
     <p>请阅读 <a href="https://www.minecraft.net/en-us/eula" target="_blank" rel="noreferrer">Minecraft 官方协议</a>。{bridge
       ? "阅读后，可为当前实例打开同意确认。"
-      : "请在运行此实例的 Mac 上用 MC-001 桌面应用确认。"}</p>
+      : "请在运行此实例的 Mac 上用 方屿桌面应用确认。"}</p>
     {bridge ? <Button variant="secondary" disabled={busy || confirming} onClick={() => void confirm()}>
       {confirming ? "等待确认…" : "确认 Minecraft EULA"}
     </Button> : null}{" "}
