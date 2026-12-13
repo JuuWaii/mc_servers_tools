@@ -18,6 +18,7 @@ export interface Transfer {
   files: { completed: number; total: number } | null;
   attempt: number;
   speed: number;
+  meter?: "starting" | "active" | "stalled" | null;
   eta: number | null;
   connections: number;
   resumedBytes: number;

@@ -33,6 +33,33 @@
   font-size: var(--text-lg);
   color: var(--color-text-primary);
 }
+.transfer-trend {
+  display: flex;
+  flex: 1 1 230px;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-3);
+  padding-inline: var(--space-2);
+}
+.transfer-trend__info {
+  flex: none;
+  display: grid;
+  gap: 2px;
+  text-align: end;
+  font-size: var(--text-xs, 12px);
+}
+.transfer-trend svg {
+  flex: 1 1 120px;
+  min-width: 70px;
+  max-width: 380px;
+  height: 38px;
+  color: var(--color-accent);
+}
+@media (max-width: 920px) {
+  .transfer-trend { flex-basis: 100%; padding-inline: 0; }
+  .transfer-trend__info { text-align: start; }
+  .transfer-trend svg { max-width: none; }
+}
 .transfer-options, .transfer-custom, .transfer-scope {
   flex-basis: 100%;
 }

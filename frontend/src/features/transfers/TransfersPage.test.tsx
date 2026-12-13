@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import { ApiError, NetworkError } from "../../api/errors";
+import { SpeedTrend } from "./SpeedTrend";
 import { TransfersPage } from "./TransfersPage";
 import type { Transfer, TransferList } from "./types";
 
@@ -25,6 +26,44 @@ const show = (mock: ReturnType<typeof client>) => render(<TransfersPage api={moc
 const button = (name: string) => screen.getByRole("button", { name });
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+it("plots real observations only and resets after a long gap, a new clock or a missing sample", () => {
+  const trend = (at: number, speed: number | null) =>
+    <SpeedTrend at={at} speed={speed} format={value => value + " B"} />;
+  const view = render(trend(1000, 400));
+  const points = () => view.container.querySelector("polyline")?.getAttribute("points")?.split(" ") ?? [];
+  expect(points()).toHaveLength(1);
+  view.rerender(trend(2000, 120));
+  view.rerender(trend(2090, 100));
+  expect(points()).toHaveLength(2);
+  expect(screen.getByRole("img")).toHaveAccessibleName(/峰值 400 B/);
+  for (let i = 3; i < 35; i++) view.rerender(trend(i * 1000, 250));
+  expect(points()).toHaveLength(31);
+  expect(screen.getByRole("img")).toHaveAccessibleName(/峰值 250 B/);
+  view.rerender(trend(60000, 20));
+  expect(points()).toHaveLength(1);
+  view.rerender(trend(10000, 0));
+  expect(screen.getByRole("img")).toHaveAccessibleName(/暂无写入/);
+  view.rerender(trend(11000, null));
+  expect(points()).toHaveLength(0);
+  expect(screen.getByRole("img")).toHaveAccessibleName(/等待采样/);
+});
+
+it("shows a distinction between a slow source and the first speed sample", async () => {
+  const view = show(client([transfer({ meter: "stalled", speed: 0, eta: null })]));
+  expect(await screen.findByText("等待来源继续传输")).toBeVisible();
+  expect(screen.getByText("等待数据")).toBeVisible();
+  expect(screen.queryByText(/约剩/)).not.toBeInTheDocument();
+  view.unmount();
+  show(client([transfer({ meter: "starting", speed: 0, eta: null })]));
+  expect(await screen.findByText("测速中")).toBeVisible();
+  expect(screen.queryByText("等待来源继续传输")).not.toBeInTheDocument();
+});
+
+it("keeps seconds in short estimates", async () => {
+  show(client([transfer({ speed: 2048, eta: 82 })]));
+  expect(await screen.findByText("约剩 1 分钟 22 秒")).toBeVisible();
+});
 
 it("distinguishes the installer and the Mojang input without labelling other downloads", async () => {
   show(client([

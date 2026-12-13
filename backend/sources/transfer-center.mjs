@@ -1,5 +1,6 @@
 import { ERRORS } from '../core/errors.js';
 import { Bandwidth, validLimit } from './bandwidth.mjs';
+import { TransferRate } from './transfer-rate.mjs';
 import { TransferStore } from './transfer-store.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
@@ -34,7 +35,7 @@ class Task {
     this.status = 'preparing';
     this.bytes = 0;
     this.total = null;
-    this.rate = 0;
+    this.meter = new TransferRate();
     this.attempt = 1;
     this.connections = 0;
     this.resumedBytes = 0;
@@ -46,28 +47,19 @@ class Task {
   }
 
   measure(bytes, total, attempt = 1) {
-    const now = performance.now();
-    if (bytes < this.bytes || !this.sample) {
-      this.sample = { now, bytes };
-      this.rate = 0;
-    }
-    const elapsed = now - this.sample.now;
-    if (elapsed >= 500) {
-      const instant = (bytes - this.sample.bytes) * 1000 / elapsed;
-      this.rate = this.rate ? this.rate * 0.65 + instant * 0.35 : instant;
-      this.sample = { now, bytes };
-    }
+    if (attempt !== this.attempt || bytes < this.bytes) this.meter.reset();
+    if (bytes > this.resumedBytes && bytes !== this.bytes) this.meter.write(bytes);
     this.bytes = bytes;
     this.total = total ?? null;
     this.attempt = attempt;
-    this.updated = now;
   }
 
   view() {
     const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
     const finished = terminal.has(this.op.state);
     const state = finished ? this.op.state : this.pause ? 'paused' : this.status;
-    const speed = state === 'downloading' && performance.now() - this.updated < 3500 ? Math.round(this.rate) : 0;
+    const timing = state === 'downloading' ? this.meter.read(this.total - this.bytes)
+      : { speed: 0, eta: null, meter: null };
     const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
     const pausable = cancellable && ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state);
     const files = kind === 'import.commit' && progress.phase === 'download' && Number.isSafeInteger(progress.total)
@@ -75,8 +67,7 @@ class Task {
     const phase = /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.label ?? null,
-      bytes: this.bytes, total: this.total, attempt: this.attempt, files, speed,
-      eta: this.total > this.bytes && speed > 0 ? Math.ceil((this.total - this.bytes) / speed) : null,
+      bytes: this.bytes, total: this.total, attempt: this.attempt, files, ...timing,
       connections: state === 'downloading' ? this.connections : 0,
       resumedBytes: this.resumedBytes, fallback: this.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
@@ -129,8 +120,7 @@ class Task {
           acquired = true;
           local.throwIfAborted();
           this.status = 'downloading';
-          this.sample = null;
-          this.rate = 0;
+          this.meter.reset();
           this.connections = 1;
           const result = await transfer(local, this);
           this.bytes = result.size;
@@ -199,8 +189,7 @@ export class TransferCenter {
       if (next.limitKiBps !== this.limitKiBps) {
         this.bandwidth.setLimit(next.limitKiBps);
         for (const task of this.#recent.values()) {
-          task.sample = null;
-          task.rate = 0;
+          task.meter.reset();
         }
       }
       this.available = true;

@@ -3,6 +3,7 @@ import { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
+import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
 import type { Transfer, TransferState } from "./types";
 import "./transfers.css";
@@ -36,6 +37,7 @@ function size(bytes: number) {
 
 function remaining(seconds: number) {
   if (seconds < 60) return seconds + " 秒";
+  if (seconds < 600) return Math.floor(seconds / 60) + " 分钟" + (seconds % 60 ? " " + (seconds % 60) + " 秒" : "");
   if (seconds < 3600) return Math.ceil(seconds / 60) + " 分钟";
   return Math.floor(seconds / 3600) + " 小时 " + Math.floor(seconds % 3600 / 60) + " 分钟";
 }
@@ -120,6 +122,7 @@ function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; re
         {(total || item.bytes > 0) && <span>
           {item.files && "当前文件 "}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
         </span>}
+        {active && item.meter === "stalled" && <span>等待来源继续传输</span>}
         {active && item.speed > 0 && <span>{size(item.speed)}/s</span>}
         {active && item.eta !== null && <span>约剩 {remaining(item.eta)}</span>}
         {active && item.resumedBytes > 0 && <span>复用 {size(item.resumedBytes)}</span>}
@@ -154,6 +157,7 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
   const history = data?.items.filter(isFinished) ?? [];
   const speed = active.reduce((sum, row) => sum + row.speed, 0);
   const downloading = active.filter(item => item.state === "downloading").length;
+  const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || item.meter === "stalled");
   const queued = active.filter(item => item.state === "queued" || item.state === "waiting").length;
   const paused = active.filter(item => item.state === "paused").length;
 
@@ -173,9 +177,11 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
     {data && <>
       <div className="transfer-toolbar">
         <div className="transfer-summary">
-          <strong aria-label="可见任务合计速度">{speed > 0 ? size(speed) + "/s" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
+          <strong aria-label="可见任务合计速度">{speed > 0 ? size(speed) + "/s" : waitingForData ? "等待数据" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
           <span>下载 {downloading}</span><span>排队 {queued}</span><span>暂停 {paused}</span>
         </div>
+        {downloading > 0 && state.loadedAtMs !== null &&
+          <SpeedTrend at={state.loadedAtMs} speed={speed > 0 || waitingForData ? speed : null} format={size} />}
         <QueueControls data={data} client={client} reload={reload} />
         <TransferSettings data={data} client={client} reload={reload} />
         {data.limitKiBps !== undefined && <p className="transfer-scope">
