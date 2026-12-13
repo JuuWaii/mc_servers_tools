@@ -301,3 +301,41 @@ test('pack import verifies each body, including the next response on an already 
   }
   assert.ok(sockets.every(socket => socket.destroyed));
 });
+
+test('a cut on the next mod retries only that body and leaves the verified file untouched', async t => {
+  const start = Buffer.from('ready');
+  const large = Buffer.alloc(128 * 1024, 76);
+  const first = mod('ready', start);
+  const next = mod('second', large);
+  const { root, requests, sockets } = await fixture(t, (req, res, n) => {
+    if (n === 1) return res.end(start);
+    if (n === 2) {
+      res.writeHead(200, { 'content-length': large.length });
+      res.write(large.subarray(0, 8192));
+      setTimeout(() => res.destroy(), 70);
+      return;
+    }
+    if (req.headers.range !== 'bytes=8192-') return res.writeHead(400).end();
+    res.writeHead(206, { 'content-range': 'bytes 8192-' + (large.length - 1) + '/' + large.length });
+    res.end(large.subarray(8192));
+  });
+  const pool = new PackConnections([first, next]);
+  const receive = (file, label) => downloadWithRetries(file.downloads[0], {
+    dest: join(root, label), allowedHosts: [packHost], size: file.size, adaptive: true,
+    hashes: { sha512: file.sha512 }, requestImpl: pool.requestFor(file),
+    resolver: resolve, retryDelayMs: 1,
+  });
+  try {
+    assert.equal((await receive(first, 'ready.jar')).attempts, 1);
+    assert.equal((await receive(next, 'second.jar')).attempts, 2);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0].socket, requests[1].socket);
+    assert.notEqual(requests[1].socket, requests[2].socket);
+    assert.equal(requests[1].url, requests[2].url);
+    assert.deepEqual(await readFile(join(root, 'ready.jar')), start);
+    assert.deepEqual(await readFile(join(root, 'second.jar')), large);
+  } finally {
+    pool.close();
+  }
+  assert.ok(sockets.every(socket => socket.destroyed));
+});
