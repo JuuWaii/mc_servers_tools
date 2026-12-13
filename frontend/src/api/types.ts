@@ -83,6 +83,7 @@ export interface ExitDiagnosis {
 /** GET /api/v1/instances/{id} 的完整对象 */
 export interface InstanceDetail {
   exitDiagnosis?: ExitDiagnosis;
+  repairRevision?: string;
   id: string;
   saveRestriction?: "folia-shutdown-only";
   nameEtag?: string;

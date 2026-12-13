@@ -201,6 +201,18 @@ try {
     assert.ok(items.some(item => item.line.includes(missingId)));
     assert.ok(items.some(item => item.seq === clue.seq && /[Ii]ncompatible/.test(item.line)));
 
+    phase = 'confirm a stopped repair without a clean save claim';
+    const { repairRevision: revision } = (await req(uri)).instance;
+    assert.match(revision, /^[a-f0-9]{32}$/);
+    const repair = await req(uri + '/actions', 'POST', { action: 'prepare-repair', confirm: true, revision });
+    assert.deepEqual(repair.result, { state: 'stopped', save: 'unconfirmed' });
+    const maintenance = (await req(uri)).instance;
+    assert.equal(maintenance.stateReason, 'repair-after-crash');
+    assert.equal(maintenance.exitDiagnosis, undefined);
+    assert.equal(maintenance.repairRevision, undefined);
+    assert.ok(fs.existsSync(probe));
+    report.repair = repair.result;
+
     phase = 'healthy Fabric relaunch';
     fs.unlinkSync(probe);
     const repaired = await audit(serverFiles.length);

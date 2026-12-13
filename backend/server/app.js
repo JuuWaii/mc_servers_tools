@@ -402,7 +402,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         const instance = services.instanceService.getOrThrow(instanceId);
         // Keep hints out of the shared instance projection (lists, writes and events).
         const exitDiagnosis = instance.state === 'crashed' && services.processManager?.exitDiagnosis?.(instance);
-        return sendJson(res, 200, { instance: exitDiagnosis ? { ...instance, exitDiagnosis } : instance }, requestId);
+        const repairRevision = exitDiagnosis && tokenStore.hasScope(session, 'operate')
+          ? services.processManager?.repairRevision?.(instance) : undefined;
+        return sendJson(res, 200, { instance: exitDiagnosis ? { ...instance, exitDiagnosis, repairRevision } : instance }, requestId);
       }
       if (req.method === 'PATCH') {
         requireScope(session, 'operate');
@@ -534,6 +536,23 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const ctx2 = { requestId, actor: session.actor };
       if (action === 'start') {
         const result = await services.processManager.start(instanceId, body, ctx2);
+        return sendJson(res, 200, { action, result }, requestId);
+      }
+      if (action === 'prepare-repair' && services.processManager?.prepareRepair) {
+        const authorize = () => {
+          const current = authenticate(req);
+          if (current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
+          requireScope(current, 'read');
+          requireScope(current, 'operate');
+          requireInstanceAccess(current, instanceId);
+          if (services.isClosing?.()) throw ERRORS.CONFLICT('后台正在退出');
+        };
+        authorize();
+        if (body.confirm !== true || typeof body.revision !== 'string' ||
+            !/^[a-f0-9]{32}$/.test(body.revision) || Object.keys(body).length !== 3) {
+          throw ERRORS.BAD_REQUEST('请确认这一次异常退出，随后再进入停服维护。');
+        }
+        const result = await services.processManager.prepareRepair(instanceId, body.revision, { ...ctx2, authorize });
         return sendJson(res, 200, { action, result }, requestId);
       }
       if (action === 'restart' && services.processManager?.restart) {

@@ -84,6 +84,82 @@ function fixture(t, logCapacity) {
   return { a, b, view, hint, attach, manager, services, tokens, deps, listen };
 }
 
+test('repair acknowledges a committed crash once, without writing a clean-save receipt or touching the world', async t => {
+  const { a, b, manager, services, attach, view, hint, listen, tokens, deps } = fixture(t);
+  manager.locks = services.instanceLocks;
+  const call = await listen();
+  const path = '/instances/' + a;
+  const pair = (instanceId, scopes) => tokens.redeem(tokens.createPairingCode({ instanceIds: [instanceId], scopes }));
+  const read = pair(a, ['read']);
+  const allowed = pair(a, ['read', 'operate']);
+  const other = pair(b, ['read', 'operate']);
+  const child = attach();
+  child.send(heap + '\n');
+  child.close(7);
+  const { repairRevision: revision } = (await call(path, allowed)).instance;
+  assert.match(revision, /^[a-f0-9]{32}$/);
+  assert.equal((await call(path, read)).instance.repairRevision, undefined);
+  assert.doesNotMatch(JSON.stringify(await call('/instances')), /repairRevision/);
+  const body = { action: 'prepare-repair', confirm: true, revision };
+  const request = (options = {}) => call(path + '/actions', { method: 'POST', body, ...options });
+  await request({ ...read, status: 403 });
+  await request({ ...other, status: 403 });
+  for (const changes of [{ confirm: false }, { revision: 1 }, { skipped: '1' }]) {
+    await request({ status: 400, body: { ...body, ...changes } });
+  }
+  await request({ status: 409, body: { ...body, revision: 'b'.repeat(32) } });
+  const lease = await manager.locks.acquire(a, { purpose: 'start' });
+  await request({ status: 409 });
+  await lease.release();
+  assert.equal(view(a).state, 'crashed');
+  assert.ok(hint());
+  const result = await request(allowed);
+  assert.deepEqual(result.result, { state: 'stopped', save: 'unconfirmed' });
+  await request({ status: 409 });
+  assert.equal(view(a).state, 'stopped');
+  assert.equal(view(a).stateReason, 'repair-after-crash');
+  assert.equal(hint(), undefined);
+  assert.equal(manager.locks.inspect(a), null);
+  const rows = deps.audit.list().filter(x => x.action === 'instance.prepare-repair');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].detail.save, 'unconfirmed');
+  assert.deepEqual(Object.keys(rows[0].detail).sort(), ['exitedAtMs', 'save']);
+  assert.ok(!JSON.stringify([rows, deps.bus.since(0)]).includes(revision));
+});
+
+test('repair is bound to the exact exit, rechecks access, and refuses unexplained process / lock state', async t => {
+  const { manager, services, a, attach, view, deps: { db, instances } } = fixture(t);
+  manager.locks = services.instanceLocks;
+  const ctx = { actor: 'test', authorize() {} };
+  const crash = () => { const child = attach(); child.send('failed\n'); child.close(3); return manager.repairRevision(view(a)); };
+  const old = crash();
+  const revision = crash();
+  assert.notEqual(old, revision);
+  await assert.rejects(manager.prepareRepair(a, old, ctx));
+  let authorizations = 0;
+  await assert.rejects(manager.prepareRepair(a, revision, { ...ctx, authorize() {
+    if (++authorizations === 2) throw Error('revoked');
+  } }), /revoked/);
+  db.prepare('INSERT INTO instance_process(instance_id,pid,start_token,bound_java_path,started_at_ms) VALUES(?,?,?,?,?)')
+    .run(a, process.pid, 'unknown', process.execPath, Date.now());
+  await assert.rejects(manager.prepareRepair(a, revision, ctx));
+  db.prepare('DELETE FROM instance_process WHERE instance_id=?').run(a);
+  db.prepare('INSERT INTO instance_lock(instance_id,owner_pid,owner_boot_id,acquired_at_ms) VALUES(?,?,?,?)')
+    .run(a, process.pid, 'test', Date.now());
+  await assert.rejects(manager.prepareRepair(a, revision, ctx));
+  db.prepare('DELETE FROM instance_lock WHERE instance_id=?').run(a);
+  assert.equal(view(a).state, 'crashed');
+  assert.equal(manager.locks.inspect(a), null);
+  const at = view(a).updatedAtMs;
+  instances.setState(a, 'crashed', 'exit code 3', at + 1);
+  assert.equal(manager.repairRevision(view(a)), undefined);
+  await assert.rejects(manager.prepareRepair(a, revision, ctx));
+  instances.setState(a, 'crashed', 'exit code 3', at);
+  manager.clearExitDiagnosis(a);
+  await assert.rejects(manager.prepareRepair(a, revision, ctx));
+  assert.equal(view(a).state, 'crashed');
+});
+
 test('real child drains before classification; only authorized instance GET includes the safe hint', async t => {
   const { a, b, attach, deps, view, listen, services, tokens } = fixture(t);
   const call = await listen();

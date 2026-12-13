@@ -752,6 +752,14 @@ export class ApiClient {
     return this.request<StartupEligibility>(`/instances/${encodeURIComponent(instanceId)}/startup-eligibility`, { method: "GET" }, true);
   }
 
+  async prepareRepair(instanceId: string, revision: string) {
+    const reply = await this.request<{ result: { state: "stopped"; save: "unconfirmed" } }>(
+      `/instances/${encodeURIComponent(instanceId)}/actions`,
+      { method: "POST", body: JSON.stringify({ action: "prepare-repair", revision, confirm: true }) },
+    );
+    return reply.result;
+  }
+
   /** 启停/重启/强制结束；start 只传 coreReceiptId（+ trustJar），不再发送 EULA 布尔。 */
   performAction(instanceId: string, body: ActionRequest): Promise<ActionResponse> {
     return this.request<ActionResponse>(`/instances/${encodeURIComponent(instanceId)}/actions`, {

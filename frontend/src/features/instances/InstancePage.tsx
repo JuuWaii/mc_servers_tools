@@ -5,6 +5,7 @@ import { javaRebindMessage } from "../library/javaRebind";
 import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
+import { PrepareRepair } from "./PrepareRepair";
 import { ExitAdvice } from "./ExitAdvice";
 import { repairFor, useStartupCheck, type Repair, type Repairs } from "./useStartupCheck";
 import { InstanceActions } from "./InstanceActions";
@@ -256,6 +257,11 @@ export function InstancePage({
 
       <Tabs items={tabItems} activeId={tab} onChange={(next) => onTabChange(next as TabId)} />
 
+      {instance.state === "crashed" && !restoreBlocked && operate && instance.repairRevision &&
+        /^[a-f0-9]{32}$/.test(instance.repairRevision) && tab !== "console" && tab !== "tasks" &&
+        <PrepareRepair key={instance.id + ":" + instance.repairRevision}
+          api={api} instanceId={instance.id} name={instance.name} revision={instance.repairRevision} refresh={refresh} />}
+
       {tab === "overview" ? (
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" className="tab-panel">
           {instance.state === "crashed" && <ExitAdvice key={instance.id} diagnosis={instance.exitDiagnosis}
@@ -271,10 +277,11 @@ export function InstancePage({
             }} />}
           {instance.state === "stopped" && instance.stateReason === "stop-save-confirmed" &&
             <p className="section-hint" role="status">上次停服已确认世界保存。</p>}
-          {((instance.state === "stopped" && ["stop-save-unconfirmed", "stop-forced"].includes(instance.stateReason ?? "")) ||
+          {((instance.state === "stopped" && ["stop-save-unconfirmed", "stop-forced", "repair-after-crash"].includes(instance.stateReason ?? "")) ||
             (running && instance.stateReason === "stop-write-failed")) && <div className="instance-line instance-interrupted" role="status">
             <strong>{running ? "停服命令发送失败，进程仍在运行" : instance.stateReason === "stop-forced"
-              ? "上次强制结束，未确认世界保存" : "进程已退出，未确认世界保存"}</strong>
+              ? "上次强制结束，未确认世界保存" : instance.stateReason === "repair-after-crash"
+              ? "已进入停服维护，上次退出时未确认世界保存" : "进程已退出，未确认世界保存"}</strong>
             {repairs.logs && <Button onClick={repairs.logs}>查看停服日志</Button>}
           </div>}
           {launchable && meta?.capabilities.startupEligibility && <div id={SECTION_TARGETS.prepare} ref={preparation} tabIndex={-1}>
@@ -338,7 +345,7 @@ export function InstancePage({
               复制 ID
             </Button>
           </p>
-          <dl className="facts-grid"><Fact label="实例名称" value={instance.name} /><Fact label="状态说明" value={instance.stateReason ?? "—"} /></dl>
+          <dl className="facts-grid"><Fact label="实例名称" value={instance.name} /><Fact label="状态说明" value={instance.stateReason === "repair-after-crash" ? "异常退出后已进入停服维护" : instance.stateReason ?? "—"} /></dl>
           <h2 className="section-title">启动环境</h2>
           {instance.effectiveLaunchPlan ? (
             <dl className="facts-grid">

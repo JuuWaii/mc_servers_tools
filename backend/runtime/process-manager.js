@@ -415,6 +415,57 @@ export class ProcessManager {
     if (last && last.reason === instance.stateReason) return last.value;
   }
 
+  // A live receipt is only issued for a child whose exit this daemon
+  // observed and committed. A restart, recovered PID or another crash must
+  // never turn an old confirmation into permission to change state.
+  repairRevision(instance) {
+    const hint = this.exitDiagnosis(instance);
+    if (hint && hint.exitedAtMs === instance.updatedAtMs && this.locks) {
+      return this.#exitDiagnoses.get(instance.id).repairRevision;
+    }
+  }
+
+  async prepareRepair(instanceId, revision, { actor, requestId, authorize }) {
+    if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
+    const conflict = () => ERRORS.CONFLICT('未能确认这次异常退出，或实例状态已变化。请刷新并检查是否有进程或恢复任务。');
+    const requireCrash = () => {
+      const row = this.instances.get(instanceId);
+      if (!row || row.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
+      if (!revision || this.repairRevision(row) !== revision) throw conflict();
+      return row;
+    };
+    requireCrash();
+    return this.locks.withLock(instanceId, {
+      purpose: 'stop', waitMs: 0, operationId: 'repair:' + crypto.randomUUID(),
+    }, async ({ ownerToken }) => {
+      await assertComponentJournalStartable(this.dataDir, instanceId);
+      authorize();
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.locks.assertOwned(instanceId, ownerToken, { purpose: 'stop' });
+        const row = requireCrash();
+        assertRestoreStartable(this.db, instanceId);
+        if (!classifyMigrationIntegrity(this.db, instanceId).startAllowed ||
+            hasUnresolvedGenerationLaunch(this.db, instanceId) || this.hotCritical.has(instanceId) ||
+            this.db.prepare('SELECT 1 FROM instance_process WHERE instance_id=?').get(instanceId) ||
+            this.db.prepare('SELECT 1 FROM instance_lock WHERE instance_id=?').get(instanceId)) {
+          throw conflict();
+        }
+        authorize();
+        this.instances.setState(instanceId, 'stopped', 'repair-after-crash', Date.now());
+        this.audit.append({ instanceId, actor, requestId, action: 'instance.prepare-repair',
+          detail: { exitedAtMs: row.updatedAtMs, save: 'unconfirmed' } });
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+      this.clearExitDiagnosis(instanceId);
+      this.bus.publish('instance.state', { instanceId, state: 'stopped', reason: 'repair-after-crash' }, { instanceId });
+      return { state: 'stopped', save: 'unconfirmed' };
+    });
+  }
+
   clearExitDiagnosis(instanceId) {
     this.#exitDiagnoses.delete(instanceId);
   }
@@ -434,7 +485,8 @@ export class ProcessManager {
       if (this.#exitDiagnoses.size >= MAX_EXIT_DIAGNOSES) {
         this.#exitDiagnoses.delete(this.#exitDiagnoses.keys().next().value);
       }
-      this.#exitDiagnoses.set(instanceId, { reason, value });
+      const repairRevision = rec.runId ? undefined : crypto.randomBytes(16).toString('hex');
+      this.#exitDiagnoses.set(instanceId, { reason, value, repairRevision });
     } catch {
       // Optional hints must never prevent exit bookkeeping or stop completion.
     }
