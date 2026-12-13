@@ -168,8 +168,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs }:
       if (task.signal.aborted) return;
       const status = error instanceof ApiError ? error.status : null;
       const message = status === 409 || status === 404 || status === 400
-        ? "断点已变化、正在使用或已清理。未删除，请核对最新列表。"
-        : status === 401 || status === 403 ? "当前会话无权删除断点。"
+        ? "断点已变化、正在使用或已清理，请核对最新列表。"
+        : status === 401 || status === 403 ? "当前会话无权删除断点。请在重新登录后核对最新列表。"
           : "未能确认删除结果，请先核对最新列表。";
       setFeedback({ error: true, message });
     } finally {

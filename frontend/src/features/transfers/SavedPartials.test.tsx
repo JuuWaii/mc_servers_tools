@@ -146,7 +146,7 @@ it.each([400, 404, 409, 503])("删除响应 %i 不重放旧 ID，重读并要求
   const area = await open();
   fireEvent.click(area.getByText("删除断点"));
   fireEvent.click(btn("确认删除"));
-  expect(await area.findByRole("alert")).toHaveTextContent(status === 503 ? /未能确认/ : /未删除/);
+  expect(await area.findByRole("alert")).toHaveTextContent(status === 503 ? /未能确认/ : /断点已变化.*核对最新列表/);
   await area.findByText("Paper 1.21.5");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.body.innerHTML).not.toContain("/private");
