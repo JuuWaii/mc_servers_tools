@@ -301,6 +301,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     }
     if (parts[2] === 'instances') return handleInstances(req, res, url, session, parts, requestId);
     if (parts[2] === 'runtimes') return handleRuntimes(req, res, session, parts, requestId);
+    if (parts[2] === 'transfers' && services.operations?.transfers) return handleTransfers(req, res, session, parts, requestId);
     if (parts[2] === 'operations') return handleOperations(req, res, session, parts, requestId);
     if (parts[2] === 'download-resources' && parts.length === 3 && services.downloadManagement) {
       const ref = Object.fromEntries(['kind', 'id', 'instanceId'].map(key => [key, url.searchParams.get(key)]));
@@ -744,6 +745,47 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     }
 
     throw ERRORS.NOT_FOUND('未知资源');
+  }
+
+  async function handleTransfers(req, res, session, parts, requestId) {
+    requireScope(session, 'read');
+    const center = services.operations.transfers;
+    const admin = tokenStore.hasScope(session, 'admin');
+    const operate = tokenStore.hasScope(session, 'operate');
+    const canConfigure = admin && operate && session.instanceIds === null;
+    if (parts.length === 4 && parts[3] === 'preferences' && req.method === 'PUT') {
+      if (!canConfigure) throw ERRORS.FORBIDDEN();
+      await center.configure(await readJson(req, config.limits.maxBodyBytes));
+      return sendJson(res, 200, { parallelism: center.parallelism }, requestId);
+    }
+    function visible(task) {
+      if (task.instanceId === null) {
+        if (!admin || session.instanceIds !== null) return null;
+      } else if (session.instanceIds && !session.instanceIds.includes(task.instanceId)) return null;
+      try { services.marketplaceAttempts?.assertOperationAccess(session, task.id); }
+      catch (error) {
+        if (error.code === 'OPERATION_NOT_FOUND') return null;
+        throw error;
+      }
+      const instance = task.instanceId ? services.instances.get(task.instanceId) : null;
+      if (task.instanceId && (!instance || instance.deletedAtMs)) return null;
+      const control = operate && (task.kind !== JAVA_PROVISION_OPERATION || admin);
+      return { ...task, instanceName: instance?.name ?? null,
+        cancellable: control && task.cancellable, pausable: control && task.pausable };
+    }
+    if (parts.length === 3 && req.method === 'GET') {
+      const items = center.list().map(visible).filter(Boolean);
+      return sendJson(res, 200, { items, canConfigure, resumable: Boolean(center.available), parallelism: center.parallelism }, requestId);
+    }
+    if (parts.length === 5 && ['pause', 'resume'].includes(parts[4]) && req.method === 'POST') {
+      requireScope(session, 'operate');
+      const task = center.list().find(row => row.id === parts[3]);
+      if (!task || !visible(task)) throw ERRORS.OPERATION_NOT_FOUND();
+      if (task.kind === JAVA_PROVISION_OPERATION) requireScope(session, 'admin');
+      center.control(task.id, parts[4]);
+      return sendJson(res, 200, { ok: true }, requestId);
+    }
+    throw ERRORS.NOT_FOUND('未知下载操作');
   }
 
   async function handleOperations(req, res, session, parts, requestId) {

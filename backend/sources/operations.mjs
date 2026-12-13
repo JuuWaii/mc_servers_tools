@@ -8,7 +8,10 @@
  * rejected with OPERATION_QUEUE_FULL before creating an operation.
  */
 
+import { transferFor } from './transfer-center.mjs';
+
 const MAX_ACTIVE = 2;
+let parked = 0;
 const MAX_QUEUE = 16;
 let active = 0;
 let pending = 0; // submitted but not yet entered acquire()
@@ -69,7 +72,7 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
     throw new OperationQueueError("OPERATIONS_UNAVAILABLE", "runtime operations service is unavailable");
   }
   const { active: a, queued, pending: p } = capacity();
-  if (a + queued + p >= MAX_ACTIVE + MAX_QUEUE) {
+  if (a + queued + p + parked >= MAX_ACTIVE + MAX_QUEUE) {
     throw new OperationQueueError("OPERATION_QUEUE_FULL", "操作队列已满，请稍后重试");
   }
   let op;
@@ -81,13 +84,32 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
   pending += 1;
   services.operations.start(op, async ({ signal, progress, beginCommit, commitWarning }) => {
     pending = Math.max(0, pending - 1);
+    const task = transferFor(signal);
+    if (task) task.status = 'waiting';
     await acquire(signal);
+    let held = true;
+    if (task) {
+      task.status = 'preparing';
+      // Release the source slot after all of a paused file's streams drain.
+      // Its original operation stays counted against the admission limit.
+      task.worker = {
+        park() { held = false; parked++; release(); },
+        async rejoin() {
+          task.status = 'waiting';
+          await acquire(signal);
+          parked--;
+          held = true;
+        },
+      };
+    }
     try {
       return await run({
         signal, progress, operationId: op.id, beginCommit, commitWarning,
       });
     } finally {
-      release();
+      if (task) task.worker = null;
+      if (held) release();
+      else parked--;
     }
   });
   return op;

@@ -1,0 +1,320 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer, get } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, readdir, symlink, writeFile, stat, utimes } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
+import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
+import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
+import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
+import { removeCached } from '../../../backend/sources/cache.mjs';
+import { downloadArtifact } from '../../../backend/sources/download.mjs';
+
+const MiB = 1024 ** 2;
+const data = Buffer.alloc(16 * MiB + 37);
+for (let n = 0; n < data.length; n += 65536) data.fill(n / 65536 % 251, n, Math.min(n + 65536, data.length));
+const digest = buf => createHash('sha256').update(buf).digest('hex');
+const url = 'https://piston-data.mojang.com/archive?private=not-for-display';
+const resolver = async () => [{ address: '93.184.216.34', family: 4 }];
+
+async function waitFor(condition) {
+  for (let n = 0; n < 500; n++) {
+    if (await condition()) return;
+    await sleep(10);
+  }
+  assert.fail('transfer did not reach the expected state');
+}
+
+// Real HTTP sockets on loopback only. Injection replaces the HTTPS transport,
+// not URL validation, range handling, the transfer queue or file I/O.
+async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0 } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-ranges-'));
+  const body = data.subarray(0, size);
+  const sha256 = digest(body);
+  const requests = [];
+  let active = 0;
+  let peak = 0;
+  let sent = 0;
+  const server = createServer(async (req, res) => {
+    const index = requests.length;
+    const range = req.headers.range;
+    const match = range?.match(/^bytes=(\d+)-(\d*)$/);
+    const behavior = policy(index, req.headers);
+    const partial = match && !behavior.full;
+    const start = partial ? Number(match[1]) : 0;
+    const end = partial && match[2] ? Number(match[2]) + 1 : size;
+    requests.push({ range, guard: req.headers['if-range'], start, end });
+    if (behavior.status) {
+      res.writeHead(behavior.status, { 'retry-after': behavior.after ?? '0' });
+      res.end();
+      return;
+    }
+    active++;
+    peak = Math.max(peak, active);
+    res.once('close', () => active--);
+    res.writeHead(partial ? 206 : 200, {
+      'content-length': String(end - start), etag: behavior.tag ?? '"release1"',
+      ...(partial && { 'content-range': behavior.invalid ? 'bytes 0-3/4' : 'bytes ' + start + '-' + (end - 1) + '/' + size }),
+    });
+    res.flushHeaders();
+    if (behavior.stall) return;
+    for (let n = start; n < end && !res.destroyed; n += 65536) {
+      if (behavior.cut && n - start >= behavior.cut) { res.destroy(); return; }
+      const chunk = body.subarray(n, Math.min(end, n + 65536));
+      sent += chunk.length;
+      if (!res.write(behavior.corrupt ? Buffer.alloc(chunk.length, 7) : chunk)) {
+        if (!await new Promise(resolve => {
+          const close = () => { res.off('drain', drain); resolve(false); };
+          const drain = () => { res.off('close', close); resolve(true); };
+          res.once('drain', drain).once('close', close);
+        })) return;
+      }
+      if (delay || behavior.cut) await sleep(delay || 1);
+    }
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await removeCached(join(root, 'cache'), sha256);
+    await rm(root, { recursive: true, force: true });
+  });
+  const requestImpl = (_, { headers, signal }) => new Promise((resolve, reject) => {
+    get({ hostname: '127.0.0.1', port: server.address().port, headers, signal, agent: false },
+      stream => resolve({ status: stream.statusCode, headers: stream.headers, stream })).on('error', reject);
+  });
+  let serial = 0;
+  const center = new TransferCenter(root);
+  await center.initialize();
+  function task(service = center, kind = 'core.install', instanceId = 'A') {
+    const id = 'op-' + ++serial;
+    const op = { id, kind, instanceId, progress: { phase: 'download' }, cancellable: true, state: 'running', controller: new AbortController() };
+    service.register(op);
+    const dest = join(root, id + '.bin');
+    const options = { size, dest, hashes: { sha256 }, requestImpl, resolver, retryDelayMs: 2, adaptive: true,
+      signal: op.controller.signal, allowedHosts: ['piston-data.mojang.com'] };
+    return { op, options, dest, start: overrides => downloadWithRetries(url, { ...options, ...overrides }),
+      view: () => service.list().find(row => row.id === id), control: action => service.control(id, action) };
+  }
+  return { center, root, requests, task, size, sha256, peak: () => peak, sent: () => sent,
+    leftovers: async () => (await readdir(center.store.root)).filter(name => name !== 'preferences.json') };
+}
+
+test('loopback performance comparison: per-connection pacing; one complete object, disjoint lanes, bounded progress writes', async t => {
+  for (const lanes of [1, 2, 4]) {
+    const f = await fixture(t, { size: data.length, delay: 2 });
+    await f.center.configure({ parallelism: lanes });
+    const file = f.task(f.center, 'runtime.library.install', null);
+    const start = performance.now();
+    let reports = 0;
+    const result = await file.start({ onProgress: () => reports++ });
+    const elapsedMs = Math.round(performance.now() - start);
+    t.diagnostic(JSON.stringify({ lanes, elapsedMs, sent: f.sent(), reports, peak: f.peak() }));
+    assert.equal(f.requests.length, lanes);
+    assert.equal(f.peak(), lanes);
+    assert.equal(f.sent(), f.size);
+    assert.equal(result.hashes.sha256, f.sha256);
+    assert.equal(digest(await readFile(file.dest)), f.sha256);
+    assert.ok(reports < 20);
+    assert.deepEqual(await f.leftovers(), []);
+    for (const request of f.requests.slice(1)) assert.equal(request.guard, '"release1"');
+  }
+});
+
+test('large official core uses the actual artifact pipeline, recovers a cut without replaying the prefix', async t => {
+  const f = await fixture(t, { policy: n => n === 0 ? { cut: MiB } : {}, delay: 1 });
+  const { signal, requestImpl } = f.task().options;
+  const artifact = { source: 'mojang', size: f.size, url, hashes: { sha256: f.sha256 } };
+  const result = await downloadArtifact({ artifact, cacheRoot: join(f.root, 'cache'), downloadsRoot: join(f.root, 'downloads'),
+    requestImpl, signal, resolver, retryDelayMs: 1 });
+  assert.equal(result.sha256, f.sha256);
+  assert.ok(f.requests.some(r => r.start > 0 && r.start <= MiB && r.guard === '"release1"'));
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('ignoring the probe reuses HTTP 200 exactly once; small files, missing size or explicit retries never probe', async t => {
+  for (const opts of [{}, { size: 4567 }, { unknown: true }, { retries: 0 }]) {
+    const f = await fixture(t, { ...opts, policy: () => ({ full: true }) });
+    const file = f.task();
+    await file.start({ ...(opts.unknown && { size: undefined }), retries: opts.retries });
+    assert.equal(f.requests.length, 1);
+    assert.equal(Boolean(f.requests[0].range), Object.keys(opts).length === 0);
+    assert.equal(digest(await readFile(file.dest)), f.sha256);
+  }
+});
+
+test('range rejected, malformed interval or validator change resets safely to a single clean GET', async t => {
+  for (const policy of [
+    n => n === 0 ? { status: 416 } : {},
+    n => n === 0 ? { invalid: true } : {},
+    n => n === 1 ? { tag: '"release2"' } : {},
+    n => n === 1 ? { full: true } : {},
+  ]) {
+    const f = await fixture(t, { policy });
+    const file = f.task();
+    await file.start();
+    assert.equal(f.requests.at(-1).range, undefined);
+    assert.equal(file.view().fallback, 'range');
+    assert.equal(digest(await readFile(file.dest)), f.sha256);
+  }
+});
+
+test('429 backs off to one connection; excessive waits and stalled servers have finite budgets', async t => {
+  const f = await fixture(t, { policy: n => n === 0 ? { status: 429 } : {} });
+  const file = f.task();
+  await file.start();
+  assert.equal(file.view().fallback, 'limit');
+  assert.equal(f.peak(), 1);
+  for (const [policy, code, count] of [[{ status: 429, after: '3600' }, 'HTTP_ERROR', 1],
+    [{ status: 503 }, 'HTTP_ERROR', 3], [{ stall: true }, 'TIMEOUT', 5]]) {
+    const g = await fixture(t, { policy: () => policy });
+    const transfer = g.task();
+    await assert.rejects(transfer.start({ idleTimeoutMs: 50 }), { code });
+    assert.ok(g.requests.length <= count);
+    assert.deepEqual(await g.leftovers(), []);
+  }
+});
+
+test('bad bytes fail once without overwriting a destination, retaining a checkpoint or disclosing the URL', async t => {
+  const f = await fixture(t, { policy: () => ({ corrupt: true }) });
+  const file = f.task();
+  await writeFile(file.dest, 'original');
+  await assert.rejects(file.start(), e => e.code === 'HASH_MISMATCH' && !String(e).includes('private'));
+  assert.equal(f.requests.length, 2);
+  assert.equal(await readFile(file.dest, 'utf8'), 'original');
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('pause releases a slot, original operation resumes, cancelling a paused or queued operation cleans up', async t => {
+  const f = await fixture(t, { delay: 3 });
+  const [a, b, c, d] = ['A', 'B', 'C', 'D'].map(id => f.task(f.center, 'components.install', id));
+  const first = a.start();
+  const second = assert.rejects(b.start(), { code: 'CANCELED' });
+  await waitFor(() => a.view().bytes >= 65536 && b.view().bytes >= 65536);
+  const third = c.start();
+  const fourth = assert.rejects(d.start(), { code: 'CANCELED' });
+  await waitFor(() => d.view().state === 'queued' && c.view().state === 'queued');
+  d.op.controller.abort();
+  a.control('pause');
+  await waitFor(() => c.view().bytes > 0);
+  assert.equal(a.view().state, 'paused');
+  assert.throws(() => a.control('pause'));
+  b.control('pause');
+  b.op.controller.abort();
+  a.control('resume');
+  const [result] = await Promise.all([first, second, third, fourth]);
+  assert.ok(result.resumedFrom > 0);
+  assert.deepEqual(await f.leftovers(), []);
+  assert.equal(digest(await readFile(a.dest)), f.sha256);
+});
+
+test('a restarted daemon reuses only a matching, private checkpoint after a new operation is authorized', async t => {
+  const f = await fixture(t, { delay: 2 });
+  await f.center.configure({ parallelism: 1 });
+  const a = f.task();
+  const interrupted = assert.rejects(a.start(), { code: 'CANCELED' });
+  await waitFor(() => a.view().bytes > 65536);
+  f.center.closing = true;
+  a.op.controller.abort();
+  await interrupted;
+  const names = await f.leftovers();
+  assert.equal(names.length, 2);
+  const metadata = join(f.center.store.root, names.find(n => n.endsWith('.json')));
+  assert.equal((await stat(metadata)).mode & 0o777, 0o600);
+  assert.doesNotMatch(await readFile(metadata, 'utf8'), /private|mojang|https|op-/);
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  assert.equal(next.parallelism, 1);
+  assert.equal(next.list().length, 0);
+  const other = f.task(next, 'core.install', 'B');
+  assert.equal((await other.start()).resumedFrom, 0);
+  const b = f.task(next);
+  const result = await b.start();
+  assert.ok(result.resumedFrom >= 65536);
+  assert.equal(f.requests.at(-1).start, result.resumedFrom);
+  assert.equal(f.requests.at(-1).guard, '"release1"');
+  assert.equal(digest(await readFile(b.dest)), f.sha256);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('unsafe paths and tampered metadata never authorize a partial file; expired pairs are swept', async t => {
+  const f = await fixture(t);
+  const a = f.task();
+  const key = rangeKey(url, a.options, ['core.install', 'A']);
+  const path = join(f.center.store.root, key);
+  const target = join(f.root, 'do-not-touch');
+  await writeFile(target, 'untouched');
+  await symlink(target, path + '.part');
+  await assert.rejects(a.start());
+  assert.equal(await readFile(target, 'utf8'), 'untouched');
+  assert.equal(f.requests.length, 0);
+  await writeFile(path + '.part', 'short', { mode: 0o600 });
+  await writeFile(path + '.json', '{"size":1,"parts":[{"next":-1}]}', { mode: 0o600 });
+  await f.task().start();
+  assert.equal(f.requests[0].start, 0);
+  for (const suffix of ['.part', '.json']) {
+    await writeFile(path + suffix, 'stale', { mode: 0o600 });
+    await utimes(path + suffix, 1, 1);
+  }
+  await f.center.store.sweep();
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('parking a transfer admits the next source worker, rejoining preserves the original operation and FIFO bound', async t => {
+  const f = await fixture(t, { delay: 4 });
+  const files = new Map();
+  const services = { operations: {
+    create({ kind, instanceId }) {
+      const file = f.task(f.center, kind, instanceId);
+      files.set(instanceId, file);
+      return file.op;
+    },
+    start(op, run) {
+      op.done = run({ signal: op.controller.signal });
+    },
+  } };
+  const runs = ['first', 'second', 'third'].map(instanceId => runOperation({
+    services, instanceId, kind: 'core.install', run: () => files.get(instanceId).start(),
+  }));
+  const [a, b, c] = files.values();
+  await waitFor(() => a.view().bytes > 0 && b.view().bytes > 0);
+  assert.equal(capacity().queued, 1);
+  a.control('pause');
+  await waitFor(() => c.view().bytes > 0);
+  assert.equal(capacity().active, 2);
+  a.control('resume');
+  await waitFor(() => capacity().queued === 1);
+  const result = await Promise.all(runs.map(op => op.done));
+  assert.ok(result[0].resumedFrom > 0);
+  assert.equal(files.size, 3);
+  assert.equal(capacity().active, 0);
+  assert.equal(capacity().queued, 0);
+});
+
+test('small files honor a long Retry-After without repeatedly requesting the same object', async t => {
+  const f = await fixture(t, { size: 1024, policy: () => ({ status: 429, after: '120' }) });
+  await assert.rejects(f.task().start(), { code: 'HTTP_ERROR' });
+  assert.equal(f.requests.length, 1);
+});
+
+test('a small paused file restarts only that GET, updates file counts separately and never repeats the operation', async t => {
+  const f = await fixture(t, { size: 2 * MiB, delay: 3 });
+  const file = f.task(f.center, 'import.commit', null);
+  file.op.progress = { phase: 'download', done: 3, total: 7 };
+  const running = file.start();
+  await waitFor(() => file.view().bytes > 0);
+  file.control('pause');
+  assert.equal(file.view().resumable, false);
+  assert.equal(file.view().total, f.size);
+  assert.deepEqual(file.view().files, { completed: 3, total: 7 });
+  file.control('resume');
+  await running;
+  assert.deepEqual(f.requests.map(r => r.start), [0, 0]);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
+});

@@ -1,12 +1,11 @@
-import { DownloadBudget as JavaDownloadBudget, isTransientDownload as transient } from '../sources/verified-transfer.mjs';
+import { downloadWithRetries, DownloadBudget as JavaDownloadBudget, isTransientDownload as transient } from '../sources/verified-transfer.mjs';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import { ApiError, ERRORS } from '../core/errors.js';
 import { SOURCE_CATALOG, allowedHostsFor } from '../sources/catalog.mjs';
-import { downloadVerified, fetchJson, fetchText } from '../sources/http.mjs';
+import { fetchJson, fetchText } from '../sources/http.mjs';
 import { getJavaMajor } from '../sources/providers/mojang.mjs';
 import { JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from './operations.js';
 import { nativeJavaArch, resolveJavaExecutable } from './java.js';
@@ -191,11 +190,20 @@ export class JavaProvisioner {
     return op;
   }
 
+  assertLibraryArchitecture(architecture) {
+    if (this.platform !== 'darwin' || !Object.hasOwn(ARCHITECTURES, this.architecture)) {
+      throw provisionError('JAVA_PROVISION_UNSUPPORTED', '当前系统不支持下载本机版 macOS Java。');
+    }
+    if (architecture !== this.architecture) {
+      throw provisionError('JAVA_LIBRARY_ARCH_NOT_RUNNABLE', '请选择并下载本机版 Java（' + this.architecture + '）。', 422);
+    }
+  }
+
   libraryOptions() {
     return {
       provider: 'Eclipse Adoptium',
       majors: LIBRARY_MAJORS,
-      architectures: this.platform === 'darwin' ? Object.keys(ARCHITECTURES) : [],
+      architectures: this.platform === 'darwin' && Object.hasOwn(ARCHITECTURES, this.architecture) ? [this.architecture] : [],
       preferredArchitecture: this.architecture,
       operationId: this.libraryActive?.id ?? null,
     };
@@ -206,7 +214,7 @@ export class JavaProvisioner {
     if (!LIBRARY_MAJORS.includes(major) || !Object.hasOwn(ARCHITECTURES, architecture)) {
       throw ERRORS.BAD_REQUEST('请选择 Java 主版本和 macOS 架构。');
     }
-    if (this.platform !== 'darwin') throw provisionError('JAVA_PROVISION_UNSUPPORTED', '此入口提供 macOS 的官方 Java。');
+    this.assertLibraryArchitecture(architecture);
     try {
       const asset = await discover(major, architecture, signal, this.transport);
       return { provider: 'Eclipse Adoptium', major, architecture, ...asset };
@@ -221,6 +229,7 @@ export class JavaProvisioner {
         !LIBRARY_MAJORS.includes(input.major) || !Object.hasOwn(ARCHITECTURES, input.architecture)) {
       throw ERRORS.BAD_REQUEST('请核对所选官方发行包，再确认下载。');
     }
+    this.assertLibraryArchitecture(input.architecture);
     if (this.closing || this.libraryActive) throw provisionError('JAVA_PROVISION_BUSY', '已有全局 Java 安装任务。');
     const op = this.operations.create({ kind: JAVA_LIBRARY_OPERATION });
     this.libraryActive = op;
@@ -254,9 +263,6 @@ export class JavaProvisioner {
         }
         return { runtimeId: runtime.id };
       } catch (error) {
-        if (!signal.aborted && error.code === 'JAVA_PROBE_FAILED' && input.architecture !== this.architecture) {
-          throw provisionError('JAVA_LIBRARY_ARCH_NOT_RUNNABLE', '此 Mac 无法运行所选架构的 Java。请选择本机架构，或先确认系统支持运行该架构。', 422);
-        }
         throw publicFailure(error, signal);
       } finally {
         try { if (staging) await rm(staging, { recursive: true, force: true }); }
@@ -274,51 +280,25 @@ export class JavaProvisioner {
     const staging = await mkdtemp(path.join(this.downloadRoot, 'download-'));
     const archivePath = path.join(staging, asset.fileName);
     try {
-      // Keep partial bytes only in this operation's private staging directory.
-      // Every attempt starts at the reviewed GitHub URL and rechecks redirects.
-      const partialPath = path.join(staging, '.partial');
-      let resumeFrom = null;
-      const budget = new JavaDownloadBudget();
-      for (;;) {
-        signal.throwIfAborted();
-        let reportedBytes = resumeFrom?.bytes ?? 0;
-        let reportedAt = Date.now();
-        const report = bytes => {
-          progress({ phase: 'download', done: bytes, total: asset.size, bytes, attempt: budget.attempt });
+      let reported = -1;
+      let reportedAt = 0;
+      let reportedAttempt = 0;
+      const report = (bytes, total, attempt) => {
+        if (attempt !== reportedAttempt || bytes < reported || bytes - reported >= 4 * 1024 * 1024
+            || Date.now() - reportedAt >= 1000 || bytes === total) {
+          progress({ phase: 'download', done: bytes, total, bytes, attempt });
+          reported = bytes;
           reportedAt = Date.now();
-          reportedBytes = bytes;
-        };
-        report(reportedBytes);
-        try {
-          await downloadVerified(asset.url, {
-            resolver: this.transport.resolver, requestImpl: this.transport.requestImpl,
-            dest: archivePath, allowedHosts: ASSET_HOSTS, hashes: { sha256: asset.sha256 },
-            size: asset.size, maxBytes: MAX_PACKAGE_BYTES, idleTimeoutMs: this.idleTimeoutMs,
-            mode: 0o600, signal, partialPath, resumeFrom, keepPartial: true,
-            onProgress: bytes => {
-              if (bytes < reportedBytes || bytes - reportedBytes >= 4 * 1024 * 1024
-                  || Date.now() - reportedAt >= 2000 || bytes === asset.size) report(bytes);
-            },
-          });
-          break;
-        } catch (error) {
-          signal.throwIfAborted();
-          const reset = resumeFrom && (error.code === 'RANGE_INVALID'
-            || (error.code === 'HTTP_ERROR' && error.detail?.status === 416));
-          if (!reset && !transient(error)) throw error;
-          const partial = await lstat(partialPath).catch(error => {
-            if (error.code !== 'ENOENT') throw error;
-            return null;
-          });
-          if (partial && !partial.isFile()) throw ERRORS.PATH_ESCAPE();
-          resumeFrom = !reset && partial?.size > 0 && partial.size < asset.size
-            ? { path: partialPath, bytes: partial.size } : null;
-          const waitMs = budget.nextDelay(resumeFrom?.bytes ?? 0);
-          if (waitMs === null) throw error;
-          if (!resumeFrom) await rm(partialPath, { force: true });
-          await delay(waitMs, undefined, { signal });
+          reportedAttempt = attempt;
         }
-      }
+      };
+      report(0, asset.size, 1);
+      await downloadWithRetries(asset.url, {
+        resolver: this.transport.resolver, requestImpl: this.transport.requestImpl,
+        dest: archivePath, allowedHosts: ASSET_HOSTS, hashes: { sha256: asset.sha256 },
+        size: asset.size, maxBytes: MAX_PACKAGE_BYTES, idleTimeoutMs: this.idleTimeoutMs,
+        mode: 0o600, signal, adaptive: true, onProgress: report, displayName: 'Temurin ' + asset.version,
+      });
       return { staging, archivePath };
     } catch (error) {
       await rm(staging, { recursive: true, force: true });

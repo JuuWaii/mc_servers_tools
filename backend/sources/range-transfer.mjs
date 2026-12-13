@@ -1,0 +1,263 @@
+import { createHash } from 'node:crypto';
+import { constants as C } from 'node:fs';
+import { lstat, mkdir, open, rename } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DEFAULT_MAX_BYTES, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
+import { safePart, transferKey } from './transfer-store.mjs';
+
+const MiB = 1024 ** 2;
+const strongTag = value => typeof value === 'string' && /^"[a-z0-9._:+-]{1,120}"$/i.test(value) ? value : null;
+const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
+const received = parts => parts.reduce((sum, part) => sum + part.next - part.start, 0);
+const algorithms = ['sha512', 'sha256', 'sha1', 'md5'];
+
+export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, owner) {
+  if (!Number.isSafeInteger(size) || size < 8 * MiB || size > maxBytes) return null;
+  const pinned = [['sha512', 128], ['sha256', 64], ['sha1', 40]].some(([name, length]) =>
+    typeof hashes?.[name] === 'string' && hashes[name].length === length && /^[0-9a-f]+$/i.test(hashes[name]));
+  return pinned ? transferKey(url, size, hashes, owner) : null;
+}
+
+function split(size, lanes) {
+  const count = Math.min(lanes, Math.floor(size / (4 * MiB)));
+  return Array.from({ length: count }, (_, i) => {
+    const start = Math.floor(i * size / count);
+    return { start, next: start, end: Math.floor((i + 1) * size / count) };
+  });
+}
+
+function validState(saved, length, size) {
+  if (saved?.size !== size || length > size || !Array.isArray(saved.parts)
+      || !saved.parts.length || saved.parts.length > 4 || (saved.tag !== null && !strongTag(saved.tag))) return false;
+  let end = 0;
+  for (const part of saved.parts) {
+    if (part?.start !== end || !Number.isSafeInteger(part.next) || !Number.isSafeInteger(part.end)
+        || part.end <= end || part.next < end || part.next > part.end
+        || (part.next > end && part.next > length)) return false;
+    end = part.end;
+  }
+  return end === size && received(saved.parts) > 0 && received(saved.parts) < size;
+}
+
+async function consume(stream, file, part, signal, idleMs, report) {
+  let stalled = false;
+  const interrupt = () => stream.destroy?.();
+  const timer = setTimeout(() => { stalled = true; interrupt(); }, idleMs);
+  signal.addEventListener('abort', interrupt, { once: true });
+  try {
+    throwIfSourceAborted(signal);
+    for await (const chunk of stream) {
+      throwIfSourceAborted(signal);
+      if (!chunk.length) continue;
+      timer.refresh();
+      if (part.next + chunk.length > part.end) throw failure('SIZE_MISMATCH');
+      let offset = 0;
+      while (offset < chunk.length) {
+        const { bytesWritten } = await file.write(chunk, offset, chunk.length - offset, part.next);
+        if (!bytesWritten) throw failure('PARTIAL_INVALID');
+        part.next += bytesWritten;
+        offset += bytesWritten;
+      }
+      report();
+    }
+    throwIfSourceAborted(signal);
+    if (part.next !== part.end) throw failure('ERR_STREAM_PREMATURE_CLOSE');
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', interrupt);
+    if (stalled) throw failure('TIMEOUT');
+  }
+}
+
+// Each worker has a disjoint interval and writes at explicit offsets. The file
+// length alone is never used as a resume cursor: it may contain sparse holes.
+export async function downloadRanges(url, options, task, Budget, transient) {
+  const { signal, size, hashes, dest, mode = 0o644, retryDelayMs = 250, idleTimeoutMs = 60_000, onProgress } = options;
+  if (!dest || !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs <= 0 || idleTimeoutMs > 2147483647) {
+    throw failure('BAD_ARGUMENT');
+  }
+  const slot = task.reservation;
+  const file = await open(slot.path, C.O_RDWR | C.O_CREAT | C.O_NOFOLLOW | C.O_NONBLOCK, 0o600);
+  let budget;
+  let parts;
+  let tag = null;
+  let receipt;
+  let lanes = task.center.parallelism;
+  let lastCheckpoint = Date.now();
+  let writing;
+  let checkpointError;
+  let published = false;
+  let preserve = false;
+  const checkpoint = async () => {
+    const value = { size, tag, parts: parts.map(({ start, next, end }) => ({ start, next, end })) };
+    await file.datasync();
+    await slot.checkpoint(value);
+  };
+  const report = () => {
+    const bytes = received(parts);
+    onProgress(bytes, size, budget.attempt);
+    if (Date.now() - lastCheckpoint >= 1500 && !writing) {
+      lastCheckpoint = Date.now();
+      writing = checkpoint().catch(error => { checkpointError = error; }).finally(() => { writing = null; });
+    }
+    if (checkpointError) throw checkpointError;
+  };
+
+  async function fetchPart(part, group, first, launchOthers) {
+    const headers = { ...options.headers };
+    const range = part.next > 0 || part.end !== size;
+    if (range) {
+      headers.range = 'bytes=' + part.next + '-' + (part.end - 1);
+      if (tag) headers['if-range'] = tag;
+    }
+    const response = await safeGet(url, {
+      allowedHosts: options.allowedHosts, resolver: options.resolver, requestImpl: options.requestImpl,
+      timeoutMs: options.timeoutMs, userAgent: options.userAgent, signal: group, headers, streamingBody: true,
+    });
+    const { stream, status } = response;
+    const header = name => headerValue(response.headers, name);
+    try {
+      const current = strongTag(header('etag'));
+      if (status === 200 && range) {
+        if (!first) throw failure('RANGE_INVALID');
+        // A full response to the first request is already the serial fallback.
+        // No sibling has started. Reuse the body rather than requesting it again.
+        await file.truncate(0);
+        lanes = 1;
+        task.fallback = 'range';
+        task.resumedBytes = 0;
+        parts = split(size, 1);
+        part = parts[0];
+        tag = current;
+        report();
+      } else if (status === 206 && range) {
+        const expected = 'bytes ' + part.next + '-' + (part.end - 1) + '/' + size;
+        if (header('content-range') !== expected || (tag && current && tag !== current)) throw failure('RANGE_INVALID');
+        tag ??= current;
+      } else if (status !== 200) {
+        if (range && [400, 405, 416, 501].includes(status)) throw failure('RANGE_INVALID');
+        throw failure('HTTP_ERROR', { status, wait: retryAfter(response.headers) });
+      } else tag = current;
+      const declared = header('content-length');
+      if (declared != null && String(declared) !== String(part.end - part.next)) throw failure('SIZE_MISMATCH');
+      if (header('content-encoding') && header('content-encoding') !== 'identity') throw failure('SIZE_MISMATCH');
+      if (first) {
+        receipt = { finalUrl: response.finalUrl, chain: response.chain };
+        if (lanes > 1) launchOthers();
+      }
+      await consume(stream, file, part, group, idleTimeoutMs, report);
+    } finally {
+      stream.destroy?.();
+    }
+  }
+
+  async function round() {
+    const pending = parts.filter(part => part.next < part.end);
+    const cancel = new AbortController();
+    const group = AbortSignal.any([signal, cancel.signal]);
+    let cause;
+    const workers = [];
+    task.connections = 0;
+    const worker = async first => {
+      task.connections++;
+      try {
+        while (pending.length && !group.aborted) {
+          const part = pending.shift();
+          await fetchPart(part, group, first, () => {
+            while (task.connections < lanes && pending.length) workers.push(worker(false));
+          });
+          if (!parts.includes(part)) pending.length = 0;
+          first = false;
+        }
+      } catch (error) {
+        cause ??= error;
+        cancel.abort();
+      } finally { task.connections--; }
+    };
+    // Validate support, representation and size before increasing concurrency.
+    await worker(true);
+    await Promise.all(workers);
+    if (cause) throw cause;
+    throwIfSourceAborted(signal);
+  }
+
+  try {
+    const original = await file.stat();
+    if (!safePart(original)) throw failure('PARTIAL_INVALID');
+    const saved = await slot.load();
+    if (validState(saved, original.size, size)) {
+      parts = saved.parts;
+      tag = saved.tag;
+    } else {
+      await file.truncate(0);
+      parts = split(size, lanes);
+    }
+    task.resumedBytes = received(parts);
+    budget = new Budget(task.resumedBytes);
+    for (;;) {
+      throwIfSourceAborted(signal);
+      task.status = 'downloading';
+      report();
+      try {
+        await round();
+        break;
+      } catch (error) {
+        await writing;
+        if (checkpointError) throw checkpointError;
+        throwIfSourceAborted(signal);
+        if (error.code === 'RANGE_INVALID') {
+          await file.truncate(0);
+          parts = split(size, 1);
+          tag = null;
+          task.resumedBytes = 0;
+          task.fallback = 'range';
+          lanes = 1;
+        } else if (!transient(error)) throw error;
+        const wait = budget.nextDelay(received(parts), retryDelayMs);
+        if (wait === null || error.detail?.wait > 60_000) {
+          preserve = true;
+          throw error;
+        }
+        if (error.detail?.status === 429 || error.detail?.status === 503 || budget.attempt >= 3) {
+          task.fallback = error.detail?.status === 429 || error.detail?.status === 503 ? 'limit' : 'network';
+          lanes = 1;
+        }
+        task.resumedBytes = received(parts);
+        task.status = 'retrying';
+        task.attempt = budget.attempt;
+        await checkpoint();
+        await delay(Math.max(wait, error.detail?.wait ?? 0), undefined, { signal });
+      }
+    }
+    await writing;
+    if (checkpointError) throw checkpointError;
+    task.status = 'verifying';
+    const before = await file.stat();
+    if (received(parts) !== size || before.size !== size || !safePart(before)) throw failure('SIZE_MISMATCH');
+    const digests = algorithms.map(name => createHash(name));
+    await hashPrefix(file, before, digests, signal);
+    const observed = Object.fromEntries(algorithms.map((name, i) => [name, digests[i].digest('hex')]));
+    for (const name of algorithms) {
+      if (hashes[name] && observed[name] !== String(hashes[name]).toLowerCase()) throw failure('HASH_MISMATCH');
+    }
+    const pathInfo = await lstat(slot.path);
+    if (!safePart(pathInfo) || pathInfo.dev !== before.dev || pathInfo.ino !== before.ino ||
+        pathInfo.ctimeMs !== before.ctimeMs || pathInfo.mtimeMs !== before.mtimeMs) throw failure('PARTIAL_INVALID');
+    await mkdir(dirname(dest), { recursive: true });
+    await slot.validate();
+    await file.chmod(mode);
+    await file.sync();
+    throwIfSourceAborted(signal);
+    await rename(slot.path, dest);
+    published = true;
+    return { ok: true, url, ...receipt, dest, size, hashes: observed, attempts: budget.attempt,
+      resumedFrom: task.resumedBytes, verifiedAt: new Date().toISOString() };
+  } finally {
+    await writing;
+    try {
+      if (!published && parts && received(parts) > 0 && (preserve || signal.aborted)) await checkpoint();
+      else await slot.clear();
+    } finally { await file.close(); }
+  }
+}

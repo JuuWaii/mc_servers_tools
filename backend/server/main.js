@@ -13,6 +13,7 @@ import { EventBus } from './events.js';
 import { createApp } from './app.js';
 import { openDesktopControl } from './desktop-control.js';
 import { acquireDaemonLease } from './daemon-lease.js';
+import { TransferCenter } from '../sources/transfer-center.mjs';
 import { createDownloadManagement } from '../sources/download-management.mjs';
 import { inspectDesktopImportDirectory, reapDesktopImportStages } from '../imports/routes.mjs';
 import { createDesktopEulaConsent } from '../runtime/desktop-eula-consent.js';
@@ -198,7 +199,11 @@ async function main() {
   const migrationService = new MigrationService({ db, instances, bindings, audit, bus, dataDir: config.dataDir, locks: instanceLocks, legacyDirectoryConfirm: false });
   const configService = new ConfigService({ instances, audit, bus, locks: instanceLocks });
   await configService.recoverPendingPortChanges(new InstanceLocks({ db, staleGraceMs: 0 }));
-  const operations = new OperationService({ db, bus, audit });
+  const transfers = new TransferCenter(config.dataDir);
+  // A damaged checkpoint directory must not block access to existing worlds.
+  // An unavailable store leaves the normal verified single stream enabled.
+  await transfers.initialize().catch(() => {});
+  const operations = new OperationService({ db, bus, audit, transfers });
   const marketplaceAttempts = new MarketplaceAttempts({ db, operations, instances });
   marketplaceAttempts.reconcileInterrupted();
   operations.reconcileInterruptedMigrations();

@@ -54,6 +54,7 @@ export async function downloadArtifact({
       signal, onProgress, requestImpl, resolver, maxBytes,
       timeoutMs, idleTimeoutMs,
       adaptive, retries, retryDelayMs, downloadImpl,
+      displayName: adaptive ? artifact.fileName : undefined,
     });
     const sha256 = result.hashes.sha256;
     if (artifact.sha256 && artifact.sha256 !== sha256) {

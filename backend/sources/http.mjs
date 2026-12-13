@@ -123,10 +123,17 @@ function pickAddress(addresses) {
   return v4 || addresses[0];
 }
 
-function headerValue(headers, name) {
+export function headerValue(headers, name) {
   if (!headers) return null;
   if (typeof headers.get === "function") return headers.get(name);
   return headers[name] ?? headers[name.toLowerCase()] ?? null;
+}
+
+export function retryAfter(headers) {
+  const raw = headerValue(headers, 'retry-after');
+  if (!raw) return 0;
+  const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+  return ms > 0 ? ms : 0;
 }
 
 // Normalize caller cancellation at the source boundary, including native
@@ -393,7 +400,7 @@ export async function fetchText(rawUrl, {
 
 // Rehash exactly the verified prefix. A short read can be retried, but EOF
 // before the boundary or a changing file invalidates this resume attempt.
-async function hashPrefix(fh, before, digests, signal) {
+export async function hashPrefix(fh, before, digests, signal) {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   let position = 0;
   while (position < before.size) {
@@ -471,10 +478,10 @@ export async function downloadVerified(rawUrl, {
     start = 0;
   } else if (append && status !== 206) {
     stream?.destroy?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
+    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders) });
   } else if (!append && status !== 200) {
     stream?.destroy?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
+    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders) });
   }
   if (append) {
     const cr = headerValue(responseHeaders, "content-range");

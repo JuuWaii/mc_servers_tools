@@ -82,7 +82,8 @@ export function durableWrite(db, write) {
 }
 
 export class OperationService {
-  constructor({ db, bus, audit }) {
+  constructor({ db, bus, audit, transfers = null }) {
+    this.transfers = transfers;
     this.db = db;
     this.bus = bus;
     this.audit = audit;
@@ -129,6 +130,7 @@ export class OperationService {
       op.privateProgress = true;
     } else insert();
     this.runs.set(op.id, op);
+    this.transfers?.register(op);
     return op;
   }
 
@@ -190,6 +192,7 @@ export class OperationService {
   }
 
   beginShutdown() {
+    if (this.transfers) this.transfers.closing = true;
     this.closing = true;
     const active = [...this.runs.values()].filter(op => op.done && !op.settled);
     for (const op of active) {
@@ -198,7 +201,10 @@ export class OperationService {
     return active;
   }
 
-  resumeAfterShutdown() { this.closing = false; }
+  resumeAfterShutdown() {
+    this.closing = false;
+    if (this.transfers) this.transfers.closing = false;
+  }
 
   /** Start `run(ctx)` as the operation body; returns immediately. */
   start(op, run) {
@@ -252,7 +258,7 @@ export class OperationService {
           state: op.state,
           error: op.error,
         });
-      }).finally(() => { op.settled = true; });
+      }).finally(() => { op.settled = true; this.transfers?.finish(op); });
     return op;
   }
 
