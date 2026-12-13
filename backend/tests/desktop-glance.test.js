@@ -63,6 +63,9 @@ async function fixture(t) {
 
 test('glance checks both current secrets, global static scopes, closure and the exact request shape', darwin, async t => {
   const { admin, db, tokenStore, glance, read, calls } = await fixture(t);
+  glance.instances.insert({ id: randomUUID(), name: '松林', state: 'running', core: 'paper', mcVersion: '1.21.4',
+    rootDir: '/private/synthetic', createdAtMs: 1, updatedAtMs: 1 });
+  glance.maintenanceCountdown = { glance() { calls.push('countdown'); } };
   glance.transfers = { list() { calls.push('transfers'); return []; } };
   assert.deepEqual(await read({ token: secret() }), { ok: false, reason: 'unauthorized' });
   for (const extra of [{ sessionToken: undefined }, { instanceIds: [] }, { limit: 1 }, { sessionToken: 1 }]) {
@@ -95,6 +98,60 @@ test('glance checks both current secrets, global static scopes, closure and the 
 });
 
 const idleDownloads = { active: 0, waiting: 0, paused: 0, processing: 0, bytesPerSecond: null };
+
+test('glance pairs only the selected rows with their own countdowns and recomputes indices after sorting', darwin, async t => {
+  const { instances, glance, db, admin, read } = await fixture(t);
+  const rows = Array.from({ length: 10 }, (_, i) => instances.insert({
+    id: randomUUID(), name: 'Row ' + i, state: i === 0 ? 'stopping' : 'running',
+    core: 'paper', mcVersion: '1.21.4', rootDir: '/private/synthetic', createdAtMs: 1, updatedAtMs: i + 1,
+  }));
+  const restart = { action: 'restart', state: 'waiting', remainingSeconds: 1800 };
+  const stopping = { action: 'stop', state: 'executing', remainingSeconds: 0 };
+  const plans = new Map([[rows[0].id, stopping], [rows[9].id, restart], [rows[2].id, restart]]);
+  const snapshot = t.mock.fn(id => plans.has(id) ? {
+    ...plans.get(id), index: 42, id, token: admin, pid: 123, actor: admin, path: '/private', command: 'say secret',
+  } : null);
+  glance.maintenanceCountdown = { glance: snapshot };
+  const first = await read();
+  assert.deepEqual(first.countdowns, [{ index: 0, ...restart }, { index: 7, ...restart }]);
+  assert.deepEqual(snapshot.mock.calls.map(call => call.arguments),
+    rows.slice(2).reverse().map(row => [row.id, row.state, first.sampledAtMs]));
+  instances.setState(rows[0].id, 'stopping', null, 100);
+  db.exec('PRAGMA query_only=ON');
+  const next = await read();
+  assert.deepEqual(next.countdowns, [{ index: 0, ...stopping }, { index: 1, ...restart }]);
+  assert.deepEqual(next.countdowns.map(entry => next.items[entry.index].name), ['Row 0', 'Row 9']);
+  assert.equal(snapshot.mock.callCount(), 16);
+  assert.ok(!JSON.stringify(next).includes(admin));
+  assert.ok(rows.every(row => !JSON.stringify(next).includes(row.id)));
+});
+
+test('invalid or unavailable countdowns are isolated per row and never suppress the rest of glance', darwin, async t => {
+  const { instances, glance, read, admin } = await fixture(t);
+  const rows = Array.from({ length: 2 }, (_, i) => instances.insert({
+    id: randomUUID(), name: 'Row ' + i, state: 'running', core: 'paper', mcVersion: '1.21.4',
+    rootDir: '/private/synthetic', createdAtMs: 1, updatedAtMs: i + 1,
+  }));
+  const valid = { action: 'stop', state: 'waiting', remainingSeconds: 1 };
+  glance.transfers = { list: () => [] };
+  glance.maintenanceCountdown = { glance(id) {
+    if (id === rows[1].id) throw Error(admin);
+    return valid;
+  } };
+  const mixed = await read();
+  assert.deepEqual(mixed.countdowns, [{ index: 1, ...valid }]);
+  assert.ok(!JSON.stringify(mixed).includes(admin));
+  for (const bad of [() => null, () => { throw Error(admin); }, () => ({ ...valid, state: 'executing' }),
+    () => ({ ...valid, state: 'cancelled' }), () => ({ ...valid, action: admin }),
+    ...[-1, 1801, 1.1, NaN, null, '1'].map(remainingSeconds => () => ({ ...valid, remainingSeconds }))]) {
+    glance.maintenanceCountdown = { glance: bad };
+    const reply = await read();
+    assert.equal(reply.ok, true);
+    assert.equal(reply.items.length, 2);
+    assert.deepEqual(reply.downloads, idleDownloads);
+    assert.ok(!Object.hasOwn(reply, 'countdowns'));
+  }
+});
 
 test('glance counts unfinished tasks once and returns only global totals', darwin, async t => {
   const { db, glance, read } = await fixture(t);
@@ -243,6 +300,7 @@ test('production daemon serves glance only on the original private socket and is
     assert.equal(summary.daemonPid, child.pid);
     assert.equal(summary.total, 1);
     assert.deepEqual(summary.downloads, idleDownloads);
+    assert.ok(!Object.hasOwn(summary, 'countdowns'));
     assert.deepEqual(summary.items, [{ name: '松林', core: 'vanilla', mcVersion: '26.3', state: 'stopped',
       playersOnline: null, playersMax: null, uptimeSeconds: null, tps: null }]);
     for (const path of ['desktop/glance', 'desktop.glance', 'admin/glance', 'watch/glance']) {

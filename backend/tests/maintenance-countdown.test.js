@@ -170,12 +170,87 @@ test('fixed notices are unique and cancellation clears timers, including old res
   assert.equal(a.commands.length, 7);
 });
 
+test('glance rounds a single server sample up without probing, writing or finalizing a waiting plan', async t => {
+  const { a, b, service, pm, db, session, tokenStore, restart } = fixture(t);
+  const read = () => service.glance(a.id, 'running', Date.now());
+  assert.equal(read(), null);
+  const { countdown } = service.schedule(a.id, { ...restart, delaySeconds: 1800 }, session);
+  const probe = t.mock.method(pm, 'verifyIdentity');
+  db.exec('PRAGMA query_only=ON');
+  const expected = { action: 'restart', state: 'waiting', remainingSeconds: 1800 };
+  assert.deepEqual(read(), expected);
+  await tick(t, 999);
+  assert.deepEqual(read(), expected);
+  await tick(t, 1);
+  assert.deepEqual(read(), { ...expected, remainingSeconds: 1799 });
+  assert.equal(service.glance(b.id, 'running', Date.now()), null);
+  assert.equal(service.glance(a.id, 'stopping', Date.now()), null);
+  const grant = t.mock.method(tokenStore, 'canMaintain', () => false);
+  assert.equal(read(), null);
+  grant.mock.restore();
+  pm.children.set(a.id, { ...a.rec });
+  assert.equal(read(), null);
+  pm.children.set(a.id, a.rec);
+  assert.deepEqual(service.get(a.id).countdown, countdown);
+  assert.deepEqual(read(), { ...expected, remainingSeconds: 1799 });
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(a.commands.length, 1);
+  db.exec('PRAGMA query_only=OFF');
+  service.cancel(a.id, cancel(countdown.id), session);
+  assert.equal(read(), null);
+  service.schedule(a.id, stop, session);
+  assert.deepEqual(read(), { action: 'stop', state: 'waiting', remainingSeconds: 60 });
+});
+
+test('glance hides stale process evidence and lost grants without consuming the original timer', async t => {
+  const { a, b, db, service, session, tokenStore, pair } = fixture(t);
+  const paired = tokenStore.verify('Bearer ' + pair().token);
+  service.schedule(a.id, stop, paired);
+  service.schedule(b.id, stop, session);
+  tokenStore.revoke(paired.sessionId);
+  db.prepare('UPDATE instance_process SET start_token=? WHERE instance_id=?').run(randomUUID(), b.id);
+  for (const row of [a, b]) assert.equal(service.glance(row.id, 'running', Date.now()), null);
+  await tick(t, 50000);
+  assert.equal(service.get(a.id).countdown.reason, 'access-lost');
+  assert.equal(service.get(b.id).countdown.reason, 'process-changed');
+  for (const row of [a, b]) {
+    assert.equal(service.glance(row.id, 'running', Date.now()), null);
+    assert.equal(row.commands.length, 1);
+  }
+});
+
+test('glance follows an executing restart through confirmed stop but never attaches it to another child', async t => {
+  const { a, service, pm, launch, restart, tokenStore, pair } = fixture(t);
+  const session = tokenStore.verify('Bearer ' + pair().token);
+  const started = Promise.withResolvers();
+  const expected = { action: 'restart', state: 'executing', remainingSeconds: 0 };
+  pm._resolveLaunchInputs = async () => launch();
+  pm._startLocked = () => started.promise;
+  service.schedule(a.id, restart, session);
+  await tick(t, 60000);
+  await waitFor(() => a.rec.stopping);
+  await tick(t, 7000);
+  assert.deepEqual(service.glance(a.id, 'stopping', Date.now()), expected);
+  a.finish();
+  await turn();
+  assert.deepEqual(service.glance(a.id, 'stopped', Date.now()), expected);
+  pm.children.set(a.id, { ...a.rec });
+  assert.equal(service.glance(a.id, 'stopped', Date.now()), null);
+  pm.children.delete(a.id);
+  tokenStore.revoke(session.sessionId);
+  assert.equal(service.glance(a.id, 'stopped', Date.now()), null);
+  started.resolve({ state: 'running' });
+  await waitFor(() => !service.active);
+  assert.equal(service.glance(a.id, 'running', Date.now()), null);
+});
+
 test('a graceful stop executes once, cannot be cancelled after dispatch and expires in five minutes', async t => {
   const { service, a, b, session } = fixture(t);
   const { countdown } = service.schedule(a.id, stop, session);
   await tick(t, 50000);
   await tick(t, 10000);
   assert.equal(service.get(a.id).countdown.state, 'executing');
+  assert.deepEqual(service.glance(a.id, 'stopping', Date.now()), { action: 'stop', state: 'executing', remainingSeconds: 0 });
   assert.equal(service.active, 1);
   assert.throws(() => service.cancel(a.id, cancel(countdown.id), session), { status: 409 });
   assert.throws(() => service.schedule(a.id, stop, session), { status: 409 });
@@ -184,6 +259,7 @@ test('a graceful stop executes once, cannot be cancelled after dispatch and expi
   a.finish();
   await turn();
   assert.equal(service.get(a.id).countdown.state, 'succeeded');
+  assert.equal(service.glance(a.id, 'stopped', Date.now()), null);
   assert.equal(service.active, 0);
   assert.deepEqual(b.commands, []);
   await tick(t, 300000);
