@@ -8,6 +8,7 @@ import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, form
 import { IconRefresh } from "../../components/icons";
 import { formatRelative } from "../../components/primitives";
 import { FabricAuditPanel } from "./FabricAuditPanel";
+import { ComponentUpdates } from "./ComponentUpdates";
 import { ComponentInstallDialog } from "./ComponentInstallDialog";
 import { PluginSettingsPanel } from "./PluginSettingsPanel";
 import { ResourceFileActions } from "../library/ResourceFileActions";
@@ -197,6 +198,12 @@ export function ComponentsPanel({
         </div>
       </div>
 
+      {meta?.canOperateInstances === true && meta.capabilities.componentUpdates === true &&
+        state.status === "success" && components.length > 0 && !busyId && !pendingRemoval &&
+        !install && !currentRemoveTarget && !upgradeTarget && !settingComponent &&
+        <ComponentUpdates key={JSON.stringify([revision, instance.core?.type, upgradeCapability])}
+          api={api} instance={instance} meta={meta} components={components}
+          onInstalled={message => { setRollbackNotice(null); onNotify(message); reload(); }} />}
       {/* Discard the snapshot and abort pending reads when the installation changes or the list is refreshed. */}
       {auditReady && (!install || install.lookup) &&
         <FabricAuditPanel key={revision} api={api} instanceId={instance.id}

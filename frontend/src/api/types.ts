@@ -160,6 +160,7 @@ export interface Capabilities {
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
+  componentUpdates?: true;
   marketplace?: boolean;
   downloadSources?: boolean;
   logs: boolean;
@@ -416,6 +417,26 @@ export interface ComponentRecord {
   removalPending?: boolean;
   [key: string]: unknown;
 }
+
+export type AvailableComponentUpdate = {
+  componentId: string;
+  status: "available";
+  currentSha256: string;
+  candidate: {
+    projectId: string;
+    versionId: string;
+    version: string;
+    publishedAt: string;
+    size: number;
+    sha512: string;
+  };
+};
+
+export type ComponentUpdate = AvailableComponentUpdate | {
+  componentId: string;
+  status: "current" | "unverified" | "unavailable" | "unsupported";
+  currentSha256?: string;
+};
 
 export interface FabricIssue {
   kind: "missing" | "duplicate" | "client-only" | "breaks" | "version" | "uncertain";

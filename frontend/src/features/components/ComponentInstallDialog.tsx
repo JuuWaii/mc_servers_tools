@@ -8,6 +8,7 @@ import type { MarketplaceSearchResponse } from "../marketplace/types";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
+import { installedVersion, matchesPlan, type UpdateReview } from "./updateReview";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
 
@@ -30,6 +31,7 @@ type InstallDialogProps = {
   onInstalled: (message: string) => void;
   mode?: "install" | "upgrade";
   component?: ComponentRecord | null;
+  checkedUpgrade?: UpdateReview;
   initialDependency?: string;
   onSubmitting?: () => void;
 };
@@ -42,11 +44,12 @@ type SearchState = { status: "idle" | "loading" } |
 export function ComponentInstallDialog(props: InstallDialogProps) {
   if (!props.open) return null;
   const { id, mcVersion, core } = props.instance;
-  const target = JSON.stringify([id, mcVersion, core.type, core.loader, core.loaderVersion, props.mode, props.component?.id]);
+  const target = JSON.stringify([id, mcVersion, core.type, core.loader, core.loaderVersion, props.mode, props.component?.id,
+    props.checkedUpgrade?.update.currentSha256, props.checkedUpgrade?.update.candidate.versionId]);
   return <OpenComponentInstallDialog key={target} {...props} />;
 }
 
-function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled, mode = "install", component = null, initialDependency, onSubmitting }: InstallDialogProps) {
+function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled, mode = "install", component = null, checkedUpgrade, initialDependency, onSubmitting }: InstallDialogProps) {
   const upgrading = mode === "upgrade" && component !== null;
   const core = instance.core.type;
   const loader = (instance.core.loader ?? core).replace(/-loader$/, "");
@@ -54,10 +57,14 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const [tab, setTab] = useState<"search" | "local">("search");
   const [q, setQ] = useState(upgrading ? "" : initialDependency ?? "");
   const [lookup, setLookup] = useState<SearchState>({ status: "idle" });
-  const [plan, setPlan] = useState<ComponentPlan | null>(null);
+  const [plan, setPlan] = useState<ComponentPlan | null>(checkedUpgrade?.plan ?? null);
   const [planning, setPlanning] = useState(false);
   const [planError, setPlanError] = useState<unknown>(null);
-  const [reviewedPlan, setReviewedPlan] = useState<ReviewedPlan | null>(null);
+  const [reviewedPlan, setReviewedPlan] = useState<ReviewedPlan | null>(() => {
+    if (!checkedUpgrade || !matchesPlan(checkedUpgrade)) return null;
+    const { projectId, versionId, sha512 } = checkedUpgrade.update.candidate;
+    return { source: "modrinth", versionId, projectId, sha512, path: null, kind: checkedUpgrade.plan.kind ?? null, trust: false };
+  });
   const task = useInstallTask(api, upgrading ? "components.upgrade" : "components.install", instance.id, component?.id);
   const { operation } = task;
   const [localPath, setLocalPath] = useState("");
@@ -160,6 +167,12 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   }
 
   function reviewedInputMatches(reviewed: ReviewedPlan): boolean {
+    if (checkedUpgrade) {
+      return upgrading && component === checkedUpgrade.component && plan === checkedUpgrade.plan &&
+        meta?.canOperateInstances === true && meta.capabilities.componentUpdates === true &&
+        matchesPlan(checkedUpgrade) && reviewed.versionId === checkedUpgrade.update.candidate.versionId &&
+        reviewed.projectId === checkedUpgrade.update.candidate.projectId && reviewed.sha512 === checkedUpgrade.update.candidate.sha512;
+    }
     if (reviewed.source === "local") {
       return reviewed.path === localPath.trim() && reviewed.trust && trustLocal;
     }
@@ -188,7 +201,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         setNotice("未能确定组件版本，请重新选择版本。");
         return;
       }
-      body = upgrading ? { versionId: reviewedPlan.versionId } : {
+      body = checkedUpgrade ? {
+        versionId: reviewedPlan.versionId, expectedSha512: reviewedPlan.sha512,
+        expectedCurrentSha256: checkedUpgrade.update.currentSha256, confirm: true,
+      } : upgrading ? { versionId: reviewedPlan.versionId } : {
         source: "modrinth", projectIdOrSlug: reviewedPlan.projectId, kind: reviewedPlan.kind,
         versionId: reviewedPlan.versionId, expectedSha512: reviewedPlan.sha512, confirm: true,
       };
@@ -224,7 +240,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       <div className="form">
         <p className="cell-strong">{instance.name} · {action}组件</p>
         {task.problem ? <Banner tone="warning">{task.problem === "rejected"
-          ? "提交未通过，请检查操作权限、停服状态和所选文件。"
+          ? checkedUpgrade ? "升级未通过，请核对停服状态和权限，刷新组件列表并重新检查版本与文件。" : "提交未通过，请检查操作权限、停服状态和所选文件。"
           : "无法确认提交结果。请先查看该实例的任务和已安装组件，避免重复操作。"}</Banner>
         : task.unavailable ? <Banner tone="warning">暂时查不到原任务。请重新查询进度，无需再次提交。</Banner>
         : task.done ? <Banner tone={operation?.state === "succeeded" ? "success" : "warning"}>
@@ -244,7 +260,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     <Dialog
       open
       title={upgrading ? "升级组件" : "安装组件"}
-      description={upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
+      description={checkedUpgrade ? `仅升级 ${component?.file ?? component?.fileName ?? component?.id}，下次开服生效。` : upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
       onClose={close}
       footer={
         <>
@@ -268,11 +284,16 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         <div className="form">
           {upgrading ? (
             <div className="form">
-              <Banner tone="info">
+              {!checkedUpgrade && <Banner tone="info">
                 仅升级当前组件 {component?.file ?? component?.fileName ?? component?.id}。提交时将重新读取并校验所选文件。
-              </Banner>
+              </Banner>}
               {!canUpgrade ? <Banner tone="warning">当前管理器不支持升级组件。</Banner> : null}
-              {component?.source === "local" ? (
+              {checkedUpgrade ? (
+                <div className="component-updates__review">
+                  <strong>{component?.project?.title || component?.project?.slug || checkedUpgrade.update.candidate.projectId} · {installedVersion(checkedUpgrade.component)} → {checkedUpgrade.update.candidate.version}</strong>
+                  <p className="field-hint">已核对 Modrinth 项目 {checkedUpgrade.update.candidate.projectId}、版本 {checkedUpgrade.update.candidate.versionId} 和 SHA-512。提交时还会核对当前文件。</p>
+                </div>
+              ) : component?.source === "local" ? (
                 <>
                   <label className="field">
                     <span className="field__label">本地升级 JAR 路径（实例可访问路径）</span>
@@ -378,7 +399,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           {planError ? <ErrorState error={planError} compact /> : null}
           {plan ? (
             <div className="plan">
-              <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : "不可安装"}</p>
+              <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : (upgrading ? "暂不可升级" : "不可安装")}</p>
               {typeof plan.file?.fileName === "string" ? <p className="field-hint">文件 <code>{plan.file.fileName}</code>{typeof plan.version?.versionNumber === "string" ? ` · ${plan.version.versionNumber}` : ""}</p> : null}
               {reviewedPlan?.sha512 ? <p className="field-hint component-plan-hash">SHA-512 <code>{reviewedPlan.sha512}</code></p> : null}
               {plan.blockers.length > 0 ? (
@@ -397,7 +418,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                 </p>
               ) : null}
               {!stopped ? <Banner tone="warning">请先停服再安装组件。</Banner> : null}
-              {plan.installable && stopped ? <Banner tone="info">检查通过。请确认文件来源，下次开服时将加载组件。</Banner> : null}
+              {plan.installable && stopped && !checkedUpgrade ? <Banner tone="info">检查通过。请确认文件来源，下次开服时将加载组件。</Banner> : null}
             </div>
           ) : null}
           {notice ? <Banner tone="warning">{notice}</Banner> : null}
