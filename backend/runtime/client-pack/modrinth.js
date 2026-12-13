@@ -164,7 +164,10 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
       env: { client, server }, downloads: [file.url], fileSize: file.size,
     });
     const number = typeof version.version_number === 'string' ? version.version_number.slice(0, 80) : null;
-    mods.push({ title, version: version.id, number, client });
+    // Immutable public identities for in-browser comparison with a previous
+    // export. No server path, original file name, URL or private data.
+    mods.push({ title, version: version.id, number, client,
+      project: version.project_id, sha512: file.hashes.sha512, size: file.size });
   }
   return { files, mods, excluded: exclusions.length, exclusions };
 }

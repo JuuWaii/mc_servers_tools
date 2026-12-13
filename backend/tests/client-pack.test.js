@@ -216,6 +216,12 @@ test('installed component matches public file and changes during lookup invalida
   ctx.lookup = lookup(item);
   const { preview, archive } = await buildClientPack(ctx);
   assert.equal(preview.mods.length, 1);
+  const [publicMod] = preview.mods;
+  assert.equal(publicMod.project, item.project.id);
+  assert.equal(publicMod.version, item.version.id);
+  assert.equal(publicMod.sha512, item.row.hashes.sha512);
+  assert.equal(publicMod.size, item.row.fileSize);
+  assert.doesNotMatch(JSON.stringify(publicMod), /private|personal|SECRET|https|\.jar/i);
   assert.doesNotMatch(archive.toString(), /SYNTHETIC|private|PRIVATE/);
   const changed = path.join(ctx.root, 'mods/private.jar');
   ctx.lookup = async (...args) => {

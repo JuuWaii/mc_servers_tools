@@ -9,7 +9,11 @@ export interface ClientPlan {
   versionId: string;
   configuredOnly: boolean;
   imported: boolean;
-  mods: { title: string; version: string; number?: string | null; client: "required" | "optional" }[];
+  mods: {
+    title: string; version: string; number?: string | null; client: "required" | "optional";
+    // A pre-0.6 daemon can serve the console without the comparison fields.
+    project?: string; sha512?: string; size?: number;
+  }[];
   excluded: number;
   exclusions?: { title: string; version: string; reason: "modrinth" | "fabric" | "pack"; corrected: boolean }[];
   downloadBytes: number;
