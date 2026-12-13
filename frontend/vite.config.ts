@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { acceptsDevToken } from "./dev-proxy";
 
 /**
  * MC-001 前端联调配置（仅开发期使用；正式验收由后端 /app 托管构建产物）。
- * - 目标后端：MC001_BACKEND_ORIGIN（默认 http://127.0.0.1:39001）
+ * - 目标后端：MC001_BACKEND_ORIGIN（默认 http://127.0.0.1:31000）
  * - 会话令牌：MC001_DEV_TOKEN 或 MC001_DEV_TOKEN_FILE；只在 Vite 代理层注入
  *   Authorization 头，绝不进入页面 URL、localStorage、构建产物或日志。
  * - 代理同时改写 Origin（后端只接受自身 origin，浏览器来源是 Vite dev origin）。
@@ -69,8 +70,7 @@ export default defineConfig({
           proxy.on("proxyReq", (proxyReq) => {
             proxyReq.setHeader("origin", target);
             // Guest requests have their own credentials, even in development.
-            const guest = /^\/api\/v1\/watch\/(redeem|status)(?:\?|$)/.test(proxyReq.path);
-            if (token && !guest) proxyReq.setHeader("authorization", `Bearer ${token}`);
+            if (token && acceptsDevToken(proxyReq.path)) proxyReq.setHeader("authorization", `Bearer ${token}`);
           });
         },
       },
