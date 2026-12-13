@@ -11,6 +11,7 @@ import { inspectMrpack } from '../../../backend/imports/mrpack.mjs';
 import { clientArchive } from '../../../backend/runtime/client-pack/archive.js';
 import { createApp } from '../../../backend/server/app.js';
 import { EventBus } from '../../../backend/server/events.js';
+import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
 import { downloadVerified } from '../../../backend/sources/http.mjs';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
 import { fixture, resolver, waitFor } from '../transfer-fixture.mjs';
@@ -84,6 +85,65 @@ async function setup(t, { missingSize = false, optional = true } = {}) {
 
 const pack = (completed, verifiedBytes, receivedBytes, totalBytes = 10) =>
   ({ completed, total: 2, verifiedBytes, receivedBytes, totalBytes });
+
+test('a pending write from an aborted round cannot advance paused progress', async t => {
+  const { task, dataDir, view } = await setup(t);
+  const received = [];
+  task.beginPack([{ size: 20 }, { size: 40 }]);
+  let rounds = 0;
+  let parked;
+  const paused = new Promise(resolve => { parked = resolve; });
+  const delivery = downloadWithRetries('https://cdn.modrinth.com/test', {
+    signal: task.signal, dest: join(dataDir, 'test'), size: 20,
+    onProgress: n => received.push(n),
+    async downloadImpl(_, { onProgress, signal }) {
+      if (++rounds === 1) {
+        onProgress(8, 20);
+        task.control('pause');
+        // An asynchronous filesystem write completes after the pause.
+        onProgress(20, 20);
+        parked();
+        signal.throwIfAborted();
+      }
+      onProgress(20, 20);
+      return { size: 20 };
+    },
+  });
+  await paused;
+  const frozen = view();
+  const callbacks = received.slice();
+  task.control('resume');
+  await delivery;
+  assert.equal(frozen.state, 'paused');
+  assert.equal(frozen.pack.receivedBytes, 8);
+  assert.deepEqual(callbacks, [8]);
+  assert.equal(view().pack.receivedBytes, 20);
+  assert.deepEqual(received, [8, 20]);
+  assert.equal(rounds, 2);
+});
+
+test('announcing a retry before progress must not reuse speed from a prior attempt', async t => {
+  const { task, view } = await setup(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  task.beginPack([{ size: 4000 }, { size: 10000 }]);
+  await task.run(4000, null, async () => {
+    task.measure(1000, 4000);
+    now = 1000;
+    task.measure(2000, 4000);
+    assert.equal(view().packRate.speed, 1000);
+    task.status = 'retrying';
+    task.attempt = 2;
+    now = 1750;
+    task.status = 'downloading';
+    task.measure(2000, 4000, 2);
+    assert.equal(view().packRate.meter, 'starting');
+    assert.equal(view().speed, 0);
+    task.measure(2500, 4000, 2);
+    assert.equal(view().packRate.speed, 0);
+    return { size: 4000 };
+  });
+});
 
 test('pack speed spans short files, excludes resumed offsets, and restarts on retry, pause or shared limit changes', async t => {
   const { task, view, center } = await setup(t);

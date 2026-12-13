@@ -27,6 +27,9 @@ export async function downloadWithRetries(url, options) {
       let attempt;
       let at = 0;
       const onProgress = (bytes, total, count) => {
+        // A late write may still complete while an aborted round drains.
+        // The next round gets its own callback and verified starting offset.
+        if (signal.aborted) return;
         active.measure(bytes, total, count);
         if (bytes === total || bytes < last || count !== attempt || Date.now() - at >= 400) {
           options.onProgress?.(bytes, total, count);

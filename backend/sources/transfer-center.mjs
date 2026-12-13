@@ -31,6 +31,7 @@ class Task {
   #packFileActive = false;
   #packMeter = null;
   #packWritten = 0;
+  #lastSampleAttempt = 1;
 
   constructor(center, op) {
     this.center = center;
@@ -57,7 +58,9 @@ class Task {
   }
 
   measure(bytes, total, attempt = 1) {
-    const rewind = attempt !== this.attempt || bytes < this.bytes;
+    // The public attempt can already show the next retry during backoff.
+    const rewind = attempt !== this.#lastSampleAttempt || bytes < this.bytes;
+    this.#lastSampleAttempt = attempt;
     if (rewind) this.resetTiming();
     if (bytes > this.resumedBytes && bytes !== this.bytes) {
       this.meter.write(bytes);
@@ -162,7 +165,7 @@ class Task {
     this.bytes = this.resumedBytes = 0;
     this.#packFileActive = this.#pack !== null && this.#pack.completed < this.#pack.total;
     this.fallback = null;
-    this.attempt = 1;
+    this.attempt = this.#lastSampleAttempt = 1;
     const { signal, center } = this;
     this.reservation = key && center.available ? await center.store.reserve(key) : null;
     try {
