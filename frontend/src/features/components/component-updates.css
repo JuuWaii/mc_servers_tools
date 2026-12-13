@@ -32,6 +32,25 @@
 .component-updates > ul > li { border-top: 1px solid var(--color-divider); padding-block: 8px; }
 .component-updates > ul > li > div, .component-updates__review { min-width: 0; overflow-wrap: anywhere; }
 .component-updates__bar > button, .component-updates > ul button { flex: none; }
+#check-updates-scope { text-wrap: pretty; }
+.component-updates__versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
+  gap: 8px 20px;
+  margin-top: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.component-updates__versions span {
+  display: block;
+  color: var(--color-text-secondary);
+  margin-bottom: 3px;
+  font-size: var(--text-sm);
+}
+.component-updates__versions strong, .component-updates__files summary { color: var(--color-accent); }
+.component-updates__files { overflow-wrap: anywhere; }
+.component-updates__files summary { font-size: var(--text-sm); cursor: pointer; padding-block: 4px; }
+.component-updates__files p { margin-block: 5px; }
+.component-updates__files code { user-select: all; }
 @container (max-width: 500px) {
   .component-updates { padding: 10px; }
   .component-updates__bar, .component-updates > ul > li { flex-direction: column; align-items: stretch; }

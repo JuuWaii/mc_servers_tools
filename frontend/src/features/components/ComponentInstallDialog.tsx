@@ -10,7 +10,7 @@ import { installFailure, installProgress } from "../marketplace/installProgress"
 import { routeToHash } from "../../app/router";
 import { installedVersion, matchesPlan, type UpdateReview } from "./updateReview";
 import { Dialog } from "../../components/dialog";
-import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
+import { Banner, Button, ErrorState, formatBytes, Spinner } from "../../components/primitives";
 
 type ReviewedPlan = {
   source: "local" | "modrinth";
@@ -260,7 +260,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     <Dialog
       open
       title={upgrading ? "升级组件" : "安装组件"}
-      description={checkedUpgrade ? `仅升级 ${component?.file ?? component?.fileName ?? component?.id}，下次开服生效。` : upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
+      description={checkedUpgrade ? "只更新选中的组件，下次开服时生效。" : upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
       onClose={close}
       footer={
         <>
@@ -290,8 +290,11 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
               {!canUpgrade ? <Banner tone="warning">当前管理器不支持升级组件。</Banner> : null}
               {checkedUpgrade ? (
                 <div className="component-updates__review">
-                  <strong>{component?.project?.title || component?.project?.slug || checkedUpgrade.update.candidate.projectId} · {installedVersion(checkedUpgrade.component)} → {checkedUpgrade.update.candidate.version}</strong>
-                  <p className="field-hint">已核对 Modrinth 项目 {checkedUpgrade.update.candidate.projectId}、版本 {checkedUpgrade.update.candidate.versionId} 和 SHA-512。提交时还会核对当前文件。</p>
+                  <strong>{component?.project?.title || component?.project?.slug || checkedUpgrade.update.candidate.projectId}</strong>
+                  <div className="component-updates__versions">
+                    <div><span>当前版本</span>{installedVersion(checkedUpgrade.component)}</div>
+                    <div><span>新版本 · {formatBytes(checkedUpgrade.update.candidate.size)}</span><strong>{checkedUpgrade.update.candidate.version}</strong></div>
+                  </div>
                 </div>
               ) : component?.source === "local" ? (
                 <>
@@ -400,8 +403,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           {plan ? (
             <div className="plan">
               <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : (upgrading ? "暂不可升级" : "不可安装")}</p>
-              {typeof plan.file?.fileName === "string" ? <p className="field-hint">文件 <code>{plan.file.fileName}</code>{typeof plan.version?.versionNumber === "string" ? ` · ${plan.version.versionNumber}` : ""}</p> : null}
-              {reviewedPlan?.sha512 ? <p className="field-hint component-plan-hash">SHA-512 <code>{reviewedPlan.sha512}</code></p> : null}
+              {!checkedUpgrade && typeof plan.file?.fileName === "string" ? <p className="field-hint">文件 <code>{plan.file.fileName}</code>{typeof plan.version?.versionNumber === "string" ? ` · ${plan.version.versionNumber}` : ""}</p> : null}
               {plan.blockers.length > 0 ? (
                 <ul className="plan__blockers" role="alert">
                   {plan.blockers.map((b) => <li key={b.code}>{b.code}：{b.message}</li>)}
@@ -409,14 +411,30 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
               ) : null}
               {plan.warnings.length > 0 ? (
                 <ul className="plan__warnings">
-                  {plan.warnings.map((w) => <li key={w.code}>{w.code}：{w.message}</li>)}
+                  {plan.warnings.map((w, index) => <li key={w.code + index}>{w.code === "SERVER_OPTIONAL"
+                    ? "这个组件在服务端可选，请确认服务器需要它。"
+                    : w.message || w.code}</li>)}
                 </ul>
               ) : null}
               {plan.dependencies ? (
                 <p className="field-hint">
-                  依赖：必需 {plan.dependencies.required?.length ?? 0}、缺失 {plan.dependencies.missing?.length ?? 0}、不兼容 {plan.dependencies.incompatible?.length ?? 0}；{plan.dependencies.autoInstall ? "会自动安装依赖。" : "如缺少依赖，请先安装后重新检查。"}
+                  {plan.dependencies.missing?.length || plan.dependencies.incompatible?.length
+                    ? <>缺少 {plan.dependencies.missing?.length ?? 0} 项依赖，有 {plan.dependencies.incompatible?.length ?? 0} 项不兼容。{plan.dependencies.autoInstall ? "将自动安装缺失的依赖。" : "请先处理依赖，再重新检查。"}</>
+                    : plan.dependencies.required?.length ? "已满足声明的必需依赖。" : "没有声明必需的依赖。"}
                 </p>
               ) : null}
+              {reviewedPlan?.sha512 ? (
+                <details className="component-updates__files" key={reviewedPlan.sha512}>
+                  <summary>文件与 SHA-512 校验值</summary>
+                  {checkedUpgrade && <>
+                    <p className="field-hint">项目 ID <code>{checkedUpgrade.update.candidate.projectId}</code> · 版本 ID <code>{checkedUpgrade.update.candidate.versionId}</code></p>
+                    {typeof plan.file?.fileName === "string" && <p className="field-hint">新文件 <code>{plan.file.fileName}</code></p>}
+                    <p className="field-hint component-plan-hash">当前文件 SHA-256 <code>{checkedUpgrade.update.currentSha256}</code></p>
+                  </>}
+                  <p className="field-hint component-plan-hash">目标文件 SHA-512 <code>{reviewedPlan.sha512}</code></p>
+                </details>
+              ) : null}
+              {checkedUpgrade && <p className="field-hint">确认时会重新核对新旧文件。文件有变动时将停止升级。</p>}
               {!stopped ? <Banner tone="warning">请先停服再安装组件。</Banner> : null}
               {plan.installable && stopped && !checkedUpgrade ? <Banner tone="info">检查通过。请确认文件来源，下次开服时将加载组件。</Banner> : null}
             </div>

@@ -57,6 +57,13 @@ it("requires a deliberate check, a separate pinned plan, then an exact confirmat
   expect(api.planComponent).toHaveBeenCalledWith("a", { source: "modrinth", projectIdOrSlug: candidate.projectId,
     versionId: candidate.versionId, kind: "plugin" }, expect.any(AbortSignal));
   const dialog = await screen.findByRole("dialog");
+  const details = dialog.querySelector("details")!;
+  expect(details.open).toBe(false);
+  expect(dialog).toHaveTextContent("当前版本");
+  expect(dialog).toHaveTextContent("新版本");
+  await user.click(within(dialog).getByText("文件与 SHA-512 校验值"));
+  expect(details.open).toBe(true);
+  expect(details).toHaveTextContent(available.currentSha256);
   expect(dialog).toHaveTextContent(candidate.sha512);
   expect(dialog).toHaveTextContent(candidate.versionId);
   expect(api.upgradeComponent).not.toHaveBeenCalled();

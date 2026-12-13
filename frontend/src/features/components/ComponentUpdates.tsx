@@ -128,7 +128,7 @@ export function ComponentUpdates({ api, meta, instance, components, onInstalled 
     <div className="component-updates__bar">
       <div>
         <h3><IconRefresh size={15} /> 已关联 Modrinth · {linked.length} 项</h3>
-        <p id="check-updates-scope">点击后向 Modrinth 发送项目 ID、游戏版本和加载器，查找兼容正式版。不发送文件名或文件内容，不自动下载。
+        <p id="check-updates-scope">仅在检查时向 Modrinth 发送项目 ID、游戏版本和加载器。不会上传文件或文件名，也不会自动下载。
           {linked.length < components.length && ` 另有 ${components.length - linked.length} 项不在范围内。`}
           {linked.length > batchSize && " 每批最多 16 项，依次检查。"}</p>
       </div>
