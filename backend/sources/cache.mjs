@@ -92,20 +92,32 @@ export async function storeArtifact({
     await chmod(tmpPath, 0o444);
     await rename(tmpPath, join(stage, 'blob'));
     await writeFile(join(stage, 'meta.json'), JSON.stringify(record, null, 2) + "\n", { mode: 0o444, flag: 'wx' });
-    await chmod(stage, 0o555);
+    // Some macOS releases require owner-write on a directory during rename.
+    // Keep the private staging directory writable. Both files are already
+    // read-only when the pair becomes visible in one atomic rename. Seal only
+    // the original directory via its descriptor, never a substituted path.
+    const directory = await open(stage, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
     try {
-      // Publish the immutable blob and its metadata as one directory. An
-      // identical concurrent download can verify and use the winning object.
-      await rename(stage, dir);
-    } catch (cause) {
-      // macOS can return EACCES when the winning directory is read-only.
-      if (!['EEXIST', 'ENOTEMPTY', 'EACCES'].includes(cause.code)) throw cause;
-      await verifyCached(root, sha256, { size: st.size });
-      return { path: dest, metadata: await readMetadata(root, sha256) };
+      try {
+        await rename(stage, dir);
+      } catch (cause) {
+        // On macOS a read-only winner can yield EACCES instead of ENOTEMPTY.
+        // A missing winner is a genuine rename failure, not a cache miss.
+        if (!["EEXIST", "ENOTEMPTY", "EACCES"].includes(cause.code)) throw cause;
+        try {
+          await verifyCached(root, sha256, { size: st.size });
+          return { path: dest, metadata: await readMetadata(root, sha256) };
+        } catch (error) {
+          if (error.code === "ENOENT") throw cause;
+          throw error;
+        }
+      }
+      await directory.chmod(0o555);
+      return { path: dest, metadata: record };
+    } finally {
+      await directory.close();
     }
-    return { path: dest, metadata: record };
   } finally {
-    await chmod(stage, 0o755).catch(() => {});
     await rm(stage, { recursive: true, force: true });
   }
 }

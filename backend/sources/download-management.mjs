@@ -222,15 +222,37 @@ export function createDownloadManagement({ dataDir, db, instances, runtimes, cor
         throw blocked("缓存目录包含无法识别的文件。");
       }
       const retired = path.join(cacheRoot, `.retired-${randomUUID()}`);
-      fs.renameSync(directory, retired);
+      // macOS may require owner-write on the directory being renamed.
+      // Never chmod a path after moving it: keep the exact directory open,
+      // restore its mode on either rename or audit failure, and keep the
+      // immutable files themselves read-only throughout.
+      const handle = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY);
       try {
-        audit.append({ actor: session.actor, instanceId: target.instanceId, action: "downloads.cache.remove", detail: { sha256: target.sha256 } });
-      } catch (error) {
-        fs.renameSync(retired, directory);
-        throw error;
+        const prior = fs.fstatSync(handle);
+        const matches = name => {
+          const current = fs.lstatSync(name);
+          return current.dev === prior.dev && current.ino === prior.ino;
+        };
+        let committed = false;
+        try {
+          fs.fchmodSync(handle, 0o700);
+          if (!matches(directory)) throw ERRORS.PRECONDITION_FAILED("缓存目录已变化，请重新核对。");
+          fs.renameSync(directory, retired);
+          try {
+            audit.append({ actor: session.actor, instanceId: target.instanceId, action: "downloads.cache.remove", detail: { sha256: target.sha256 } });
+          } catch (error) {
+            if (matches(retired)) fs.renameSync(retired, directory);
+            throw error;
+          }
+          committed = true;
+        } finally {
+          if (!committed) fs.fchmodSync(handle, prior.mode & 0o777);
+        }
+        if (!matches(retired)) return { removed: true, cleanupPending: true };
+      } finally {
+        fs.closeSync(handle);
       }
       try {
-        fs.chmodSync(retired, 0o700);
         fs.rmSync(retired, { recursive: true });
         return { removed: true, cleanupPending: false };
       } catch {
