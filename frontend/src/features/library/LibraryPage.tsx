@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { importTaskHint } from "../transfers/importTaskHint";
 import { ApiClient } from "../../api/client";
 import type { ImportInboxResponse, ImportInspectResponse, ImportSetupEnvelope, InstanceListResponse, Meta, RuntimeDeletePreview, RuntimeListResponse } from "../../api/types";
 import { ApiError } from "../../api/errors";
@@ -286,8 +287,10 @@ export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances
 
   if (task.started) {
     const { operation, created } = task;
+    const hint = importTaskHint(operation?.id);
     return <section className="library-section import-flow" aria-label="导入进度">
       <h2 className="section-title">导入进度</h2>
+      {hint && <p className="field-hint mono">{hint}</p>}
       {task.problem ? <Banner tone="warning">{task.problem === "rejected"
         ? "提交未通过，请检查操作权限和预检结果。"
         : "无法确认提交结果。请先核对实例列表，避免重复导入。"}</Banner>

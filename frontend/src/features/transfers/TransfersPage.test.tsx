@@ -452,6 +452,17 @@ it("sends one empty priority POST with an encoded ID and no automatic retry", as
 const MiB = 1024 ** 2;
 const pack = { completed: 3, total: 12, verifiedBytes: 8 * MiB, receivedBytes: 10 * MiB, totalBytes: 40 * MiB };
 
+it("distinguishes identical imports by their task suffix, never by a private path or untrusted id", async () => {
+  const id = "019e4a06-eebd-7fec-8495-7e01";
+  const jobs = ["b0ff352a", "9ab3434c", "../private"].map(end =>
+    transfer({ id: id + end, instanceName: null, label: "Fabric 1.21.4", kind: "import.commit", pack }));
+  show(client(jobs));
+  const row = await screen.findByRole("article", { name: /任务尾号 b0ff352a/ });
+  expect(within(row).getByText("任务尾号 b0ff352a")).toBeVisible();
+  expect(screen.getByRole("article", { name: /任务尾号 9ab3434c/ })).toBeVisible();
+  expect(screen.queryByText(/private|019e4a06/)).toBeNull();
+});
+
 it("shows a single pack-wide estimate across files without adding the file speed twice", async () => {
   const packRate = { speed: MiB * 2, eta: 15, meter: "active" as const };
   const job = transfer({ kind: "import.commit", pack, packRate });

@@ -389,6 +389,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加当前文件已接收的字节，重试时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
+有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上，跨文件统计。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
+
 #### 保留的断点
 
 只有 `instanceIds` 为 `null`、具备 read、operate、admin 三项权限且后台支持管理断点时，`GET /api/v1/transfers` 才包含 `canManagePartials: true`。字段缺省时不请求断点接口。管理员进入下载中心或主动刷新时按需查询，常规任务轮询不会扫描断点。

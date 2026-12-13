@@ -23,6 +23,7 @@
 
 ## 主要修改路径
 
+- [队列顺序](backend/sources/operations.mjs)只在当前可见、可调度的任务之间变动。新增下载类型时同时测试不可见任务的位置、取消、排队暂停和恢复。[整合包进度](tests/sources/node/pack-progress.test.mjs)分文件与整包两层，两者共用写入量，不能相加。新建在线包先在私有目录准备内容，校验完成才进入[实例提交阶段](backend/imports/commit.mjs)。修改边界时请跑[中断、归档替换和回滚测试](tests/sources/node/deferred-pack.test.mjs)。
 - 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
 - [Fabric 检查](backend/components/fabric-audit.mjs) 只在用户发起时读取元数据。保持独立 worker 的大小、时限和并发限制，区分内嵌可选项、无法判断和已确认的问题。缺少前置只能在本地预填，搜索和安装都需要用户操作。
 - [异常退出后维护](docs/API.md#异常退出后进入停服维护) 需要同一次退出、实例锁、读写权限、没有进程和未决恢复。不伪造停服保存记录。启用 `MC001_FABRIC_TEST_FAILURE=1` 可在已授权的隔离 Fabric 测试中验证真实故障与修复。

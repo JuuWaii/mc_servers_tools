@@ -4,6 +4,7 @@ import { ApiError } from "../../api/errors";
 import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
+import { importTaskHint } from "./importTaskHint";
 import { SavedPartials } from "./SavedPartials";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
@@ -132,6 +133,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
   useEffect(() => {
     if (position === 1 && row.current === document.activeElement) row.current?.scrollIntoView?.({ block: "nearest" });
   }, [position]);
+  const hint = item.kind === "import.commit" ? importTaskHint(item.id) : "";
   const context = item.instanceName || (item.kind === "import.commit" ? "新实例" : "全局资源库");
 
   async function act(action: "pause" | "resume" | "cancel") {
@@ -151,9 +153,10 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
     }
   }
 
-  return <article ref={row} tabIndex={-1} className="transfer-row" data-state={item.state} aria-label={context + " · " + title}>
+  return <article ref={row} tabIndex={-1} className="transfer-row" data-state={item.state} aria-label={[context, title, hint].filter(Boolean).join(" · ")}>
     <div className="transfer-name">
       <h3>{item.label || title}</h3>
+      {hint && <span className="mono">{hint}</span>}
       <span>{context}{item.label ? " · " + title : ""}</span>
       <time dateTime={new Date(item.createdAtMs).toISOString()}>{when.format(item.createdAtMs)}</time>
     </div>
