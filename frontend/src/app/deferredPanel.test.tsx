@@ -1,0 +1,33 @@
+import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { deferredPanel } from "./deferredPanel";
+
+it("shares a warm-up with navigation and renders only the current instance", async () => {
+  const content = ({ id }: { id: string }) => <p>{id}</p>;
+  let finish!: (value: typeof content) => void;
+  const load = vi.fn(() => new Promise<typeof content>(resolve => { finish = resolve; }));
+  const Panel = deferredPanel(load);
+  const waiting = Panel.preload();
+  const view = render(<Panel id="first" />);
+  view.rerender(<Panel id="second" />);
+  expect(load).toHaveBeenCalledOnce();
+  await act(async () => { finish(content); await waiting; });
+  expect(screen.getByText("second")).toBeVisible();
+  expect(screen.queryByText("first")).toBeNull();
+  view.unmount();
+  render(<Panel id="third" />);
+  expect(screen.getByText("third")).toBeVisible();
+  expect(load).toHaveBeenCalledOnce();
+});
+
+it("recovers a failed page without reloading the shell or resetting a draft", async () => {
+  const user = userEvent.setup();
+  const load = vi.fn(async () => () => <p>操作页面</p>).mockRejectedValueOnce(new Error("offline"));
+  const Panel = deferredPanel(load);
+  render(<><input defaultValue="未保存" /><Panel /></>);
+  await user.click(await screen.findByRole("button", { name: "重新加载此页" }));
+  expect(await screen.findByText("操作页面")).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveValue("未保存");
+  expect(load).toHaveBeenCalledTimes(2);
+});

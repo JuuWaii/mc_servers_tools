@@ -3,6 +3,7 @@ import type { ApiClient } from "../../api/client";
 import type { InstanceListResponse, InstanceSummary, Meta } from "../../api/types";
 import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
+import { anticipate } from "../../app/pages";
 import { navigate } from "../../app/router";
 import { Button, ErrorState, StatusPill, Spinner } from "../../components/primitives";
 import { IconChevronRight, IconImport, IconPlus, IconRefresh, IconTerminal, IconTasks, IconSliders } from "../../components/icons";
@@ -125,7 +126,7 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
             const core = typeof item.core === "string" ? item.core : item.core.type;
             const label = core === "neoforge" ? "NeoForge" : core.charAt(0).toUpperCase() + core.slice(1);
             return <li className="fleet-row" data-state={item.state} key={item.id}>
-              <button className="fleet-open" type="button" onClick={() => onOpen(item.id)} title={item.name}>
+              <button className="fleet-open" {...anticipate("instance")} type="button" onClick={() => onOpen(item.id)} title={item.name}>
                 <ServerIsland id={item.id} /><span className="fleet-name">{item.name}</span>
               </button>
               <StatusPill state={item.state} reason={item.stateReason} />

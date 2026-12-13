@@ -9,11 +9,7 @@ import { useStartupCheck, type Repairs } from "./useStartupCheck";
 import { InstanceActions } from "./InstanceActions";
 import { InstanceMemoryPanel } from "./InstanceMemoryPanel";
 import { PlayerConsolePanel } from "../players/PlayerConsolePanel";
-import { ComponentsPanel } from "../components/ComponentsPanel";
-import { ServerPropertiesPanel } from "../config/ServerPropertiesPanel";
-import { ConfigPanel } from "../config/ConfigPanel";
 import { MigrationPanel } from "../migrations/MigrationPanel";
-import { ArchivePanel } from "../archive/ArchivePanel";
 import { CorePanel } from "../core/CorePanel";
 import { MetricsPanel } from "../metrics/MetricsPanel";
 import { CloneInstance } from "./CloneInstance";
@@ -31,7 +27,13 @@ import { IconArchive, IconCoffee, IconCube, IconRefresh, IconChevronRight, IconS
 import { Tabs } from "../../components/tabs";
 import { Button } from "../../components/primitives";
 import { TAB_LABEL, canOpenTab } from "./instanceTabs";
+import { deferredPanel } from "../../app/deferredPanel";
 import "./instance-workspace.css";
+
+const ArchivePanel = deferredPanel(() => import("../archive/ArchivePanel").then(m => m.ArchivePanel));
+const ComponentsPanel = deferredPanel(() => import("../components/ComponentsPanel").then(m => m.ComponentsPanel));
+const ConfigPanel = deferredPanel(() => import("../config/ConfigPanel").then(m => m.ConfigPanel));
+const ServerPropertiesPanel = deferredPanel(() => import("../config/ServerPropertiesPanel").then(m => m.ServerPropertiesPanel));
 
 const TAB_DISABLED_REASON: Record<TabId, string> = {
   overview: "",

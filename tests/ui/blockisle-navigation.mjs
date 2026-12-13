@@ -4,17 +4,25 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 assert.ok(process.argv[2], "node tests/ui/blockisle-navigation.mjs PLAYWRIGHT_PROJECT [BUILT_TREE]");
 const { chromium } = createRequire(resolve(process.argv[2], "package.json"))("playwright-core");
 const root = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new URL("../../", import.meta.url));
 assert.ok(existsSync(join(root, "frontend/dist/index.html")));
+// A stale compressed entry can work in development and then break every
+// deferred route when the daemon serves the production gzip representation.
+const dist = join(root, "frontend/dist");
+for (const name of readdirSync(join(dist, "assets")).filter(file => /\.(js|css)$/.test(file))) {
+  const encoded = join(dist, "encoded/assets", name + ".gz");
+  if (existsSync(encoded)) assert.ok(gunzipSync(readFileSync(encoded)).equals(readFileSync(join(dist, "assets", name))), name);
+}
 const data = mkdtempSync(join(tmpdir(), "blockisle-navigation-"));
 const token = randomBytes(32).toString("hex");
 const daemon = spawn(process.execPath, [join(root, "backend/server/main.js")], {

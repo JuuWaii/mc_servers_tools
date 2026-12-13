@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { InstanceSummary, Meta } from "../api/types";
 import { IconArchive, IconCoffee, IconCube, IconGear, IconImport, IconServers, IconShield, IconStore, IconTranslate } from "../components/icons";
 import { LIBRARY_TITLES } from "../features/library/library-sections";
+import { anticipate } from "./pages";
 import { navigate, type Route } from "./router";
 
 const recentKey = "mc001.recentInstances";
@@ -42,7 +43,7 @@ export function ConsoleNavigation({ route, meta, recent, close }: {
     const active = target.kind === "library"
       ? route.kind === "library" && target.section === route.section
       : target.kind === route.kind;
-    return <button type="button" className={active ? "side-link side-link--active" : "side-link"}
+    return <button type="button" {...anticipate(target.kind)} className={active ? "side-link side-link--active" : "side-link"}
       aria-current={active ? "page" : undefined} onClick={() => { close(); navigate(target); }}>
       {icon}<span>{label}</span>
     </button>;
@@ -69,7 +70,7 @@ export function ConsoleNavigation({ route, meta, recent, close }: {
       </nav>
       {recent.length ? <nav className="sidebar__section" aria-label="最近使用">
         <p className="sidebar__heading">最近使用</p>
-        {recent.map(item => <button type="button" key={item.id} className="side-item"
+        {recent.map(item => <button type="button" key={item.id} {...anticipate("instance")} className="side-item"
           title={item.name} aria-current={currentId === item.id ? "page" : undefined}
           onClick={() => { close(); navigate({ kind: "instance", id: item.id, tab: "overview" }); }}>
           <span className={`side-item__dot side-item__dot--${item.state}`} aria-hidden="true" />
