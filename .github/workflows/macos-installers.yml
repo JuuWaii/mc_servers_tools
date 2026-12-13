@@ -32,6 +32,23 @@ jobs:
           MC001_INSTALLER_ARCH: ${{ matrix.arch }}
         run: bash desktop/shell/build_dmg.sh "$MC001_INSTALLER_ARCH"
 
+      - name: Check the public release with its native Node runtime
+        env:
+          MC001_INSTALLER_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          app=BlockIsle.app
+          if [ "$MC001_INSTALLER_ARCH" = x86_64 ]; then app=BlockIsle-Intel.app; fi
+          export PATH="$PWD/desktop/shell/.build/$app/Contents/Resources/runtime:$PATH"
+          test "$(uname -m)" = "$MC001_INSTALLER_ARCH"
+          node --test --test-concurrency=1 \
+            tests/release/public-docs.test.mjs \
+            backend/tests/client-pack.test.js backend/tests/transfers.test.js \
+            backend/tests/java-library-architecture.test.js \
+            tests/sources/node/transfers.test.mjs desktop/shell/content-recovery.test.mjs
+          (cd frontend && node node_modules/vitest/vitest.mjs run)
+          git diff --exit-code --stat
+
       - name: Upload disk image and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
