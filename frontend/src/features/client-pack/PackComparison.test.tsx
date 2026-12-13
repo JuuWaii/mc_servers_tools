@@ -3,6 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { bindClientPack, type ClientPlan } from "../../api/client-pack";
 import type { InstanceDetail } from "../../api/types";
+import { useLayoutEffect } from "react";
+import { PackComparison } from "./PackComparison";
 import { ClientPack } from "./ClientPack";
 import { comparePlayerPack, type PackDiff } from "./compare";
 
@@ -152,6 +154,22 @@ it("错误与过期不会保留旧结论或原始异常，仍能重新选包", a
   choose();
   await screen.findByText(/方案已过期/);
   expect(button("下载客户端包")).toBeEnabled();
+});
+
+it("清单失效时，在显示替代界面前同步中止旧包比较", () => {
+  let cancelledAtCommit: boolean | undefined;
+  function Host({ valid }: { valid: boolean }) {
+    useLayoutEffect(() => {
+      if (!valid) cancelledAtCommit = compare.mock.calls[0]?.[2]?.aborted;
+    }, [valid]);
+    return valid ? <PackComparison disabled={false} plan={plan} /> : <p role="alert">清单已过期</p>;
+  }
+  compare.mockImplementationOnce(() => new Promise<PackDiff>(() => {}));
+  const view = render(<Host valid />);
+  choose();
+  expect(compare.mock.calls[0]?.[2]?.aborted).toBe(false);
+  view.rerender(<Host valid={false} />);
+  expect(cancelledAtCommit).toBe(true);
 });
 
 it.each(["取消", "重新检查", "切换实例", "过期", "卸载"])("%s 会中止比较，迟到结果不覆盖新状态", async action => {
