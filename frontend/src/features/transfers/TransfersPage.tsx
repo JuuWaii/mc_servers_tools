@@ -3,6 +3,7 @@ import { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
+import { SavedPartials } from "./SavedPartials";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
 import type { Transfer, TransferState } from "./types";
@@ -166,7 +167,7 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
     <header className="page__header">
       <div>
         <h1 id="transfers-title" className="page__title" tabIndex={-1}>下载中心</h1>
-        <p className="page__subtitle">离开页面后下载会继续。这里显示本次后台运行期间你有权查看的任务。</p>
+        <p className="page__subtitle">离开页面后下载会继续。任务列表只显示本次后台启动后的记录。</p>
       </div>
       <Button onClick={reload}>刷新</Button>
     </header>
@@ -191,6 +192,8 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
         </p>}
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
+      {data.canManagePartials === true && data.canConfigure && data.resumable &&
+        <SavedPartials client={client} activeJobs={active.map(item => item.id).sort().join(",")} />}
       <details className="transfer-help">
         <summary>并行下载与断点保留规则</summary>
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
