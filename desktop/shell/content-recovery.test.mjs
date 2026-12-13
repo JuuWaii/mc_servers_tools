@@ -89,16 +89,28 @@ print(authInjectionJS(token: "fresh-session-token", port: port))
 `);
   const script = execFileSync("/usr/bin/xcrun", ["swift", check], { encoding: "utf8", timeout: 30_000 });
 
-  function assignedHeader(page, target) {
+  function assignedHeader(page, target, change = null, existing = null) {
     const location = new URL(page);
     let header = null;
     const window = { fetch: (_input, init) => { header = init?.headers?.get("Authorization") ?? null; } };
     vm.runInNewContext(script, { window, location, Headers, URL });
-    window.fetch(target);
+    if (change) location.hash = change;
+    window.fetch(target, existing ? { headers: new Headers({ Authorization: existing }) } : {});
     return header;
   }
   const app = "http://127.0.0.1:35841/app/";
   assert.equal(assignedHeader(app, "/api/v1/instances"), "Bearer fresh-session-token");
+  assert.equal(assignedHeader(app, "/api/v1/watch/invitations"), "Bearer fresh-session-token");
+  assert.equal(assignedHeader(app, "/api/v1/watch/invitations/abc"), "Bearer fresh-session-token");
+  for (const target of ["/api/v1/watch/redeem", "/api/v1/watch/status", "/api/v1/watch/status?ignored=1",
+    "/api/v1/watch/other", "/api/v1/auth/pair", "/app/assets/chunk.js", "/health"]) {
+    assert.equal(assignedHeader(app, target), null, target);
+  }
+  assert.equal(assignedHeader(app + "#watch", "/api/v1/instances"), null);
+  assert.equal(assignedHeader(app, "/api/v1/instances", "#watch"), null);
+  assert.equal(assignedHeader(app, "/api/v1/watch/invitations", "#watch"), null);
+  assert.equal(assignedHeader(app, "/api/v1/watch/status", "#watch", "Bearer visitor"), "Bearer visitor");
+  assert.equal(assignedHeader(app, "/api/v1/instances", null, "Bearer paired"), "Bearer paired");
   assert.equal(assignedHeader(app, "https://example.com/"), null);
   assert.equal(assignedHeader("http://127.0.0.1:35842/app/", "/api/v1/instances"), null);
   assert.equal(assignedHeader("http://localhost:35841/app/", "/api/v1/instances"), null);

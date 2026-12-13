@@ -2370,10 +2370,20 @@ func authInjectionJS(token: String, port: Int) -> String {
         try {
           const raw = typeof input === 'string' ? input : (input && input.url) || String(input);
           const url = new URL(raw, location.href);
-          if (url.origin === location.origin) {
-            const headers = new Headers(init.headers || {});
-            headers.set('Authorization', 'Bearer ' + token);
-            init = Object.assign({}, init, { headers });
+          // A visitor may reach the standalone board by changing the hash
+          // after the console loaded. Never lend it the host credential.
+          const api = '/api/v1/';
+          const path = url.pathname;
+          const watch = api + 'watch/';
+          const guest = path.startsWith(watch) && path !== watch + 'invitations' &&
+                        !path.startsWith(watch + 'invitations/');
+          if (url.origin === location.origin && location.hash !== '#watch' &&
+              path.startsWith(api) && path !== api + 'auth/pair' && !guest) {
+            const headers = new Headers(init.headers || (input && input.headers) || {});
+            if (!headers.has('Authorization')) {
+              headers.set('Authorization', 'Bearer ' + token);
+              init = Object.assign({}, init, { headers });
+            }
           }
         } catch (e) { /* 非 http(s) 或不合法 URL 不注入 */ }
         return originalFetch.call(this, input, init);
