@@ -144,6 +144,19 @@ try {
   if (process.env.MC001_FABRIC_TEST_FAILURE === '1') {
     // Metadata only, no classes or executable payload. Every file is in this run's disposable root.
     phase = 'deliberately missing Fabric dependency';
+    const audit = async count => {
+      const result = (await req(uri + '/components/fabric-audit', 'POST', {})).audit;
+      assert.equal(result.scanned, count);
+      assert.equal(result.recognized, count);
+      assert.equal(result.skipped, 0);
+      assert.ok(result.nested > 0);
+      assert.equal(result.incomplete, false);
+      return result;
+    };
+    // C2ME bundles an optional module for newer Java. It cannot be the
+    // top-level cause of a failure in this known-working Java 21 pack.
+    const baseline = await audit(serverFiles.length);
+    assert.equal(baseline.issuesTotal, 0);
     const descriptor = path.join(data, 'imports', 'fabric.mod.json');
     const probe = path.join(instanceRoot, 'mods', 'blockisle-diagnostic-fixture.jar');
     const missingId = 'blockisle_missing_reference';
@@ -154,6 +167,15 @@ try {
     assert.equal(fs.realpathSync(path.dirname(probe)), path.join(instanceRoot, 'mods'));
     const archive = execFileSync('/usr/bin/zip', ['-q', '-j', '-', descriptor], { env: { PATH: '/usr/bin:/bin' } });
     fs.writeFileSync(probe, archive, { flag: 'wx', mode: 0o600 });
+    const problem = await audit(serverFiles.length + 1);
+    assert.equal(problem.issuesTotal, 1);
+    const [item] = problem.issues;
+    assert.equal(item.kind, 'missing');
+    assert.equal(item.modId, 'blockisle_test_mod');
+    assert.equal(item.dependency, missingId);
+    assert.equal(item.required, '>=1.0.0');
+    assert.equal(digest(probe), createHash('sha256').update(archive).digest('hex'));
+    assert.equal((await req(uri)).instance.state, 'stopped');
     const launch = async () => {
       const plan = await req(uri + '/startup-eligibility');
       const result = await req(uri + '/actions', 'POST', {
@@ -181,6 +203,9 @@ try {
 
     phase = 'healthy Fabric relaunch';
     fs.unlinkSync(probe);
+    const repaired = await audit(serverFiles.length);
+    assert.deepEqual(repaired, baseline);
+    report.audit = { scanned: baseline.scanned, nested: baseline.nested, missing: true, repaired: true };
     await launch();
     await wait(async () => {
       const { instance } = await req(uri);
