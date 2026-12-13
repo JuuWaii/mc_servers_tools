@@ -10,6 +10,7 @@ import { ApiError, ERRORS } from '../core/errors.js';
 import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { InstanceMemory } from './instance-memory.js';
 import { LogBuffer, LogLineFramer } from './log-buffer.js';
+import { diagnoseExit } from './exit-diagnosis.js';
 import { queryMinecraftPlayerStatus } from './minecraft-player-status.js';
 import { parseMinecraftRoster } from './minecraft-player-roster.js';
 import { captureGenerationCleanStop } from './generation-clean-stop.js';
@@ -46,6 +47,8 @@ const PLAYER_SAMPLE_INTERVAL_MS = 10000;
 const ROSTER_SAMPLE_INTERVAL_MS = 1800;
 const ROSTER_TIMEOUT_MS = 1400;
 const MAX_CONSOLE_REPLY_LINES = 4;
+const MAX_EXIT_DIAGNOSES = 128;
+const EXIT_LOG_LINES = 500;
 const unavailableRoster = (reason) => ({ sampledAtMs: Date.now(), online: null, max: null, players: null, reason });
 const unavailablePlayers = (reason) => ({ online: null, max: null, reason });
 
@@ -375,6 +378,7 @@ function resolveInstanceLogsDir(instance) {
 export class ProcessManager {
   #liveGames = new Set();
   #onGameActivity;
+  #exitDiagnoses = new Map();
 
   constructor({ db, instances, bindings, audit, bus, dataDir, logCapacity = 2000, allowHotBackups = false, locks = null, coreReceipts = null, memory = new InstanceMemory({ db }), onGameActivity }) {
     this.#onGameActivity = onGameActivity;
@@ -400,6 +404,40 @@ export class ProcessManager {
   logBuffer(instanceId) {
     if (!this.logs.has(instanceId)) this.logs.set(instanceId, new LogBuffer({ capacity: this.logCapacity }));
     return this.logs.get(instanceId);
+  }
+
+  // Only the authorized instance detail route asks for this projection. Never
+  // reconstruct a crash from the database, the event ring or a log on disk.
+  exitDiagnosis(instance) {
+    if (instance.state !== 'crashed' || instance.deletedAtMs != null || instance.isolation?.pid != null ||
+        this.children.has(instance.id)) return;
+    const last = this.#exitDiagnoses.get(instance.id);
+    if (last && last.reason === instance.stateReason) return last.value;
+  }
+
+  clearExitDiagnosis(instanceId) {
+    this.#exitDiagnoses.delete(instanceId);
+  }
+
+  #recordCrash(instanceId, rec, reason, exitedAtMs, unfinished) {
+    try {
+      const buffer = this.logs.get(instanceId);
+      if (!buffer || buffer !== rec.exitLog?.buffer) return;
+      const { startSeq } = rec.exitLog;
+      // Sequence numbers reflect arrival across both pipes even when clocks
+      // or application timestamps go backwards. Only slice the bounded tail.
+      const entries = buffer.since(Math.max(startSeq, buffer.seq - EXIT_LOG_LINES));
+      const { code, seq, scanned, partial } = diagnoseExit(entries);
+      const incomplete = partial || unfinished || entries.length < buffer.seq - startSeq ||
+        rec.child.stdout.readableAborted || rec.child.stderr.readableAborted;
+      const value = Object.freeze({ code, exitedAtMs, seq, scanned, partial: Boolean(incomplete) });
+      if (this.#exitDiagnoses.size >= MAX_EXIT_DIAGNOSES) {
+        this.#exitDiagnoses.delete(this.#exitDiagnoses.keys().next().value);
+      }
+      this.#exitDiagnoses.set(instanceId, { reason, value });
+    } catch {
+      // Optional hints must never prevent exit bookkeeping or stop completion.
+    }
   }
 
   getMemory(instanceId) {
@@ -603,6 +641,7 @@ export class ProcessManager {
             WHERE id=? AND state IN ('running','starting','stopping') AND deleted_at_ms IS NULL`).run(Date.now(), row.instance_id);
         }
         this.db.exec('COMMIT');
+        if (removed.changes === 1) this.clearExitDiagnosis(row.instance_id);
       } catch (error) {
         this.db.exec('ROLLBACK');
         throw error;
@@ -864,6 +903,7 @@ export class ProcessManager {
     } catch (error) {
       // Keep the reservation while an untracked child can still consume it.
       // For generation launches the durable recovery marker also stays in place.
+      this.clearExitDiagnosis(instanceId);
       child.once('exit', () => {
         this.memory.release(instanceId, heap);
         if (!runId) {
@@ -931,6 +971,11 @@ export class ProcessManager {
 
   observeChild(instanceId, processRecord) {
     const { child } = processRecord;
+    // Called after a successful spawn and registration, before attaching the
+    // pipes. A rejected preflight never replaces the last observed process.
+    this.clearExitDiagnosis(instanceId);
+    const buffer = this.logBuffer(instanceId);
+    processRecord.exitLog = { buffer, startSeq: buffer.seq };
     child.stdin.on('error', (error) => {
       if (this.children.get(instanceId)?.child === child) {
         this.bus.publish('process.console_unavailable', { instanceId, code: error.code ?? 'STREAM_ERROR' }, { instanceId });
@@ -1368,6 +1413,8 @@ export class ProcessManager {
   onExit(instanceId, code, signal) {
     const rec = this.children.get(instanceId);
     const wasStopping = rec?.stopping === true;
+    const unfinished = this.logFramers.get(`${instanceId}:stdout`)?.hasPendingLine ||
+      this.logFramers.get(`${instanceId}:stderr`)?.hasPendingLine;
     this.children.delete(instanceId);
     this.logFramers.delete(`${instanceId}:stdout`);
     this.logFramers.delete(`${instanceId}:stderr`);
@@ -1376,7 +1423,11 @@ export class ProcessManager {
     const reason = state === 'crashed' ? `exit code ${code}${signal ? ` signal ${signal}` : ''}`
       : outcome?.forced ? 'stop-forced'
         : outcome ? 'stop-save-' + outcome.save : null;
-    const writeState = () => this.instances.setState(instanceId, state, reason, Date.now());
+    let exitedAtMs;
+    const writeState = () => {
+      exitedAtMs = Date.now();
+      this.instances.setState(instanceId, state, reason, exitedAtMs);
+    };
     const exitLine = `process exited code=${code} signal=${signal ?? 'none'} state=${state}`;
     let logged = false;
     let cleanStop = null;
@@ -1407,6 +1458,11 @@ export class ProcessManager {
       this.db.prepare('DELETE FROM instance_process WHERE instance_id = ?').run(instanceId);
       releaseInstanceLock(this.db, instanceId, { pid: process.pid });
       writeState();
+    }
+    // Only a committed crash of this observed child qualifies. The manager's
+    // own exit line must not evict the last game line from a small log ring.
+    if (state === 'crashed' && rec && !outcome?.forced) {
+      this.#recordCrash(instanceId, rec, reason, exitedAtMs, unfinished);
     }
     if (!logged) this.appendLog(instanceId, 'system', exitLine);
     rec?.stopAttempt?.complete(outcome);
