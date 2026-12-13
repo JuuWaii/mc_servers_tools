@@ -373,7 +373,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (parts.length === 4) {
       if (req.method === 'GET') {
         requireInstanceAccess(session, instanceId);
-        return sendJson(res, 200, { instance: services.instanceService.getOrThrow(instanceId) }, requestId);
+        const instance = services.instanceService.getOrThrow(instanceId);
+        // Keep hints out of the shared instance projection (lists, writes and events).
+        const exitDiagnosis = instance.state === 'crashed' && services.processManager?.exitDiagnosis?.(instance);
+        return sendJson(res, 200, { instance: exitDiagnosis ? { ...instance, exitDiagnosis } : instance }, requestId);
       }
       if (req.method === 'PATCH') {
         requireScope(session, 'operate');
@@ -396,6 +399,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         const result = services.instanceLocks
           ? await services.instanceLocks.withLock(instanceId, { purpose: 'delete', operationId: `delete:${instanceId}` }, remove)
           : remove();
+        services.processManager?.clearExitDiagnosis?.(instanceId);
         return sendJson(res, 200, result, requestId);
       }
       throw ERRORS.METHOD_NOT_ALLOWED();

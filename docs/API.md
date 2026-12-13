@@ -94,6 +94,18 @@
 - 指标无真实来源时**必须**为 `null` 且给 `*Reason`，前端显示“暂无数据”，不得以 0 冒充。
 - `trustBoundary` 固定提示：逻辑/进程/数据隔离，非恶意 mod 的 OS 级沙箱。
 
+### 异常退出线索
+
+只有 `GET /api/v1/instances/{id}` 的 `instance` 对象可能含有 `exitDiagnosis`。调用方须拥有 `read` 和该实例的访问权限。实例须处于 `crashed`，且当前后台记录了这次异常退出。列表、写操作、访客看板、事件和审计均不增加该字段。
+
+```json
+{ "code": "heap", "exitedAtMs": 1723000005000, "seq": 418, "scanned": 73, "partial": false }
+```
+
+- `code` 可取 `port`、`heap`、`native-memory`、`java-version`、`mod-conflict`、`world-lock`、`eula`、`storage-full`、`permission`、`invalid-jar` 或 `unknown`。这些是本地日志线索，不能单凭退出码确认故障。没有可靠匹配时返回 `unknown` 和 `seq: null`。
+- `exitedAtMs` 为后台记录退出的 Unix 毫秒时间。非空 `seq` 对应该实例日志中的匹配行，可能已从缓冲区淘汰。`scanned` 为检查行数，仅使用本次进程的内存日志尾部，最多 500 行、512 KiB。`partial: true` 表示仅检查了尾部，或输出可能不完整。诊断不含日志原文，不读取磁盘日志，不执行修复。
+- 每个实例只保留最近一次，后台合计最多保留 128 个实例的记录。新进程开始、实例删除或后台重启后不再显示原记录。正常停服、主动强制结束、接管遗留状态、旧版后台或记录不可用时省略该字段，客户端应沿用原有状态提示。
+
 ### Operation
 
 ```json
@@ -177,7 +189,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | --- | --- | --- | --- |
 | GET | `/api/v1/instances` | read | 分页；`?state=`；返回摘要 |
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
-| GET | `/api/v1/instances/{id}` | read | 完整对象 |
+| GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
 | GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
 
