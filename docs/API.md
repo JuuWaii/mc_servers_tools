@@ -363,6 +363,27 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `/api/v1/instances/{id}/client-pack` | 读取生成计划。先判断 `ready`，不满足条件时展示 `code` 和 `message`。就绪时使用 `versionId` 关联稍后的下载。 |
 | `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
 
+#### 给一名朋友分享已核对的客户端包
+
+仅直接通过回环连接、用本机静态管理员凭据登录、具备不限实例的 read、operate 和 admin 权限时，`GET /api/v1/meta` 才返回顶层 `canManagePackShares: true`。字段缺省时继续使用普通导出。配对会话、临时看板、经代理转发或来自远端的请求均不能管理分享。
+
+| 方法 | 路径 | 要求及响应 |
+| --- | --- | --- |
+| POST | `/api/v1/instances/{id}/pack-shares` | 用刚核对的预览提交 `{"versionId":"…","confirm":true}`。后台复用导出服务重新核对，成功返回 201 和 `{code,item}`。无法核对或版本已变返回 409，请重新预览。 |
+| GET | `/api/v1/instances/{id}/pack-shares` | 返回 `{items:[item]}`，仅含本实例未领取且有效的分享，不返回领取码。 |
+| DELETE | `/api/v1/instances/{id}/pack-shares/{shareId}` | 无正文。撤销未领取的分享，返回 `{"revoked":true}`。已领取的文件无法收回。 |
+| POST | `/api/v1/pack-shares/redeem` | 无需登录，不带 Authorization 或 Cookie。仅提交 `{"code":"…"}`，成功直接返回 200 和 ZIP 文件。无效、过期、已领取、撤销、实例已删除均返回相同的 404。 |
+
+`item` 仅含 `id`（撤销时的 `shareId`，32 位小写十六进制）、`versionId`、`createdAtMs`、`expiresAtMs`（Unix 毫秒）、`size`（实际包字节数）和 `sha256`（实际包摘要）。版本标识和文件摘要均为 64 位小写十六进制。分享冻结创建时生成的 `.mrpack`，实例更新不刷新旧包。需要新版本时请撤销旧分享并重新核对。领取不会联网检查模组或触发安装。
+
+领取页为 `/app/#get-pack`。领取码采用 `BP1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` 格式，X 为大写十六进制字符，仅在创建响应中显示一次。请单独转交，由朋友手动输入或粘贴。输入不区分大小写，可含空格和连字符，最多 64 个字符。不要放入链接、请求头、日志或持久存储。所有分享接口均不接受查询参数，POST 仅接受不超过 512 字节的 JSON 对象。
+
+每码 15 分钟内仅可领取一次，后台重启失效。只在内存保留，含发送中的文件共限 8 份、8 MiB，单份最多 4 MiB。创建响应丢失时可在列表中撤销对应分享。领取在发送前即消耗，后台发送最长 60 秒，下载中断须重新申请。领取请求单独限每分钟 60 次，超限返回 429，不影响管理员或看板。
+
+成功响应为 `application/zip`，带准确的 `Content-Length`、`Content-Disposition: attachment; filename="BlockIsle-client-<版本前12位>.mrpack"`、带双引号的完整版本 `ETag`、`X-BlockIsle-SHA256` 及 `Cache-Control: no-store`。
+
+默认仅本机可用。远端领取沿用临时看板的远程开关和来源限制，需要自行准备可信的 HTTPS 入口，不会开启公网监听。反向代理须保留来源和转发标识，勿记录请求体或响应体。
+
 ### 下载中心
 
 | 方法 | 路径 | 要求及响应 |

@@ -18,7 +18,7 @@ import { buildMigrationPublicationStatus } from '../runtime/migration-publicatio
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
 import { numberWaitingTransfers, prioritizeTransfer } from '../sources/operations.mjs';
-import { assertWatchTransport, canManageWatch, handleWatch } from '../auth/watch-routes.js';
+import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin } from '../auth/watch-routes.js';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
@@ -53,6 +53,12 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   const authFailures = new Map();
   let coreVersions;
   let prepareClientPack;
+  let packShares;
+  async function loadClientPacks() {
+    // Shared concurrency and per-instance exclusion for export and sharing.
+    const { createClientPacks } = await import('../runtime/client-pack/service.js');
+    return prepareClientPack ??= createClientPacks({ services, dataDir: config.dataDir });
+  }
   const sse = { global: 0, perSession: new Map(), streams: new Map() };
   const panelRoutes = createPanelCredentialRoutes({
     config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
@@ -116,12 +122,17 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   server.on('listening', () => {
     state.port = server.address().port;
   });
+  server.on('close', () => {
+    packShares?.close();
+    packShares = undefined;
+  });
 
   async function handle(req, res) {
     securityHeaders(res);
     const url = parseUrl(req);
     const isWatch = url.pathname === '/api/v1/watch' || url.pathname.startsWith('/api/v1/watch/');
-    const requestId = isWatch ? uuidv4() : pickRequestId(req);
+    const isPackShare = /^\/api\/v1\/(?:instances\/[^/]+\/)?pack-shares(?:\/|$)/.test(url.pathname);
+    const requestId = isWatch || isPackShare ? uuidv4() : pickRequestId(req);
     res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
     res.setHeader('x-api-version', '1');
@@ -131,6 +142,16 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
     if (isWatch) assertWatchTransport(req, url, config);
     if (req.headers.origin && corsOrigin) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (isPackShare) {
+      if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
+      if (!packShares) {
+        const { createPackShareRoutes } = await import('../auth/pack-share-routes.js');
+        if (res.destroyed) return;
+        if (!server.listening) throw ERRORS.FORBIDDEN();
+        packShares ??= createPackShareRoutes({ services, config, tokenStore, authenticate, loadClientPacks });
+      }
+      return packShares.handle(req, res, url, (status, body) => sendJson(res, status, body, requestId));
+    }
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/v1/')) {
       if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
       res.writeHead(204, {
@@ -204,6 +225,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         canOperateInstances: tokenStore.hasScope(session, 'operate'),
         canDeleteInstance: tokenStore.hasScope(session, 'admin'),
         canManageWatch: canManageWatch(req, session, tokenStore, services),
+        ...(services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore)
+          ? { canManagePackShares: true } : {}),
         canRenameInstance: Boolean(services.instanceLocks && services.instanceService?.rename)
           && tokenStore.hasScope(session, 'operate'),
         localSession: session.clientName === 'static-local' && session.expiresAtMs === null
@@ -429,6 +452,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
           ? await services.instanceLocks.withLock(instanceId, { purpose: 'delete', operationId: `delete:${instanceId}` }, remove)
           : remove();
         services.processManager?.clearExitDiagnosis?.(instanceId);
+        packShares?.forget(instanceId);
         return sendJson(res, 200, result, requestId);
       }
       throw ERRORS.METHOD_NOT_ALLOWED();
@@ -458,9 +482,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const abort = new AbortController();
       const disconnect = () => abort.abort();
       res.once('close', disconnect);
-      const { createClientPacks } = await import('../runtime/client-pack/service.js');
-      prepareClientPack ??= createClientPacks({ services, dataDir: config.dataDir });
-      const { preview, archive } = await prepareClientPack(instanceId, abort.signal);
+      const prepare = await loadClientPacks();
+      const { preview, archive } = await prepare(instanceId, abort.signal);
       res.off('close', disconnect);
       if (res.destroyed) return;
       const current = authenticate(req);
