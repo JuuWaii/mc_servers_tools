@@ -1,9 +1,9 @@
 {
   "name": "mc001-backend",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "MC-001 macOS Minecraft server manager backend (Node 22; HTTP/SQLite core zero runtime deps; imports use pinned yauzl)",
+  "description": "BlockIsle · Minecraft Java server manager for macOS",
   "engines": {
     "node": "22.23.4"
   },

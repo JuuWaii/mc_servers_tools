@@ -9,7 +9,7 @@ test -f "$ROOT/backend/server/main.js" || { echo "ERROR: not a repo root: $ROOT"
 test -f "$ROOT/frontend/dist/index.html" || { echo "ERROR: frontend/dist missing (run npm run build in scratch)" >&2; exit 1; }
 SHELL_DIR="$ROOT/desktop/shell"
 BUILD_DIR="$SHELL_DIR/.build"
-TARGET_APP="$BUILD_DIR/MC-001.app"
+TARGET_APP="$BUILD_DIR/BlockIsle.app"
 mkdir -p "$BUILD_DIR" "$ROOT/tests/ui/evidence"
 
 # Explicit canonical expected file (no stale default / no invocation-cwd dependence).

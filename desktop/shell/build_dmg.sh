@@ -6,8 +6,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$root"
 arch="${1:-$(uname -m)}"
 case "$arch" in
-  arm64) app_name=MC-001.app; shell_name=mc001-shell ;;
-  x86_64) app_name=MC-001-x86_64.app; shell_name=mc001-shell-x86_64 ;;
+  arm64) app_name=BlockIsle.app; shell_name=mc001-shell ;;
+  x86_64) app_name=BlockIsle-Intel.app; shell_name=mc001-shell-x86_64 ;;
   *) printf 'Usage: bash desktop/shell/build_dmg.sh [arm64|x86_64]\n' >&2; exit 2 ;;
 esac
 test "$(uname -s)" = Darwin
@@ -80,20 +80,22 @@ node "$shell_dir/package.mjs" "$root" "$app" --verify-release-manifest "$app.man
 node tests/release/verify-license-artifacts.mjs "$app"
 
 version="$(node -p 'require("./backend/package.json").version')"
-dmg="MC-001-$version-macos-$arch.dmg"
+dmg="BlockIsle-$version-macos-$arch.dmg"
 mkdir "$scratch/image" "$scratch/mount" "$scratch/artifact"
 ditto "$app" "$scratch/image/$app_name"
 ln -s /Applications "$scratch/image/Applications"
 cat > "$scratch/image/安装说明.txt" <<EOF
-MC-001 $version ($arch) · macOS 13 或更高版本
+方屿 BlockIsle $version ($arch) · macOS 13 或更高版本
 
 1. 如果旧版仍在运行，请先通知玩家离线，在旧版应用菜单选择「停止服务并退出」，等待保存和停服完成。仅关闭窗口或按 ⌘Q 会让后台继续运行。
 2. 将 $app_name 拖到旁边的 Applications（应用程序）文件夹。
-3. 推出此磁盘映像，从「应用程序」打开 MC-001。
+3. 推出此磁盘映像，从「应用程序」打开方屿 BlockIsle。
 
-这是本地候选版，未使用 Developer ID 签名，未经 Apple 公证。
+使用 M 系列芯片的 Mac 请选择 arm64 版，Intel Mac 请选择 x86_64 版。两种安装包各自原生运行。
+从 MC-001 升级时，方屿会沿用原来的本机数据目录。请先备份重要世界，避免交替启动两个版本。
+本构建未使用 Developer ID 签名，未经 Apple 公证。请从项目的 GitHub Releases 页面下载并核对 SHA-256。
 EOF
-hdiutil create -volname "MC-001 $version · 拖至应用程序" -srcfolder "$scratch/image" \
+hdiutil create -volname "方屿 BlockIsle $version · 拖至应用程序" -srcfolder "$scratch/image" \
   -format UDZO -ov "$scratch/artifact/$dmg"
 hdiutil verify "$scratch/artifact/$dmg"
 hdiutil attach "$scratch/artifact/$dmg" -readonly -nobrowse -mountpoint "$scratch/mount"
@@ -101,6 +103,7 @@ mounted=1
 test "$(readlink "$scratch/mount/Applications")" = /Applications
 cmp "$scratch/image/安装说明.txt" "$scratch/mount/安装说明.txt"
 diff -qr "$app" "$scratch/mount/$app_name"
+node tests/release/verify-native-package.mjs "$scratch/mount/$app_name" "$arch"
 hdiutil detach "$scratch/mount"
 mounted=0
 

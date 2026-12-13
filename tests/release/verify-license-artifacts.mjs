@@ -87,7 +87,7 @@ if (apps.length) {
     assert.ok(report.includes(`## ${dependency} - `), dependency);
   }
   assert.match(report, /Permission is hereby granted/);
-  assert.ok(!report.includes("MC-001 desktop NOTICE"), "source Web build only lists dependencies in its bundle");
+  assert.ok(!report.includes("BlockIsle desktop NOTICE"), "source Web build only lists dependencies in its bundle");
   await verifyRoute(fileURLToPath(new URL("../..", import.meta.url)));
   console.log(JSON.stringify({ source: reportPath, webLicenseSha256: digest(report), staticRouteVerified: true }));
 }

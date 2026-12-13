@@ -1,7 +1,7 @@
-// MC-001 轻量 macOS 壳（M1）：AppKit + WKWebView。
+// 方屿 BlockIsle · AppKit + WKWebView. Keep the MC001 data and protocol identifiers stable.
 // 职责（ADR-0003）：启动/守护 Node 守护进程、选高位 loopback 端口、读取 0600 会话令牌、
 // 只对后端同源请求注入 Authorization、加载后端同源 /app；关闭窗口不停止 daemon/JVM。
-// 说明：这是 M1 最小壳，不含自动更新/签名/公证/菜单国际化；smoke 模式用于可复现验收。
+// Smoke mode uses an isolated data root for reproducible native checks.
 import AppKit
 import WebKit
 import Darwin
@@ -480,7 +480,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             emit(["stage": "single-instance", "ok": false, "reason": "another shell owns this data dir"])
             if !isSmoke {
                 let alert = NSAlert()
-                alert.messageText = "MC-001 已在运行"
+                alert.messageText = "方屿已在运行"
                 alert.informativeText = "请使用已打开的控制台。如需切换版本，请在原窗口选择「停止服务并退出」，等服务正常退出后再打开。"
                 alert.runModal()
             }
@@ -724,6 +724,45 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return unavailable
     }
 
+    // Read Mach-O CPU slices with Core Foundation, without starting Node or
+    // requiring developer tools. App and helper must match this Mac natively.
+    private func isNative(_ path: String) -> Bool {
+        guard let cpus = CFBundleCopyExecutableArchitecturesForURL(URL(fileURLWithPath: path) as CFURL) as? [NSNumber] else {
+            return false
+        }
+        #if arch(arm64)
+        return cpus.contains(NSNumber(value: CPU_TYPE_ARM64))
+        #elseif arch(x86_64)
+        var translated: Int32 = 0
+        var size = MemoryLayout.size(ofValue: translated)
+        if sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 && translated == 1 { return false }
+        return cpus.contains(NSNumber(value: CPU_TYPE_X86_64))
+        #else
+        return false
+        #endif
+    }
+
+    private func checkNativeRuntime(_ nodePath: String) -> Bool {
+        let helper = Bundle.main.bundlePath + "/Contents/MacOS/mc001-generation-rename"
+        guard isNative(nodePath), nodePath != bundledNodePath || isNative(helper) else {
+            emit(["stage": "native-preflight", "ok": false, "reason": "native component unavailable"])
+            if !isSmoke {
+                let alert = NSAlert()
+                alert.messageText = "应用组件与这台 Mac 不匹配"
+                alert.informativeText = "请下载完整的方屿安装包。M 系列芯片请选择 arm64，Intel 处理器请选择 x86_64。实例和存档会保留。"
+                alert.addButton(withTitle: "退出")
+                alert.addButton(withTitle: "查看安装包…")
+                if alert.runModal() == .alertSecondButtonReturn,
+                   let url = URL(string: "https://github.com/JuuWaii/mc_servers_tools/releases/latest") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            return false
+        }
+        emit(["stage": "native-preflight", "ok": true])
+        return true
+    }
+
     private func resolveNode() -> (String, String)? {
         func absent(_ path: String) -> Bool {
             var st = stat()
@@ -752,6 +791,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private func startDaemon() {
         guard let (nodePath, nodeHash) = resolveNode() else {
             finish(code: 8)
+            return
+        }
+        guard checkNativeRuntime(nodePath) else {
+            finish(code: 14)
             return
         }
         try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true)
@@ -1072,7 +1115,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         var requestStop = false
         if running != bundled {
             let alert = NSAlert()
-            alert.messageText = "后台仍在运行 MC-001 \(running)"
+            alert.messageText = "后台仍在运行旧版本 \(running)"
             alert.informativeText = """
                 当前打开的应用是 \(bundled)。继续使用会连接到 \(running) 的界面，正在运行的服务器会继续运行。
 
@@ -1297,7 +1340,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         panel.prompt = archive.isClient ? "保存客户端包" : "保存备份"
         panel.allowedContentTypes = archive.isClient ? [UTType(filenameExtension: "mrpack") ?? .data] : [.gzip]
         panel.allowsOtherFileTypes = false
-        panel.nameFieldStringValue = filename
+        if archive.isClient, let current = instanceMenuContext, current.instanceId == archive.instance {
+            let name = current.name.filter { $0.isLetter || $0.isNumber || "-_ ".contains($0) }
+                .trimmingCharacters(in: .whitespaces)
+            panel.nameFieldStringValue = name.isEmpty ? filename : "BlockIsle-\(String(name.prefix(40))).mrpack"
+        } else {
+            panel.nameFieldStringValue = filename
+        }
         panel.canCreateDirectories = true
         let smokeChoice = isSmoke ? archiveSaveSmokeChoice : nil
         if case let .save(url) = smokeChoice {
@@ -1715,7 +1764,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             backing: .buffered,
             defer: false
         )
-        window.title = attachedVersionLabel.map { "MC-001 控制台 · \($0)" } ?? "MC-001 控制台"
+        window.title = attachedVersionLabel.map { "方屿 BlockIsle · \($0)" } ?? "方屿 BlockIsle"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = web
@@ -2205,7 +2254,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 if let dict = value as? [String: Any] {
                     emit(["stage": "smoke-check", "title": dict["title"] ?? "", "text": dict["text"] ?? "", "theme": dict["theme"] ?? "", "eulaBridge": dict["eulaBridge"] ?? false])
                     let text = (dict["text"] as? String) ?? ""
-                    let ok = dict["title"] as? String == "MC-001 服务器控制台" && (text.contains("实例概览") || text.contains("实例"))
+                    let ok = dict["title"] as? String == "方屿 BlockIsle" && (text.contains("实例概览") || text.contains("实例"))
                     if ok && smokeStopAndQuit { self.stopAndQuit() }
                     else { self.finish(code: ok ? 0 : 4) }
                 } else {
@@ -2344,17 +2393,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildMenu() {
         let mainMenu = NSMenu()
-        let appItem = NSMenuItem()
-        mainMenu.addItem(appItem)
-        let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "退出界面（服务继续运行）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        let stopItem = NSMenuItem(title: "停止服务并退出", action: #selector(stopServiceAndQuit), keyEquivalent: "")
-        stopItem.target = self
-        appMenu.addItem(stopItem)
-        appItem.submenu = appMenu
+        func group(_ title: String) -> NSMenu {
+            let item = NSMenuItem()
+            let menu = NSMenu(title: title)
+            item.submenu = menu
+            mainMenu.addItem(item)
+            return menu
+        }
+        let app = group("方屿 BlockIsle")
+        app.addItem(withTitle: "关于方屿 BlockIsle", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "查看最新版本…", action: #selector(showReleases), keyEquivalent: "").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "隐藏方屿", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = app.addItem(withTitle: "隐藏其他应用", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "退出界面（服务继续运行）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "停止服务并退出", action: #selector(stopServiceAndQuit), keyEquivalent: "").target = self
+
+        let edit = group("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         mainMenu.addItem(shell.makeInstanceMenu())
+
+        let window = group("窗口")
+        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        window.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        NSApp.windowsMenu = window
+        let help = group("帮助")
+        help.addItem(withTitle: "使用指南", action: #selector(showGuide), keyEquivalent: "").target = self
+        help.addItem(withTitle: "反馈问题…", action: #selector(showIssues), keyEquivalent: "").target = self
+        NSApp.helpMenu = help
         NSApp.mainMenu = mainMenu
     }
+
+    private func visitProject(_ path: String) {
+        // Only explicit menu clicks open these fixed public destinations.
+        guard let url = URL(string: "https://github.com/JuuWaii/mc_servers_tools" + path) else { return }
+        NSWorkspace.shared.open(url)
+    }
+    @objc private func showGuide() { visitProject("#readme") }
+    @objc private func showIssues() { visitProject("/issues") }
+    @objc private func showReleases() { visitProject("/releases/latest") }
 
     @objc private func stopServiceAndQuit() {
         shell.requestStopAndQuit()

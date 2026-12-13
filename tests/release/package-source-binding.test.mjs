@@ -110,8 +110,8 @@ test("external release manifest schema verifies and rejects identity/schema drif
 test("artifact-dir recomputes actual bundle hashes; no-dir is explicitly declared-only", () => {
   const id = cleanIdentity();
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-release-artifact-"));
-  const app = path.join(base, "MC-001.app");
-  const manifestFile = path.join(base, "MC-001.app.manifest.json");
+  const app = path.join(base, "BlockIsle.app");
+  const manifestFile = path.join(base, "BlockIsle.app.manifest.json");
   fs.mkdirSync(path.join(app, "Contents/MacOS"), { recursive: true });
   fs.writeFileSync(path.join(app, "Contents/MacOS/mc001-shell"), "shell-bytes\n");
   const appManifest = { sourceIdentity: id };
@@ -186,7 +186,7 @@ test("failed publish lock leaves no app and never deletes the lock owner", () =>
   git(repo2, ["commit", "-q", "-m", "minimal package"]);
   const lock = path.join(repo2, "desktop/shell/.build/.release-publish.lock");
   fs.writeFileSync(lock, "other-publisher-lock\n");
-  const app = path.join(repo2, "desktop/shell/.build/MC-001.app");
+  const app = path.join(repo2, "desktop/shell/.build/BlockIsle.app");
   const r = spawnSync(process.execPath, [PACKAGE, repo2, app, "--release"], {
     encoding: "utf8",
     env: { ...process.env, MC001_BACKEND_CANONICAL: sha("a") },
@@ -205,14 +205,14 @@ test("release loser never deletes pre-existing app/manifest sentinels", () => {
   git(sentinelRepo, ["add", ".gitignore"]);
   git(sentinelRepo, ["commit", "-q", "-m", "sentinel"]);
   const build = path.join(sentinelRepo, "desktop/shell/.build");
-  const app = path.join(build, "MC-001.app");
+  const app = path.join(build, "BlockIsle.app");
   fs.mkdirSync(app, { recursive: true });
   fs.writeFileSync(path.join(app, "SENTINEL"), "other-publisher-app\n");
   let r = run([sentinelRepo, app, "--release"]);
   assert.notEqual(r.status, 0);
   assert.equal(fs.readFileSync(path.join(app, "SENTINEL"), "utf8"), "other-publisher-app\n", "pre-existing app must be left intact");
   fs.rmSync(app, { recursive: true, force: true });
-  const manifest = path.join(build, "MC-001.app.manifest.json");
+  const manifest = path.join(build, "BlockIsle.app.manifest.json");
   fs.writeFileSync(manifest, "other-publisher-manifest\n");
   r = run([sentinelRepo, app, "--release"]);
   assert.notEqual(r.status, 0);

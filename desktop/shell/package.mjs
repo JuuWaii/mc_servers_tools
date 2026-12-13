@@ -2,6 +2,7 @@
 // Web dist, frontend/backend dependency licenses, NOTICE. Validates paths/types; refuses symlink escape.
 import fs from "node:fs";
 import { bundleVersion } from "./bundle-version.mjs";
+import { nativeComponents } from "./native-components.mjs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
@@ -126,6 +127,12 @@ function verifyArtifactDir(manifest, artifactDir) {
   const manifestSha = createHash("sha256").update(fs.readFileSync(manifestFile)).digest("hex");
   const treeHash = treeHashOf(app, new Set(["Contents/Resources/BUILD_MANIFEST.json"]));
   if (shellSha !== manifest.artifact.shellSha256 || manifestSha !== manifest.artifact.manifestSha256 || treeHash !== manifest.artifact.treeHash) throw new ReleaseSourceError("artifact bundle hash mismatch");
+  if (appManifest.nativeComponents !== undefined) {
+    const actual = nativeComponents(app, manifest.artifact.arch);
+    if (appManifest.arch !== manifest.artifact.arch || JSON.stringify(actual) !== JSON.stringify(appManifest.nativeComponents)) {
+      throw new ReleaseSourceError("Native components do not match the declared architecture");
+    }
+  }
   return { artifactVerified: true, shellSha256: shellSha, manifestSha256: manifestSha, treeHash };
 }
 if (sourceIdentityMode) {
@@ -161,7 +168,7 @@ if (releaseMode) {
 const finalApp = path.resolve(appArg);
 const buildRoot = fs.realpathSync(path.join(repo, "desktop/shell/.build"));
 const appParent = fs.realpathSync(path.dirname(finalApp));
-const expectedAppName = targetArch === "arm64" ? "MC-001.app" : "MC-001-x86_64.app";
+const expectedAppName = targetArch === "arm64" ? "BlockIsle.app" : "BlockIsle-Intel.app";
 if (appParent !== buildRoot || path.basename(finalApp) !== expectedAppName) { console.error(`refuse: app target must be .build/${expectedAppName}`); process.exit(2); }
 // Release builds never write the final app path until an exclusive staged tree is complete.
 const stagingRoot = releaseMode ? fs.mkdtempSync(path.join(buildRoot, ".release-stage-")) : null;
@@ -208,7 +215,8 @@ if (targetArch === "arm64") {
     }
   }
 } else {
-  // x86_64 research build: only from pinned official tar (SHA in node-versions.json); no download/install.
+  // Only the pinned Intel archive is accepted. Inspect the binary statically
+  // so even cross-packaging never invokes Rosetta on an Apple silicon host.
   // Requires an actual x86_64 Swift shell binary (not the arm64 default) and its own Node LICENSE from same tar.
   const tarPath = process.env.MC001_NODE_X64_TAR;
   const x64Shell = process.env.MC001_SHELL_X64_BIN;
@@ -229,12 +237,14 @@ if (targetArch === "arm64") {
     nodeBin = path.join(root, "bin/node");
     nodeLicense = path.join(root, "LICENSE");
     nodeHash = createHash("sha256").update(fs.readFileSync(nodeBin)).digest("hex");
-    if (x64.binSha256 && nodeHash !== x64.binSha256) { console.error(`refuse: x64 node bin sha mismatch`); process.exit(2); }
+    if (nodeHash !== x64.binSha256) { console.error(`refuse: x64 node bin sha mismatch`); process.exit(2); }
     const licenseHash = createHash("sha256").update(fs.readFileSync(nodeLicense)).digest("hex");
     if (licenseHash !== pinned.license.sha256) { console.error("refuse: x64 Node LICENSE sha mismatch"); process.exit(2); }
-    const version = execFileSync("/usr/bin/arch", ["-x86_64", nodeBin, "--version"], { encoding: "utf8" }).trim().replace(/^v/, "");
-    if (version !== pinned.node) { console.error(`refuse: x64 Node version ${version} != ${pinned.node}`); process.exit(2); }
-    nodeVersion = version;
+    if (shellArch(nodeBin).join(",") !== "x86_64" || x64.tar !== "node-v" + pinned.node + "-darwin-x64.tar.xz") {
+      console.error("refuse: x64 Node version or architecture does not match pin");
+      process.exit(2);
+    }
+    nodeVersion = pinned.node;
     nodeArch = "x86_64";
     fs.copyFileSync(nodeBin, path.join(tmp, "node"));
     fs.copyFileSync(nodeLicense, path.join(tmp, "LICENSE"));
@@ -317,9 +327,9 @@ fs.chmodSync(generationRenameBin, 0o755);
 
 const iconTmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-icon-"));
 try {
-  const iconset = path.join(iconTmp, "MC001.iconset");
+  const iconset = path.join(iconTmp, "BlockIsle.iconset");
   execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "swift", need("desktop/shell/draw-icon.swift"), iconset]);
-  execFileSync("/usr/bin/iconutil", ["-c", "icns", iconset, "-o", path.join(contents, "Resources/MC001.icns")]);
+  execFileSync("/usr/bin/iconutil", ["-c", "icns", iconset, "-o", path.join(contents, "Resources/BlockIsle.icns")]);
 } finally {
   fs.rmSync(iconTmp, { recursive: true, force: true });
 }
@@ -328,9 +338,12 @@ fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encodin
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>mc001-shell</string>
-<key>CFBundleIconFile</key><string>MC001.icns</string>
+<key>CFBundleIconFile</key><string>BlockIsle.icns</string>
 <key>CFBundleIdentifier</key><string>com.mc001.console.shell</string>
-<key>CFBundleName</key><string>MC-001 控制台</string>
+<key>CFBundleName</key><string>方屿 BlockIsle</string>
+<key>CFBundleDisplayName</key><string>方屿 BlockIsle</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSRequiresNativeExecution</key><true/>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${backendVersion}</string>
 <key>CFBundleVersion</key><string>${buildVersion}</string>
@@ -359,7 +372,13 @@ const backendLicenseFiles = [];
 const backendLicenseSummary = [];
 for (const dep of backendDeps) {
   const pkgDir = path.join(backendSrc, "node_modules", dep);
-  copyTreeSafe(pkgDir, path.join(backendDst, "node_modules", dep));
+  // tar-stream also supports the Bare runtime. Its native add-ons include
+  // Intel, iOS and other non-host binaries that Node never loads. Retain
+  // package metadata, JS and every licence; omit only Bare's prebuilds.
+  const bareNative = ["bare-buffer", "bare-fs", "bare-path", "bare-url"].includes(dep);
+  copyTreeSafe(pkgDir, path.join(backendDst, "node_modules", dep), {
+    exclude: (name, file) => bareNative && name === "prebuilds" && path.dirname(file) === pkgDir,
+  });
   const manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
   const identifier = typeof manifest.license === "string" ? manifest.license : "包清单未列明";
   backendLicenseSummary.push(`${dep}@${manifest.version}（${identifier}）`);
@@ -396,9 +415,9 @@ if (releaseMode) {
   }
 }
 const notice = [
-  `MC-001 控制台候选版 ${backendVersion}。本包未使用 Developer ID 签名，未经 Apple 公证，构建目标为 macOS 13.0。验收范围见对应发行记录。`,
+  `方屿 BlockIsle ${backendVersion}。本包未使用 Developer ID 签名，未经 Apple 公证，构建目标为 macOS 13.0。验收范围见对应发行记录。`,
   `构建时 dev 部署状态为 ${process.env.MC001_DEV_DEPLOY_STATUS ?? `pending-deploy-${backendVersion}`}，dev 版本为 ${process.env.MC001_DEV_DEPLOYED_VERSION ?? "unknown"}。`,
-  "此版本的 MC-001 仓库没有单独的项目许可文件。以下许可信息适用于各自的第三方软件。",
+  "此版本的方屿 BlockIsle 仓库没有单独的项目许可文件。以下许可信息适用于各自的第三方软件。",
   `Node.js ${nodeVersion} ${nodeArch} 及随附组件的许可见 Resources/runtime/LICENSE-node。Node 可执行文件 sha256=${nodeHash}`,
   `Node.js 官方发行文件：${pinned.sourceBase}${nodePin.tar}。`,
   archiveHash ? `打包使用已校验的 ${targetArch} 归档，归档 sha256=${archiveHash}。` : "打包使用本机安装的 arm64 Node.js。",
@@ -413,7 +432,7 @@ const extraLicenseFiles = [...(nodeLicense ? ["Resources/runtime/LICENSE-node"] 
 const desktopLicenseText = extraLicenseFiles.map(relative =>
   `\n\n## ${relative}\n\n${fs.readFileSync(path.join(contents, relative), "utf8")}`,
 );
-fs.appendFileSync(webLicenseReport, `\n\n# MC-001 desktop NOTICE\n\n${notice}${desktopLicenseText.join("")}`);
+fs.appendFileSync(webLicenseReport, `\n\n# BlockIsle desktop NOTICE\n\n${notice}${desktopLicenseText.join("")}`);
 
 const backendTreeRows = (() => {
   const rows = [];
@@ -454,6 +473,8 @@ const treeHash = createHash("sha256").update(treeRows.join("\n")).digest("hex");
 const manifest = {
   schemaVersion: 1,
   appVersion: backendVersion,
+  productName: "方屿 BlockIsle",
+  nativeComponents: nativeComponents(app, targetArch),
   bundleVersion: buildVersion,
   arch: targetArch,
   verifiedOnHardware: false,

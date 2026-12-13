@@ -13,7 +13,7 @@ import { CoreReceiptStore } from '../../backend/runtime/core-receipts.js';
 import { armConsent, CONSENT_PHRASE, recordConsent } from '../../backend/runtime/eula-consent.js';
 
 const [app, java, jar] = process.argv.slice(2).map(arg => fs.realpathSync(arg));
-assert.ok(app && java && jar, 'usage: node process-ports-smoke.mjs MC-001.app JDK/bin/java vanilla-1.20.4/server.jar');
+assert.ok(app && java && jar, 'usage: node process-ports-smoke.mjs BlockIsle.app JDK/bin/java vanilla-1.20.4/server.jar');
 const bytes = fs.readFileSync(jar);
 const sha1 = createHash('sha1').update(bytes).digest('hex');
 const sha256 = createHash('sha256').update(bytes).digest('hex');

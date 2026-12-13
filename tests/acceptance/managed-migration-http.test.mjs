@@ -15,7 +15,7 @@ const local = relative => fileURLToPath(new URL(relative, import.meta.url));
 const packagedInput = process.env.MC001_MANAGED_MIGRATION_TEST_APP;
 const packagedApp = packagedInput ? fs.realpathSync(packagedInput) : null;
 if (packagedApp) {
-  assert.equal(path.basename(packagedApp), 'MC-001.app');
+  assert.ok(['BlockIsle.app', 'MC-001.app'].includes(path.basename(packagedApp)));
   assert.equal(fs.realpathSync(process.execPath), path.join(packagedApp, 'Contents/Resources/runtime/node'));
 }
 const backend = packagedApp ? path.join(packagedApp, 'Contents/Resources/backend') : local('../../backend');

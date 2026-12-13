@@ -61,7 +61,7 @@ const stopChild = async (child, timeoutMs = 5000) => {
 };
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-appcheck-"));
-const copyApp = path.join(tempRoot, "MC-001.app");
+const copyApp = path.join(tempRoot, "BlockIsle.app");
 fs.cpSync(appReal, copyApp, { recursive: true, preserveTimestamps: true });
 const bin = path.join(copyApp, "Contents/MacOS/mc001-shell");
 if (!fs.existsSync(bin)) fail("copied app missing binary");
@@ -77,7 +77,7 @@ if (a.code !== 0) fail(`standalone smoke exit ${a.code}: ${a.err.slice(-300)}`);
 const spawnStage = sa.find((s) => s.stage === "daemon-spawn" && s.ok);
 if (!spawnStage || !spawnStage.node.startsWith(copyApp + path.sep)) fail("shell did not use bundled Node inside copied app");
 if (!sa.some((s) => s.stage === "daemon-health" && s.ok)) fail("health nonce check failed");
-if (!sa.some((s) => s.stage === "smoke-check" && String(s.title || "").includes("MC-001"))) fail("webview did not load");
+if (!sa.some((s) => s.stage === "smoke-check" && String(s.title || "").includes("BlockIsle"))) fail("webview did not load");
 if (!sa.some((s) => s.stage === "smoke-check" && s.eulaBridge === true)) fail("native EULA bridge not installed in WebView");
 log(JSON.stringify({ stage: "desktop-eula-bridge", registered: true }));
 safeRemove(dataA, "mc001-smoke-data-");

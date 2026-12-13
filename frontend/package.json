@@ -1,9 +1,9 @@
 {
   "name": "mc001-frontend",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.3.0",
   "type": "module",
-  "description": "MC-001 原创中文 macOS 控制台 Web 前端（M1：真实 API 客户端，浏览器优先）",
+  "description": "方屿 BlockIsle · 桌面和浏览器共用的中文服务器控制台",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

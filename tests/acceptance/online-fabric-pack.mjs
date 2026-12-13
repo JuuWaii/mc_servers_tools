@@ -15,7 +15,7 @@ assert.equal(authorization, '--authorized-fabric-test-eula');
 const pack = fs.realpathSync(packArg);
 const jdkHome = fs.realpathSync(jdkArg);
 const app = fs.realpathSync(appArg);
-assert.equal(path.basename(app), 'MC-001.app');
+assert.ok(['BlockIsle.app', 'MC-001.app'].includes(path.basename(app)));
 const runtime = path.join(app, 'Contents/Resources/runtime/node');
 assert.equal(fs.realpathSync(process.execPath), runtime);
 const backend = path.join(app, 'Contents/Resources/backend');
