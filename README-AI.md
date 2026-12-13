@@ -78,6 +78,16 @@ git status --short
 
 另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
 
+[受管安装预取](docs/MANAGED_LOADERS.md)的联网脚本默认从空目录开始。一次选择一个加载器，运行前把 `JAVA25` 和 `JAVA17` 分别设为测试 JDK 的 `bin/java` 绝对路径。仅在已获授权同意测试 EULA 的隔离环境使用以下命令。
+
+```sh
+MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
+  "$APP/Contents/Resources/runtime/node" tests/acceptance/managed-loader-live.mjs \
+  --authorized-loader-test-eula "$JAVA25" "$JAVA17"
+```
+
+可将 `MC001_LOADER_SOURCES` 换为 `forge`。设 `MC001_LOADER_WARM_CACHE=1` 会先通过核心库 API 获取并验证相同原版文件，随后检查安装阶段是否复用。输出中的 `prefetch` 记录各阶段、观察到的峰值连接数和字节数，以及安装器执行前后文件标识、时间戳与摘要是否保持一致。瞬时阶段可能落在两个采样点之间。
+
 ## 下载验证
 
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
@@ -88,7 +98,7 @@ npm --prefix frontend test -- src/features/marketplace src/features/library/Core
 node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs desktop/shell/content-recovery.test.mjs
 ```
 
-[传输策略](backend/sources/verified-transfer.mjs)只重连单个 GET。内置来源有预期摘要的文件与整合包内的受信文件共用 Java 的重连预算。单文件最多请求 24 次，连续 3 次未将可续传前缀的最高记录增加至少 1 MiB 即停止。忽略 Range 的响应从零写入，重叠字节不增加预算。校验失败立即结束。显式 `retries` 限定首次以外的重试次数，自定义源外层下载保持为零。导入开始写入后仍受提交保护，重连不会重放创建实例或安装请求。
+[传输策略](backend/sources/verified-transfer.mjs)只重连单个 GET。内置来源有预期摘要的文件与整合包内的受信文件共用 Java 的重连预算。单文件的自动重试预算最多覆盖 24 轮，分段时一轮可能发出多个请求。连续 3 轮未将可复用字节的最高记录增加至少 1 MiB 即停止。忽略 Range 的响应从零写入，重叠字节不增加预算。校验失败立即结束。显式 `retries` 限定首次以外的重试次数，自定义源外层下载保持为零。导入开始写入后仍受提交保护，重连不会重放创建实例或安装请求。
 
 在获准联网的 Mac 上可用 `MC001_MARKETPLACE_TEST_APP="$APP" "$APP/Contents/Resources/runtime/node" tests/ui/marketplace-live.mjs` 验证实包市场。它用隔离 Chrome 与临时后台安装插件、模组和整合包，按原提交查询，同步核对弹窗、目标、文件哈希和清理。每项等待受理最多 30 秒，无进展 10 分钟或总时长 90 分钟时结束，任务明确失败则立即报告。不会启动游戏。
 
