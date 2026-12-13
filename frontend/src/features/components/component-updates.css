@@ -1,0 +1,39 @@
+.component-updates {
+  min-width: 0;
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  background: var(--color-surface);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+.component-updates__bar, .component-updates > ul > li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 14px;
+}
+.component-updates__bar h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: inherit;
+}
+.component-updates__bar svg, .component-updates > ul b,
+.component-updates > [role=status] strong { color: var(--color-accent); }
+.component-updates__bar p, .component-updates > ul p, .component-updates > [role=status] p, .component-updates > p {
+  color: var(--color-text-secondary);
+  margin: 2px 0 0;
+}
+.component-updates > [role=status] .component-updates__message { color: var(--color-warning); }
+.component-updates > [role=status]:not(:empty), .component-updates > ul { margin: 10px 0 0; }
+.component-updates > ul { padding: 0; list-style: none; }
+.component-updates > ul > li { border-top: 1px solid var(--color-divider); padding-block: 8px; }
+.component-updates > ul > li > div, .component-updates__review { min-width: 0; overflow-wrap: anywhere; }
+.component-updates__bar > button, .component-updates > ul button { flex: none; }
+@container (max-width: 500px) {
+  .component-updates { padding: 10px; }
+  .component-updates__bar, .component-updates > ul > li { flex-direction: column; align-items: stretch; }
+  .component-updates__bar button, .component-updates > ul button { min-height: 36px; }
+}

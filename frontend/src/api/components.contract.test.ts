@@ -66,3 +66,43 @@ describe("来源搜索/组件计划/安装契约", () => {
     await expect(api.removeComponent("instance-a", "local:demo", revision)).resolves.toMatchObject({ backupPreserved: true });
   });
 });
+
+describe("已安装组件的更新检查", () => {
+  it("only submits distinct component IDs in a cancellable POST, never retries", async () => {
+    const calls: RequestInit[] = [];
+    const api = new ApiClient({ fetchImpl: fakeFetch(async (url, init = {}) => {
+      expect(url).toBe("/api/v1/instances/a%20b/components/check-updates");
+      calls.push(init);
+      return json({ error: { code: "UNAVAILABLE", message: "busy" } }, 503);
+    }) });
+    const { signal } = new AbortController();
+    for (const ids of [[], [""], ["a", "a"], Array.from({ length: 17 }, (_, i) => String(i))]) {
+      await expect(api.checkComponentUpdates("a b", ids, signal)).rejects.toThrow();
+    }
+    expect(calls).toHaveLength(0);
+    const componentIds = ["modrinth:abcdefgh"];
+    await expect(api.checkComponentUpdates("a b", componentIds, signal)).rejects.toMatchObject({ status: 503 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ method: "POST", signal, cache: "no-store", redirect: "error", mode: "same-origin" });
+    expect(JSON.parse(String(calls[0]?.body))).toEqual({ componentIds });
+  });
+
+  it("requires a complete snapshot for checked upgrades and keeps the old manual request intact", async () => {
+    const sent: unknown[] = [];
+    const api = new ApiClient({ fetchImpl: fakeFetch(async (url, init) => {
+      expect(url).toBe("/api/v1/instances/i/components/modrinth:abcdefgh/upgrade");
+      sent.push(JSON.parse(String(init?.body)));
+      return json({ operation: { id: "task" } }, 202);
+    }) });
+    const body = { confirm: true, versionId: "Version1", expectedCurrentSha256: "c".repeat(64), expectedSha512: "a".repeat(128) };
+    const upgrade = (value: Record<string, unknown>) => api.upgradeComponent("i", "modrinth:abcdefgh", value);
+    for (const key of Object.keys(body)) {
+      await expect(upgrade(Object.fromEntries(Object.entries(body).filter(([k]) => k !== key)))).rejects.toThrow();
+    }
+    await expect(upgrade({ ...body, confirm: false })).rejects.toThrow();
+    expect(sent).toHaveLength(0);
+    await upgrade(body);
+    await upgrade({ versionId: body.versionId });
+    expect(sent).toEqual([body, { versionId: body.versionId }]);
+  });
+});

@@ -42,6 +42,7 @@ import type {
   ImportCommitRequest,
   ImportCommitResponse,
   ComponentRecord,
+  ComponentUpdate,
   ComponentRemovalResponse,
   FileListResponse,
   ConfigDocument,
@@ -424,9 +425,18 @@ export class ApiClient {
     });
   }
 
+  /** 显式检查一批已登记的组件，不重试联网请求。 */
+  async checkComponentUpdates(instanceId: string, componentIds: string[], signal: AbortSignal): Promise<{ items: ComponentUpdate[] }> {
+    if (!componentIds.length || componentIds.length > 16 || new Set(componentIds).size !== componentIds.length ||
+        componentIds.some(id => typeof id !== "string" || !id.trim())) throw new Error("请选择 1 至 16 个不同的组件。");
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/check-updates`, {
+      method: "POST", body: JSON.stringify({ componentIds }), signal, cache: "no-store", redirect: "error", mode: "same-origin",
+    });
+  }
+
   /** 组件安装计划（operate；不自动装依赖）。 */
-  planComponent(instanceId: string, body: Record<string, unknown>): Promise<{ plan: ComponentPlan }> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/plan`, { method: "POST", body: JSON.stringify(body) });
+  planComponent(instanceId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<{ plan: ComponentPlan }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/plan`, { method: "POST", body: JSON.stringify(body), signal });
   }
 
   /** 安装组件 → 202 operation（实例必须 stopped）。 */
@@ -438,7 +448,15 @@ export class ApiClient {
   }
 
   /** 升级组件 → 202 operation。 */
-  upgradeComponent(instanceId: string, componentId: string, body: Record<string, unknown> = {}): Promise<ComponentInstallOperation> {
+  async upgradeComponent(instanceId: string, componentId: string, body: Record<string, unknown> = {}): Promise<ComponentInstallOperation> {
+    // Legacy manual upgrades have no confirmation fields. Never downgrade a partial confirmation to that flow.
+    if ("confirm" in body || "expectedSha512" in body || "expectedCurrentSha256" in body) {
+      if (body.confirm !== true || typeof body.versionId !== "string" || !/^[a-zA-Z0-9]{8}$/.test(body.versionId) ||
+          typeof body.expectedSha512 !== "string" || !/^[a-f0-9]{128}$/.test(body.expectedSha512) ||
+          typeof body.expectedCurrentSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.expectedCurrentSha256)) {
+        throw new Error("升级确认信息不完整，请重新检查更新。");
+      }
+    }
     return this.request(`/instances/${encodeURIComponent(instanceId)}/components/${componentId}/upgrade`, { method: "POST", body: JSON.stringify(body) });
   }
 
