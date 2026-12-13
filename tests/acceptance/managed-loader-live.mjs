@@ -142,18 +142,61 @@ async function acceptance(source) {
     }
     assert.ok(!fs.existsSync(path.join(root, MANAGED_LOADER_MANIFEST)));
 
+    await request('/transfers/preferences', 'PUT', { parallelism: 4 });
+    const warm = process.env.MC001_LOADER_WARM_CACHE === '1';
+    if (warm) {
+      info.phase = 'prepare verified Vanilla library entry';
+      const library = '/sources/core-library';
+      const selection = { source: 'mojang', gameVersion: spec.gameVersion, build: spec.gameVersion };
+      const { plan } = await request(library + '/plan', 'POST', selection);
+      assert.equal(plan.artifact.hashes.sha1, spec.vanilla.sha1);
+      const { operation } = await request(library, 'POST', { ...selection, expectedKey: plan.key, confirm: true }, 202);
+      await until('library download', async () => {
+        const op = (await request('/operations/' + operation.id)).operation;
+        if (['failed', 'cancelled'].includes(op.state)) throw Error(JSON.stringify(op.error));
+        return op.state === 'succeeded';
+      }, 600_000);
+      const verified = await request(library + '/' + plan.key + '/verify', 'POST', {});
+      assert.equal(verified.verified, true);
+      assert.equal(verified.sha256, spec.vanilla.sha256);
+    }
+    const started = performance.now();
+    info.prefetch = { warm, stages: [], peakConnections: 0, bytesObserved: 0, resumedBytes: 0 };
     info.phase = 'prepare official loader installation';
     const accepted = (await request(prefix + '/core', 'POST', input, 202)).operation;
     let pendingPhase = null;
+    let stagedServer;
     const terminal = await until('installation', async () => {
       const op = (await request('/operations/' + accepted.id)).operation;
       if (op.progress?.phase !== pendingPhase) {
         pendingPhase = op.progress?.phase;
+        info.prefetch.stages.push({ phase: pendingPhase, ms: Math.round(performance.now() - started) });
         if (pendingPhase) process.stderr.write(source + ' ' + pendingPhase + '\n');
+      }
+      if (pendingPhase === 'downloading') {
+        const transfers = (await request('/transfers')).items;
+        const current = transfers.find(row => row.id === accepted.id);
+        if (current?.total === spec.vanilla.size) {
+          info.prefetch.peakConnections = Math.max(info.prefetch.peakConnections, current.connections);
+          info.prefetch.bytesObserved = Math.max(info.prefetch.bytesObserved, current.bytes);
+          info.prefetch.resumedBytes = Math.max(info.prefetch.resumedBytes, current.resumedBytes);
+        }
+      }
+      if (pendingPhase === 'installing' && !stagedServer) {
+        // Record the file seen by the actual installer, without changing the
+        // payload, its permissions or the installer's network access.
+        const staging = path.join(data, 'loader-staging');
+        const jobs = fs.readdirSync(staging).filter(name => name.startsWith('install-'));
+        assert.equal(jobs.length, 1);
+        const file = path.join(staging, jobs[0], 'work', spec.serverJarPath);
+        const stat = fs.lstatSync(file, { bigint: true });
+        assert.ok(stat.isFile() && stat.size === BigInt(spec.vanilla.size));
+        assert.equal(sha256(file), spec.vanilla.sha256);
+        stagedServer = stat;
       }
       if (['failed', 'cancelled'].includes(op.state)) throw Error(JSON.stringify(op.error));
       return op.state === 'succeeded' ? op : null;
-    }, 540_000);
+    }, 1_200_000); // ten minutes for the installer, separate allowance for the managed GETs
     assert.equal(terminal.kind, 'core.installer.install');
     const manifestFile = path.join(root, MANAGED_LOADER_MANIFEST);
     const manifest = JSON.parse(fs.readFileSync(manifestFile));
@@ -162,6 +205,15 @@ async function acceptance(source) {
     assert.equal(manifest.javaMajor, spec.javaMajor);
     assert.equal(manifest.argsFile, spec.argsFile);
     assert.equal(manifest.files.find(file => file.path === spec.argsFile)?.sha256, spec.argsSha256);
+    assert.equal(manifest.files.find(file => file.path === spec.serverJarPath)?.sha256, spec.vanilla.sha256);
+    const serverFile = path.join(spec.shim ? root : path.dirname(manifestFile), spec.serverJarPath);
+    const published = fs.lstatSync(serverFile, { bigint: true });
+    assert.equal(sha256(serverFile), spec.vanilla.sha256);
+    assert.ok(stagedServer && published.ino === stagedServer.ino && published.dev === stagedServer.dev);
+    assert.equal(published.mtimeNs, stagedServer.mtimeNs);
+    info.prefetch.unchangedInput = true;
+    info.prefetch.sha256 = spec.vanilla.sha256;
+    if (warm) assert.ok(!info.prefetch.stages.some(stage => stage.phase === 'downloading'));
     assert.equal(fs.existsSync(path.join(root, 'run.sh')), false);
     assert.equal(fs.existsSync(path.join(root, 'user_jvm_args.txt')), false);
     assert.equal(fixture.inspect(game.id).root, root);

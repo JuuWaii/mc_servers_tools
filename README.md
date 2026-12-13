@@ -38,7 +38,7 @@
 > [!IMPORTANT]
 > 从 MC-001 升级会沿用旧数据。请在旧版先正常停服，选择「停止服务并退出」，并离线备份整个 `~/Library/Application Support/MC001`。只关窗口或按 ⌘Q 会保留后台。[升级与退回步骤](docs/USER_GUIDE.md#从旧版升级或退回)
 
-当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.3.0/SHA256SUMS) 中同名文件的校验值。
+当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.3.0/SHA256SUMS) 中同名文件的校验值。
 
 ## 第一次开服
 
@@ -68,7 +68,7 @@
 ## 服务端与客户端
 
 - **Vanilla、Paper、Purpur、Folia** 对应同版本的原版客户端。服务端插件无需发给玩家。
-- **Fabric、Forge、NeoForge** 会核对加载器和可追溯的模组。安装器和版本支持范围以应用内计划为准。遇到来源不明、依赖冲突或无法确认兼容性的文件，方屿会指出原因并停止导出。
+- **Fabric、Forge、NeoForge** 会核对加载器和可追溯的模组。[受支持的 Forge 和 NeoForge 构建](docs/MANAGED_LOADERS.md)会先在下载中心准备原版服务端，已有相符文件可直接复用。安装器和版本支持范围以应用内计划为准。遇到来源不明、依赖冲突或无法确认兼容性的文件，方屿会指出原因并停止导出。
 
 某些整合包还需要专用配置、脚本或资源包，请向作者获取完整客户端。管理面板默认在本机使用。玩家加入游戏不需要控制台令牌，请勿将管理端口或令牌发给玩家。
 
