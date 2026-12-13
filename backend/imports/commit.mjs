@@ -15,6 +15,7 @@ import { lstat, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { hashFile } from "../sources/cache.mjs";
+import { selectedPackFiles } from "./pack-selection.mjs";
 import { importMrpack } from "./import.mjs";
 import { importDirectory } from "./directory.mjs";
 import { importServerZip } from "./serverzip.mjs";
@@ -106,10 +107,10 @@ async function attachDurabilityWarning(result, journalPath, onProgress, journalU
 }
 
 async function importAndFinalize({
-  plan, instance, rootDir, instanceService, confirmed, includeOptional,
+  plan, instance, rootDir, instanceService, confirmed, includeOptional, reserveTarget,
   downloadImpl, onProgress, postRenameFsyncImpl, journalUpdateImpl, actor, requestId, finalize, signal, managedLaunch = false,
 }) {
-  if (await exists(rootDir)) {
+  if (!reserveTarget && await exists(rootDir)) {
     throw new CommitError("INSTANCE_ROOT_EXISTS", `instance root must not exist before import: ${rootDir}`);
   }
   let result;
@@ -161,17 +162,18 @@ async function importAndFinalize({
   } else {
     result = await importMrpack({
       plan,
-      instancesRoot: dirname(rootDir),
-      instanceId: instance.id,
+      instancesRoot: reserveTarget ? join(instanceService.dataDir, "instances") : dirname(rootDir),
+      instanceId: instance?.id,
       confirmed,
       includeOptional,
-      ...(managedLaunch ? { managedPort: instance.port } : {}),
+      ...(reserveTarget ? { reserveTarget } : managedLaunch ? { managedPort: instance.port } : {}),
       downloadImpl,
       onProgress,
       signal,
       ...(postRenameFsyncImpl ? { fsyncDirImpl: postRenameFsyncImpl } : {}),
     });
   }
+  if (reserveTarget) rootDir = result.instanceDir;
   const journalPath = join(result.instanceDir, ".mc-import.json");
   for (const dir of SKELETON) {
     await mkdir(join(rootDir, dir), { recursive: true, mode: 0o700 });
@@ -239,10 +241,13 @@ export async function commitImport({
   if (managedLaunch && (plan.format !== "modrinth-mrpack" || typeof instanceService.beginImportWithPort !== "function")) {
     throw new CommitError("IMPORT_LIFECYCLE_UNSUPPORTED", "managed marketplace import requires runtime port allocation");
   }
-  // Enter the operation's non-cancellable commit region before any DB create or
-  // file mutation. If cancellation was accepted first, this throws and we must
-  // not create an instance or touch pending state.
-  if (typeof beginCommit === "function") beginCommit();
+  // New online packs can download into isolated staging before reserving
+  // any instance, port or process lock. Older lifecycle adapters and other
+  // formats keep the original commit point before the first mutation.
+  const deferred = typeof beginCommit === "function" && !instanceId &&
+    typeof instanceService.beginImport === "function" && typeof instanceService.dataDir === "string" &&
+    instanceService.dataDir.length > 0 && selectedPackFiles(plan, includeOptional).length > 0;
+  if (!deferred && typeof beginCommit === "function") beginCommit();
   await verifyArchive(plan);
 
   const game = plan.game || {};
@@ -268,21 +273,33 @@ export async function commitImport({
   if (typeof instanceService.beginImport === "function") {
     const ctx = { actor, requestId };
     const input = { ...createBody, instanceId, planMeta: { archiveSha256: plan.archive.sha256, archiveSize: plan.archive.size } };
-    const begin = managedLaunch
-      ? await instanceService.beginImportWithPort(input, ctx)
-      : await instanceService.beginImport(input, ctx);
-    const instance = begin?.instance;
-    const rootDir = begin?.rootDir;
-    if (!instance?.id || !rootDir) {
-      throw new CommitError("IMPORT_LIFECYCLE_INVALID", "beginImport must return {instance, rootDir}");
-    }
-    if (instanceId && instance.id !== instanceId) {
-      throw new CommitError("INSTANCE_ID_MISMATCH",
-        `runtime created ${instance.id}, not requested ${instanceId}`);
-    }
+    let instance, rootDir;
+    const reserve = async () => {
+      if (deferred) {
+        // The inbox may have changed while the transfer was paused.
+        await verifyArchive(plan);
+        signal?.throwIfAborted();
+        beginCommit();
+      }
+      const begin = managedLaunch
+        ? await instanceService.beginImportWithPort(input, ctx)
+        : await instanceService.beginImport(input, ctx);
+      if (!begin?.instance?.id || !begin.rootDir) {
+        throw new CommitError("IMPORT_LIFECYCLE_INVALID", "beginImport must return {instance, rootDir}");
+      }
+      if (instanceId && begin.instance.id !== instanceId) {
+        throw new CommitError("INSTANCE_ID_MISMATCH",
+          `runtime created ${begin.instance.id}, not requested ${instanceId}`);
+      }
+      instance = begin.instance;
+      rootDir = begin.rootDir;
+      return { instanceId: instance.id, rootDir, managedPort: managedLaunch ? instance.port : undefined };
+    };
+    if (!deferred) await reserve();
     try {
       const { result, journalPath } = await importAndFinalize({
         plan, instance, rootDir, instanceService, confirmed: true, includeOptional, managedLaunch,
+        reserveTarget: deferred ? reserve : undefined,
         downloadImpl, onProgress, postRenameFsyncImpl, journalUpdateImpl, actor, requestId, signal,
         finalize: (jp) => instanceService.finalizeImport(instance.id, { state: "stopped", journalPath: jp }, ctx),
       });
@@ -291,8 +308,10 @@ export async function commitImport({
         eula: result.eula, warnings: result.warnings || [],
       };
     } catch (e) {
+      // With no reservation the importer owns only its private staging tree.
+      if (!instance) throw e;
       const journalPath = e.journalPath || (rootDir ? join(rootDir, ".mc-import.json") : null);
-      if (signal?.aborted && rootDir) {
+      if (!deferred && signal?.aborted && rootDir) {
         await rm(rootDir, { recursive: true, force: true }).catch(() => {});
       }
       try {

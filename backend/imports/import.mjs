@@ -14,7 +14,7 @@
 import { initializeEulaFile } from "../runtime/eula-consent.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { mkdir, open, readdir, rename, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { downloadWithRetries } from "../sources/verified-transfer.mjs";
@@ -132,6 +132,7 @@ export async function importMrpack({
   allowExistingEmptyRoot = false,
   fsyncDirImpl = fsyncDir,
   managedPort = undefined,
+  reserveTarget = undefined,
 } = {}) {
   if (managedPort !== undefined && (!Number.isInteger(managedPort) || managedPort < 30000 || managedPort > 65535)) {
     throw new ImportError("INSTANCE_PORT_INVALID", "managed import requires an allocated game port");
@@ -157,8 +158,9 @@ export async function importMrpack({
       "import requires explicit user confirmation (including EULA warnings)"
     );
   }
-  if (!instanceId || /[\\/\u0000]/.test(instanceId) || instanceId.startsWith(".")) {
-    throw new ImportError("INSTANCE_ID_INVALID", `invalid instance id: ${instanceId}`);
+  const validId = id => typeof id === "string" && !!id && !/[\\/\u0000]/.test(id) && !id.startsWith(".");
+  if (reserveTarget ? (instanceId !== undefined || managedPort !== undefined || allowExistingEmptyRoot) : !validId(instanceId)) {
+    throw new ImportError("INSTANCE_ID_INVALID", "invalid instance destination");
   }
   const archive = resolve(plan.archive.path);
   const instancesRoot = instancesRootOpt
@@ -167,9 +169,9 @@ export async function importMrpack({
   const stagingRoot = join(instancesRoot, ".staging");
   const opId = randomUUID();
   const staging = join(stagingRoot, opId);
-  const instanceDir = join(instancesRoot, instanceId);
+  let instanceDir = reserveTarget ? null : join(instancesRoot, instanceId);
   let existingEmpty = false;
-  if (await exists(instanceDir)) {
+  if (instanceDir && await exists(instanceDir)) {
     if (!allowExistingEmptyRoot) {
       throw new ImportError("INSTANCE_EXISTS", `instance dir already exists: ${instanceDir}`);
     }
@@ -179,7 +181,19 @@ export async function importMrpack({
     }
     existingEmpty = true;
   }
-  await mkdir(staging, { recursive: true });
+  if (reserveTarget) {
+    const parent = await realpath(dirname(instancesRoot));
+    for (const dir of [instancesRoot, stagingRoot]) {
+      await mkdir(dir, { mode: 0o700 }).catch(e => { if (e.code !== "EEXIST") throw e; });
+      const expected = dir === instancesRoot ? join(parent, "instances") : join(parent, "instances", ".staging");
+      if (!(await lstat(dir)).isDirectory() || await realpath(dir) !== expected) {
+        throw new ImportError("INSTANCE_ROOT_INVALID", "import staging must be a managed directory");
+      }
+    }
+    await mkdir(staging, { mode: 0o700 });
+  } else {
+    await mkdir(staging, { recursive: true });
+  }
   const privateArchive = join(staging, ".source.mrpack");
   let copiedArchive;
   try {
@@ -301,6 +315,19 @@ export async function importMrpack({
     const finalFiles = new Map();
     for (const f of installedFiles) finalFiles.set(f.path, f);
     for (const [path, f] of overrideFiles) finalFiles.set(path, f);
+    if (reserveTarget) {
+      signal?.throwIfAborted();
+      const picked = await reserveTarget();
+      if (!validId(picked?.instanceId) || resolve(picked.rootDir) !== join(instancesRoot, picked.instanceId)) {
+        throw new ImportError("INSTANCE_ROOT_INVALID", "runtime did not return the reserved instance root");
+      }
+      instanceDir = join(instancesRoot, picked.instanceId);
+      if (await exists(instanceDir)) throw new ImportError("INSTANCE_EXISTS", "instance already exists");
+      managedPort = picked.managedPort;
+      if (managedPort !== undefined && (!Number.isInteger(managedPort) || managedPort < 30000 || managedPort > 65535)) {
+        throw new ImportError("INSTANCE_PORT_INVALID", "managed import requires an allocated game port");
+      }
+    }
     const launchProperties = managedPort === undefined ? null : await stageManagedProperties(staging, managedPort, finalFiles);
     const actualFiles = [...finalFiles.values()].sort((a, b) => a.path.localeCompare(b.path));
     const manifest = {
