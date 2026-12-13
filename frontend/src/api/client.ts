@@ -86,6 +86,8 @@ import type {
   BackupVerifyResult,
   LogsPage,
   ActionRequest,
+  MaintenanceRequest,
+  MaintenanceSnapshot,
   ActionResponse,
   OperationLike,
   PairSession,
@@ -805,6 +807,22 @@ export class ApiClient {
     return this.request<ActionResponse>(`/instances/${encodeURIComponent(instanceId)}/actions`, {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  }
+
+  getMaintenance(instanceId: string, signal?: AbortSignal): Promise<MaintenanceSnapshot> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/maintenance-countdown`, { method: "GET", signal }, true);
+  }
+
+  planMaintenance(instanceId: string, body: MaintenanceRequest): Promise<MaintenanceSnapshot> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/maintenance-countdown`, {
+      method: "POST", body: JSON.stringify(body),
+    });
+  }
+
+  cancelMaintenance(instanceId: string, id: string): Promise<MaintenanceSnapshot> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/maintenance-countdown/cancel`, {
+      method: "POST", body: JSON.stringify({ id, confirm: true }),
     });
   }
 
