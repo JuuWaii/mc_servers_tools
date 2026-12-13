@@ -140,6 +140,10 @@ test('existing narrow handler works over TLS; only panel server-to-server paths 
   assert.equal(detail.body.includes('/secret'), false);
 
   // Generic/admin/browser routes are not forwarded by this listener.
+  for (const pathname of ['/api/v1/watch/status', '/api/v1/watch/invitations']) {
+    assert.equal((await httpsRequest({ pathname, headers: { authorization: 'Bearer ' + token } })).status, 404);
+  }
+  assert.equal((await httpsRequest({ pathname: '/api/v1/watch/redeem', method: 'POST', body: {} })).status, 404);
   assert.equal((await httpsRequest({ pathname: '/api/v1/instances', headers: { authorization: `Bearer ${token}` } })).status, 404);
   assert.equal((await httpsRequest({ pathname: '/api/v1/auth/revoke', method: 'POST', headers: { authorization: `Bearer ${token}` }, body: { sessionId: 'x' } })).status, 404);
   assert.equal((await httpsRequest({ pathname: '/api/v1/auth/panel-credential/mint', method: 'POST', body: { instanceIds: [ID] } })).status, 404);

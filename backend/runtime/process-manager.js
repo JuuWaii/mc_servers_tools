@@ -473,11 +473,27 @@ export class ProcessManager {
       })();
       rec.playerSample = { startedAtMs: now, promise };
     }
-    const result = await rec.playerSample.promise;
+    const pending = rec.playerSample;
+    const result = await pending.promise;
     if (this.children.get(instanceId) !== rec || rec.stopping || rec.child.exitCode !== null || rec.child.signalCode !== null) {
       return unavailablePlayers('not-running');
     }
+    if (rec.playerSample === pending) pending.counts = { online: result.online, max: result.max };
     return result;
+  }
+
+  // Guest reads must never trigger a status query, ps, disk check or command.
+  watchSnapshot(instanceId, now) {
+    const rec = this.children.get(instanceId);
+    if (!rec || rec.child.exitCode !== null || rec.child.signalCode !== null) return null;
+    let latest = null;
+    for (const [sample, maxAge] of [[rec.playerSample, PLAYER_SAMPLE_INTERVAL_MS], [rec.rosterSample, ROSTER_SAMPLE_INTERVAL_MS]]) {
+      if (!rec.stopping && sample?.counts?.online != null && sample.startedAtMs >= rec.startedAtMs &&
+          now >= sample.startedAtMs && now - sample.startedAtMs < maxAge &&
+          (!latest || latest.startedAtMs < sample.startedAtMs)) latest = sample;
+    }
+    const counts = latest?.counts;
+    return { startedAtMs: rec.startedAtMs, stopping: rec.stopping, online: counts?.online, max: counts?.max };
   }
 
   async playerRoster(instanceId) {
@@ -487,10 +503,12 @@ export class ProcessManager {
     if (!rec.rosterSample || now - rec.rosterSample.startedAtMs >= ROSTER_SAMPLE_INTERVAL_MS) {
       rec.rosterSample = { startedAtMs: now, promise: this.#queryPlayerRoster(instanceId, rec) };
     }
-    const result = await rec.rosterSample.promise;
+    const pending = rec.rosterSample;
+    const result = await pending.promise;
     if (this.children.get(instanceId) !== rec || rec.stopping || rec.child.exitCode !== null || rec.child.signalCode !== null) {
       return unavailableRoster('not-running');
     }
+    if (rec.rosterSample === pending) pending.counts = { online: result.online, max: result.max };
     return result;
   }
 
