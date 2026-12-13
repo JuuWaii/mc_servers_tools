@@ -25,14 +25,18 @@ function localRequest(req) {
     !Object.keys(req.headers).some(key => /^(?:forwarded$|via$|x-real-ip$|x-forwarded-)/i.test(key));
 }
 
-export function canManageWatch(req, session, tokenStore, services) {
-  return Boolean(services.watch && localRequest(req) && !ambiguousHeaders(req) && session.instanceIds === null &&
+export function isLocalStaticAdmin(req, session, tokenStore) {
+  return Boolean(localRequest(req) && !ambiguousHeaders(req) && session.instanceIds === null &&
     session.clientName === 'static-local' && session.expiresAtMs === null &&
     ['read', 'operate', 'admin'].every(scope => tokenStore.hasScope(session, scope)) &&
     tokenStore.staticStore?.verify(req.headers.authorization));
 }
 
-async function json(req, maxBytes) {
+export function canManageWatch(req, session, tokenStore, services) {
+  return Boolean(services.watch && isLocalStaticAdmin(req, session, tokenStore));
+}
+
+export async function readGuestJson(req, maxBytes) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) {
     throw ERRORS.BAD_REQUEST('请提交 JSON 对象');
   }
@@ -58,9 +62,12 @@ async function json(req, maxBytes) {
 // Remote access, when explicitly enabled, applies only to the two guest paths.
 export function assertWatchTransport(req, { pathname }, config) {
   if (req.url !== pathname) throw ERRORS.BAD_REQUEST('临时看板不接受查询参数或路径改写');
+  assertGuestTransport(req, config, pathname === ROOT + '/redeem' || pathname === ROOT + '/status');
+}
+
+export function assertGuestTransport(req, config, guest) {
   if (ambiguousHeaders(req)) throw ERRORS.BAD_REQUEST('请求头重复');
   if (localRequest(req)) return;
-  const guest = pathname === ROOT + '/redeem' || pathname === ROOT + '/status';
   const origin = req.headers.origin;
   const allowed = origin === undefined ? !['same-site', 'cross-site'].includes(req.headers['sec-fetch-site'])
     : origin && origin !== 'null' && config.remoteOrigins?.includes(origin);
@@ -74,7 +81,7 @@ export async function handleWatch(req, { pathname }, { services, tokenStore, aut
     throw ERRORS.BAD_REQUEST('此请求不能带正文');
   }
   const read = async () => {
-    const body = await json(req, Math.min(config.limits.maxBodyBytes, 1024));
+    const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes, 1024));
     if (services.watch !== watch || services.isClosing?.() || req.aborted || req.socket.destroyed) throw ERRORS.FORBIDDEN();
     return body;
   };
