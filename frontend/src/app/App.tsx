@@ -19,12 +19,9 @@ import { useTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage } from "../features/instances/InstancesPage";
-import { InstancePage } from "../features/instances/InstancePage";
-import { TransfersPage } from "../features/transfers/TransfersPage";
-import { LibraryPage } from "../features/library/LibraryPage";
 import { MarketplacePage } from "../features/marketplace/MarketplacePage";
-import { AiTranslationPanel, type AiFileReceipt } from "../features/ai/AiTranslationPanel";
-import { SettingsPage } from "../features/settings/SettingsPage";
+import { AiTranslationPanel, InstancePage, LibraryPage, SettingsPage, TransfersPage, anticipate } from "./pages";
+import type { AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
 import { Button, Toast, type Tone } from "../components/primitives";
@@ -303,7 +300,7 @@ function AppShell({
   const loaded = instancesState.status === "success";
   const recent = useRecentInstances(route, instanceItems);
   const emptyHome = route.kind === "instances" && instancesState.data?.items.length === 0;
-  const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false;
+  const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false && meta.canOperateInstances !== false;
   const navigation = <ConsoleNavigation route={route} meta={meta} recent={recent} close={() => setMenuOpen(false)} />;
 
   return (
@@ -325,7 +322,7 @@ function AppShell({
           </button>
         </div>
         <div className="titlebar__actions">
-          <button type="button" className="transfer-trigger" aria-label="下载中心" title="下载中心"
+          <button type="button" className="transfer-trigger" {...anticipate("transfers")} aria-label="下载中心" title="下载中心"
             aria-current={route.kind === "transfers" ? "page" : undefined} onClick={() => navigate({ kind: "transfers" })}>
             <IconDownload size={18} /><span>下载中心</span>
           </button>
@@ -435,7 +432,7 @@ function AppShell({
           setCreateOpen(false);
           notify(`已创建「${instance.name}」`);
           instancesReload();
-          navigate({ kind: "instance", id: instance.id, tab: "overview" });
+          navigate({ kind: "instance", id: instance.id, tab: "overview", focus: { kind: "prepare" } });
         }}
       />
       {toast ? <Toast message={toast.message} tone={toast.tone} onClose={() => setToast(null)} /> : null}

@@ -40,16 +40,21 @@ export default defineConfig({
     name: "precompress-console-assets",
     apply: "build",
     enforce: "post",
-    generateBundle(_options, bundle) {
-      // Keep the public asset list and HTML references unchanged. The desktop
-      // package hashes the whole dist tree, including these representations.
-      for (const output of Object.values(bundle)) {
-        if (!/^assets\/[\w.-]+\.(?:js|css)$/.test(output.fileName)) continue;
-        const source = output.type === "chunk" ? output.code : output.source;
-        const compressed = gzipSync(source, { level: 9 });
-        if (compressed.length >= Buffer.byteLength(source)) continue;
-        this.emitFile({ type: "asset", fileName: "encoded/" + output.fileName + ".gz", source: compressed });
-      }
+    // Vite rewrites dynamic imports during generateBundle. Compress the final
+    // code, after preload placeholders have been replaced with asset paths.
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        // Keep the public asset list and HTML references unchanged. The desktop
+        // package hashes the whole dist tree, including these representations.
+        for (const output of Object.values(bundle)) {
+          if (!/^assets\/[\w.-]+\.(?:js|css)$/.test(output.fileName)) continue;
+          const source = output.type === "chunk" ? output.code : output.source;
+          const compressed = gzipSync(source, { level: 9 });
+          if (compressed.length >= Buffer.byteLength(source)) continue;
+          this.emitFile({ type: "asset", fileName: "encoded/" + output.fileName + ".gz", source: compressed });
+        }
+      },
     },
   }],
   server: {

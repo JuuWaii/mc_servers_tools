@@ -21,6 +21,7 @@ describe("hash 路由", () => {
   it("实例深链接按页签定位章节、任务和日志行", () => {
     const task = "019b2084-393e-7283-ac30-b64bdc3cfa01";
     const routes = [
+      { kind: "instance", id: "abc", tab: "overview", focus: { kind: "prepare" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "core" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "java" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "client" } },

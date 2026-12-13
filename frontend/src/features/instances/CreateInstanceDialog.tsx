@@ -97,7 +97,7 @@ export function CreateInstanceDialog({
     <Dialog
       open={open}
       title="新建实例"
-      description="创建后可安装核心并绑定 Java。"
+      description="填写实例名，选择与玩家客户端一致的版本。创建后再配置 Java 和安装核心。"
       onClose={() => { if (!submitting) onClose(); }}
       footer={
         <>
@@ -149,7 +149,12 @@ export function CreateInstanceDialog({
             ))}
           </select>
         </label>
-        <p className="field__hint" id={coreHintId}>{CORES[core].hint}</p>
+        <p className="field__hint" id={coreHintId}>{CORES[core].hint}
+          {(core === "forge" || core === "neoforge") && mcVersion.trim() !== "26.3" &&
+            <button type="button" className="linkish" onClick={() => { setMcVersion("26.3"); setError(null); }}>
+              改用 Minecraft 26.3
+            </button>}
+        </p>
         <label className="field">
           <span className="field__label">端口</span>
           <input

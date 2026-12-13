@@ -47,3 +47,13 @@ it("blocks versions outside the backend creation syntax before issuing a request
   expect(screen.getByRole("alert")).toHaveTextContent(/Minecraft 版本.*1\.21\.4.*26\.3/);
   expect(createInstance).not.toHaveBeenCalled();
 });
+
+it("offers the supported Forge game version without silently overwriting an entered version", async () => {
+  const { user, createInstance } = setup();
+  const version = screen.getByLabelText("Minecraft 版本");
+  await user.selectOptions(screen.getByRole("combobox"), "forge");
+  expect(version).toHaveValue("1.21.4");
+  await user.click(screen.getByRole("button", { name: "改用 Minecraft 26.3" }));
+  expect(version).toHaveValue("26.3");
+  expect(createInstance).not.toHaveBeenCalled();
+});

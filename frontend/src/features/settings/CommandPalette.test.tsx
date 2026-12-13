@@ -48,3 +48,16 @@ it("deep-links to the current instance client only when that instance is accessi
   view.rerender(<CommandPalette {...props} instances={[]} />);
   expect(screen.queryByRole("option")).toBeNull();
 });
+
+it("offers preparation on the current stopped instance and removes it while running", async () => {
+  const user = userEvent.setup();
+  const props = { open: true, currentId: "one", onNavigate: vi.fn(), onClose: vi.fn(),
+    meta: { ...meta, capabilities: { ...meta.capabilities, startupEligibility: true } } };
+  const view = render(<CommandPalette {...props} instances={[{ ...instance, state: "stopped" }]} />);
+  await user.keyboard("EULA{Enter}");
+  expect(props.onNavigate).toHaveBeenCalledExactlyOnceWith({
+    kind: "instance", id: "one", tab: "overview", focus: { kind: "prepare" },
+  });
+  view.rerender(<CommandPalette {...props} instances={[{ ...instance, state: "running" }]} />);
+  expect(screen.queryByRole("option")).toBeNull();
+});

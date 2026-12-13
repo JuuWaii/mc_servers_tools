@@ -43,6 +43,10 @@ export function CommandPalette({
       hint: current.name,
       route: { kind: "instance", id: current.id, tab },
     })) : [];
+    if (current && meta.capabilities.startupEligibility && ["stopped", "crashed"].includes(current.state)) sections.push({
+      id: "instance-prepare", label: "开服准备", hint: current.name, keywords: "启动 Java 核心 协议 EULA",
+      route: { kind: "instance", id: current.id, tab: "overview", focus: { kind: "prepare" } },
+    });
     if (current && meta.canOperateInstances) sections.push({
       id: "instance-client", label: "客户端", hint: current.name, keywords: "导出 client",
       route: { kind: "instance", id: current.id, tab: "overview", focus: { kind: "client" } },
