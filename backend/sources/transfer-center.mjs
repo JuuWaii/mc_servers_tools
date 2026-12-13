@@ -2,11 +2,10 @@ import { ERRORS } from '../core/errors.js';
 import { Bandwidth, validLimit } from './bandwidth.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { TransferStore } from './transfer-store.mjs';
+import { isTransferKind } from './transfer-checkpoint.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
 const tasks = new WeakMap();
-const kinds = new Set(['core.install', 'core.library.download', 'core.installer.install', 'core.installer.download',
-  'components.install', 'components.upgrade', 'import.commit', 'runtime.provision', 'runtime.library.install']);
 const terminal = new Set(['failed', 'cancelled', 'succeeded']);
 const preferences = 'preferences.json';
 export const transferFor = signal => tasks.get(signal);
@@ -230,8 +229,19 @@ export class TransferCenter {
     } finally { this.#saving = false; }
   }
 
+  async listPartials() {
+    if (!this.available) throw ERRORS.CONFLICT('断点目录不可用，请检查数据目录权限。');
+    return this.store.listPartials();
+  }
+
+  async removePartial(id, authorize) {
+    if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw ERRORS.BAD_REQUEST('无效的断点标识。');
+    if (!this.available) throw ERRORS.CONFLICT('断点目录不可用，请检查数据目录权限。');
+    return this.store.removePartial(id, authorize);
+  }
+
   register(op) {
-    if (!kinds.has(op.kind)) return;
+    if (!isTransferKind(op.kind)) return;
     const task = new Task(this, op);
     tasks.set(task.signal, task);
     this.#recent.set(op.id, task);

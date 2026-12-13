@@ -7,15 +7,14 @@ import { DEFAULT_MAX_BYTES, fileBody, hashPrefix, headerValue, retryAfter, safeG
 import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
 import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
+import { checkpointBytes, checkpointDescription, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
 
 const MiB = 1024 ** 2;
-const strongTag = value => typeof value === 'string' && /^"[a-z0-9._:+-]{1,120}"$/i.test(value) ? value : null;
 const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
-const received = parts => parts.reduce((sum, part) => sum + part.next - part.start, 0);
 const algorithms = ['sha512', 'sha256', 'sha1', 'md5'];
 
 export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, owner) {
-  if (!Number.isSafeInteger(size) || size < 8 * MiB || size > maxBytes) return null;
+  if (!Number.isSafeInteger(size) || size < MIN_RANGE_BYTES || size > maxBytes) return null;
   const pinned = [['sha512', 128], ['sha256', 64], ['sha1', 40]].some(([name, length]) =>
     typeof hashes?.[name] === 'string' && hashes[name].length === length && /^[0-9a-f]+$/i.test(hashes[name]));
   return pinned ? transferKey(url, size, hashes, owner) : null;
@@ -43,19 +42,6 @@ function joinUnread(parts) {
     else joined.push({ ...part });
   }
   return joined;
-}
-
-function validState(saved, length, size) {
-  if (saved?.size !== size || length > size || !Array.isArray(saved.parts)
-      || !saved.parts.length || saved.parts.length > 16 || (saved.tag !== null && !strongTag(saved.tag))) return false;
-  let end = 0;
-  for (const part of saved.parts) {
-    if (part?.start !== end || !Number.isSafeInteger(part.next) || !Number.isSafeInteger(part.end)
-        || part.end <= end || part.next < end || part.next > part.end
-        || (part.next > end && part.next > length)) return false;
-    end = part.end;
-  }
-  return end === size && received(saved.parts) > 0 && received(saved.parts) < size;
 }
 
 async function consume(stream, file, part, signal, idleMs, report, lease, take) {
@@ -113,8 +99,9 @@ export async function downloadRanges(url, options, task) {
   let checkpointError;
   let published = false;
   let preserve = false;
+  const description = checkpointDescription(task.op.kind, url, options.displayName);
   const checkpoint = async () => {
-    const value = { size, tag, parts: checkpointParts(parts) };
+    const value = { size, tag, parts: checkpointParts(parts), ...description };
     await file.datasync();
     await slot.checkpoint(value);
   };
@@ -244,7 +231,7 @@ export async function downloadRanges(url, options, task) {
     const original = await file.stat();
     if (!safePart(original)) throw failure('PARTIAL_INVALID');
     const saved = await slot.load();
-    if (validState(saved, original.size, size)) {
+    if (checkpointBytes(saved, original.size, size)) {
       parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
     } else {
