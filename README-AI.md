@@ -104,6 +104,8 @@ node tests/ui/global-library-downloads.mjs "$PLAYWRIGHT_PROJECT" "$(mktemp -d)"
 
 [GitHub Actions 工作流](.github/workflows/macos-installers.yml) 在推送到 main 或手动运行时调用[安装镜像脚本](desktop/shell/build_dmg.sh)。每个架构的产物包含 DMG 和 `SHA256SUMS`。在干净、未产生旧打包输出的独立检出中，运行 `bash desktop/shell/build_dmg.sh` 可为本机架构构建安装镜像。文件位于 `desktop/shell/.build/installers/<架构>/`。发布前核对两份安装镜像内的 `BUILD_MANIFEST.json`、原生组件及最终下载的 SHA-256。
 
+安装镜像使用临时签名。先签嵌套助手，保留 Node 官方二进制文件，再签整个应用并执行 `codesign --verify --deep --strict --all-architectures`。内置清单 v2 记录签名前的主程序输入摘要，以及排除主程序、签名目录和清单本身的文件树摘要。外置 `.manifest.release.json` 记录签名后的主程序、文件树和清单摘要。对目标应用运行 `node desktop/shell/package.mjs "$PWD" "$APP" --verify-release-manifest "$APP.manifest.release.json" --artifact-dir "$APP"`，以完整性和 Git 来源验证为准。临时签名不能验证发布者身份，未经过 Apple 公证。
+
 如设置 `MC001_NODE_ARCHIVE_DIR`，请放入清单指定的原始 Node 归档。构建会复制后验证 SHA-256，缺失、链接或摘要不符均会失败。未指定目录时，镜像脚本从官方地址下载并进行相同校验。
 
 在独立检出中构建。先安装依赖并完成前端生产构建，再用与[版本清单](desktop/shell/node-versions.json)一致的官方 arm64 Node 执行以下命令。

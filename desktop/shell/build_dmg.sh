@@ -75,7 +75,7 @@ mkdir -p "$build_dir"
 git ls-files -z -- backend | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$scratch/backend.sha256"
 MC001_BACKEND_CANONICAL="$(shasum -a 256 "$scratch/backend.sha256" | cut -d' ' -f1)"
 export MC001_BACKEND_CANONICAL
-node "$shell_dir/package.mjs" "$root" "$app" --arch "$arch" --release
+node "$shell_dir/package.mjs" "$root" "$app" --arch "$arch" --release --adhoc
 node "$shell_dir/package.mjs" "$root" "$app" --verify-release-manifest "$app.manifest.release.json" --artifact-dir "$app"
 node tests/release/verify-license-artifacts.mjs "$app"
 
@@ -93,7 +93,7 @@ cat > "$scratch/image/安装说明.txt" <<EOF
 
 使用 M 系列芯片的 Mac 请选择 arm64 版，Intel Mac 请选择 x86_64 版。两种安装包各自原生运行。
 从 MC-001 升级时，方屿会沿用原来的本机数据目录。请先备份重要世界，避免交替启动两个版本。
-本构建未使用 Developer ID 签名，未经 Apple 公证。请从项目的 GitHub Releases 页面下载并核对 SHA-256。
+本构建仅使用临时签名（ad hoc），没有 Developer ID 签名，未经 Apple 公证。请从项目的 GitHub Releases 页面下载并核对 SHA-256。
 EOF
 hdiutil create -volname "方屿 BlockIsle $version · 拖至应用程序" -srcfolder "$scratch/image" \
   -format UDZO -ov "$scratch/artifact/$dmg"

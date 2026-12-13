@@ -14,6 +14,11 @@ const manifest = JSON.parse(fs.readFileSync(path.join(resources, "BUILD_MANIFEST
 const pkg = dir => JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
 const actual = nativeComponents(app, arch);
 assert.equal(manifest.arch, arch);
+assert.equal(manifest.schemaVersion, 2);
+assert.equal(manifest.signature, "ad-hoc");
+assert.equal(manifest.developerIdSigned, false);
+assert.equal(manifest.notarized, false);
+execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", app], { timeout: 60000 });
 assert.equal(manifest.appVersion, pkg("backend").version);
 assert.equal(manifest.appVersion, pkg("frontend").version);
 assert.equal(manifest.appVersion, pkg(path.join(resources, "backend")).version);
@@ -51,5 +56,5 @@ if (native) {
   });
   assert.deepEqual(JSON.parse(result), { arch: process.arch, version: manifest.node.version });
 }
-console.log(JSON.stringify({ name: manifest.productName, arch, nativeNodeTest: native,
+console.log(JSON.stringify({ name: manifest.productName, arch, signature: manifest.signature, nativeNodeTest: native,
   version: manifest.appVersion, commit: manifest.sourceIdentity.commit, components: actual }));

@@ -1,5 +1,5 @@
 #!/bin/bash
-# MC-001 macOS shell: canonical verify -> compile -> build unsigned .app (bundled Node+backend+web+licenses) -> Node smoke.
+# MC-001 macOS shell: canonical verify -> compile -> build an ad-hoc sealed .app (bundled Node+backend+web+licenses) -> Node smoke.
 # No real Minecraft instance is started. Cleanup is done by Node harness with path validation.
 # Path safety: never silently replace an existing app/shell in the current checkout; use an isolated worktree
 # (preferred) or set MC001_REPLACE_EXISTING_APP=1 explicitly after confirming the output path.
@@ -74,7 +74,7 @@ DEV_VERSION="$(node -e 'fetch("http://127.0.0.1:31000/health").then(r=>r.json())
 if [ "$DEV_VERSION" = "$BACKEND_VERSION" ]; then DEV_STATUS="deployed-dev-${DEV_VERSION}"; else DEV_STATUS="pending-deploy-${BACKEND_VERSION}"; fi
 echo "== backend version: ${BACKEND_VERSION}; dev deployed: ${DEV_VERSION} (status ${DEV_STATUS}) =="
 MC001_DEV_DEPLOY_STATUS="$DEV_STATUS" MC001_DEV_DEPLOYED_VERSION="$DEV_VERSION" \
-  node "$SHELL_DIR/package.mjs" "$ROOT" "$TARGET_APP" || { echo "RESULT: PACKAGE_FAILED"; exit 1; }
+  node "$SHELL_DIR/package.mjs" "$ROOT" "$TARGET_APP" --adhoc || { echo "RESULT: PACKAGE_FAILED"; exit 1; }
 EVIDENCE="${MC001_SHELL_EVIDENCE:-$ROOT/tests/ui/evidence/shell-smoke-$(date +%Y%m%dT%H%M%S).txt}"
 node "$SHELL_DIR/smoke.mjs" "$TARGET_APP" "$EVIDENCE"
 STATUS=$?

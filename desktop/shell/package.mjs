@@ -1,4 +1,4 @@
-// Build unsigned .app: fixed Node + LICENSE + hash, whitelisted backend runtime + production dep tree,
+// Build the macOS app: fixed Node + LICENSE + hash, whitelisted backend runtime + production dep tree,
 // Web dist, frontend/backend dependency licenses, NOTICE. Validates paths/types; refuses symlink escape.
 import fs from "node:fs";
 import { bundleVersion } from "./bundle-version.mjs";
@@ -12,9 +12,10 @@ const [repoArg, appArg, ...flags] = process.argv.slice(2);
 const archFlagIdx = flags.indexOf("--arch");
 const targetArch = archFlagIdx >= 0 ? flags[archFlagIdx + 1] : (process.env.MC001_SHELL_ARCH ?? "arm64");
 const releaseMode = flags.includes("--release") || process.env.MC001_RELEASE === "1";
+const adHoc = flags.includes("--adhoc");
 const sourceIdentityMode = flags.includes("--source-identity");
 const verifyManifestIdx = flags.indexOf("--verify-release-manifest");
-if (!repoArg) { console.error("usage: package.mjs <repo> <app> [--arch arm64|x86_64] [--release] | --source-identity | --verify-release-manifest <path>"); process.exit(2); }
+if (!repoArg) { console.error("usage: package.mjs <repo> <app> [--arch arm64|x86_64] [--release] [--adhoc] | --source-identity | --verify-release-manifest <path>"); process.exit(2); }
 if (!["arm64", "x86_64"].includes(targetArch)) { console.error(`refuse: unsupported --arch ${targetArch}`); process.exit(2); }
 const repo = fs.realpathSync(path.resolve(repoArg));
 const sha40 = /^[0-9a-f]{40}$/;
@@ -115,6 +116,14 @@ function treeHashOf(root, exclude = new Set()) {
   walk(root);
   return createHash("sha256").update(rows.join("\n")).digest("hex");
 }
+function verifySeal(bundle) {
+  execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", bundle], { timeout: 60000 });
+}
+function seal(target) {
+  // A local ad-hoc seal provides integrity only. It has no signing identity
+  // and does not imply that Apple notarized the application.
+  execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", target], { timeout: 60000 });
+}
 function verifyArtifactDir(manifest, artifactDir) {
   const app = fs.realpathSync(path.resolve(artifactDir));
   const shell = path.join(app, "Contents/MacOS/mc001-shell");
@@ -127,6 +136,15 @@ function verifyArtifactDir(manifest, artifactDir) {
   const manifestSha = createHash("sha256").update(fs.readFileSync(manifestFile)).digest("hex");
   const treeHash = treeHashOf(app, new Set(["Contents/Resources/BUILD_MANIFEST.json"]));
   if (shellSha !== manifest.artifact.shellSha256 || manifestSha !== manifest.artifact.manifestSha256 || treeHash !== manifest.artifact.treeHash) throw new ReleaseSourceError("artifact bundle hash mismatch");
+  if (appManifest.signature === "ad-hoc") {
+    const embedded = path.join(app, "Contents/Resources/BUILD_MANIFEST.json");
+    if (!fs.readFileSync(embedded).equals(fs.readFileSync(manifestFile))) {
+      throw new ReleaseSourceError("embedded build manifest differs from the external copy");
+    }
+    const payload = treeHashOf(app, new Set(["Contents/Resources/BUILD_MANIFEST.json", "Contents/MacOS/mc001-shell", "Contents/_CodeSignature"]));
+    if (payload !== appManifest.payloadTreeHash) throw new ReleaseSourceError("sealed payload hash mismatch");
+    verifySeal(app);
+  }
   if (appManifest.nativeComponents !== undefined) {
     const actual = nativeComponents(app, manifest.artifact.arch);
     if (appManifest.arch !== manifest.artifact.arch || JSON.stringify(actual) !== JSON.stringify(appManifest.nativeComponents)) {
@@ -158,7 +176,7 @@ if (verifyManifestIdx >= 0) {
     process.exit(0);
   } catch (error) { console.error(`refuse: ${error.message}`); process.exit(3); }
 }
-if (!appArg) { console.error("usage: package.mjs <repo> <app> [--arch arm64|x86_64] [--release]"); process.exit(2); }
+if (!appArg) { console.error("usage: package.mjs <repo> <app> [--arch arm64|x86_64] [--release] [--adhoc]"); process.exit(2); }
 // Release source check happens before touching app/build files: dirty source can never package.
 let releaseSource = null;
 if (releaseMode) {
@@ -468,10 +486,14 @@ const treeFiles = (root, excludeRel = new Set()) => {
 const distRoot = path.join(contents, "Resources/frontend/dist");
 const distRows = treeFiles(distRoot);
 const frontendDistTreeHash = createHash("sha256").update(distRows.join("\n")).digest("hex");
-const treeRows = treeFiles(app, new Set(["Contents/Resources/BUILD_MANIFEST.json"]));
-const treeHash = createHash("sha256").update(treeRows.join("\n")).digest("hex");
+// Seal the helper first. Keep the upstream Node executable byte-for-byte
+// identical, including its original signature, and seal the outer app last.
+if (adHoc) seal(path.join(contents, "MacOS/mc001-generation-rename"));
+const embeddedName = "Contents/Resources/BUILD_MANIFEST.json";
+const shellName = "Contents/MacOS/mc001-shell";
+const shellInputSha = createHash("sha256").update(fs.readFileSync(shellSource)).digest("hex");
 const manifest = {
-  schemaVersion: 1,
+  schemaVersion: adHoc ? 2 : 1,
   appVersion: backendVersion,
   productName: "方屿 BlockIsle",
   nativeComponents: nativeComponents(app, targetArch),
@@ -484,12 +506,19 @@ const manifest = {
   devDeploy: process.env.MC001_DEV_DEPLOY_STATUS ?? `pending-deploy-${backendVersion}`,
   deployedDevVersion: process.env.MC001_DEV_DEPLOYED_VERSION ?? "unknown",
   qaHighRisk: process.env.MC001_QA_HIGH_RISK ?? "unknown",
-  signed: false,
+  signed: adHoc,
+  signature: adHoc ? "ad-hoc" : "none",
+  developerIdSigned: false,
   builtAt: new Date().toISOString(),
   snapshotNote: "每次 build 重新计算；不得用旧 manifest 声称对应新源码",
   node: { version: nodeVersion, arch: nodeArch, sha256: nodeHash, licenseSha256: nodeLicense ? createHash("sha256").update(fs.readFileSync(nodeLicense)).digest("hex") : null },
   source: { official: pinned.sourceBase, tar: nodePin.tar, tarSha256: archiveHash },
-  shellSha256: createHash("sha256").update(fs.readFileSync(shellSource)).digest("hex"),
+  // The code signature covers this manifest and changes the main executable.
+  // Only the external release manifest can hold hashes of the final sealed app.
+  ...(adHoc ? {
+    inputShellSha256: shellInputSha,
+    payloadTreeHash: treeHashOf(app, new Set([embeddedName, shellName, "Contents/_CodeSignature"])),
+  } : { shellSha256: shellInputSha, treeHash: treeHashOf(app, new Set([embeddedName])) }),
   backendDeps,
   backendCanonicalHash: process.env.MC001_BACKEND_CANONICAL,
   backendCanonicalFile: process.env.MC001_CANONICAL_FILE ?? null,
@@ -499,8 +528,7 @@ const manifest = {
   frontDeps,
   frontendDistFiles: distRows.length,
   frontendDistTreeHash,
-  treeHash,
-  unsigned: true,
+  unsigned: !adHoc,
   notarized: false,
   minOSDeclared: "13.0",
   minOSVerifiedOnThisMachine: false,
@@ -516,7 +544,14 @@ const manifest = {
   } : {}),
 };
 fs.mkdirSync(path.dirname(path.join(contents, "Resources/BUILD_MANIFEST.json")), { recursive: true });
-fs.writeFileSync(path.join(contents, "Resources/BUILD_MANIFEST.json"), JSON.stringify(manifest, null, 2) + "\n");
+fs.writeFileSync(path.join(app, embeddedName), JSON.stringify(manifest, null, 2) + "\n");
+if (adHoc) {
+  seal(app);
+  verifySeal(app);
+}
+const treeRows = treeFiles(app, new Set([embeddedName]));
+const treeHash = createHash("sha256").update(treeRows.join("\n")).digest("hex");
+const shellSha256 = createHash("sha256").update(fs.readFileSync(path.join(app, shellName))).digest("hex");
 const finalManifestPath = `${finalApp}.manifest.json`;
 const finalReleaseManifestPath = `${finalApp}.manifest.release.json`;
 const manifestPath = `${app}.manifest.json`;
@@ -536,8 +571,8 @@ if (releaseSource) {
       appVersion: manifest.appVersion,
       arch: manifest.arch,
       files: treeRows.length,
-      treeHash: manifest.treeHash,
-      shellSha256: manifest.shellSha256,
+      treeHash,
+      shellSha256,
       manifestSha256,
     },
     backendCanonicalHash: manifest.backendCanonicalHash,
@@ -612,4 +647,4 @@ if (releaseMode) {
     process.exitCode = 3;
   }
 }
-if (!releasePublishError) console.log(JSON.stringify({ ok: true, app: finalApp, manifestPath: finalManifestPath, releaseManifestPath: releaseMode ? finalReleaseManifestPath : null, release: Boolean(releaseSource), sourceCommit: releaseSource?.commit ?? null, sourceCommitTree: releaseSource?.commitTree ?? null, treeHash, frontendDistTreeHash, appVersion: manifest.appVersion, arch: targetArch, verifiedOnHardware: false, files: treeRows.length, minOS: "13.0", unsigned: true, notarized: false }));
+if (!releasePublishError) console.log(JSON.stringify({ ok: true, app: finalApp, manifestPath: finalManifestPath, releaseManifestPath: releaseMode ? finalReleaseManifestPath : null, release: Boolean(releaseSource), sourceCommit: releaseSource?.commit ?? null, sourceCommitTree: releaseSource?.commitTree ?? null, treeHash, frontendDistTreeHash, appVersion: manifest.appVersion, arch: targetArch, verifiedOnHardware: false, files: treeRows.length, minOS: "13.0", unsigned: !adHoc, signature: manifest.signature, developerIdSigned: false, notarized: false }));
