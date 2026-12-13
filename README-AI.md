@@ -152,6 +152,12 @@ rm -f "$canonical_file"
 
 arm64 应用输出为 `desktop/shell/.build/BlockIsle.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE。浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
 
+## 维护倒计时
+
+- `InstanceActions.tsx` 和 `MaintenanceCountdown.tsx` 受 `meta.capabilities.maintenanceCountdown` 控制。立即操作沿用原接口，选择稍后执行时带上打开窗口时的 `isolation.startedAtMs`。重启仍需复核核心收据和指纹。不要自动替换失效的确认。
+- `backend/runtime/maintenance-countdown.js` 管理本进程内的计划。以服务器时间为准，后台停止不补跑。涉及身份、维护锁、回执或正常退出时，请保留[到期检查](docs/API.md#延时正常停服与重启)。状态查询和撤销与单个实例、单个计划绑定。
+- 运行 `node --test backend/tests/maintenance-countdown.test.js` 和 `npm --prefix frontend test -- src/api/maintenance.contract.test.ts src/features/instances/InstanceActions`。实机验证应使用隔离服务器，在倒计时时关闭浏览器，检查游戏通知、新旧进程切换、保存和失效请求。
+
 ## 实例首启与运行状态
 
 概览与启动弹窗通过 `useStartupCheck` 共享当前实例的 `startup-eligibility`。检查仅表示前置条件，提交前必须再次读取并比对核心凭证和指纹。启动时后端再次核验文件与 EULA。端口配置检查涵盖 1–65535，自动分配仍使用高端口。实例操作、删除和本机会话分别读取 `meta.canOperateInstances`、`canDeleteInstance` 和 `localSession`。地址复制还要求页面来自回环主机且 `port-status` 证明本实例拥有该监听端口。旧后端没有这些证据时不展示可复制地址。

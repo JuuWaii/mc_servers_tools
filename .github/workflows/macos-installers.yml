@@ -49,6 +49,7 @@ jobs:
             tests/sources/node/pack-progress.test.mjs tests/sources/node/deferred-pack.test.mjs tests/sources/node/partials.test.mjs \
             backend/tests/client-pack.test.js backend/tests/pack-shares.test.js backend/tests/transfers.test.js backend/tests/partials.test.js \
             backend/tests/java-library-architecture.test.js backend/tests/marketplace-recovery.test.js backend/tests/component-updates.test.js \
+            backend/tests/maintenance-countdown.test.js \
             backend/tests/instance-memory.test.js backend/tests/instance-memory-http.test.js \
             tests/sources/node/cache.test.mjs tests/sources/node/transfers.test.mjs tests/sources/node/range-balance.test.mjs \
             tests/sources/node/bandwidth-clock.test.mjs tests/sources/node/bandwidth.test.mjs \

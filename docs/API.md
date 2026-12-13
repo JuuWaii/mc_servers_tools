@@ -113,8 +113,10 @@
 | 方法与路径 | 权限 | 请求与成功响应 |
 | --- | --- | --- |
 | `GET /maintenance-countdown` | read | 200，查询本实例计划和最近结果。 |
-| `POST /maintenance-countdown` | read + operate | 201，提交 `{"action":"stop","delaySeconds":300,"confirm":true}`，或 `{"action":"restart","delaySeconds":300,"confirm":true,"trustJar":true,"coreReceiptId":"当前核心收据 UUID"}`。 |
+| `POST /maintenance-countdown` | read + operate | 201，提交 `{"action":"stop","delaySeconds":300,"expectedStartedAtMs":1797000000123,"confirm":true}`，或 `{"action":"restart","delaySeconds":300,"expectedStartedAtMs":1797000000123,"confirm":true,"trustJar":true,"coreReceiptId":"当前核心收据 UUID"}`。 |
 | `POST /maintenance-countdown/cancel` | read + operate | 200，提交 `{"id":"当前计划 UUID","confirm":true}`，返回状态为 `cancelled` 的计划。 |
+
+创建计划时，`expectedStartedAtMs` 必须是打开确认窗口时该实例详情中的 `isolation.startedAtMs` 正整数。示例时间只作格式示范。实例已换进程时返回 409，不能把旧确认自动重试到新进程。
 
 成功响应为 `{nowMs,countdown}`。时间均为服务端 Unix 毫秒。没有计划时 `countdown` 为 `null`，否则含 `id`、`action`、`state`、`scheduledAtMs`、`dueAtMs`、`notice` 和可选的 `reason`。可用时长为 60、300、600、1800 秒。用 `dueAtMs - nowMs` 计算剩余时间，不能用客户端时钟判断后台是否已经执行。
 
