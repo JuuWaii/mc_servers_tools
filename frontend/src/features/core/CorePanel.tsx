@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreInfo, CorePlan, InstanceDetail, Meta, OperationRecord } from "../../api/types";
 import { transferText, uncertainResponse, useDownloadPoll } from "../library/downloadTracking";
+import { InstallerProgress } from "./InstallerProgress";
 import { installerFailure, installerStage } from "./installerFeedback";
 import { ResourceFileActions } from "../library/ResourceFileActions";
 import { useAsync } from "../../app/hooks";
@@ -198,7 +199,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
   return (
     <div className="core">
       <div className="components__toolbar">
-        <span className="section-hint">{canPrepare ? "先查看安装计划，再确认准备核心。启动服务器和确认 EULA 请使用实例的启动操作。" : "当前会话可查看核心。准备或安装需要实例操作权限。"}</span>
+        <span className="section-hint">{canPrepare ? "先生成计划，核对版本和来源后再安装。完成后回到开服准备，检查协议和启动条件。" : "当前会话可查看核心。准备或安装需要实例操作权限。"}</span>
         <Button variant="ghost" onClick={reloadCore}>刷新</Button>
       </div>
       {meta?.capabilities.marketplace && (selectedCore === "paper" || selectedCore === "folia") ? <p className="field-hint">
@@ -265,8 +266,8 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
             <div className="fact"><dt>上游校验值</dt><dd className="mono">{Object.entries(plan.artifact.hashes ?? (plan.artifact.sha256 ? { sha256: plan.artifact.sha256 } : {})).map(([algorithm, digest]) => `${algorithm} ${digest.slice(0, 16)}…`).join(" · ") || "未提供"}</dd></div>
             {installerSource ? <div className="fact"><dt>构建版本</dt><dd>{installerBuild ?? "—"}</dd></div> : null}
             {executeInstaller && installerProof ? <div className="fact"><dt>官方 SHA-1</dt><dd className="mono">{installerProof.expectedSha1}</dd></div> : null}
-            <div className="fact"><dt>Java major</dt><dd>{plan.javaMajor ?? "—"}</dd></div>
-            <div className="fact"><dt>loader</dt><dd>{resolvedLoader ? `${resolvedLoader.kind} ${resolvedLoader.version}` : typeof plan.loader === "string" ? plan.loader : "—"}</dd></div>
+            <div className="fact"><dt>Java 主版本</dt><dd>{plan.javaMajor ?? "—"}</dd></div>
+            <div className="fact"><dt>加载器</dt><dd>{resolvedLoader ? `${resolvedLoader.kind} ${resolvedLoader.version}` : typeof plan.loader === "string" ? plan.loader : "—"}</dd></div>
           </dl>
           {plan.capabilities ? (
             <dl className="facts-grid">
@@ -328,7 +329,9 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
               : executeInstaller ? "执行官方安装器并准备核心"
                 : plan.executable ? "下载并安装核心（确认）" : "仅下载并校验（不执行）"}
           </Button>
-          {op ? (
+          {op?.kind === INSTALLER_INSTALL && op.state === "running" ? (
+            <InstallerProgress operation={op} connectionNotice={poll.message} />
+          ) : op ? (
             <p className="inline-note" role="status">
               {op.state === "queued" ? "等待准备核心" : op.state === "succeeded" ? "任务已完成" : op.state === "failed" ? "任务失败" : op.state === "cancelled" ? "任务已取消" : stage ?? "正在准备核心"}
               {operationActive && (transferText(op.progress) || (!stage && op.progress?.total ? ` ${op.progress.done ?? 0}/${op.progress.total}` : ""))}

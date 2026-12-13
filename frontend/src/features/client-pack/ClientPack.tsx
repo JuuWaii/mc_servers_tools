@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { checkClientPack, saveClientPack, type ClientPlan } from "../../api/client-pack";
+import { checkClientPack, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
 import type { InstanceDetail } from "../../api/types";
+import { formatBytes } from "../../components/primitives";
 import "./client-pack.css";
 
 type Props = { instance: InstanceDetail };
@@ -10,7 +11,22 @@ const exclusionReasons = {
   fabric: "Fabric 文件声明仅限服务端",
   pack: "原包标注不支持客户端",
 };
-const install = "在 Prism Launcher 中选择「添加实例 → 导入」，打开 .mrpack 文件。按提示下载内容，使用拥有 Java 版的账号启动，再添加服务器。";
+type Action = "download" | "check" | "copy";
+type Stage = ClientSaveStage | "checking" | "copying";
+type Task = { controller: AbortController; stage: Stage };
+
+const stages = {
+  checking: "正在核对客户端清单",
+  receiving: "正在获取客户端包",
+  verifying: "正在校验文件完整性",
+  native: "正在通过 macOS 保存客户端包",
+  copying: "正在复制安装指引",
+};
+const steps = [
+  "在 Prism Launcher 选择「添加实例 → 导入」，打开收到的 .mrpack 文件。",
+  "按提示下载游戏和所需模组，用拥有 Minecraft Java 版的账号启动导入的实例。",
+  "进入「多人游戏 → 添加服务器」，填写服主单独提供的游戏地址。请勿使用管理页面的网址。",
+];
 
 function summary(plan: ClientPlan) {
   const deps = plan.dependencies;
@@ -18,11 +34,34 @@ function summary(plan: ClientPlan) {
   return "Minecraft " + deps.minecraft + " · " + (key ? loaders[key] + " " + deps[key] : "原版");
 }
 
-function guide(plan: ClientPlan) {
-  return [summary(plan), install,
-    ...(plan.configuredOnly ? ["按实例配置生成，开服前请确认版本。"] : []),
-    ...plan.mods.map(m => (m.client === "required" ? "必需" : "可选") + " · " + m.title + " " + (m.number ?? "") + " (" + m.version + ")"),
+function guide(version: string, plan?: ClientPlan) {
+  return [plan ? summary(plan) : "Minecraft " + version + " · 原版",
+    ...steps.map((step, index) => (index + 1) + ". " + step),
+    ...(plan?.configuredOnly ? ["按实例配置生成，开服前请确认版本。"] : []),
+    ...(plan?.mods ?? []).map(m => (m.client === "required" ? "必需" : "可选") + " · " + m.title + " " + (m.number ?? "") + " (" + m.version + ")"),
     "仅含版本和公开模组清单。若整合包需要专用配置，请联系作者。"].join("\n");
+}
+
+function Progress({ stage, cancel, plain }: { stage: Stage; cancel: () => void; plain: boolean }) {
+  const [slow, setSlow] = useState(false);
+  const cancellable = stage === "checking" || stage === "receiving" || stage === "verifying";
+  useEffect(() => {
+    setSlow(false);
+    if (stage !== "checking" && stage !== "receiving") return;
+    const timer = setTimeout(() => setSlow(true), 8000);
+    return () => clearTimeout(timer);
+  }, [stage]);
+  const hint = stage === "native" ? "请选择保存位置。要取消，请使用系统保存窗口中的「取消」。"
+    : stage === "checking" && !plain ? "正在核对版本、加载器和公开模组来源，可能需要连接 Modrinth。"
+    : stage === "receiving" ? "服务端会重新核验文件，校验通过后交给浏览器下载。" : "";
+  return <div className="client-pack__feedback">
+    <div aria-live="polite">
+      <strong>{stages[stage]}…</strong>
+      {hint && <p>{hint}</p>}
+      {slow && <p>仍在等待响应，尚未保存文件。可以继续等待，或中止后检查网络再试。</p>}
+    </div>
+    {cancellable && <button type="button" onClick={cancel}>{stage === "checking" ? "中止核对" : "中止下载"}</button>}
+  </div>;
 }
 
 export function ClientPack({ instance }: Props) {
@@ -32,44 +71,77 @@ export function ClientPack({ instance }: Props) {
 
 function ClientTools({ instance }: Props) {
   const [plan, setPlan] = useState<ClientPlan>();
-  const [busy, setBusy] = useState("");
+  const [busy, setBusy] = useState<Action>();
+  const [stage, setStage] = useState<Stage>();
   const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
+  const [error, setError] = useState<{ message: string; action: Action; stage: Stage }>();
+  const active = useRef<Task | null>(null);
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const downloadButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => () => active.current?.controller.abort(), []);
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
-  async function run(action: "download" | "check" | "copy") {
+  function cancel() {
+    const task = active.current;
+    if (!task || task.stage === "native" || task.stage === "copying") return;
+    task.controller.abort();
+    active.current = null;
+    setBusy(undefined);
+    setStage(undefined);
+    setNotice("已中止，未保存文件。可以重新核对或下载。");
+    const target = busy === "check" ? checkButton.current : downloadButton.current;
+    requestAnimationFrame(() => { if (document.activeElement === document.body) target?.focus(); });
+  }
+
+  async function run(action: Action) {
     if (active.current) return;
     const controller = new AbortController();
     const { signal } = controller;
-    active.current = controller;
+    const task: Task = { controller, stage: action === "copy" ? "copying" : "checking" };
+    active.current = task;
+    function advance(next: Stage) {
+      if (signal.aborted) return;
+      task.stage = next;
+      setStage(next);
+    }
     setBusy(action);
-    setError("");
+    advance(task.stage);
+    setError(undefined);
     setNotice("");
     try {
-      if (action === "download") {
-        // Keep one-click export while showing any corrections to the owner.
-        const checked = plan ?? (plain ? undefined : await checkClientPack(instance, signal));
+      if (action === "copy") {
+        if (!plan && !plain) return;
+        await navigator.clipboard.writeText(guide(instance.mcVersion, plan));
+        if (!signal.aborted) setNotice(plan ? "已复制安装指引和清单。" : "已复制安装指引。");
+        return;
+      }
+      let checked = plan;
+      // A plain client can be generated and checked in one server request.
+      // Modded clients must resolve the public manifest before opening a sheet.
+      if (action === "check" || (!plain && !checked)) {
+        checked = await checkClientPack(instance, signal);
         if (signal.aborted) return;
-        if (checked) setPlan(checked);
-        const result = await saveClientPack(instance, signal, checked?.versionId);
+        setPlan(checked);
+      }
+      if (action === "download") {
+        const result = await saveClientPack(instance, signal, checked?.versionId, advance);
         if (!signal.aborted) setNotice(result);
-      } else if (action === "copy" && plan) {
-        await navigator.clipboard.writeText(guide(plan));
-        if (!signal.aborted) setNotice("已复制安装指引和清单。");
-      } else {
-        const result = await checkClientPack(instance, signal);
-        if (!signal.aborted) setPlan(result);
       }
     } catch (err) {
       if (signal.aborted) return;
       if (action !== "copy") setPlan(undefined);
-      setError(action === "copy" ? "无法访问剪贴板，请手动复制下方指引。"
-        : err instanceof Error && !(err instanceof TypeError) ? err.message : "连接失败，请稍后重试。");
+      const message = action === "copy" ? "无法访问剪贴板，请手动复制下方指引。"
+        : err instanceof TypeError ? "连接中断，请检查网络和管理器连接后重试。"
+        : err instanceof SyntaxError ? "收到的清单不完整，请重新检查。"
+        : err instanceof Error ? err.message : "操作未完成，请稍后重试。";
+      setError({ action, stage: task.stage, message });
     } finally {
-      if (!signal.aborted) setBusy("");
-      active.current = null;
+      // A cancelled request may resolve after the user has already retried.
+      if (active.current === task) {
+        active.current = null;
+        setBusy(undefined);
+        setStage(undefined);
+      }
     }
   }
 
@@ -80,21 +152,36 @@ function ClientTools({ instance }: Props) {
         <p>Minecraft {instance.mcVersion} · {plain ? "原版客户端，不含服务端插件" : "核对加载器与 Modrinth 公开模组"}</p>
       </div>
       <div className="client-pack__buttons">
-        <button type="button" disabled={!!busy} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
-        <button type="button" className="client-pack__download" disabled={!!busy} onClick={() => run("download")}>
-          {busy === "download" ? "正在准备…" : "下载客户端包"}
+        <button type="button" ref={checkButton} disabled={!!busy} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
+        <button type="button" ref={downloadButton} className="client-pack__download" disabled={!!busy} onClick={() => run("download")}>
+          下载客户端包
         </button>
       </div>
     </div>
-    <p>将 .mrpack 分享给玩家，用 Prism Launcher 等兼容启动器导入。按实例版本生成，不含游戏本体、存档或配置。</p>
-    {error && <p role="alert">{error}</p>}
+    <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。</p>
+    {stage && <Progress stage={stage} plain={plain} cancel={cancel} />}
+    {error && <div className="client-pack__feedback">
+      <div>
+        <strong>{({ checking: "清单核对未完成", receiving: "未收到完整客户端包", verifying: "文件校验未通过",
+          native: "未确认保存成功", copying: "未能复制" })[error.stage]}</strong>
+        <p role="alert">{error.message}</p>
+      </div>
+      <button type="button" onClick={() => run(error.action)}>
+        {error.action === "check" ? "重试核对" : error.action === "copy" ? "重试复制" : "重试下载"}
+      </button>
+    </div>}
     {notice && <p role="status">{notice}</p>}
+    <details className="client-pack__guide">
+      <summary>朋友如何安装并加入游戏？</summary>
+      <ol>{steps.map(step => <li key={step}>{step}</li>)}</ol>
+      {!plan && plain && <button type="button" disabled={!!busy} onClick={() => run("copy")}>复制安装指引</button>}
+    </details>
     {plan && <div className="client-pack__plan">
       <strong>{summary(plan)}</strong>
       {plan.configuredOnly && <p>按实例配置生成，尚无已安装核心的核验记录。请在开服前确认版本。</p>}
       {plan.imported && <p>已核对原包清单。若需要资源包、脚本或自定义配置，请向作者获取完整客户端。</p>}
       <p>{plan.mods.length} 个模组 · 已排除 {plan.excluded} 项
-        {plan.downloadBytes > 0 && " · 模组下载量约 " + (plan.downloadBytes / 1048576).toFixed(1) + " MiB"}</p>
+        {plan.downloadBytes > 0 && " · 模组下载量约 " + formatBytes(plan.downloadBytes)}</p>
       {!!plan.exclusions?.length && <div className="client-pack__excluded">
         <strong>仅从玩家包排除，服务端文件不变</strong>
         <ul>{plan.exclusions.map(item => <li key={item.version}>
@@ -105,7 +192,6 @@ function ClientTools({ instance }: Props) {
       {plan.mods.length > 0 && <ul aria-label="玩家模组">{plan.mods.map(m => <li key={m.version}>
         <span>{m.client === "required" ? "必需" : "可选"}</span> {m.title} · {m.number || m.version}
       </li>)}</ul>}
-      <p>{install}</p>
       <button type="button" disabled={!!busy} onClick={() => run("copy")}>复制指引和清单</button>
     </div>}
   </section>;

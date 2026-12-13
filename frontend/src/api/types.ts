@@ -752,7 +752,11 @@ export interface OperationRecord {
   kind: string;
   state: "running" | "succeeded" | "failed" | "cancelled" | string;
   instanceId?: string;
-  progress?: { phase?: string; done?: number; total?: number; bytes?: number; fileTotalBytes?: number; attempt?: number } | null;
+  progress?: {
+    phase?: string; done?: number; total?: number; bytes?: number; fileTotalBytes?: number; attempt?: number;
+    /** One-based current input and count. Bytes cover the whole dependency set, including local files. */
+    libraryIndex?: number; libraryCount?: number;
+  } | null;
   steps?: Array<{ name: string; state: string }>;
   error?: { code?: string; message?: string } | null;
   cancellable?: boolean;

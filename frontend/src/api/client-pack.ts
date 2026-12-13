@@ -48,22 +48,39 @@ type Desktop = Window & { webkit?: { messageHandlers?: {
   saveClientPack?: { postMessage(input: { instanceId: string; versionId?: string }): Promise<{ state: string; reason?: string }> };
 } } };
 
-export async function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string) {
+export type ClientSaveStage = "native" | "receiving" | "verifying";
+
+export async function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string,
+  onStage?: (stage: ClientSaveStage) => void) {
+  signal.throwIfAborted();
   if (version !== undefined && !digestPattern.test(version)) throw new Error("清单版本无效，请重新检查。");
   const handlers = (window as Desktop).webkit?.messageHandlers;
   if (handlers?.saveClientPack) {
-    const reply = await handlers.saveClientPack.postMessage({ instanceId: instance.id, ...(version ? { versionId: version } : {}) });
+    // Once the sheet opens, cancellation belongs to macOS, not AbortController.
+    onStage?.("native");
+    let reply;
+    try {
+      reply = await handlers.saveClientPack.postMessage({ instanceId: instance.id, ...(version ? { versionId: version } : {}) });
+    } catch {
+      throw new Error("无法确认保存结果，请先检查所选文件夹，再决定是否重试。");
+    }
     if (reply?.state === "saved") return "客户端包已保存。";
     if (reply?.state === "cancelled") return "已取消保存。";
     if (reply?.reason === "CLIENT_PACK_CHANGED") throw new Error("客户端包已变更或不完整，请重新检查清单。");
     if (reply?.reason?.endsWith("DESTINATION_EXISTS")) throw new Error("已有同名文件，请换一个文件名。");
     if (reply?.reason?.endsWith("SAVE_BUSY")) throw new Error("请先完成当前的桌面操作。");
+    if (reply?.reason === "CLIENT_PACK_SAVE_INSUFFICIENT_SPACE") throw new Error("保存空间不足，请清理磁盘或选择其他位置。");
+    if (reply?.reason === "CLIENT_PACK_TRANSFER_FAILED") throw new Error("客户端包传输失败，请检查网络后重试。");
+    if (reply?.reason === "CLIENT_PACK_EXTENSION") throw new Error("请使用 .mrpack 扩展名保存客户端包。");
+    if (reply?.reason === "FORBIDDEN") throw new Error("请使用有权操作此实例的账号重新登录。");
     throw new Error("保存失败。请检查清单并确认保存位置可写，再重试。");
   }
   if (handlers?.saveBackupArchive) throw new Error("请更新桌面应用或在浏览器中下载。");
 
   if (!globalThis.crypto?.subtle) throw new Error("浏览器无法校验文件，请通过本机、HTTPS 或桌面应用下载。");
+  onStage?.("receiving");
   const response = await request(instance, true, signal, version);
+  signal.throwIfAborted();
   const etag = response.headers.get("etag") ?? "";
   const expected = response.headers.get("x-blockisle-sha256") ?? "";
   if (!/^"[0-9a-f]{64}"$/.test(etag) || (version && etag !== '"' + version + '"') || !digestPattern.test(expected)) {
@@ -79,6 +96,7 @@ export async function saveClientPack(instance: InstanceDetail, signal: AbortSign
   if (data.length !== size || data[0] !== 80 || data[1] !== 75 || data[2] !== 3 || data[3] !== 4) {
     throw new Error("下载不完整，请重试。");
   }
+  onStage?.("verifying");
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   signal.throwIfAborted();
   const actual = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
