@@ -8,7 +8,7 @@ const issues = {
   CORE: '核心文件与安装记录不一致，请在核心安装页核验并重新安装。',
   ORIGINAL: '需要原始整合包来核对客户端清单。请恢复原下载缓存或在导入收件箱放回同名原包。',
   SOURCE: '有模组缺少可信的 Modrinth 来源。请在组件页用对应的公开版本替换手工文件，或向整合包作者索取客户端。',
-  SIDE: '公开记录缺少明确的客户端兼容性，或服务端装入了仅客户端使用的模组。请核对组件版本。',
+  SIDE: '客户端和服务端的兼容性无法确认。请核对原包标记与组件版本，或联系作者。',
   HASH: '模组内容与公开版本的校验值不符。请从可信来源重新安装该版本。',
   CHANGED: '文件已变更或缺失。请核对启用的组件和导入记录，等安装完成后重新检查。',
   DUPLICATE: '同一项目有多份文件。请在组件页保留一个匹配版本。',
@@ -26,28 +26,30 @@ const issues = {
 export async function buildClientPack(options) {
   const state = await inventory(options);
   const { core, dependencies, candidates, imported, configuredOnly } = state;
-  const { files, mods, excluded } = await matchFiles(candidates, dependencies.minecraft, core, options.signal, options.lookup);
+  const { files, mods, excluded, exclusions } = await matchFiles(candidates, dependencies.minecraft, core, options.signal, options.lookup);
   const { versionId, archive } = clientArchive(dependencies, files);
   await state.recheck();
   return {
-    preview: { ready: true, dependencies, versionId, configuredOnly, imported, mods, excluded,
+    preview: { ready: true, dependencies, versionId, configuredOnly, imported, mods, excluded, exclusions,
       downloadBytes: files.reduce((sum, file) => sum + file.fileSize, 0) },
     archive,
   };
 }
 
-export function createClientPacks({ services, dataDir }) {
+export function createClientPacks({ services, dataDir, lookup }) {
   const active = new Set();
   return async (instanceId, disconnected) => {
     if (active.has(instanceId) || active.size >= 3) return { preview: { ready: false, code: 'BUSY', message: issues.BUSY } };
     active.add(instanceId);
     const signal = AbortSignal.any([disconnected, AbortSignal.timeout(45_000)]);
     try {
-      return await buildClientPack({ instanceId, services, dataDir, signal });
+      return await buildClientPack({ instanceId, services, dataDir, signal, lookup });
     } catch (error) {
       const code = signal.aborted ? 'NETWORK' : error instanceof PackIssue && Object.hasOwn(issues, error.message)
         ? error.message : 'UNVERIFIED';
-      return { preview: { ready: false, code, message: issues[code] } };
+      const context = error instanceof PackIssue && code === error.message && error.publicTitle
+        ? '「' + error.publicTitle + '」' + (error.explanation ?? '') : '';
+      return { preview: { ready: false, code, message: context + issues[code] } };
     } finally {
       active.delete(instanceId);
     }

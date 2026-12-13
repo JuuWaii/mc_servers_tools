@@ -11,6 +11,7 @@ export interface ClientPlan {
   imported: boolean;
   mods: { title: string; version: string; number?: string | null; client: "required" | "optional" }[];
   excluded: number;
+  exclusions?: { title: string; version: string; reason: "modrinth" | "fabric" | "pack"; corrected: boolean }[];
   downloadBytes: number;
 }
 

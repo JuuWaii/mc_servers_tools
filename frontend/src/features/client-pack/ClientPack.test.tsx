@@ -23,9 +23,9 @@ const pack = (length = 40, digest = checksum, version = plan.versionId) => new R
   "content-disposition": 'attachment; filename="blockisle-' + id + '.mrpack"',
 } });
 
-async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>) {
+async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>, detailData = instance) {
   const api = new ApiClient({ tokenProvider: () => "temporary-session", fetchImpl: async (url, init) =>
-    String(url).endsWith(id) ? json({ instance }) : fetchPack(String(url), init) });
+    String(url).endsWith(id) ? json({ instance: detailData }) : fetchPack(String(url), init) });
   const detail = (await api.getInstance(id)).instance;
   expect(JSON.stringify(detail)).not.toContain("temporary-session");
   return render(<ClientPack instance={detail}/>);
@@ -71,12 +71,60 @@ describe("玩家客户端", () => {
     const postMessage = vi.fn(async () => ({ state }));
     vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
     const request = vi.fn(async () => pack());
-    await mount(request);
+    await mount(request, { ...instance, core: { ...instance.core, type: "paper" } });
     fireEvent.click(screen.getByText("下载客户端包"));
     expect((await screen.findByRole(state === "error" ? "alert" : "status")).textContent)
       .toContain(state === "error" ? "保存失败" : state === "saved" ? "已保存" : "已取消");
     expect(postMessage).toHaveBeenCalledWith({ instanceId: id });
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it("模组服直接下载会先核对清单并显示误标和正常排除原因，玩家指引只含客户端项", async () => {
+    const postMessage = vi.fn(async () => ({ state: "saved" }));
+    const writeText = vi.fn(async (_text: string) => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
+    const request = vi.fn(async () => json({ ...plan, excluded: 3, exclusions: [
+      { title: "Server Example", version: "server01", reason: "modrinth", corrected: true },
+      { title: "Fabric Example", version: "server02", reason: "fabric", corrected: false },
+      { title: "Pack Example", version: "server03", reason: "pack", corrected: false },
+    ] }));
+    await mount(request);
+    fireEvent.click(screen.getByText("下载客户端包"));
+    await screen.findByText("客户端包已保存。");
+    expect(request).toHaveBeenCalledOnce();
+    expect(postMessage).toHaveBeenCalledWith({ instanceId: id, versionId: plan.versionId });
+    expect(screen.getByText("Server Example").closest("li")?.textContent).toMatch(/Modrinth.*原包误标/);
+    expect(screen.getByText("Fabric Example").closest("li")?.textContent).toContain("Fabric 文件声明");
+    expect(screen.getByText("Pack Example").closest("li")?.textContent).toContain("原包标注");
+    expect(screen.getAllByText(/原包误标/)).toHaveLength(1);
+    fireEvent.click(screen.getByText("复制指引和清单"));
+    await screen.findByText("已复制安装指引和清单。");
+    expect(writeText.mock.calls[0]?.[0]).toContain("Mod A");
+    expect(writeText.mock.calls[0]?.[0]).not.toMatch(/Example|server0/);
+  });
+
+  it("仍有客户端依赖冲突时提示具体项目，不触发原生保存", async () => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
+    const message = "「Mod A」依赖已排除的「Server Example」。请核对组件版本。";
+    await mount(async () => json({ ready: false, code: "DEPENDENCY", message }));
+    fireEvent.click(screen.getByText("下载客户端包"));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("直接下载时切换实例，迟到的核对结果不能发起原生保存", async () => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
+    let release!: (value: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    const { rerender } = await mount(() => pending);
+    fireEvent.click(screen.getByText("下载客户端包"));
+    rerender(<ClientPack instance={{ ...instance, id: "another" }}/>);
+    await act(async () => { release(json(plan)); await pending; });
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(screen.queryByText("必需")).toBeNull();
   });
 
   it("原生保存绑定已检查版本，变更后丢弃清单", async () => {
@@ -93,7 +141,7 @@ describe("玩家客户端", () => {
 
   it("拒绝非法版本、错误 ETag 和错误 SHA-256", async () => {
     const { click } = browser();
-    const replies = [json({ ...plan, versionId: "A".repeat(64) }), json(plan), pack(40, checksum, "b".repeat(64)), pack(40, "c".repeat(64))];
+    const replies = [json({ ...plan, versionId: "A".repeat(64) }), json(plan), pack(40, checksum, "b".repeat(64)), json(plan), pack(40, "c".repeat(64))];
     await mount(async () => replies.shift()!);
     fireEvent.click(screen.getByText("查看清单"));
     await screen.findByText(/清单无效/);
@@ -110,8 +158,9 @@ describe("玩家客户端", () => {
     const { click, createObjectURL } = browser();
     let release!: (value: Response) => void;
     const pending = new Promise<Response>(resolve => { release = resolve; });
-    const { rerender } = await mount(() => pending);
+    const { rerender } = await mount(url => url.endsWith("download") ? pending : Promise.resolve(json(plan)));
     fireEvent.click(screen.getByText("下载客户端包"));
+    await screen.findByText("必需");
     rerender(<ClientPack instance={{ ...instance, id: "another" }}/>);
     await act(async () => { release(pack()); await pending; });
     expect(click).not.toHaveBeenCalled();
@@ -121,7 +170,7 @@ describe("玩家客户端", () => {
 
   it("过期或权限不足时清除旧清单，缺损响应不创建文件", async () => {
     const { click } = browser();
-    const replies = [json(plan), json({ error: { message: "清单已变化", code: "CONFLICT" } }, 409), json({}, 403), pack(48)];
+    const replies = [json(plan), json({ error: { message: "清单已变化", code: "CONFLICT" } }, 409), json({}, 403), json(plan), pack(48)];
     await mount(async () => replies.shift()!);
     fireEvent.click(screen.getByText("查看清单"));
     await screen.findByText("必需");

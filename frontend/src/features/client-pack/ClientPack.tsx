@@ -5,6 +5,11 @@ import "./client-pack.css";
 
 type Props = { instance: InstanceDetail };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
+const exclusionReasons = {
+  modrinth: "Modrinth 明确标注不支持客户端",
+  fabric: "Fabric 文件声明仅限服务端",
+  pack: "原包标注不支持客户端",
+};
 const install = "在 Prism Launcher 中选择「添加实例 → 导入」，打开 .mrpack 文件。按提示下载内容，使用拥有 Java 版的账号启动，再添加服务器。";
 
 function summary(plan: ClientPlan) {
@@ -44,7 +49,11 @@ function ClientTools({ instance }: Props) {
     setNotice("");
     try {
       if (action === "download") {
-        const result = await saveClientPack(instance, signal, plan?.versionId);
+        // Keep one-click export while showing any corrections to the owner.
+        const checked = plan ?? (plain ? undefined : await checkClientPack(instance, signal));
+        if (signal.aborted) return;
+        if (checked) setPlan(checked);
+        const result = await saveClientPack(instance, signal, checked?.versionId);
         if (!signal.aborted) setNotice(result);
       } else if (action === "copy" && plan) {
         await navigator.clipboard.writeText(guide(plan));
@@ -84,9 +93,16 @@ function ClientTools({ instance }: Props) {
       <strong>{summary(plan)}</strong>
       {plan.configuredOnly && <p>按实例配置生成，尚无已安装核心的核验记录。请在开服前确认版本。</p>}
       {plan.imported && <p>已核对原包清单。若需要资源包、脚本或自定义配置，请向作者获取完整客户端。</p>}
-      <p>{plan.mods.length} 个模组 · 已排除 {plan.excluded} 个服务端专用项
+      <p>{plan.mods.length} 个模组 · 已排除 {plan.excluded} 项
         {plan.downloadBytes > 0 && " · 模组下载量约 " + (plan.downloadBytes / 1048576).toFixed(1) + " MiB"}</p>
-      {plan.mods.length > 0 && <ul>{plan.mods.map(m => <li key={m.version}>
+      {!!plan.exclusions?.length && <div className="client-pack__excluded">
+        <strong>仅从玩家包排除，服务端文件不变</strong>
+        <ul>{plan.exclusions.map(item => <li key={item.version}>
+          <b>{item.title}</b> · {exclusionReasons[item.reason]}
+          {item.corrected && <p>原包误标为客户端必需，已核实仅服务端需要。</p>}
+        </li>)}</ul>
+      </div>}
+      {plan.mods.length > 0 && <ul aria-label="玩家模组">{plan.mods.map(m => <li key={m.version}>
         <span>{m.client === "required" ? "必需" : "可选"}</span> {m.title} · {m.number || m.version}
       </li>)}</ul>}
       <p>{install}</p>

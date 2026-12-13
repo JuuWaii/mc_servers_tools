@@ -43,7 +43,15 @@
   justify-items: start;
   gap: 8px;
 }
-.client-pack__plan ul { padding: 0; list-style: none; max-height: 220px; overflow: auto; width: 100%; }
+.client-pack__plan ul { padding: 0; list-style: none; max-height: 360px; overflow: auto; width: 100%; }
 .client-pack__plan li { padding: 4px 0; }
 .client-pack__plan li span, .client-pack [role="status"] { color: var(--pack-sea); }
 .client-pack [role="alert"] { color: var(--color-danger); }
+.client-pack__excluded {
+  width: 100%;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-warning-subtle);
+  font-size: var(--text-sm);
+}
+.client-pack__excluded p { color: var(--color-warning); }
