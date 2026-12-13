@@ -283,3 +283,22 @@ it("uses verified server offsets on empty and incomplete pages and remembers the
   expect(screen.queryByRole("button", { name: "下一页" })).toBeNull();
   expect(searchMarketplace).toHaveBeenCalledTimes(3);
 });
+
+it("applies a quick target and resets stale results without an implicit search", async () => {
+  const user = userEvent.setup();
+  const api = setup();
+  await user.click(screen.getByRole("button", { name: /按实例筛选 Synthetic Paper/ }));
+  const field = screen.getByLabelText("搜索名称");
+  expect(field).toHaveFocus();
+  await user.keyboard("test");
+  expect(api.searchMarketplace).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  await screen.findByRole("button", { name: /查看安装计划/ });
+  expect(api.searchMarketplace).toHaveBeenCalledWith(expect.objectContaining({ instanceId: ID, q: "test" }));
+  await user.click(screen.getByRole("button", { name: "清空搜索和筛选" }));
+  expect(screen.queryByRole("button", { name: /查看安装计划/ })).toBeNull();
+  expect(field).toHaveFocus();
+  expect(field).toHaveValue("");
+  expect(screen.getByLabelText("按实例兼容性筛选")).toHaveValue("");
+  expect(api.searchMarketplace).toHaveBeenCalledTimes(1);
+});

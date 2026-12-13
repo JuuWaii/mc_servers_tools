@@ -5,7 +5,6 @@ const earth: Palette = ["#d5aa72", "#bc8559", "#956041"];
 const grass: Palette = ["#a6d873", "#75b45b", "#4e9458"];
 const pine: Palette = ["#60b792", "#38997e", "#236d67"];
 
-
 function Block({ x, y, radius, height, colors }: {
   x: number; y: number; radius: number; height: number; colors: Palette;
 }) {
@@ -129,5 +128,28 @@ export function Harbor() {
         <path fill="#317a69" d="M0-59v12l-10 8zm0 19v8l-14 8zm0 13v10l-17 9z" />
       </g>)}
     <path fill="#0a3031" d="M0 105l22-3 38 10H0zm122 7 67-11 51-10v21z" />
+  </svg>;
+}
+
+export function MarketArt() {
+  return <svg className="market-art" viewBox="0 0 184 118" aria-hidden="true">
+    <path fill="currentColor" d="M4 28h12v-8h16v5h9v5H4zm125-9h11v-8h14v5h15v6h-40zM5 87l77-39 98 44-64 25-69-11z" />
+    <Block x={92} y={72} radius={60} height={10} colors={stone} />
+    <Block x={92} y={68} radius={61} height={7} colors={pine} />
+    <Tree x={46} y={61} scale={0.87} />
+    <Tree x={143} y={63} scale={0.65} />
+    <Block x={95} y={62} radius={39} height={12} colors={earth} />
+    <path d="M60 65V36m36 46V53m34 11V36" fill="none" stroke="#694b3b" strokeWidth="5" />
+    <Block x={84} y={56} radius={9} height={8} colors={grass} />
+    <Block x={103} y={59} radius={9} height={8} colors={["#ffe594","#e5a542","#b8812e"]} />
+    <path d="M51 35l20-10 19-21 44 22 6 20-44 12z" fill="#1b655c" />
+    {[0, 1, 2, 3, 4].map(i => <g key={i} transform={`translate(${i * 9} ${i * 4.5})`}>
+      <path d="M51 35L90 4l9 4.5-39 31Z" fill={i % 2 ? "#fff3cf" : "#5ed6b3"} />
+      <path d="M51 35l9 4.5v7L51 42z" fill={i % 2 ? "#f1c783" : "#188a74"} />
+    </g>)}
+    <Block x={52} y={72} radius={12} height={13} colors={earth} />
+    <Block x={52} y={70} radius={13} height={5} colors={["#ffe2a8","#f6b867","#b57736"]} />
+    <Block x={138} y={76} radius={9} height={9} colors={pine} />
+    <path fill="#f4c469" d="M22 50h4v4h-4zm139 1h5v5h-5zM74 9h3v3h-3z" />
   </svg>;
 }

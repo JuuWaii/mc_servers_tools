@@ -28,6 +28,7 @@ function hashLabel(algorithm: string) {
 
 export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: ApiClient; meta: Meta; downloadInstanceId?: string }) {
   const enabled = meta.capabilities.downloadSources !== false;
+  const [filter, setFilter] = useState("");
   const [picked, setPicked] = useState<{ meta: Meta; id: string } | null>(() => downloadInstanceId ? { meta, id: downloadInstanceId } : null);
   const [extra, setExtra] = useState<{ meta: Meta; instances: DownloadSourceList["instances"]; cursor: string | null } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -64,6 +65,9 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
   }
   if (catalog.status === "error") return <ErrorState error={catalog.error} onRetry={reloadCatalog} />;
   if (!listed) return <Spinner label="正在读取下载来源" />;
+  const query = filter.trim().toLowerCase();
+  const sources = listed.sources.filter(source =>
+    [source.name, ...source.kinds.map(kind => SOURCE_KIND[kind] ?? kind)].join(" ").toLowerCase().includes(query));
   const sourceNames = new Map(listed.sources.map(source => [source.id, source.name]));
 
   return (
@@ -111,10 +115,14 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
         ) : null}
       </section>
       <section className="download-sources__section library-section" aria-labelledby="download-source-title">
-        <h2 className="section-title" id="download-source-title">下载来源</h2>
+        <div className="library-section__heading">
+          <h2 className="section-title" id="download-source-title">下载来源</h2>
+          <input type="search" aria-label="筛选下载来源" placeholder="按来源或资源类型筛选"
+            className="field__input" value={filter} onChange={event => setFilter(event.target.value)} />
+        </div>
         {meta.capabilities.marketplace ? <p className="field-hint">搜索整合包、模组或插件可前往<a href={routeToHash({ kind: "marketplace" })}>资源市场</a>。</p> : null}
         <ul className="download-sources__catalog">
-          {listed.sources.map(source => (
+          {sources.map(source => (
             <li key={source.id}>
               <strong>{source.name}</strong>
               <span>{source.official ? "官方发布源" : "社区发布平台"}</span>
@@ -125,6 +133,8 @@ export function DownloadSourcesPanel({ api, meta, downloadInstanceId }: { api: A
             </li>
           ))}
         </ul>
+        {!sources.length && <EmptyState title={query ? "没有匹配的来源" : "暂无下载来源"}
+          action={query && <Button variant="ghost" onClick={() => setFilter("")}>清空筛选</Button>} />}
       </section>
     </div>
   );

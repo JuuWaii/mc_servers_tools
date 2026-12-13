@@ -334,6 +334,24 @@ ol {
   letter-spacing: -.015em;
 }
 
+.page__title:has(> svg) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.page__title > svg {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  background: var(--color-accent-subtle);
+  padding: 8px;
+  border-radius: var(--radius-lg);
+  color: var(--color-accent);
+}
+.library-page .page__subtitle { font-size: 13px; margin-inline-start: 50px; }
+@media (max-width: 580px) {
+  .library-page .page__subtitle { margin-inline-start: 0; }
+}
 .page__subtitle {
   margin-top: var(--space-1);
   color: var(--color-text-secondary);

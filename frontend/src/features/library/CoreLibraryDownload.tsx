@@ -27,14 +27,14 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
   return <>
     <section className="library-section" aria-labelledby="download-core-library">
       <h2 className="section-title" id="download-core-library">下载到核心缓存</h2>
-      {source === "fabric" ? <p className="field-hint">Fabric 生成的启动器缺少官方校验值，此入口仅接收可核验的工件。</p>
+      {source === "fabric" ? <p className="field-hint">Fabric 生成的启动器缺少官方校验值，此处只能下载可核验的文件。</p>
         : !version ? <p className="field-hint">先选择 Minecraft 版本，再核对具体构建。</p>
         : records.status !== "success" ? <p className="field-hint">需要先读取核心缓存，确认是否已有下载任务。</p>
         : <CoreBuildPicker key={`${source}:${version}`} source={source} version={version} api={api} task={task} />}
       {task.feedback}
     </section>
     <section className="library-section" aria-labelledby="downloaded-cores">
-      <h2 className="section-title" id="downloaded-cores">已下载核心</h2>
+      <h2 className="section-title" id="downloaded-cores" tabIndex={-1}>已下载核心</h2>
       {records.status === "loading" ? <Spinner label="读取核心缓存" /> : null}
       {records.status === "error" ? <ErrorState error={records.error} onRetry={reload} compact /> : null}
       {records.status === "success" && !records.data?.items.length ? <EmptyState title="暂无已下载核心" /> : null}

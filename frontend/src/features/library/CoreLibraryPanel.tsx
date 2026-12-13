@@ -74,9 +74,13 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
   }
 
   return (
-    <div className="library-panels">
+    <div className="library-panels library-cores">
       <section className="library-section" aria-labelledby="library-core-picker">
-        <h2 id="library-core-picker" className="section-title">获取服务端核心</h2>
+        <div className="library-section__heading">
+          <h2 id="library-core-picker" className="section-title">获取服务端核心</h2>
+          {meta?.canDownloadCore && <button className="linkish" type="button"
+            onClick={() => document.getElementById("downloaded-cores")?.focus()}>查看已下载核心</button>}
+        </div>
         <div className="ai-plan-form">
           <label className="field" htmlFor="library-core"><span className="field__label">服务端核心</span>
             <select id="library-core" className="field__input" value={type} onChange={event => {
@@ -102,7 +106,7 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
         </div>
         <p className="section-hint">{selectedCore.detail} <a href={selectedCore.url} target="_blank" rel="noreferrer">{selectedCore.name} 官方页面</a></p>
         {catalogSource !== source ? <div>
-          <Button onClick={() => setCatalogSource(source)}>读取官方版本</Button>
+          <Button variant="primary" onClick={() => setCatalogSource(source)}>读取官方版本</Button>
         </div> : null}
         {catalogSource === source && versions.status === "loading" ? <Spinner label="正在读取官方版本" /> : null}
         {catalogSource === source && versions.status === "error" ? <ErrorState error={versions.error} onRetry={retryVersions} compact /> : null}

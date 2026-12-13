@@ -58,3 +58,16 @@ describe("Download sources and files", () => {
     expect(await screen.findByText("没有文件记录")).toBeVisible();
   });
 });
+
+it("filters source names and kinds locally and can clear a no-match result", async () => {
+  const user = userEvent.setup();
+  const api = setup([]);
+  const filter = await screen.findByRole("searchbox", { name: "筛选下载来源" });
+  await user.type(filter, "核心");
+  expect(screen.getByText("PaperMC")).toBeVisible();
+  await user.type(filter, "404");
+  expect(screen.queryByText("PaperMC")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "清空筛选" }));
+  expect(screen.getByText("PaperMC")).toBeVisible();
+  expect(api.getInstanceDownloads).not.toHaveBeenCalled();
+});
