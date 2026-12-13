@@ -319,6 +319,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
 | GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
+| GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs}`，仅列出未被任务占用的保留断点。 |
+| DELETE | `/api/v1/transfers/partials/{id}` | 同上。使用列表中当前版本的标识，无正文和查询参数。清除该断点成功返回 200 和 `{"removed":true}`。 |
 | PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`。未传的设置保留。只写旧字段时保持旧响应，含开服限速时增加下述三项。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
@@ -330,6 +332,23 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 `canControlQueue` 表示会话可使用队列操作。批量暂停只处理请求到达时可见且可暂停的任务，不阻止后续提交。批量恢复只处理本会话此前批量暂停且现在仍可操作的任务（`batchPaused` 和 `pausable` 均为真）。单独暂停、其他会话暂停、不可取消的写入阶段和已结束的任务均跳过。有权操作的用户仍可逐项继续。
 
 `id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
+
+#### 保留的断点
+
+只有 `instanceIds` 为 `null`、具备 read、operate、admin 三项权限且后台支持管理断点时，`GET /api/v1/transfers` 才包含 `canManagePartials: true`。字段缺省时不请求断点接口。管理员进入下载中心或主动刷新时按需查询，常规任务轮询不会扫描断点。
+
+每项仅含以下字段，时间均为 Unix 毫秒。列表的 `sampledAtMs` 为本次采样时间。
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 当前断点版本的 64 位小写十六进制不透明标识，仅用于请求删除。 |
+| `kind`、`label` | 已知的下载任务类型和经核对的官方公开版本描述，分别可为 `null`。两者皆空时显示“旧版下载”。 |
+| `bytes`、`total` | 有记录的已写区间合计字节数及文件总字节数，`bytes` 不超过 `total`。进度不能证明内容已通过校验，也不能用来计算磁盘实际占用。 |
+| `lastWriteMs`、`expiresAtMs` | 最后写入时间及预计到期时间。保留期 24 小时，受 1 GiB 和 32 份配额限制，可能提前清理。 |
+
+排队、下载、暂停和校验等任务占用的断点不可列出或删除。标识格式错误返回 400。断点已变更、被占用、过期或已清理时返回 409，请刷新后重新核对。后台缺少管理能力时返回 404。读取结果返回前和实际删除前都会复核会话，未登录、已过期或已撤销返回 401，权限不足返回 403。
+
+查询和删除不会发起下载、安装或导入。要继续下载，请回到原入口重新选择相同文件并按需确认授权，后台会重新核对是否可复用。接口不提供下载地址、凭据、ETag、文件路径、账户或实例标识。
 
 ### 跟踪下载和安装
 

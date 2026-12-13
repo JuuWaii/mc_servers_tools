@@ -799,16 +799,58 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     const admin = tokenStore.hasScope(session, 'admin');
     const operate = tokenStore.hasScope(session, 'operate');
     const canConfigure = admin && operate && session.instanceIds === null;
+    // File I/O may outlive a paired session. Keep this synchronous so storage
+    // can check the original caller immediately before each mutation.
+    const sessionId = session.sessionId;
+    function authorize() {
+      const current = authenticate(req);
+      if (current.sessionId !== sessionId || current.instanceIds !== null) throw ERRORS.FORBIDDEN();
+      for (const scope of ['read', 'operate', 'admin']) requireScope(current, scope);
+    }
+    function partialsAvailable() {
+      return services.operations?.transfers === center && center.available &&
+        typeof center.listPartials === 'function' && typeof center.removePartial === 'function';
+    }
+    if (parts[3] === 'partials') {
+      if (!canConfigure) throw ERRORS.FORBIDDEN();
+      if (!partialsAvailable()) throw ERRORS.NOT_FOUND('当前后台不支持管理下载断点');
+      if (req.method !== 'GET' && req.method !== 'DELETE') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
+        throw ERRORS.BAD_REQUEST('此请求不能带正文');
+      }
+      const base = '/api/v1/transfers/partials';
+      const id = parts[4];
+      const list = req.method === 'GET';
+      if (!list && !/^[0-9a-f]{64}$/.test(id)) throw ERRORS.BAD_REQUEST('下载断点标识无效，请刷新列表');
+      if (req.url !== (list ? base : base + '/' + id)) {
+        throw ERRORS.BAD_REQUEST('断点请求不能附加其他路径或参数');
+      }
+      const recheck = () => {
+        authorize();
+        if (!partialsAvailable() || services.isClosing?.()) throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试');
+      };
+      try {
+        if (list) {
+          const { items, sampledAtMs } = await center.listPartials();
+          // The center validates public labels. Never spread storage records
+          // into the response, even if more internal fields are added later.
+          const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs }) =>
+            ({ id, kind, label, bytes, total, lastWriteMs, expiresAtMs }));
+          recheck();
+          return sendJson(res, 200, { items: rows, sampledAtMs }, requestId);
+        }
+        const result = await center.removePartial(id, recheck);
+        if (result?.removed !== true) throw ERRORS.CONFLICT('断点已变更或正在使用，请刷新列表');
+        return sendJson(res, 200, { removed: true }, requestId);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        // Raw filesystem errors can include private cache paths.
+        throw ERRORS.INTERNAL();
+      }
+    }
     if (parts.length === 4 && parts[3] === 'preferences' && req.method === 'PUT') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
       const input = await readJson(req, config.limits.maxBodyBytes);
-      // Receiving a request body and syncing the preference file can both
-      // outlive a paired session. Recheck before publishing the new policy.
-      const authorize = () => {
-        const current = authenticate(req);
-        if (current.sessionId !== session.sessionId || current.instanceIds !== null) throw ERRORS.FORBIDDEN();
-        for (const scope of ['read', 'operate', 'admin']) requireScope(current, scope);
-      };
       authorize();
       await center.configure(input, authorize);
       // A live limit may reveal activity beyond the caller's new scope if
@@ -835,7 +877,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (parts.length === 3 && req.method === 'GET') {
       const items = center.list(session.sessionId).map(visible).filter(Boolean);
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
-        ...center.preferences(canConfigure) }, requestId);
+        ...center.preferences(canConfigure), ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
     }
     if (parts.length === 4 && ['pause-all', 'resume-all'].includes(parts[3]) && req.method === 'POST') {
       requireScope(session, 'operate');
