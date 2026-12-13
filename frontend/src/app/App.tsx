@@ -20,6 +20,7 @@ import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage } from "../features/instances/InstancesPage";
 import { InstancePage } from "../features/instances/InstancePage";
+import { TransfersPage } from "../features/transfers/TransfersPage";
 import { LibraryPage } from "../features/library/LibraryPage";
 import { MarketplacePage } from "../features/marketplace/MarketplacePage";
 import { AiTranslationPanel, type AiFileReceipt } from "../features/ai/AiTranslationPanel";
@@ -27,7 +28,7 @@ import { SettingsPage } from "../features/settings/SettingsPage";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
 import { Button, Toast, type Tone } from "../components/primitives";
-import { IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
+import { IconDownload, IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
 import type { SseEventPayload } from "../api/types";
 
 const CONNECTION_LABEL: Record<string, string> = {
@@ -316,6 +317,7 @@ function AppShell({
           <button className="nav-trigger icon-btn" type="button" aria-label="主导航" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
             <IconMenu size={19} />
           </button>
+          <span className="compact-brand" aria-hidden="true">方屿</span>
           <button type="button" className="search-trigger" aria-label="搜索实例、页面" onClick={() => setPaletteOpen(true)}>
             <IconSearch size={16} />
             <span>搜索实例、页面</span>
@@ -323,6 +325,10 @@ function AppShell({
           </button>
         </div>
         <div className="titlebar__actions">
+          <button type="button" className="transfer-trigger" aria-label="下载中心" title="下载中心"
+            aria-current={route.kind === "transfers" ? "page" : undefined} onClick={() => navigate({ kind: "transfers" })}>
+            <IconDownload size={18} /><span>下载中心</span>
+          </button>
           {emptyHome ? <Button variant="ghost" onClick={instancesReload}><IconRefresh size={15} /> 刷新</Button> :
             <Button variant="primary" onClick={() => setCreateOpen(true)} disabled={!canCreate || !loaded}
               disabledReason={!loaded ? "正在读取实例列表" : "当前会话无法创建实例"}>
@@ -371,6 +377,7 @@ function AppShell({
               }}
             />
           ) : null}
+          {route.kind === "transfers" && <TransfersPage api={api} />}
           {route.kind === "library" ? (
             <LibraryPage section={route.section} downloadInstanceId={route.instanceId} api={api} meta={meta} instances={instancesState} reloadInstances={instancesReload} onNotify={(message) => notify(message)} />
           ) : null}

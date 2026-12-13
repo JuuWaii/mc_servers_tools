@@ -382,3 +382,8 @@
   .runtime-option__main { flex-basis: 70%; }
   .runtime-option__meta { margin-inline-start: 28px; white-space: normal; }
 }
+
+#instance-client-title {
+  scroll-margin-block: var(--space-4);
+  border-radius: var(--radius-lg);
+}

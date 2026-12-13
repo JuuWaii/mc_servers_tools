@@ -2,6 +2,7 @@
 import { coreLabel } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
 import { javaRebindMessage } from "../library/javaRebind";
+import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
 import { useStartupCheck, type Repairs } from "./useStartupCheck";
@@ -45,6 +46,7 @@ const TAB_DISABLED_REASON: Record<TabId, string> = {
 const SECTION_TARGETS = {
   core: "instance-core-title",
   java: "instance-java-title",
+  client: "instance-client-title",
   players: "online-players-title",
   logs: "instance-logs-title",
 };
@@ -259,6 +261,9 @@ export function InstancePage({
             {repairs.tasks && <Button variant="ghost" onClick={repairs.tasks}>查看任务</Button>}
           </nav>}
           {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
+          {meta?.canOperateInstances && <div id={SECTION_TARGETS.client} tabIndex={-1}>
+            <ClientPack key={instance.id} instance={instance} />
+          </div>}
           <div className="instance-settings">
             {!restoreBlocked && meta?.capabilities.core?.plan && <details className="instance-fold">
               <summary id={SECTION_TARGETS.core}><IconCube />核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>

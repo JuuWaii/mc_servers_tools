@@ -4,7 +4,7 @@ import type { InstanceSummary, Meta } from "../../api/types";
 import { LIBRARY_SECTIONS, TAB_IDS, type Route } from "../../app/router";
 import { LIBRARY_TITLES } from "../library/library-sections";
 import { TAB_LABEL, canOpenTab } from "../instances/instanceTabs";
-import { IconChevronRight, IconSearch, IconServers, IconX } from "../../components/icons";
+import { IconChevronRight, IconDownload, IconSearch, IconServers, IconX } from "../../components/icons";
 
 interface CommandItem {
   keywords?: string;
@@ -43,7 +43,12 @@ export function CommandPalette({
       hint: current.name,
       route: { kind: "instance", id: current.id, tab },
     })) : [];
+    if (current && meta.canOperateInstances) sections.push({
+      id: "instance-client", label: "客户端", hint: current.name, keywords: "导出 client",
+      route: { kind: "instance", id: current.id, tab: "overview", focus: { kind: "client" } },
+    });
     const base: CommandItem[] = [
+      { id: "nav-transfers", label: "下载中心", hint: "页面", keywords: "传输 队列 download", route: { kind: "transfers" } },
       { id: "nav-instances", label: "实例概览", hint: "页面", route: { kind: "instances" } },
       ...LIBRARY_SECTIONS.map((section): CommandItem => ({ id: `nav-${section}`, label: LIBRARY_TITLES[section], hint: "资源库", route: { kind: "library", section } })),
       { id: "nav-settings", label: "设置", hint: "页面", route: { kind: "settings" } },
@@ -159,7 +164,8 @@ export function CommandPalette({
               onMouseDown={event => event.preventDefault()}
               onClick={() => choose(index)}
             >
-              {item.route.kind === "instance" ? <IconServers /> : <IconChevronRight />}
+              {item.route.kind === "transfers" ? <IconDownload /> :
+                item.route.kind === "instance" ? <IconServers /> : <IconChevronRight />}
               <span className="palette__label">{item.label}</span>
               <span className="palette__hint">{item.hint}</span>
             </li>

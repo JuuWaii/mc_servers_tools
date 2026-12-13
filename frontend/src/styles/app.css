@@ -145,7 +145,7 @@ ol {
 .transfer-trigger:is([aria-current], :hover) { background: var(--color-accent-subtle); }
 .transfer-trigger[aria-current] { font-weight: var(--weight-semibold); }
 .titlebar__actions { padding-right: var(--space-6); }
-.shell .nav-trigger { display: none; }
+.shell .nav-trigger, .compact-brand { display: none; }
 
 .search-trigger {
   width: min(410px, 100%);
@@ -1687,9 +1687,13 @@ select:enabled { cursor: pointer; }
   .search-trigger { white-space: nowrap; gap: 4px; }
   .titlebar__center { padding-inline: 8px; }
 }
-@media (max-width: 375px) {
-  .search-trigger { width: auto; }
+@media (max-width: 450px) {
+  .search-trigger { width: 36px; justify-content: center; padding: 0; flex: none; }
   .search-trigger span { display: none; }
+  .compact-brand { display: block; font-size: 17px; font-weight: 650; margin-inline-end: auto; white-space: nowrap; }
+}
+@media (max-width: 305px) {
+  .compact-brand { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
