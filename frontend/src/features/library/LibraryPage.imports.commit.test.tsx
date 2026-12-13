@@ -45,6 +45,8 @@ async function ready(user: ReturnType<typeof userEvent.setup>, api: ReturnType<t
 }
 
 describe("LibraryPage import commit (exact contract gate)", () => {
+  afterEach(() => vi.useRealTimers());
+
   it("shows new-instance commit only with exact capability, and success only at terminal sanitized result", async () => {
     const user = userEvent.setup();
     const api = makeApi(inspected(capability));
@@ -53,15 +55,26 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     const button = screen.getByRole("button", { name: "确认创建新实例" });
     expect(button).toBeDisabled();
     await user.click(screen.getByRole("checkbox", { name: /我确认用该预检计划/ }));
-    await user.click(button);
-    await waitFor(() => expect(api.commitImport).toHaveBeenCalledTimes(1));
+    // Drive the real poller without spending the test timeout on three
+    // wall-clock waits on a slow runner. Check each intermediate state.
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(button); });
+    expect(api.commitImport).toHaveBeenCalledTimes(1);
     const body = api.commitImport.mock.calls[0]![0];
     expect(body).toMatchObject({ planId: "plan-123", confirm: true });
     expect(body).not.toHaveProperty("instanceId");
     expect(typeof body.name).toBe("string");
     expect(Number.isInteger(body.port)).toBe(true);
-    await waitFor(() => expect(api.getOperation).toHaveBeenCalledTimes(3), { timeout: 5000 });
-    expect(await screen.findByRole("link", { name: "打开实例" })).toHaveAttribute("href", `#/instance/${successId}/overview`);
+    for (const count of [1, 2, 3]) {
+      await act(() => vi.advanceTimersByTimeAsync(750));
+      expect(api.getOperation).toHaveBeenCalledTimes(count);
+      if (count < 3) {
+        expect(screen.queryByText(/已创建新实例。/)).toBeNull();
+        expect(screen.queryByRole("link", { name: "打开实例" })).toBeNull();
+      }
+    }
+    expect(api.commitImport).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("link", { name: "打开实例" })).toHaveAttribute("href", `#/instance/${successId}/overview`);
     expect(screen.getByText(/已创建新实例。/)).toBeInTheDocument();
     expect(screen.getByText(/仍需安装核心、绑定 Java/)).toBeInTheDocument();
     expect(screen.queryByText(/已安装 core|EULA 已安装|已启动/)).not.toBeInTheDocument();
