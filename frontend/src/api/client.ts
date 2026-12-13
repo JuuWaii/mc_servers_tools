@@ -9,7 +9,7 @@ import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
-import type { Parallelism, PartialList, TransferList } from "../features/transfers/types";
+import type { PackCache, Parallelism, PartialList, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
 import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
 import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
@@ -919,6 +919,24 @@ export class ApiClient {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
     return this.request("/transfers/partials/" + id, {
       method: "DELETE", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  getPackCache(signal?: AbortSignal): Promise<PackCache> {
+    return this.request("/transfers/pack-cache", {
+      method: "GET", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  setPackCacheEnabled(enabled: boolean, signal?: AbortSignal): Promise<PackCache> {
+    return this.request("/transfers/pack-cache", {
+      method: "PUT", body: JSON.stringify({ enabled }), cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  clearPackCache(signal?: AbortSignal): Promise<PackCache> {
+    return this.request("/transfers/pack-cache/clear", {
+      method: "POST", body: JSON.stringify({ confirm: true }), cache: "no-store", mode: "same-origin", redirect: "error", signal,
     });
   }
 

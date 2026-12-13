@@ -516,3 +516,205 @@ it("keeps unknown pack sizes distinct from file totals and does not invent perce
   expect(row.queryByText(/%|约剩/)).toBeNull();
   expect(row.queryByRole("progressbar")).toBeNull();
 });
+
+it("reports verified small-file hits separately from the live rate and large-file resume", async () => {
+  const hit = { ...pack, reusedFiles: 2, reusedBytes: 3 * MiB };
+  const job = transfer({ kind: "import.commit", pack: hit, resumedBytes: MiB,
+    packRate: { speed: 2 * MiB, eta: 15, meter: "active" } });
+  show(client([job, { ...job, id: "finished", state: "succeeded", speed: 0 }]));
+  expect(await screen.findAllByText("其中复用 2 个小文件 · 3.0 MiB，不计入实时下载速度")).toHaveLength(2);
+  expect(screen.getByText("断点续传 1.0 MiB")).toBeVisible();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("2.0 MiB/s");
+  expect(screen.getAllByText("整包进度 10.0 MiB / 40.0 MiB · 25%")).toHaveLength(2);
+});
+
+it("preserves cold download progress for absent or inconsistent hit counts", async () => {
+  const cases = [{}, { reusedFiles: 1 }, { reusedFiles: 0, reusedBytes: 0 }, { reusedFiles: 4, reusedBytes: MiB },
+    { reusedFiles: 1, reusedBytes: 9 * MiB }, { reusedFiles: -1, reusedBytes: MiB }];
+  show(client(cases.map((fields, i) => transfer({ id: String(i), kind: "import.commit", pack: { ...pack, ...fields } }))));
+  expect(await screen.findAllByText(/整包已接收/)).toHaveLength(cases.length);
+  expect(screen.queryByText(/其中复用/)).toBeNull();
+});
+
+const usage = { enabled: false, available: true, files: 4, bytes: 6 * MiB,
+  limitBytes: 1024 * MiB, limitFiles: 1024, retentionHours: 168 };
+
+function cacheClient() {
+  return { ...client([]), getPackCache: vi.fn().mockResolvedValue(usage),
+    setPackCacheEnabled: vi.fn().mockImplementation(async enabled => ({ ...usage, enabled })),
+    clearPackCache: vi.fn().mockResolvedValue({ ...usage, files: 1, bytes: MiB }) };
+}
+const cachePage = (api: ReturnType<typeof cacheClient>, packReuse = true) =>
+  <TransfersPage api={api as unknown as ApiClient} packReuse={packReuse} />;
+const cacheToggle = () => screen.getByRole("button", { name: /整合包小文件复用/ });
+const check = () => screen.getByRole("checkbox", { name: "启用小文件复用" });
+const click = (element: HTMLElement) => act(async () => { fireEvent.click(element); });
+
+it("requires both the advertised capability and global configuration permission, polling only the queue", async () => {
+  vi.useFakeTimers();
+  const api = cacheClient();
+  const view = show(api);
+  await advance(0);
+  expect(screen.queryByText(/整合包小文件复用/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([], { canConfigure: false }));
+  await advance(5000);
+  view.rerender(cachePage(api));
+  expect(screen.queryByText(/整合包小文件复用/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([]));
+  await advance(10000);
+  expect(cacheToggle()).toHaveAttribute("aria-expanded", "false");
+  expect(api.getPackCache).not.toHaveBeenCalled();
+  await click(cacheToggle());
+  await advance(15000);
+  expect(api.getPackCache).toHaveBeenCalledOnce();
+  expect(api.getTransfers.mock.calls.length).toBeGreaterThan(4);
+  await click(button("清理小文件缓存"));
+  api.getTransfers.mockResolvedValue(response([], { canConfigure: false }));
+  await advance(5000);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText(/整合包小文件复用/)).toBeNull();
+  expect(api.clearPackCache).not.toHaveBeenCalled();
+});
+
+it("edits reuse separately, preserving unsaved choices and custom speed across reads, collapse and clear", async () => {
+  const api = cacheClient();
+  api.getTransfers.mockResolvedValue(response([], { limitKiBps: 0 }));
+  render(cachePage(api));
+  fireEvent.change(await screen.findByLabelText("全局总限速"), { target: { value: "custom" } });
+  const input = screen.getByLabelText("自定义总限速");
+  fireEvent.change(input, { target: { value: "1.5" } });
+  await click(cacheToggle());
+  expect(screen.getByRole("region", { name: "整合包小文件复用" })).toHaveTextContent("6.0 MiB / 1.0 GiB · 4 / 1024 个文件 · 最多保留 7 天");
+  expect(check()).not.toBeChecked();
+  expect(button("保存复用设置")).toBeDisabled();
+  await click(check());
+  await click(cacheToggle());
+  expect(cacheToggle()).toHaveTextContent("修改未保存");
+  await click(cacheToggle());
+  await click(button("刷新缓存用量"));
+  await click(button("刷新"));
+  expect(check()).toBeChecked();
+  await click(button("清理小文件缓存"));
+  expect(button("取消")).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(button("清理小文件缓存")).toHaveFocus();
+  expect(api.clearPackCache).not.toHaveBeenCalled();
+  await click(button("清理小文件缓存"));
+  await click(button("确认清理"));
+  expect(api.clearPackCache).toHaveBeenCalledOnce();
+  expect(screen.getByText(/已执行清理/)).toBeVisible();
+  expect(screen.getByText(/1 \/ 1024 个文件/)).toBeVisible();
+  expect(check()).toBeChecked();
+  expect(api.setPackCacheEnabled).not.toHaveBeenCalled();
+  await click(button("撤销修改"));
+  expect(check()).not.toBeChecked();
+  await click(check());
+  await click(button("保存复用设置"));
+  expect(api.setPackCacheEnabled).toHaveBeenCalledExactlyOnceWith(true, expect.any(AbortSignal));
+  expect(button("保存复用设置")).toBeDisabled();
+  await click(check());
+  await click(button("保存复用设置"));
+  expect(api.setPackCacheEnabled).toHaveBeenLastCalledWith(false, expect.any(AbortSignal));
+  expect(button("清理小文件缓存")).toBeEnabled();
+  expect(input).toHaveValue("1.5");
+  for (const method of [api.setTransferLimit, api.setGameTransferLimit, api.setTransferParallelism,
+    api.controlTransferQueue, api.controlTransfer]) expect(method).not.toHaveBeenCalled();
+});
+
+it("guards unavailable, invalid and ambiguous snapshots, reconciling a lost save only by explicit refresh", async () => {
+  const api = cacheClient();
+  api.getPackCache.mockResolvedValueOnce({ ...usage, available: false }).mockResolvedValueOnce({ ...usage, bytes: -1 });
+  render(cachePage(api));
+  await click(await screen.findByRole("button", { name: /整合包小文件复用/ }));
+  expect(screen.getByText(/缓存暂不可用/)).toBeVisible();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  await click(button("刷新缓存用量"));
+  expect(screen.getByRole("alert")).toHaveTextContent(/无法读取/);
+  await click(button("刷新缓存用量"));
+  await click(check());
+  api.setPackCacheEnabled.mockRejectedValueOnce(new NetworkError("/private/example"));
+  await click(button("保存复用设置"));
+  expect(screen.getByRole("alert")).toHaveTextContent(/未能确认/);
+  expect(screen.queryByText(/private/)).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  api.getPackCache.mockResolvedValueOnce({ ...usage, enabled: true, bytes: 0, files: 0, retentionHours: 36, limitFiles: 20 });
+  await click(button("刷新缓存用量"));
+  expect(check()).toBeChecked();
+  expect(screen.getByText(/0 \/ 20 个文件 · 最多保留 36 小时/)).toBeVisible();
+  expect(button("清理小文件缓存")).toBeDisabled();
+  expect(button("保存复用设置")).toBeDisabled();
+  expect(api.setPackCacheEnabled).toHaveBeenCalledOnce();
+});
+
+it("drops late reads on collapse or session change and does not carry a draft into the next account", async () => {
+  const api = cacheClient();
+  let finish!: () => void;
+  api.getPackCache.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ...usage, enabled: true }); }));
+  const view = render(cachePage(api));
+  await click(await screen.findByRole("button", { name: /整合包小文件复用/ }));
+  await click(cacheToggle());
+  expect(api.getPackCache.mock.calls[0]?.[0].aborted).toBe(true);
+  await click(cacheToggle());
+  await act(async () => finish());
+  expect(check()).not.toBeChecked();
+  await click(check());
+  api.getPackCache.mockReturnValueOnce(new Promise(() => {}));
+  await click(button("刷新缓存用量"));
+  const next = cacheClient();
+  view.rerender(cachePage(next));
+  expect(api.getPackCache.mock.calls[2]?.[0].aborted).toBe(true);
+  await click(await screen.findByRole("button", { name: /整合包小文件复用/ }));
+  expect(check()).not.toBeChecked();
+  expect(button("保存复用设置")).toBeDisabled();
+});
+
+it("sends only explicit pack cache requests with exact bodies, no credential redirects and no write retries", async () => {
+  const fetchImpl = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(usage))).mockRejectedValue(new TypeError("lost"));
+  const api = new ApiClient({ fetchImpl, tokenProvider: () => "synthetic", retries: 2 });
+  expect(await api.getPackCache()).toEqual(usage);
+  await expect(api.setPackCacheEnabled(false)).rejects.toBeInstanceOf(NetworkError);
+  await expect(api.clearPackCache()).rejects.toBeInstanceOf(NetworkError);
+  expect(fetchImpl.mock.calls.map(([url, init]) => [url, init.method, init.body])).toEqual([
+    ["/api/v1/transfers/pack-cache", "GET", undefined],
+    ["/api/v1/transfers/pack-cache", "PUT", '{"enabled":false}'],
+    ["/api/v1/transfers/pack-cache/clear", "POST", '{"confirm":true}'],
+  ]);
+  for (const [, init] of fetchImpl.mock.calls) {
+    expect(init).toMatchObject({ cache: "no-store", mode: "same-origin", redirect: "error", headers: { Authorization: "Bearer synthetic" } });
+  }
+});
+
+it.each([403, 404])("blocks repeat requests after a cache endpoint reports %i", async status => {
+  const api = cacheClient();
+  api.getPackCache.mockRejectedValue(new ApiError({ status, code: "DENIED", message: "/private/example" }));
+  render(cachePage(api));
+  await click(await screen.findByRole("button", { name: /整合包小文件复用/ }));
+  expect(screen.getByRole("alert")).toHaveTextContent(status === 403 ? /权限/ : /不支持/);
+  expect(screen.queryByText(/private/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "刷新缓存用量" })).toBeNull();
+  await click(cacheToggle());
+  await click(cacheToggle());
+  expect(api.getPackCache).toHaveBeenCalledOnce();
+});
+
+it("a slow clear does not steal focus or allow concurrent writes", async () => {
+  const api = cacheClient();
+  let finish!: () => void;
+  api.clearPackCache.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ ...usage, bytes: 0, files: 0 });
+  }));
+  render(cachePage(api));
+  await click(await screen.findByRole("button", { name: /整合包小文件复用/ }));
+  await click(check());
+  await click(button("清理小文件缓存"));
+  await click(button("确认清理"));
+  expect(button("正在清理…")).toBeDisabled();
+  expect(button("保存复用设置")).toBeDisabled();
+  expect(button("刷新缓存用量")).toBeDisabled();
+  button("刷新").focus();
+  await act(async () => finish());
+  expect(button("刷新")).toHaveFocus();
+  expect(button("清理小文件缓存")).toBeDisabled();
+  expect(button("保存复用设置")).toBeEnabled();
+  expect(api.clearPackCache).toHaveBeenCalledOnce();
+});
