@@ -1,0 +1,224 @@
+import { memo, useEffect, useId, useRef, useState } from "react";
+import type { ApiClient } from "../../api/client";
+import { ApiError } from "../../api/errors";
+import { routeToHash } from "../../app/router";
+import { useVisibleRead } from "../../app/useVisibleRead";
+import { Dialog } from "../../components/dialog";
+import { IconArchive, IconRefresh } from "../../components/icons";
+import { Button, formatBytes } from "../../components/primitives";
+import type { PartialItem, PartialList } from "./types";
+import "./partials.css";
+
+const date = new Intl.DateTimeFormat("zh-CN", {
+  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+const instances = { name: "去实例列表", href: routeToHash({ kind: "instances" }) };
+const cores = { name: "去核心库", href: routeToHash({ kind: "library", section: "cores" }) };
+const destinations = new Map([
+  ["core.install", { kind: "实例核心", ...instances }],
+  ["core.library.download", { kind: "服务端核心", ...cores }],
+  ["core.installer.install", { kind: "实例加载器", ...instances }],
+  ["core.installer.download", { kind: "加载器安装包", ...cores }],
+  ["runtime.library.install", { kind: "Java 运行时", name: "去 Java 库", href: routeToHash({ kind: "library", section: "runtimes" }) }],
+  ["runtime.provision", { kind: "实例 Java", ...instances }],
+  ["components.install", { kind: "实例组件", ...instances }],
+  ["components.upgrade", { kind: "组件更新", ...instances }],
+  ["import.commit", { kind: "整合包导入", name: "去导入页", href: routeToHash({ kind: "library", section: "imports" }) }],
+]);
+
+function nameOf(item: PartialItem) {
+  const target = destinations.get(item.kind ?? "");
+  const label = item.label;
+  // The server supplies public descriptions. Never fall back to raw kinds,
+  // filenames, request identifiers or locations.
+  const privateText = /[\\/:@?&#=\p{Cc}\p{Cf}]|\.(jar|zip|mrpack|tar|gz|xz|dmg)$|[a-f0-9]{32}|[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}/iu;
+  const title = typeof label === "string" && label.length <= 128 && !privateText.test(label) ? label.trim() : null;
+  return { target, title: title || target?.kind || "旧版下载", detail: title ? target?.kind : null };
+}
+
+function validTime(value: number) {
+  return Number.isFinite(value) && value >= 0 && value <= 8.64e15;
+}
+
+async function readList(client: ApiClient, signal: AbortSignal) {
+  const snapshot = await client.getTransferPartials(signal);
+  const ids = new Set<string>();
+  if (!validTime(snapshot.sampledAtMs) || !Array.isArray(snapshot.items)) throw new Error();
+  const items = snapshot.items.filter(item => {
+    if (typeof item.id !== "string" || !/^[a-f0-9]{64}$/.test(item.id) || ids.has(item.id) ||
+        !Number.isSafeInteger(item.bytes) || !Number.isSafeInteger(item.total) ||
+        item.bytes < 0 || item.total <= 0 || item.bytes > item.total ||
+        !validTime(item.expiresAtMs) || !validTime(item.lastWriteMs)) throw new Error();
+    ids.add(item.id);
+    return item.expiresAtMs > snapshot.sampledAtMs;
+  });
+  return { sampledAtMs: snapshot.sampledAtMs, items };
+}
+
+function nextExpiry(snapshot: PartialList | null) {
+  if (!snapshot?.items.length) return undefined;
+  const next = Math.min(...snapshot.items.map(item => item.expiresAtMs));
+  return Math.min(86400000, Math.max(1000, next - snapshot.sampledAtMs));
+}
+
+function Times({ item }: { item: PartialItem }) {
+  return <div className="partial-times">
+    <span>上次写入 <time dateTime={new Date(item.lastWriteMs).toISOString()}>{date.format(item.lastWriteMs)}</time></span>
+    <span>预计失效 <time dateTime={new Date(item.expiresAtMs).toISOString()}>{date.format(item.expiresAtMs)}</time></span>
+  </div>;
+}
+
+function PartialRow({ item, onDelete, busy }: { item: PartialItem; onDelete: () => void; busy: boolean }) {
+  const { title, detail, target } = nameOf(item);
+  const heading = useId();
+  return <article className="partial-row" aria-labelledby={heading}>
+    <div className="partial-info">
+      <h3 id={heading}>{title}{detail && <> <small>{detail}</small></>}</h3>
+      <Times item={item} />
+    </div>
+    <div className="partial-written">
+      <span>已写 <b>{formatBytes(item.bytes)}</b> / {formatBytes(item.total)}</span>
+      <progress value={item.bytes} max={item.total} aria-label="已写比例，尚未校验" />
+    </div>
+    <div className="partial-actions">
+      {target && <a className="btn btn--secondary" href={target.href}>{target.name}</a>}
+      <button type="button" className="btn btn--ghost" disabled={busy}
+        onClick={event => { event.currentTarget.focus(); onDelete(); }}>删除断点</button>
+    </div>
+  </article>;
+}
+
+type Selection = { item: PartialItem; snapshot: PartialList };
+type Feedback = { error: boolean; message: string };
+type Props = { client: ApiClient; activeJobs: string };
+
+// The queue polls every second. Only a change in occupied jobs, not bytes,
+// speed or progress, should invalidate this separate snapshot.
+export const SavedPartials = memo(function SavedPartials({ client, activeJobs }: Props) {
+  const [open, setOpen] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [selection, setSelection] = useState<Selection>();
+  const [feedback, setFeedback] = useState<Feedback>();
+  const [removing, setRemoving] = useState(false);
+  const deleting = useRef<AbortController | null>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const hadDialog = useRef(false);
+  const details = useId();
+  const [state, refresh] = useVisibleRead(signal => readList(client, signal), [client, activeJobs, revision], {
+    interval: snapshot => nextExpiry(snapshot.data),
+  });
+  const loading = state.status === "loading";
+  const elapsed = Math.max(0, Date.now() - (state.loadedAtMs ?? Date.now()));
+  const expiresIn = nextExpiry(state.data);
+  // Do not keep showing expired progress while awaiting its replacement.
+  const data = loading && expiresIn !== undefined && elapsed >= expiresIn ? null : state.data;
+  const selected = selection && selection.snapshot === data && !loading && open ? selection.item : null;
+  const review = selected && nameOf(selected);
+  const denied = state.error instanceof ApiError && [401, 403].includes(state.error.status);
+  const written = data?.items.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
+
+  useEffect(() => {
+    // Dialog restores focus on cancel. After a deletion, conflict or expiry
+    // its trigger may be gone; a disabled confirmation can also blur in WebKit.
+    if (hadDialog.current && !selected && !document.hidden && document.activeElement === document.body) {
+      toggle.current?.focus();
+    }
+    hadDialog.current = !!selected;
+    if (selection && !selected) setSelection(undefined);
+  }, [selection, selected]);
+
+  useEffect(() => {
+    function hide() {
+      if (!document.hidden) return;
+      // Discard the list and confirmation on hide. useVisibleRead aborts
+      // the old read and waits until visible before reading another one.
+      setSelection(undefined);
+      setRevision(value => value + 1);
+    }
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      deleting.current?.abort();
+    };
+  }, []);
+
+  function invalidate() {
+    setSelection(undefined);
+    setRevision(value => value + 1);
+  }
+
+  async function remove() {
+    if (deleting.current || !selected || !data || document.hidden) return;
+    const now = data.sampledAtMs + Math.max(0, Date.now() - (state.loadedAtMs ?? Date.now()));
+    if (selected.expiresAtMs <= now) {
+      setFeedback({ error: true, message: "这份断点已到期，请核对最新列表。" });
+      invalidate();
+      return;
+    }
+    const task = new AbortController();
+    deleting.current = task;
+    setRemoving(true);
+    setFeedback(undefined);
+    try {
+      const result = await client.removeTransferPartial(selected.id, task.signal);
+      if (task.signal.aborted) return;
+      if (result.removed !== true) throw new Error();
+      setFeedback({ error: false, message: "已删除这份断点，已下载的文件和缓存未受影响。" });
+    } catch (error) {
+      if (task.signal.aborted) return;
+      const status = error instanceof ApiError ? error.status : null;
+      const message = status === 409 || status === 404 || status === 400
+        ? "断点已变化、正在使用或已清理。未删除，请核对最新列表。"
+        : status === 401 || status === 403 ? "当前会话无权删除断点。"
+          : "未能确认删除结果，请先核对最新列表。";
+      setFeedback({ error: true, message });
+    } finally {
+      deleting.current = null;
+      if (!task.signal.aborted) {
+        setRemoving(false);
+        invalidate();
+      }
+    }
+  }
+
+  return <section className="partial-panel" aria-label="保留的断点">
+    <div className="partial-bar">
+      <div>
+        <h2><IconArchive size={16} /> 保留的断点</h2>
+        {data && <span>{data.items.length ? data.items.length + " 份 · 已写约 " + formatBytes(written) : "暂无可用断点"}</span>}
+        {!data && <span>{state.status === "error" ? "读取失败" : "正在核对…"}</span>}
+      </div>
+      <div>
+        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing}
+          onClick={() => { setFeedback(undefined); refresh(); }}><IconRefresh size={14} />刷新断点</button>}
+        <button ref={toggle} type="button" className="btn btn--secondary" aria-expanded={open} aria-controls={details}
+          onClick={() => setOpen(!open)}>{open ? "收起断点" : "查看断点"}</button>
+      </div>
+    </div>
+    <div id={details} className="partial-body" hidden={!open}>
+      {feedback && !denied && <p role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
+      {state.status === "error" && <p role="alert">{denied
+        ? "当前会话无权查看断点，请检查管理员身份。" : "无法读取断点。请检查后台连接或版本后刷新断点。"}</p>}
+      {data && !!data.items.length && <>
+        <p>请回原入口重选相同文件并确认。若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>
+        <p>仅显示未被任务占用的断点。最后写入后最多保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
+        {data.items.map(item => <PartialRow key={item.id} item={item} busy={loading || removing}
+          onDelete={() => { setFeedback(undefined); setSelection({ item, snapshot: data }); }} />)}
+      </>}
+      {data && !data.items.length && <p>这里只显示未被任务占用的断点。暂停的下载可在「当前任务」中继续。</p>}
+    </div>
+    <Dialog open={!!selected} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}
+      description="只删除这份未完成的下载进度。以后下载该文件需从头开始，不影响已下载的文件或缓存。"
+      footer={<>
+        <Button data-cancel="true" disabled={removing} onClick={() => setSelection(undefined)}>取消</Button>
+        <Button variant="danger" disabled={removing} onClick={() => void remove()}>{removing ? "正在删除…" : "确认删除"}</Button>
+      </>}>
+      {selected && review && <div className="partial-review">
+        <strong>{review.title}</strong>{review.detail && " · " + review.detail}
+        <p>已写 {formatBytes(selected.bytes)} / {formatBytes(selected.total)} · 尚未校验</p>
+        <p>{selected.bytes.toLocaleString("zh-CN")} 字节已写入，不代表实际可释放的空间。</p>
+        <Times item={selected} />
+      </div>}
+    </Dialog>
+  </section>;
+});

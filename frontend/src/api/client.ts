@@ -8,7 +8,7 @@ import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
-import type { Parallelism, TransferList } from "../features/transfers/types";
+import type { Parallelism, PartialList, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
 import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
 import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
@@ -852,6 +852,19 @@ export class ApiClient {
 
   lookupClone(id: string, attemptId: string): Promise<{ operation: OperationRecord }> {
     return this.request(`/instances/${encodeURIComponent(id)}/clone?attemptId=${encodeURIComponent(attemptId)}`, { method: "GET" }, true);
+  }
+
+  getTransferPartials(signal?: AbortSignal): Promise<PartialList> {
+    return this.request("/transfers/partials", {
+      method: "GET", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  async removeTransferPartial(id: string, signal?: AbortSignal): Promise<{ removed: true }> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
+    return this.request("/transfers/partials/" + id, {
+      method: "DELETE", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
   }
 
   getTransfers(signal?: AbortSignal): Promise<TransferList> {

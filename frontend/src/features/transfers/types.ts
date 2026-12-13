@@ -39,6 +39,23 @@ export interface TransferList {
   effectiveLimitKiBps?: number;
   limitReason?: "disabled" | "idle" | "normal" | "game";
   canControlQueue?: boolean;
+  canManagePartials?: boolean;
   resumable: boolean;
   parallelism: Parallelism;
+}
+
+/** A version of an unclaimed partial, never an operation or a download source. */
+export interface PartialItem {
+  id: string;
+  kind: string | null;
+  label: string | null;
+  bytes: number;
+  total: number;
+  lastWriteMs: number;
+  expiresAtMs: number;
+}
+
+export interface PartialList {
+  items: PartialItem[];
+  sampledAtMs: number;
 }
