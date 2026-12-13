@@ -292,7 +292,7 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | GET | `/api/v1/instances/{id}/players` | read | 当前受管进程的完整在线列表。返回 `players`、`online`、`max`、`sampledAtMs`、`reason` 和会话的 `canOperate`。停服、热备或无法识别控制台回复时，列表与人数为 `null`。 |
 | POST | `/api/v1/instances/{id}/players` | operate | `{action,player,reason?}`。支持 `op`、`deop`、`ban`、`pardon`、`kick`。原因只适用于封禁和踢出。`accepted` 确认写入当前进程 stdin，结果由服务端日志回显。操作写入审计。 |
 | GET | `/api/v1/instances/{id}/metrics` | read | 玩家数来自当前受管 JVM 的回环 Minecraft Status，每实例最多每 10 秒采集一次。未取得数据时返回空值和原因。TPS/MSPT 仍按数据来源分别报告。 |
-| GET | `/api/v1/instances/{id}/memory` | read + 实例 ACL | 返回已保存模式、自动建议、下次启动堆、当前进程启动堆和 RSS 采样。 |
+| GET | `/api/v1/instances/{id}/memory` | read + 实例 ACL | 返回已保存模式、自动建议、当前预算与缺口估算、下次启动堆、当前进程启动堆和 RSS 采样。 |
 | PUT | `/api/v1/instances/{id}/memory` | operate + 实例 ACL | 提交 `{mode:"auto"}` 或 `{mode:"manual",initialMiB,maxMiB}`，保存后在下次启动或正常重启时生效。 |
 | GET | `/api/v1/instances/{id}/files?path=` | read | 沙箱内的目录条目和 `editable` 标记。根目录的 `parent` 为 `null`，一级目录的 `parent` 为空字符串。 |
 | GET | `/api/v1/instances/{id}/config?path=` 或 `/api/v1/instances/{id}/files/content?path=` | read | 返回相对路径、格式、脱敏文本、`etag`、`redactedKeys` 和 `errors`。 |
@@ -301,6 +301,19 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | PATCH | `/api/v1/instances/{id}/server-properties` | operate | 带 `If-Match`。正文支持 `changes:[{line,key,value}]`、`additions:[{key,value}]`、`syncManaged`，或明确 `initialize:true`。`changes` 的 `value:null` 移除该非敏感、非托管行。 |
 
 `meta.capabilities.instanceMemory` 声明实例内存设置能力。未设置的实例使用自动模式。手动堆接受 128–65536 MiB 的整数，初始堆须小于或等于最大堆。自动建议使用 Java 绑定、实例核心、宿主可用内存、系统预留和同一 daemon 内其他实例的启动及运行预算。每次启动重新计算可用预算并同时预留非堆内存。预算不足时返回 `409 INSTANCE_MEMORY_INSUFFICIENT`。正常重启会在停止现有进程前检查并占用预算，并在实际启动前再次检查宿主内存。RSS 是整进程的操作系统采样。升级前启动的进程可能没有启动堆记录，仍计入预算。
+
+`GET` 和 `PUT /api/v1/instances/{id}/memory` 的响应在 `budget` 同级提供只读的 `capacity`。旧版响应可能省略该字段。未绑定 Java 或无法可靠估算时返回 `null`。数值均为以 MiB 计的非负安全整数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `minimumHeapMiB`、`preferredHeapMiB` | 当前核心和 Java 版本在自动模式下使用的最低堆与偏好堆。 |
+| `baseNativeMiB` | 固定非堆预留。最大堆为 M 时，启动总需求为 `M + baseNativeMiB + ceil(M / 8)`。 |
+| `minimumRequiredMiB` | 自动模式最低堆对应的启动总需求。 |
+| `maxFittingHeapMiB` | 按当前预算可容纳的最大手动堆，精确到 1 MiB，上限 65536。连 128 MiB 堆也放不下时为 `null`。 |
+| `requestedMiB` | 手动模式按已保存的最大堆计算总需求。自动模式按建议堆计算，无建议时取 `minimumRequiredMiB`。 |
+| `shortfallMiB` | 当前缺口，等于 `max(0, requestedMiB - budget.budgetMiB)`。 |
+
+例如，NeoForge 自动模式最低堆为 1536 MiB，启动总需求为 2240 MiB。若预算为 2239 MiB，缺口为 1 MiB，手动堆最多可设 1535 MiB。手动上限只反映预算，过小的堆可能无法运行整合包。运行中实例的估算会计入本实例已核实、停服后可回收的 RSS。释放内存后可重新读取预算，缺口为零也不保证稍后能启动。
 
 `meta.capabilities.serverProperties` 声明可视化属性能力。行号和英文键与 ETag 一同确定更新目标，普通重复键按文件中的行分别显示，旧值无需重写。变更经服务器校验，支持保持注释、未修改行的原始转义和换行。端口同步使用当前实例已分配的端口，创建文件时按同一分配写入。
 

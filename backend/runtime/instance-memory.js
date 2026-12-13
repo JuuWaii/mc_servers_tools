@@ -5,6 +5,7 @@ import { ERRORS } from '../core/errors.js';
 
 const MIB = 1024 * 1024;
 const LIMITS = { minMiB: 128, maxMiB: 65536 };
+const HEAP_PER_NATIVE_MIB = 8;
 const PROFILES = {
   vanilla: { minimum: 512, preferred: 2048, native: 256 },
   fabric: { minimum: 512, preferred: 2048, native: 320 },
@@ -89,11 +90,17 @@ function profileFor(instance, binding) {
 }
 
 function plan(mode, initialMiB, maxMiB, profile) {
-  return { mode, initialMiB, maxMiB, nativeMiB: profile.native + Math.ceil(maxMiB / 8) };
+  return { mode, initialMiB, maxMiB, nativeMiB: profile.native + Math.ceil(maxMiB / HEAP_PER_NATIVE_MIB) };
 }
 
 function commitment(heap) {
   return heap.maxMiB + heap.nativeMiB;
+}
+
+// For whole MiB, M + ceil(M / 8) = ceil(9M / 8). Only the automatic
+// recommendation rounds the resulting heap down to a multiple of 64.
+function fittingHeapMiB(budgetMiB, profile) {
+  return Math.floor((budgetMiB - profile.native) * HEAP_PER_NATIVE_MIB / (HEAP_PER_NATIVE_MIB + 1));
 }
 
 export class InstanceMemory {
@@ -159,20 +166,32 @@ export class InstanceMemory {
     ));
 
     const budget = { budgetMiB, systemReserveMiB, otherCommittedMiB: otherCommitments };
-    if (!binding) return { setting, limits: LIMITS, budget, running, recommendation: null, next: null, blocked: 'java-binding' };
+    if (!binding) return { setting, limits: LIMITS, budget, capacity: null, running, recommendation: null, next: null, blocked: 'java-binding' };
 
     const profile = profileFor(instance, binding);
     // Leave room for later instances when possible, while allowing one JVM
     // at the core's minimum profile whenever that size fits.
-    const target = Math.max(commitment(plan('auto', profile.minimum, profile.minimum, profile)), Math.floor(budgetMiB / 2));
-    let maxMiB = Math.min(profile.preferred, Math.floor((Math.min(target, budgetMiB) - profile.native) * 8 / 9));
+    const minimumRequiredMiB = commitment(plan('auto', profile.minimum, profile.minimum, profile));
+    const target = Math.max(minimumRequiredMiB, Math.floor(budgetMiB / 2));
+    let maxMiB = Math.min(profile.preferred, fittingHeapMiB(Math.min(target, budgetMiB), profile));
     maxMiB = Math.floor(maxMiB / 64) * 64;
     const recommendation = maxMiB >= profile.minimum
       ? plan('auto', Math.max(256, Math.floor(maxMiB / 2 / 64) * 64), maxMiB, profile)
       : null;
     const configured = setting.mode === 'auto' ? recommendation : plan('manual', setting.initialMiB, setting.maxMiB, profile);
-    const next = configured && commitment(configured) <= budgetMiB ? configured : null;
-    return { setting, limits: LIMITS, budget, running, recommendation, next, blocked: next ? null : 'insufficient-memory' };
+    const requestedMiB = configured ? commitment(configured) : minimumRequiredMiB;
+    const next = configured && requestedMiB <= budgetMiB ? configured : null;
+    const fitting = Math.min(LIMITS.maxMiB, fittingHeapMiB(budgetMiB, profile));
+    const capacity = Number.isSafeInteger(budgetMiB) && Number.isSafeInteger(requestedMiB) ? {
+      minimumHeapMiB: profile.minimum,
+      preferredHeapMiB: profile.preferred,
+      baseNativeMiB: profile.native,
+      maxFittingHeapMiB: fitting >= LIMITS.minMiB ? fitting : null,
+      minimumRequiredMiB,
+      requestedMiB,
+      shortfallMiB: Math.max(0, requestedMiB - budgetMiB),
+    } : null;
+    return { setting, limits: LIMITS, budget, capacity, running, recommendation, next, blocked: next ? null : 'insufficient-memory' };
   }
 
   reserve(instance, binding, options) {
