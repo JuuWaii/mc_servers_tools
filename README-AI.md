@@ -9,6 +9,7 @@
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
 | 原生轻量看板、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
 | 本机换包比较与文件选择 | [只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
+| 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
 | 开服限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |
 | 访客临时看板与邀请 | [入口和专用 Worker](frontend/src/features/watch)、[授权](backend/auth/watch.js)、[HTTP 约定](docs/WATCH_API.md) | [接口测试](backend/tests/watch-http.test.js)、[独立浏览器](tests/ui/watch.mjs) |
 | 页面、路由、请求与错误反馈 | [应用入口](frontend/src/app/App.tsx)、[功能页面](frontend/src/features)、[API 客户端](frontend/src/api) | 前端 Vitest 与生产构建 |
