@@ -86,6 +86,8 @@ git status --short
 
 另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
 
+在隔离环境运行上述 Fabric 脚本时，额外设置 `MC001_FABRIC_TEST_FAILURE=1` 可验证异常退出排查。脚本首次正常停服后，加入只含 `fabric.mod.json` 的临时 JAR，声明一项不存在的强依赖。它检查真实加载器报错、详情权限范围与定位行，再移除夹具，确认重新开服和正常保存后旧提示消失。接口隔离、截断与异常日志判别可单独运行 `node --test backend/tests/{exit-diagnosis,exit-triage}.test.js`。
+
 [受管安装预取](docs/MANAGED_LOADERS.md)的联网脚本默认从空目录开始。一次选择一个加载器，运行前把 `JAVA25` 和 `JAVA17` 分别设为测试 JDK 的 `bin/java` 绝对路径。仅在已获授权同意测试 EULA 的隔离环境使用以下命令。
 
 ```sh

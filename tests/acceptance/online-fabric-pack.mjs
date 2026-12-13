@@ -141,6 +141,63 @@ try {
   report.stop = stop;
   stopped = true;
   assert.equal((await req(uri)).instance.state,'stopped');
+  if (process.env.MC001_FABRIC_TEST_FAILURE === '1') {
+    // Metadata only, no classes or executable payload. Every file is in this run's disposable root.
+    phase = 'deliberately missing Fabric dependency';
+    const descriptor = path.join(data, 'imports', 'fabric.mod.json');
+    const probe = path.join(instanceRoot, 'mods', 'blockisle-diagnostic-fixture.jar');
+    const missingId = 'blockisle_missing_reference';
+    fs.writeFileSync(descriptor, JSON.stringify({
+      schemaVersion: 1, id: 'blockisle_test_mod', version: '1.0.0', environment: 'server',
+      depends: { [missingId]: '>=1.0.0' },
+    }), { flag: 'wx', mode: 0o600 });
+    assert.equal(fs.realpathSync(path.dirname(probe)), path.join(instanceRoot, 'mods'));
+    const archive = execFileSync('/usr/bin/zip', ['-q', '-j', '-', descriptor], { env: { PATH: '/usr/bin:/bin' } });
+    fs.writeFileSync(probe, archive, { flag: 'wx', mode: 0o600 });
+    const launch = async () => {
+      const plan = await req(uri + '/startup-eligibility');
+      const result = await req(uri + '/actions', 'POST', {
+        action: 'start', trustJar: true, coreReceiptId: plan.receipt.id,
+      });
+      pid = result.result.pid;
+      stopped = false;
+      assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    };
+    await launch();
+    const failed = await wait(async () => {
+      const { instance } = await req(uri);
+      assert.notEqual(instance.state, 'stopped');
+      return instance.state === 'crashed' && instance;
+    });
+    stopped = true;
+    const clue = failed.exitDiagnosis;
+    assert.equal(clue?.code, 'mod-conflict');
+    assert.ok(clue.scanned >= 1 && clue.scanned <= 500 && clue.seq > 0);
+    assert.deepEqual(Object.keys(clue).sort(), ['code', 'exitedAtMs', 'partial', 'scanned', 'seq']);
+    assert.ok(!JSON.stringify(await req('/api/v1/instances')).includes('exitDiagnosis'));
+    const { items } = await req(uri + '/logs?cursor=0');
+    assert.ok(items.some(item => item.line.includes(missingId)));
+    assert.ok(items.some(item => item.seq === clue.seq && /[Ii]ncompatible/.test(item.line)));
+
+    phase = 'healthy Fabric relaunch';
+    fs.unlinkSync(probe);
+    await launch();
+    await wait(async () => {
+      const { instance } = await req(uri);
+      assert.notEqual(instance.state, 'crashed');
+      assert.equal(instance.exitDiagnosis, undefined);
+      if (instance.state !== 'running') return false;
+      const { metrics } = await req(uri + '/metrics');
+      return metrics.players.online === 0 && metrics.players.max > 0;
+    }, 90000);
+    const { result } = await req(uri + '/actions', 'POST', { action: 'stop', graceful: true, timeoutMs: 60000 });
+    assert.ok(result.stopped && result.graceful && result.save === 'confirmed');
+    stopped = true;
+    const ended = (await req(uri)).instance;
+    assert.equal(ended.state, 'stopped');
+    assert.equal(ended.exitDiagnosis, undefined);
+    report.diagnosis = { code: clue.code, scanned: clue.scanned, logMatched: true, recovery: true };
+  }
 } catch (error) {
   report.error = `${phase}: ${error.message.replaceAll(data,'<fixture>')}`;
   if (uri && port) try {
