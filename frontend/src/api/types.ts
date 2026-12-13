@@ -161,6 +161,7 @@ export interface Capabilities {
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
   componentUpdates?: true;
+  packReuse?: true;
   marketplace?: boolean;
   downloadSources?: boolean;
   logs: boolean;

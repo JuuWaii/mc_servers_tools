@@ -8,6 +8,18 @@ export interface PackProgress {
   verifiedBytes: number;
   receivedBytes: number;
   totalBytes: number | null;
+  reusedFiles?: number;
+  reusedBytes?: number;
+}
+
+export interface PackCache {
+  enabled: boolean;
+  available: boolean;
+  bytes: number;
+  files: number;
+  limitBytes: number;
+  limitFiles: number;
+  retentionHours: number;
 }
 
 export interface Transfer {

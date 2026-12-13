@@ -367,7 +367,7 @@ function AppShell({
               }}
             />
           ) : null}
-          {route.kind === "transfers" && <TransfersPage api={api} />}
+          {route.kind === "transfers" && <TransfersPage api={api} packReuse={meta.capabilities.packReuse} />}
           {route.kind === "library" ? (
             <LibraryPage section={route.section} downloadInstanceId={route.instanceId} api={api} meta={meta} instances={instancesState} reloadInstances={instancesReload} onNotify={(message) => notify(message)} />
           ) : null}

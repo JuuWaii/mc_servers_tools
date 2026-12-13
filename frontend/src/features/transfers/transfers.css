@@ -155,3 +155,40 @@
 @media (max-width: 480px) {
   .transfer-actions:has(.btn:nth-child(3)) { max-width: none; }
 }
+
+.transfer-pack .transfer-reused { color: var(--color-accent); }
+.pack-cache {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-divider);
+}
+.pack-cache__toggle, .pack-cache__usage, .pack-cache__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+.pack-cache__toggle {
+  border: 0;
+  padding: 4px 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  gap: 6px;
+}
+.pack-cache__toggle svg { color: var(--color-accent); }
+.pack-cache__toggle[aria-expanded=true] svg { transform: rotate(90deg); }
+.pack-cache__toggle span { color: var(--color-text-secondary); font-weight: var(--weight-regular); }
+.pack-cache [role=region]:not([hidden]) { display: grid; gap: var(--space-2); padding-top: var(--space-2); }
+.pack-cache__usage strong, .pack-cache__actions label { color: var(--color-text-primary); }
+.pack-cache__actions label { cursor: pointer; gap: 6px; min-height: 32px; }
+.pack-cache__actions input[type=checkbox] { width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; }
+.pack-cache__actions > button:last-child { margin-inline-start: auto; }
+.pack-cache .dialog__body p + p { margin-top: var(--space-2); }
+@media (max-width: 540px) {
+  .pack-cache__toggle, .pack-cache .btn { min-height: 36px; }
+  .pack-cache__actions label { width: 100%; }
+  .pack-cache__actions button { flex: 1 0 auto; }
+}

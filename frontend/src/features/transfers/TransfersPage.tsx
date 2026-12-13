@@ -5,6 +5,7 @@ import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import { importTaskHint } from "./importTaskHint";
+import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedPartials } from "./SavedPartials";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
@@ -97,13 +98,18 @@ function timing(item: Transfer, pack = packProgress(item)) {
 }
 
 function PackMeter({ pack, done }: { pack: PackProgress; done: boolean }) {
-  const { receivedBytes, totalBytes, verifiedBytes } = pack;
+  const { receivedBytes, totalBytes, verifiedBytes, reusedFiles, reusedBytes } = pack;
+  const reused = reusedFiles != null && Number.isSafeInteger(reusedFiles) && reusedFiles > 0 && reusedFiles <= pack.completed &&
+    reusedBytes != null && Number.isSafeInteger(reusedBytes) && reusedBytes > 0 && reusedBytes <= verifiedBytes;
   const total = totalBytes && Number.isSafeInteger(totalBytes) && totalBytes >= receivedBytes ? totalBytes : null;
   return <div className="transfer-pack">
     <div className="transfer-line">
-      <span>整包已接收 {size(receivedBytes)}{total ? " / " + size(total) + " · " + Math.floor(receivedBytes * 100 / total) + "%" : " · 总量未知"}</span>
+      <span>{reused ? "整包进度" : "整包已接收"} {size(receivedBytes)}{total ? " / " + size(total) + " · " + Math.floor(receivedBytes * 100 / total) + "%" : " · 总量未知"}</span>
       <span>已校验 {size(verifiedBytes)}</span>
     </div>
+    {reused && <p className="transfer-reused" title={reusedBytes + " B"}>
+      其中复用 {reusedFiles} 个小文件 · {reusedBytes < 0.1 * 1024 ** 2 ? "不足 0.1" : (reusedBytes / 1024 ** 2).toFixed(1)} MiB，不计入实时下载速度
+    </p>}
     {!done && total && <progress aria-label="整合包接收进度" value={receivedBytes} max={total} />}
   </div>;
 }
@@ -175,7 +181,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         {active && rate.meter === "stalled" && <span>等待来源继续传输</span>}
         {active && rate.speed > 0 && <span>{rate.whole && "整包 "}{size(rate.speed)}/s</span>}
         {active && rate.eta != null && <span>{rate.whole ? "整包" : (files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
-        {active && item.resumedBytes > 0 && <span>复用 {size(item.resumedBytes)}</span>}
+        {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
       </div>
       {pack && fileMeter}
       {message && <p>{message}</p>}
@@ -284,7 +290,7 @@ function ActiveJobs({ active, data, api, reload, snapshot }: {
 
 // Browsers receive the authenticated app client. The native shell can inject
 // request credentials itself, so embedding this page there needs no props.
-export function TransfersPage({ api }: { api?: ApiClient } = {}) {
+export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?: boolean } = {}) {
   const client = useMemo(() => api ?? new ApiClient(), [api]);
   const [state, reload] = useVisibleRead(signal => client.getTransfers(signal), [client], {
     interval: snapshot => snapshot.error instanceof ApiError && [401, 403, 404].includes(snapshot.error.status)
@@ -327,6 +333,7 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
             ? "本机开服时取两个上限中较低的值，最后一台服务器退出后恢复普通限速。"
             : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}连接数从下个文件生效。
         </p>}
+        {packReuse === true && data.canConfigure === true && <PackCacheSettings client={client} />}
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
       {data.canManagePartials === true && data.canConfigure && data.resumable &&

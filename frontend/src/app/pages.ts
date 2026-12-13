@@ -11,7 +11,7 @@ export const MarketplacePage = deferredPanel(
 export const InstancePage = deferredPanel(() => import("../features/instances/InstancePage").then(m => m.InstancePage));
 export const LibraryPage = deferredPanel(() => import("../features/library/LibraryPage").then(m => m.LibraryPage));
 export const SettingsPage = deferredPanel(() => import("../features/settings/SettingsPage").then(m => m.SettingsPage));
-export const TransfersPage = deferredPanel<{ api: ApiClient }>(() => import("../features/transfers/TransfersPage").then(m => m.TransfersPage));
+export const TransfersPage = deferredPanel<{ api: ApiClient; packReuse?: boolean }>(() => import("../features/transfers/TransfersPage").then(m => m.TransfersPage));
 export const AiTranslationPanel = deferredPanel(() => import("../features/ai/AiTranslationPanel").then(m => m.AiTranslationPanel));
 
 const pages = { instance: InstancePage, library: LibraryPage, settings: SettingsPage, transfers: TransfersPage,
