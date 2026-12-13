@@ -6,6 +6,11 @@ import path from 'node:path';
 
 export const ALL_SCOPES = Object.freeze(['read', 'operate', 'admin']);
 
+export function permitsMaintenance(session, instanceId) {
+  return Array.isArray(session?.scopes) && session.scopes.includes('read') && session.scopes.includes('operate')
+    && (session.instanceIds === null || (Array.isArray(session.instanceIds) && session.instanceIds.includes(instanceId)));
+}
+
 export function generateToken() {
   return randomBytes(32).toString('hex');
 }
@@ -45,6 +50,10 @@ export function createTokenStore(input) {
         if (timingSafeEqual(presented, entry.digest)) return { ...entry.session, scopes: [...entry.session.scopes] };
       }
       return null;
+    },
+    canMaintain(sessionId, instanceId) {
+      const local = sessions.find(entry => 'sid_' + entry.digest.toString('hex').slice(0, 32) === sessionId);
+      return permitsMaintenance(local?.session, instanceId);
     },
     hasScope(session, scope) {
       return session.scopes.includes(scope);

@@ -126,6 +126,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     state.port = server.address().port;
   });
   server.on('close', () => {
+    services.maintenanceCountdown?.shutdown();
     packShares?.close();
     packShares = undefined;
   });
@@ -581,6 +582,32 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireInstanceAccess(session, instanceId);
       const result = await services.processManager.portStatus(instanceId);
       return sendJson(res, 200, result, requestId);
+    }
+
+    if (parts[4] === 'maintenance-countdown' && services.maintenanceCountdown) {
+      const cancel = parts.length === 6 && parts[5] === 'cancel';
+      if (!cancel && parts.length !== 5) throw ERRORS.NOT_FOUND();
+      requireInstanceAccess(session, instanceId);
+      const path = '/api/v1/instances/' + instanceId + '/maintenance-countdown' + (cancel ? '/cancel' : '');
+      if (req.url !== path) throw ERRORS.BAD_REQUEST('维护计划不接受附加参数。');
+      const service = services.maintenanceCountdown;
+      if (!cancel && req.method === 'GET') return sendJson(res, 200, service.get(instanceId), requestId);
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      requireScope(session, 'operate');
+      const original = services.processManager.children.get(instanceId);
+      const body = await readJson(req, Math.min(config.limits.maxBodyBytes ?? 1024, 1024));
+      if (res.destroyed) return;
+      const current = authenticate(req);
+      if (current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
+      requireScope(current, 'read');
+      requireScope(current, 'operate');
+      requireInstanceAccess(current, instanceId);
+      if (services.isClosing?.() || !server.listening) throw ERRORS.CONFLICT('后台正在退出');
+      if (!cancel && original !== services.processManager.children.get(instanceId)) {
+        throw ERRORS.CONFLICT('服务器进程已变更，请重新确认。', { reason: 'process-changed' });
+      }
+      const result = cancel ? service.cancel(instanceId, body, current) : service.schedule(instanceId, body, current);
+      return sendJson(res, cancel ? 200 : 201, result, requestId);
     }
 
     if (parts.length === 5 && parts[4] === 'actions') {
@@ -1490,6 +1517,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       logs: true,
       metrics: true,
       instanceMemory: Boolean(services.processManager?.getMemory),
+      ...(services.maintenanceCountdown ? { maintenanceCountdown: true } : {}),
       schedules: { save: Boolean(services.scheduler), snapshot: config.backupsEnabled && Boolean(services.scheduler) },
       console: true,
       config: true,
