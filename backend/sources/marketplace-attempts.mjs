@@ -112,7 +112,7 @@ export class MarketplaceAttempts {
         .run(keySha256, session.sessionId, requestSha256, instanceId, id);
     };
     try {
-      const op = runOperation({ services: { operations: this.operations }, kind, instanceId, run, writeCompanion });
+      const op = runOperation({ services: { operations: this.operations }, kind, instanceId, run, writeCompanion, remoteFile: true });
       return this.project(op.id);
     } catch (error) {
       // If SQLite serialization found an existing key, reapply its ownership

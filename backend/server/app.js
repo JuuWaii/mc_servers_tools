@@ -790,8 +790,17 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     const canConfigure = admin && operate && session.instanceIds === null;
     if (parts.length === 4 && parts[3] === 'preferences' && req.method === 'PUT') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
-      await center.configure(await readJson(req, config.limits.maxBodyBytes));
-      return sendJson(res, 200, { parallelism: center.parallelism }, requestId);
+      const input = await readJson(req, config.limits.maxBodyBytes);
+      // Receiving a request body and syncing the preference file can both
+      // outlive a paired session. Recheck before publishing the new policy.
+      const authorize = () => {
+        const current = authenticate(req);
+        if (current.sessionId !== session.sessionId || current.instanceIds !== null) throw ERRORS.FORBIDDEN();
+        for (const scope of ['read', 'operate', 'admin']) requireScope(current, scope);
+      };
+      authorize();
+      await center.configure(input, authorize);
+      return sendJson(res, 200, { parallelism: center.parallelism, limitKiBps: center.limitKiBps }, requestId);
     }
     function visible(task) {
       if (task.instanceId === null) {
@@ -809,8 +818,16 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         cancellable: control && task.cancellable, pausable: control && task.pausable };
     }
     if (parts.length === 3 && req.method === 'GET') {
-      const items = center.list().map(visible).filter(Boolean);
-      return sendJson(res, 200, { items, canConfigure, resumable: Boolean(center.available), parallelism: center.parallelism }, requestId);
+      const items = center.list(session.sessionId).map(visible).filter(Boolean);
+      return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
+        parallelism: center.parallelism, limitKiBps: center.limitKiBps }, requestId);
+    }
+    if (parts.length === 4 && ['pause-all', 'resume-all'].includes(parts[3]) && req.method === 'POST') {
+      requireScope(session, 'operate');
+      const items = center.list(session.sessionId).map(visible).filter(Boolean);
+      const action = parts[3] === 'pause-all' ? 'pause' : 'resume';
+      const changed = center.controlQueue(items, action, session.sessionId);
+      return sendJson(res, 200, { changed }, requestId);
     }
     if (parts.length === 5 && ['pause', 'resume'].includes(parts[4]) && req.method === 'POST') {
       requireScope(session, 'operate');

@@ -239,7 +239,7 @@ export async function importMarketplacePack({ body, session, config, services, o
   validatePackImport(body, session);
   const resolved = await preparePackImport(body, opts);
   return runOperation({
-    services, kind: "import.commit",
+    services, kind: "import.commit", remoteFile: true,
     run: ctx => commitMarketplacePack({ ...args, ...ctx, resolved }),
   });
 }

@@ -3,7 +3,7 @@ import { constants as C } from 'node:fs';
 import { lstat, mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DEFAULT_MAX_BYTES, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
+import { DEFAULT_MAX_BYTES, fileBody, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
 import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
 import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
@@ -58,22 +58,16 @@ function validState(saved, length, size) {
   return end === size && received(saved.parts) > 0 && received(saved.parts) < size;
 }
 
-async function consume(stream, file, part, signal, idleMs, report, lease) {
+async function consume(stream, file, part, signal, idleMs, report, lease, take) {
   const wireEnd = part.end;
-  let stalled = false;
   const interrupt = () => stream.destroy?.();
-  const timer = setTimeout(() => { stalled = true; interrupt(); }, idleMs);
   signal.addEventListener('abort', interrupt, { once: true });
   try {
     throwIfSourceAborted(signal);
-    for await (const chunk of stream) {
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take, size: wireEnd, start: part.next })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
-      if (!chunk.length) continue;
-      timer.refresh();
-      // Validate the original HTTP interval, but never write past an ownership
-      // boundary shortened after the response headers were accepted.
-      if (part.next + chunk.length > wireEnd) throw failure('SIZE_MISMATCH');
+      // Never write past an ownership boundary shortened after the response headers.
       const length = Math.min(chunk.length, part.end - part.next);
       lease.writing = true;
       try {
@@ -94,9 +88,7 @@ async function consume(stream, file, part, signal, idleMs, report, lease) {
     throwIfSourceAborted(signal);
     if (!lease.retired || !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(error.code)) throw error;
   } finally {
-    clearTimeout(timer);
     signal.removeEventListener('abort', interrupt);
-    if (stalled) throw failure('TIMEOUT');
   }
 }
 
@@ -181,7 +173,7 @@ export async function downloadRanges(url, options, task) {
       const lease = { part, stream };
       if (status === 206 && lanes > 1) owners.add(lease);
       try {
-        await consume(stream, file, part, group, idleTimeoutMs, report, lease);
+        await consume(stream, file, part, group, idleTimeoutMs, report, lease, options.take);
       } finally { owners.delete(lease); }
     } finally {
       stream.destroy?.();
@@ -218,7 +210,8 @@ export async function downloadRanges(url, options, task) {
     // helpers start and never lend from a response whose headers are pending.
     const balance = () => {
       if (group.aborted || !handoffs || lanes === 1) return;
-      if (pending.length || task.connections >= lanes) {
+      // Local throttling isn't evidence of a slow peer. Avoid speculative handoffs.
+      if (task.center.bandwidth.limitKiBps || pending.length || task.connections >= lanes) {
         for (const owner of owners) owner.sample = null;
         return;
       }

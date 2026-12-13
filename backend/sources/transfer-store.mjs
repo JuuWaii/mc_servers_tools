@@ -54,7 +54,7 @@ export class TransferStore {
     } finally { await file.close(); }
   }
 
-  async write(name, value) {
+  async write(name, value, beforePublish) {
     await this.ready();
     const tmp = join(this.root, '.write-' + randomUUID());
     const file = await open(tmp, 'wx', 0o600);
@@ -63,6 +63,7 @@ export class TransferStore {
         await file.writeFile(JSON.stringify(value));
         await file.sync();
       } finally { await file.close(); }
+      beforePublish?.();
       await rename(tmp, join(this.root, name));
     } catch (error) {
       await remove(tmp);

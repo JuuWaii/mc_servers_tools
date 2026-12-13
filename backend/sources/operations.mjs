@@ -68,7 +68,7 @@ export function capacity() {
  * Create + start an operation. Returns immediately.
  * @param {object} opts {services, kind, instanceId, run({signal,progress})}
  */
-export function runOperation({ services, kind, instanceId = null, run, writeCompanion = null }) {
+export function runOperation({ services, kind, instanceId = null, run, writeCompanion = null, remoteFile = false }) {
   if (!services?.operations) {
     throw new OperationQueueError("OPERATIONS_UNAVAILABLE", "runtime operations service is unavailable");
   }
@@ -86,31 +86,46 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
   services.operations.start(op, async ({ signal, progress, beginCommit, commitWarning }) => {
     pending = Math.max(0, pending - 1);
     const task = transferFor(signal);
-    if (task) task.status = 'waiting';
+    if (task) {
+      task.status = 'waiting';
+      task.hasFile = remoteFile;
+    }
     await acquire(signal);
     let held = true;
+    let parkedHere = false;
     if (task) {
-      task.status = 'preparing';
       // Release the source slot after all of a paused file's streams drain.
       // Its original operation stays counted against the admission limit.
       task.worker = {
-        park() { held = false; parked++; release(); },
+        park() { held = false; parkedHere = true; parked++; release(); },
         async rejoin() {
           task.status = 'waiting';
-          await acquire(signal);
+          // Rejoining entries count against the queue, not both bounds.
+          parkedHere = false;
           parked--;
+          await acquire(signal);
           held = true;
         },
       };
     }
     try {
+      // A batch pause may have arrived before this operation acquired a
+      // source slot. Park before any preparation, download or side effect.
+      if (task?.pause) {
+        try { await task.waitWhilePaused(); }
+        catch (error) {
+          if (signal.aborted) throw new OperationQueueError("CANCELLED", "操作已取消");
+          throw error;
+        }
+      }
+      if (task) task.status = 'preparing';
       return await withMetadataCleanup(signal, () => run({
         signal, progress, operationId: op.id, beginCommit, commitWarning,
       }));
     } finally {
       if (task) task.worker = null;
       if (held) release();
-      else parked--;
+      else if (parkedHere) parked--;
     }
   });
   return op;

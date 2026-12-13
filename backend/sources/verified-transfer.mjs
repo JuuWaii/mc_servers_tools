@@ -35,7 +35,10 @@ export async function downloadWithRetries(url, options) {
           at = Date.now();
         }
       };
-      const request = { ...options, signal, onProgress };
+      const request = { ...options, signal, onProgress,
+        take: (bytes, streamSignal) => active.center.bandwidth.take(active, bytes, streamSignal),
+        onVerifying: () => { active.status = 'verifying'; },
+      };
       if (active.reservation) return downloadRanges(url, request, active);
       return singleStream(url, request, active);
     });

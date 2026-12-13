@@ -1,4 +1,5 @@
 import { ERRORS } from '../core/errors.js';
+import { Bandwidth, validLimit } from './bandwidth.mjs';
 import { TransferStore } from './transfer-store.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
@@ -39,6 +40,7 @@ class Task {
     this.resumedBytes = 0;
     this.fallback = null;
     this.pause = false;
+    this.batchSession = null;
     this.hasFile = false;
     this.waiters = new Set();
   }
@@ -66,8 +68,8 @@ class Task {
     const finished = terminal.has(this.op.state);
     const state = finished ? this.op.state : this.pause ? 'paused' : this.status;
     const speed = state === 'downloading' && performance.now() - this.updated < 3500 ? Math.round(this.rate) : 0;
-    const cancellable = !finished && this.op.cancellable && !this.op.committing;
-    const pausable = cancellable && ['downloading', 'retrying', 'queued', 'paused'].includes(state);
+    const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
+    const pausable = cancellable && ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state);
     const files = kind === 'import.commit' && progress.phase === 'download' && Number.isSafeInteger(progress.total)
       ? { completed: progress.done, total: progress.total } : null;
     const phase = /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
@@ -80,16 +82,26 @@ class Task {
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
   }
 
-  control(action) {
+  control(action, batchSession = null) {
     if (!this.view().pausable || (action === 'resume') !== this.pause) {
       throw ERRORS.CONFLICT('下载阶段已变化，请刷新后查看。');
     }
     this.pause = action === 'pause';
+    this.batchSession = this.pause ? batchSession : null;
     if (this.pause) this.round?.abort();
     else {
-      this.status = 'queued';
+      if (this.status !== 'waiting') this.status = 'queued';
       for (const wake of this.waiters) wake();
       this.waiters.clear();
+    }
+  }
+
+  async waitWhilePaused() {
+    while (this.pause) {
+      this.worker?.park();
+      await waitForTurn(this.waiters, this.signal);
+      await this.worker?.rejoin();
+      throwIfSourceAborted(this.signal);
     }
   }
 
@@ -105,11 +117,8 @@ class Task {
       for (;;) {
         throwIfSourceAborted(signal);
         if (this.pause) {
-          this.worker?.park();
-          await waitForTurn(this.waiters, signal);
-          await this.worker?.rejoin();
-          // A second pause may have arrived while we were reacquiring a slot.
-          if (this.pause) continue;
+          await this.waitWhilePaused();
+          continue;
         }
         this.status = 'queued';
         this.round = new AbortController();
@@ -138,6 +147,7 @@ class Task {
     } finally {
       this.status = 'processing';
       this.pause = false;
+      this.batchSession = null;
       if (this.reservation) {
         const reservation = this.reservation;
         this.reservation = null;
@@ -156,6 +166,8 @@ export class TransferCenter {
   #recent = new Map();
   #waiting = new Set();
   #active = 0;
+  #saving = false;
+  bandwidth = new Bandwidth();
   parallelism = 2;
   closing = false;
 
@@ -164,17 +176,35 @@ export class TransferCenter {
   async initialize() {
     const saved = await this.store.read(preferences);
     if ([1, 2, 4].includes(saved?.parallelism)) this.parallelism = saved.parallelism;
+    if (validLimit(saved?.limitKiBps)) this.bandwidth.setLimit(saved.limitKiBps);
     await this.store.sweep();
     this.available = true;
   }
 
-  async configure(input) {
-    if (!input || Object.keys(input).length !== 1 || ![1, 2, 4].includes(input.parallelism)) {
-      throw ERRORS.BAD_REQUEST('请选择单连接、双连接或四连接。');
+  get limitKiBps() { return this.bandwidth.limitKiBps; }
+
+  async configure(input, authorize) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
+        Object.keys(input).some(key => !['parallelism', 'limitKiBps'].includes(key)) ||
+        (Object.hasOwn(input, 'parallelism') && ![1, 2, 4].includes(input.parallelism)) ||
+        (Object.hasOwn(input, 'limitKiBps') && !validLimit(input.limitKiBps))) {
+      throw ERRORS.BAD_REQUEST('连接数可选 1、2、4。总限速须为 0 至 1048576 的整数，单位 KiB/s，0 表示不限速。');
     }
-    await this.store.write(preferences, { parallelism: input.parallelism });
-    this.parallelism = input.parallelism;
-    this.available = true;
+    if (this.#saving) throw ERRORS.CONFLICT('正在保存下载设置，请稍后重试。');
+    const next = { parallelism: this.parallelism, limitKiBps: this.limitKiBps, ...input };
+    this.#saving = true;
+    try {
+      await this.store.write(preferences, next, authorize);
+      this.parallelism = next.parallelism;
+      if (next.limitKiBps !== this.limitKiBps) {
+        this.bandwidth.setLimit(next.limitKiBps);
+        for (const task of this.#recent.values()) {
+          task.sample = null;
+          task.rate = 0;
+        }
+      }
+      this.available = true;
+    } finally { this.#saving = false; }
   }
 
   register(op) {
@@ -187,17 +217,22 @@ export class TransferCenter {
   finish(op) {
     if (!this.#recent.has(op.id)) return;
     tasks.delete(op.controller.signal);
+    const task = this.#recent.get(op.id);
+    this.bandwidth.release(task);
+    task.batchSession = null;
     let count = 0;
     for (const [id, task] of [...this.#recent].reverse()) {
       if (terminal.has(task.op.state) && ++count > 50) this.#recent.delete(id);
     }
   }
 
-  list() {
-    // Local JAR installs and local pack imports share operation kinds but are
-    // not downloads. Show those kinds only once they request a remote file.
+  list(sessionId) {
+    // Hide local inputs unless they actually need a remote file. Online
+    // operations can also be paused before getting their first source slot.
     return [...this.#recent.values()].reverse().filter(task => task.hasFile ||
-      (!task.op.kind.startsWith('components.') && task.op.kind !== 'import.commit')).map(task => task.view());
+      (!task.op.kind.startsWith('components.') && task.op.kind !== 'import.commit')).map(task => ({
+        ...task.view(), batchPaused: Boolean(sessionId && task.pause && task.batchSession === sessionId),
+      }));
   }
 
   control(id, action) {
@@ -205,6 +240,22 @@ export class TransferCenter {
     if (!task) throw ERRORS.OPERATION_NOT_FOUND();
     task.control(action);
     return task.view();
+  }
+
+  // The caller passes an ACL-filtered snapshot, never client-provided IDs.
+  // No await between that snapshot and the last transition.
+  controlQueue(items, action, sessionId) {
+    let changed = 0;
+    // The view is newest first. Wake parked workers in submission order.
+    for (const item of items.slice().reverse()) {
+      if (!item.pausable) continue;
+      const task = this.#recent.get(item.id);
+      if (!task?.view().pausable) continue;
+      if (action === 'pause' ? task.pause : !task.pause || task.batchSession !== sessionId) continue;
+      task.control(action, sessionId);
+      changed++;
+    }
+    return changed;
   }
 
   async acquire(signal) {

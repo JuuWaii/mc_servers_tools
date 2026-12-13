@@ -582,6 +582,57 @@ export async function hashPrefix(fh, before, digests, signal) {
   }
 }
 
+// Check each network chunk before pacing it. Limit consumption at the stream
+// boundary so socket backpressure bounds buffering. A local wait must not
+// look like a network stall, even when one chunk takes minutes to deliver.
+export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0 }) {
+  let timer;
+  let stalled = false;
+  let received = start;
+  function arm() {
+    if (timer) {
+      if (idleTimeoutMs !== undefined) timer.refresh();
+      return;
+    }
+    const remaining = deadline === undefined ? idleTimeoutMs : deadline - performance.now();
+    if (remaining === undefined) return;
+    if (remaining <= 0) throw new SourcePolicyError("TIMEOUT", "download timed out");
+    timer = setTimeout(() => {
+      stalled = true;
+      stream.destroy?.();
+    }, remaining);
+  }
+  arm();
+  try {
+    for await (const chunk of stream) {
+      throwIfSourceAborted(signal);
+      if (!chunk.length) continue;
+      received += chunk.length;
+      if (received > maxBytes) throw new SourcePolicyError("RESPONSE_TOO_LARGE", "body exceeds limit");
+      if (received > size) throw new SourcePolicyError("SIZE_MISMATCH", "body exceeds expected length");
+      let offset = 0;
+      while (offset < chunk.length) {
+        const available = chunk.length - offset;
+        let count = take ? take(available, signal) : available;
+        if (typeof count !== "number") {
+          clearTimeout(timer);
+          timer = undefined;
+          const waitStarted = performance.now();
+          count = await count;
+          if (deadline !== undefined) deadline += performance.now() - waitStarted;
+          throwIfSourceAborted(signal);
+        }
+        yield count === chunk.length ? chunk : chunk.subarray(offset, offset + count);
+        offset += count;
+      }
+      arm();
+    }
+  } finally {
+    clearTimeout(timer);
+    if (stalled) throw new SourcePolicyError("TIMEOUT", "download stalled");
+  }
+}
+
 /**
  * Download to a temp file with streaming hashes, enforce size, verify expected
  * hashes, then atomically rename to `dest`. Never executes the file.
@@ -600,6 +651,8 @@ export async function downloadVerified(rawUrl, {
   onProgress = undefined,
   userAgent = USER_AGENT,
   idleTimeoutMs = undefined,
+  take = undefined,
+  onVerifying = undefined,
   partialPath = undefined,
   keepPartial = false,
   resumeFrom = null,
@@ -627,9 +680,12 @@ export async function downloadVerified(rawUrl, {
   }
   const requestHeaders = { ...headers };
   if (start > 0) requestHeaders.range = `bytes=${start}-`;
+  // A managed single-stream GET may acquire a cap mid-response. Keep its
+  // original total network budget when no renewable idle policy was requested.
+  const deadline = take && idleTimeoutMs === undefined ? performance.now() + timeoutMs : undefined;
   const response = await safeGet(rawUrl, {
     allowedHosts, timeoutMs, signal, resolver, requestImpl, userAgent,
-    headers: requestHeaders, streamingBody: idleTimeoutMs !== undefined,
+    headers: requestHeaders, streamingBody: idleTimeoutMs !== undefined || deadline !== undefined,
   });
   const { status, headers: responseHeaders, stream, finalUrl, chain } = response;
   let append = start > 0;
@@ -681,8 +737,6 @@ export async function downloadVerified(rawUrl, {
   };
   let bytes = start;
   let fh;
-  let idleTimer;
-  let idleError;
   const interrupt = () => stream.destroy?.();
   try {
     signal?.addEventListener("abort", interrupt, { once: true });
@@ -700,31 +754,17 @@ export async function downloadVerified(rawUrl, {
     } else {
       await fh.truncate(0);
     }
-    if (idleTimeoutMs !== undefined) {
-      idleTimer = setTimeout(() => {
-        idleError = new SourcePolicyError("TIMEOUT", "download stalled");
-        interrupt();
-      }, idleTimeoutMs);
-    }
-    for await (const chunk of stream) {
-      throwIfSourceAborted(signal);
-      if (!chunk.length) continue;
-      idleTimer?.refresh();
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size: expected.size, start })) {
       bytes += chunk.length;
-      if (bytes > maxBytes) throw new SourcePolicyError("RESPONSE_TOO_LARGE", `body exceeds ${maxBytes}`);
-      if (expected.size !== undefined && bytes > expected.size) {
-        throw new SourcePolicyError("SIZE_MISMATCH", `body exceeds expected ${expected.size}`);
-      }
       for (const d of Object.values(digests)) d.update(chunk);
       await fh.writeFile(chunk);
       if (onProgress) onProgress(bytes, expected.size);
     }
-    clearTimeout(idleTimer);
-    if (idleError) throw idleError;
     throwIfSourceAborted(signal);
     if (expected.size !== undefined && bytes !== expected.size) {
       throw new SourcePolicyError("SIZE_MISMATCH", `size ${bytes} != expected ${expected.size}`);
     }
+    onVerifying?.();
     const observed = {};
     for (const [algo, d] of Object.entries(digests)) observed[algo] = d.digest("hex");
     for (const [algo, want] of Object.entries(expected)) {
@@ -749,7 +789,7 @@ export async function downloadVerified(rawUrl, {
       resumedFrom: start, verifiedAt: new Date().toISOString(),
     };
   } catch (error) {
-    const e = idleError ?? (signal?.aborted ? abortError(signal) : error);
+    const e = signal?.aborted ? abortError(signal) : error;
     interrupt();
     if (fh) await fh.close().catch(() => {});
     if (keepPartial && bytes > 0 && !signal?.aborted) {
@@ -760,7 +800,6 @@ export async function downloadVerified(rawUrl, {
     }
     throw e;
   } finally {
-    clearTimeout(idleTimer);
     signal?.removeEventListener("abort", interrupt);
   }
 }

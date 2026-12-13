@@ -527,7 +527,7 @@ async function handleInstall(req, res, session, services, config, instance, inst
   const op = runOperation({
     services,
     kind: "components.install",
-    instanceId,
+    instanceId, remoteFile: true,
     run: ctx => runModrinth(prepared, ctx),
   });
   return send(res, 202, {
@@ -681,7 +681,7 @@ async function handleUpgrade(req, res, session, services, config, instance, inst
   const op = runOperation({
     services,
     kind: "components.upgrade",
-    instanceId,
+    instanceId, remoteFile: true,
     run: async ({ signal, progress, operationId }) => installFromResolved({
       services, dependencies: prepared.resolved.version.dependencies, instanceId, instanceRoot, kind: existing.kind,
       artifact: prepared.resolved.artifact,

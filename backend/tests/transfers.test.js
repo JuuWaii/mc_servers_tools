@@ -92,5 +92,45 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   const admin = (await request('owner')).body;
   assert.equal(admin.parallelism, 4);
   assert.equal(admin.canConfigure, true);
+  assert.equal(admin.canControlQueue, true);
+  assert.equal(reader.body.canControlQueue, false);
+  assert.equal(admin.limitKiBps, 0);
+  assert.equal((await request('reader', '/pause-all')).status, 403);
+  assert.equal((await request('limited', '/preferences', { limitKiBps: 12 })).status, 403);
+  assert.equal((await request('operator', '/preferences', { limitKiBps: 120 })).status, 403);
+  assert.equal((await request('owner', '/preferences', { limitKiBps: 12.5 })).status, 400);
+  assert.deepEqual((await request('owner', '/preferences', { limitKiBps: 777 })).body, { parallelism: 4, limitKiBps: 777 });
+  assert.equal((await request('reader')).body.limitKiBps, 777);
+
+  // Committing A and admin-only Java are ineligible. The scoped operator
+  // owns the private attempt, which is still invisible to the global owner.
+  assert.equal((await request('operator', '/pause-all')).body.changed, 1);
+  assert.equal((await request('operator')).body.items.find(i => i.id === 'private').batchPaused, true);
+  assert.equal((await request('limited', '/second/pause')).status, 200);
+  assert.equal((await request('owner', '/pause-all')).body.changed, 2);
+  assert.equal((await request('owner', '/pause-all')).body.changed, 0);
+  assert.equal((await request('limited', '/resume-all')).body.changed, 0);
+  assert.equal((await request('owner', '/resume-all')).body.changed, 2);
+  assert.equal((await request('limited')).body.items[0].state, 'paused');
+  assert.equal((await request('operator', '/resume-all')).body.changed, 1);
+  assert.equal((await request('limited', '/second/resume')).status, 200);
+  assert.equal((await request('limited', '/pause-all')).body.changed, 1);
+  const other = (await request('owner')).body;
+  assert.equal(other.items.find(i => i.id === 'second').batchPaused, false);
+  assert.doesNotMatch(JSON.stringify(other), /batchSession|sessionId|limited|private/);
+  assert.equal((await request('owner', '/resume-all')).body.changed, 0);
+  delete sessions.limited;
+  assert.equal((await request('limited', '/resume-all')).status, 401);
+  assert.equal((await request('owner', '/second/resume')).status, 200);
+
+  // Revoke during asynchronous persistence, before the atomic rename.
+  const original = center.store.write.bind(center.store);
+  center.store.write = (name, value, authorize) => original(name, value, () => {
+    delete sessions.owner;
+    authorize();
+  });
+  assert.equal((await request('owner', '/preferences', { limitKiBps: 0 })).status, 401);
+  assert.equal(center.limitKiBps, 777);
+  assert.equal((await center.store.read('preferences.json')).limitKiBps, 777);
   assert.deepEqual(admin.items.map(i => i.id), ['global', 'java', 'second', 'first']);
 });
