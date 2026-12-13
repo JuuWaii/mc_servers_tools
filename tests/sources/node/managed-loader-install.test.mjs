@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -10,6 +10,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
 import { InstallerDiagnostics } from '../../../backend/sources/installer-diagnostics.mjs';
 import { executeManagedInstaller, installManagedLoader, publicInstallerError, preferredLoaderBuild, registeredLoaderJava } from '../../../backend/sources/managed-loader.mjs';
+import { artifactPath, removeCached } from '../../../backend/sources/cache.mjs';
+import { downloadCoreArtifact } from '../../../backend/sources/core-library.mjs';
+import { fixture as transferFixture, data, MiB, resolver, waitFor } from '../transfer-fixture.mjs';
 import { handle } from '../../../backend/sources/routes.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -18,9 +21,15 @@ const argfile = 'test argfile, never executed\n';
 const shim = 'test shim, never executed\n';
 const installerBytes = 'test installer, never executed\n';
 
-async function fixture(t, source) {
+const serverBytes = Buffer.from('synthetic vanilla server, never executed');
+const sha1 = bytes => createHash('sha1').update(bytes).digest('hex');
+
+async function fixture(t, source, server = serverBytes) {
   const dataDir = await mkdtemp(join(await realpath(tmpdir()), 'mc001-managed-loader-source-'));
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  t.after(async () => {
+    await removeCached(join(dataDir, 'cache', 'artifacts'), sha(server));
+    await rm(dataDir, { recursive: true, force: true });
+  });
   const root = join(dataDir, 'instance');
   const java = join(dataDir, 'jdk', 'bin', 'java');
   await mkdir(root);
@@ -32,6 +41,7 @@ async function fixture(t, source) {
   const official = managedLoaderSpec(source, '26.3');
   const spec = {
     ...official,
+    vanilla: { size: server.length, sha1: sha1(server), sha256: sha(server) },
     installerSize: Buffer.byteLength(installerBytes),
     installerSha256: sha(installerBytes),
     argsSha256: sha(argfile),
@@ -58,11 +68,23 @@ async function fixture(t, source) {
       return run({ ownerToken: 'test-lock' });
     } },
   };
+  const cacheRoot = join(dataDir, 'cache', 'artifacts');
+  const blob = artifactPath(cacheRoot, sha(server));
   const options = {
     services, dataDir, instanceId, root, spec, artifact, operationId: 'operation-one',
     reviewedJava: registeredLoaderJava(services, instanceId, spec.javaMajor),
     beginCommit: () => calls.push('commit'),
     downloadImpl: async ({ artifact: download, onProgress }) => {
+      if (download.source === 'mojang') {
+        calls.push('server');
+        assert.deepEqual(download.hashes, { sha1: sha1(server), sha256: sha(server) });
+        assert.equal(download.size, server.length);
+        assert.equal(download.url, 'https://piston-data.mojang.com/v1/objects/' + sha1(server) + '/server.jar');
+        await mkdir(dirname(blob), { recursive: true });
+        await writeFile(blob, server, { mode: 0o444, flag: 'wx' });
+        onProgress(server.length, server.length, 3);
+        return { cachePath: blob, size: server.length, hashes: download.hashes, sha256: sha(server), finalUrl: download.url, verified: true };
+      }
       onProgress(spec.installerSize, spec.installerSize, 2);
       assert.deepEqual(download.hashes, { sha1: spec.installerSha1, sha256: spec.installerSha256 });
       assert.equal(download.size, spec.installerSize);
@@ -74,6 +96,10 @@ async function fixture(t, source) {
       calls.push('execute');
       assert.equal(launcher, java);
       assert.equal(await readFile(installer, 'utf8'), installerBytes);
+      const input = join(work, spec.serverJarPath);
+      assert.deepEqual(await readFile(input), server);
+      assert.notEqual((await lstat(input)).ino, (await lstat(blob)).ino);
+      assert.equal((await lstat(input)).mode & 0o222, 0);
       const args = join(work, spec.argsFile);
       await mkdir(dirname(args), { recursive: true });
       await writeFile(args, argfile);
@@ -91,7 +117,7 @@ async function fixture(t, source) {
     await assert.rejects(readFile(join(root, '.mc-core.json')), { code: 'ENOENT' });
     await stageEmpty();
   };
-  return { root, target, options, calls, receipts, stageEmpty, destEmpty, binding, instance };
+  return { root, target, options, calls, blob, cacheRoot, receipts, stageEmpty, destEmpty, binding, instance };
 }
 
 for (const source of ['forge', 'neoforge']) {
@@ -100,17 +126,20 @@ for (const source of ['forge', 'neoforge']) {
     const { spec } = options;
     const updates = [];
     assert.deepEqual(await installManagedLoader({ ...options, progress: p => updates.push(p) }), { status: 'installed' });
-    assert.deepEqual(updates.map(p => p.phase), ['download', 'download', 'verifying-installer', 'installing', 'checking-libraries', 'publishing', 'installed']);
+    assert.deepEqual(updates.map(p => p.phase), ['download', 'download', 'verifying-installer', 'downloading', 'downloading', 'checking-libraries', 'installing', 'checking-libraries', 'publishing', 'installed']);
     assert.equal(updates[1].bytes, spec.installerSize);
     assert.equal(updates[1].attempt, 2);
-    for (const update of updates.slice(2, -1)) {
+    assert.equal(updates[3].total, serverBytes.length);
+    assert.equal(updates[4].bytes, serverBytes.length);
+    assert.equal(updates[4].attempt, 3);
+    for (const update of updates.slice(2, -1).filter(p => p.phase !== 'downloading')) {
       assert.deepEqual([update.done, update.total, update.bytes, update.attempt], [0, 0, 0, 0]);
     }
-    assert.deepEqual(calls, ['download', 'probe', 'execute', 'lock', 'commit', 'receipt']);
+    assert.deepEqual(calls, ['download', 'server', 'probe', 'execute', 'lock', 'commit', 'receipt']);
     const manifestBytes = await readFile(join(root, MANAGED_LOADER_MANIFEST));
     const manifest = JSON.parse(manifestBytes);
     assert.deepEqual(Object.keys(manifest), ['schemaVersion', 'source', 'gameVersion', 'loaderVersion', 'javaMajor', 'argsFile', 'files']);
-    const expected = [spec.argsFile, 'libraries/example/sample.jar', ...(spec.shim ? [spec.shim.path] : [])].sort();
+    const expected = [spec.argsFile, spec.serverJarPath, 'libraries/example/sample.jar', ...(spec.shim ? [spec.shim.path] : [])].sort();
     assert.deepEqual(manifest.files.map(file => file.path), expected);
     for (const file of manifest.files) {
       const data = await readFile(join(spec.shim ? root : target, file.path));
@@ -135,6 +164,137 @@ for (const source of ['forge', 'neoforge']) {
     await assert.rejects(installManagedLoader(options), { code: 'INSTALLER_TARGET_OCCUPIED' });
   });
 }
+
+test('both reviewed installers share Mojang bytes but require distinct profile paths', () => {
+  for (const [provider, name] of [['forge', 'server-26.3-bundled.jar'], ['neoforge', 'server-26.3.jar']]) {
+    const spec = managedLoaderSpec(provider, '26.3');
+    assert.deepEqual(spec.vanilla, {
+      size: 62294556, sha1: '33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c',
+      sha256: 'd052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64',
+    });
+    assert.equal(spec.serverJarPath, 'libraries/net/minecraft/server/26.3/' + name);
+    assert.ok(Object.isFrozen(spec.vanilla));
+  }
+});
+
+test('managed installation uses real range requests, resumes a cut and reuses the cached server after installer failure', async t => {
+  const network = await transferFixture(t, { size: data.length, delay: 2, policy: n => n === 0 ? { cut: MiB } : {} });
+  await network.center.configure({ parallelism: 4 });
+  const { options, blob, destEmpty, receipts } = await fixture(t, 'neoforge', data);
+  const task = network.task(network.center, 'core.installer.install', instanceId);
+  const reports = [];
+  let serverRequests = 0;
+  const downloadImpl = request => {
+    if (request.artifact.source !== 'mojang') return options.downloadImpl(request);
+    serverRequests++;
+    assert.equal(request.signal, task.options.signal);
+    assert.deepEqual(request.allowedHosts, ['piston-data.mojang.com']);
+    assert.equal(request.artifact.fileName, 'minecraft-server-26.3.jar');
+    assert.equal(request.artifact.sha256, network.sha256);
+    return downloadCoreArtifact({ ...request, resolver, requestImpl: network.requestImpl, retryDelayMs: 1 });
+  };
+  await assert.rejects(installManagedLoader({ ...options, downloadImpl, signal: task.options.signal,
+    progress: p => { task.op.progress = p; reports.push(p); },
+    runInstaller: async args => {
+      await options.runInstaller(args);
+      throw new Error('simulated later dependency failure');
+    },
+  }), /simulated later dependency failure/);
+  await destEmpty();
+  assert.equal(receipts.length, 0);
+  assert.equal(network.peak(), 4);
+  assert.ok(network.requests.some(req => req.start > 0 && req.start <= MiB && req.guard === '"release1"'));
+  // The loopback server counts queued writes too. A cut may discard its
+  // last chunk before the client receives it, but must not replay the prefix.
+  assert.ok(network.sent() >= network.size && network.sent() < network.size + MiB);
+  assert.equal(task.view().label, 'minecraft-server-26.3.jar');
+  assert.ok(reports.some(p => p.phase === 'downloading' && p.bytes > 0 && p.total === network.size));
+  assert.doesNotMatch(JSON.stringify(reports), /https|private|cache|loader-staging/);
+  assert.equal((await lstat(blob)).mode & 0o222, 0);
+  const count = network.requests.length;
+  await installManagedLoader({ ...options, downloadImpl });
+  assert.equal(serverRequests, 1);
+  assert.equal(network.requests.length, count);
+  assert.equal(receipts.length, 1);
+  assert.equal(sha(await readFile(blob)), network.sha256);
+  t.diagnostic(JSON.stringify({ lanes: network.peak(), requests: count, size: network.size, sent: network.sent(), retryBytes: 0 }));
+});
+
+test('cancelling the actual server transfer discards partial data and never starts the installer', async t => {
+  const network = await transferFixture(t, { size: data.length, delay: 4 });
+  const { options, calls, destEmpty, blob } = await fixture(t, 'forge', data);
+  const task = network.task(network.center, 'core.installer.install', instanceId);
+  const result = assert.rejects(installManagedLoader({ ...options, signal: task.options.signal,
+    downloadImpl: request => request.artifact.source !== 'mojang' ? options.downloadImpl(request)
+      : downloadCoreArtifact({ ...request, resolver, requestImpl: network.requestImpl }),
+  }), e => publicInstallerError(e).code === 'CANCELLED');
+  await waitFor(() => task.view().bytes > 65536);
+  assert.equal(task.view().resumable, true);
+  assert.equal(task.view().pausable, true);
+  task.op.controller.abort();
+  await result;
+  assert.deepEqual(await network.leftovers(), []);
+  await assert.rejects(lstat(blob), { code: 'ENOENT' });
+  assert.deepEqual(calls, ['download']);
+  await destEmpty();
+});
+
+test('existing vanilla library blob is verified without redownloading or trusting the cache name', async t => {
+  const { options, blob, calls, destEmpty } = await fixture(t, 'forge');
+  await mkdir(dirname(blob), { recursive: true });
+  await writeFile(blob, Buffer.alloc(serverBytes.length, 'x'), { mode: 0o444 });
+  await assert.rejects(installManagedLoader(options), { code: 'INSTALLER_INTEGRITY_FAILED' });
+  await destEmpty();
+  await rm(blob);
+  await symlink(join(options.dataDir, 'cached-installer'), blob);
+  await assert.rejects(installManagedLoader(options), { code: 'HASH_MISMATCH' });
+  await destEmpty();
+  await rm(blob);
+  await writeFile(blob, serverBytes, { mode: 0o444 });
+  const wrongPin = { ...options.spec, vanilla: { ...options.spec.vanilla, sha1: '0'.repeat(40) } };
+  await assert.rejects(installManagedLoader({ ...options, spec: wrongPin }), { code: 'INSTALLER_INTEGRITY_FAILED' });
+  await destEmpty();
+  assert.ok(!calls.includes('execute'));
+  assert.deepEqual(await installManagedLoader(options), { status: 'installed' });
+  assert.ok(!calls.includes('server'));
+  assert.equal(sha(await readFile(blob)), options.spec.vanilla.sha256);
+});
+
+test('a manipulated server JAR or missing input after the installer never enters the sealed launch tree', async t => {
+  const { options, blob, destEmpty, receipts } = await fixture(t, 'neoforge');
+  for (const remove of [false, true]) {
+    await assert.rejects(installManagedLoader({ ...options, runInstaller: async args => {
+      await options.runInstaller(args);
+      const path = join(args.work, options.spec.serverJarPath);
+      await rm(path);
+      if (!remove) await writeFile(path, Buffer.alloc(serverBytes.length, 'y'));
+    } }), { code: 'INSTALLER_INTEGRITY_FAILED' });
+    assert.deepEqual(await readFile(blob), serverBytes);
+    await destEmpty();
+    assert.equal(receipts.length, 0);
+  }
+});
+
+test('rejected server download and stale Java binding never start a second downloader or leak diagnostics', async t => {
+  const { options, binding, calls, destEmpty } = await fixture(t, 'forge');
+  const run = server => installManagedLoader({ ...options, downloadImpl: req =>
+    req.artifact.source === 'mojang' ? server(req) : options.downloadImpl(req) });
+  await assert.rejects(run(() => {
+    throw Object.assign(new Error('https://example.invalid/?private=token'), { code: 'NETWORK_ERROR' });
+  }), e => {
+    const failure = publicInstallerError(e);
+    assert.equal(failure.code, 'INSTALLER_DEPENDENCY_DOWNLOAD_FAILED');
+    assert.doesNotMatch(failure.message, /private|token|https/);
+    return true;
+  });
+  await destEmpty();
+  await assert.rejects(run(async req => {
+    binding.id = 'rebound';
+    return options.downloadImpl(req);
+  }), { code: 'INSTALLER_JAVA_REQUIRED' });
+  assert.ok(!calls.includes('execute'));
+  await destEmpty();
+});
 
 test('refuses modified argfiles and output links before publishing', async (t) => {
   const { options, receipts, destEmpty } = await fixture(t, 'neoforge');
@@ -186,7 +346,7 @@ for (const source of ['forge', 'neoforge']) {
     await writeFile(join(root, 'server.properties'), 'server-ip=127.0.0.1');
     options.services.coreReceipts.commitCoreInstall = async () => { throw new Error('database failure'); };
     await assert.rejects(installManagedLoader(options), /database failure/);
-    assert.deepEqual(calls, ['download', 'probe', 'execute', 'lock', 'commit']);
+    assert.deepEqual(calls, ['download', 'server', 'probe', 'execute', 'lock', 'commit']);
     await destEmpty();
     assert.equal(await readFile(join(root, 'server.properties'), 'utf8'), 'server-ip=127.0.0.1');
     await assert.rejects(readdir(join(root, 'libraries')), { code: 'ENOENT' });
@@ -211,7 +371,7 @@ test('cancelled install leaves no receipt or instance artifact', async (t) => {
     await runInstaller(args);
     controller.abort();
   } }), { name: 'AbortError' });
-  assert.deepEqual(calls, ['download', 'probe', 'execute']);
+  assert.deepEqual(calls, ['download', 'server', 'probe', 'execute']);
   assert.equal(receipts.length, 0);
   await destEmpty();
 });
@@ -334,7 +494,7 @@ test('installer failure does not execute twice, publish files or keep staging', 
     calls.push('execute');
     throw new Error('synthetic');
   } }), /synthetic/);
-  assert.deepEqual(calls, ['download', 'probe', 'execute']);
+  assert.deepEqual(calls, ['download', 'server', 'probe', 'execute']);
   assert.equal(receipts.length, 0);
   await destEmpty();
 });

@@ -6,10 +6,11 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, basename } from 'node:path';
 
-import { fsyncDir, fsyncTree, writeFileDurable } from '../imports/durable.mjs';
+import { copyFileDurable, fsyncDir, fsyncTree, writeFileDurable } from '../imports/durable.mjs';
 import { assertNativeJava, buildJavaEnv, probeJava, resolveJavaExecutable } from '../runtime/java.js';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
-import { downloadArtifact } from './download.mjs';
+import { downloadCoreArtifact } from './core-library.mjs';
+import { fetchLoaderServer } from './loader-server.mjs';
 import { InstallerDiagnostics, INSTALLER_GUIDANCE } from './installer-diagnostics.mjs';
 
 const MAX_INSTALL_MS = 10 * 60 * 1000;
@@ -46,7 +47,7 @@ export class ManagedLoaderError extends Error {
 export function publicInstallerError(error) {
   if (error instanceof ManagedLoaderError) return error;
   const code = error?.code;
-  if (code === 'CANCELED' || code === 'CANCELLED') return new ManagedLoaderError('CANCELLED', '安装已取消');
+  if (code === 'CANCELED' || code === 'CANCELLED' || error?.name === 'AbortError') return new ManagedLoaderError('CANCELLED', '安装已取消');
   if (['ENOSPC', 'EDQUOT'].includes(code)) return diagnostic('INSTALLER_DISK_FULL');
   if (['EACCES', 'EROFS', 'EPERM'].includes(code)) return diagnostic('INSTALLER_PERMISSION_DENIED');
   if (['HASH_MISMATCH', 'SIZE_MISMATCH', 'RANGE_INVALID', 'PARTIAL_INVALID'].includes(code)) {
@@ -103,7 +104,7 @@ function sameFile(a, b) {
     a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-async function hashRegularFile(path, signal, maxBytes = MAX_FILE_BYTES) {
+async function hashRegularFile(path, signal, maxBytes = MAX_FILE_BYTES, expectedSha1) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = await file.stat();
@@ -112,13 +113,55 @@ async function hashRegularFile(path, signal, maxBytes = MAX_FILE_BYTES) {
       fail('INSTALLER_LAYOUT_INVALID', '安装产物包含不受支持的文件');
     }
     const hash = createHash('sha256');
-    for await (const chunk of file.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+    const upstream = expectedSha1 && createHash('sha1');
+    for await (const chunk of file.createReadStream({ autoClose: false, signal })) {
+      hash.update(chunk);
+      upstream?.update(chunk);
+    }
+    if (upstream && upstream.digest('hex') !== expectedSha1) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
     const after = await file.stat();
     if (!sameFile(before, after) || !sameFile(after, await lstat(path))) {
       fail('INSTALLER_LAYOUT_CHANGED', '安装产物在校验时变化');
     }
     return { size: before.size, sha256: hash.digest('hex') };
   } finally { await file.close(); }
+}
+
+async function prepareServerInput({ managerRoot, spec, work, signal, downloadImpl, progress, stage }) {
+  let cachePath;
+  try {
+    cachePath = await fetchLoaderServer({ managerRoot, spec, signal, downloadImpl, progress });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (['DNS_FAILED', 'TIMEOUT', 'NETWORK_ERROR', 'HTTP_ERROR', 'DOWNLOAD_FAILED'].includes(error.code)) {
+      fail('INSTALLER_DEPENDENCY_DOWNLOAD_FAILED', '下载 Mojang 原版服务端失败，请检查网络后重新确认安装。');
+    }
+    throw error;
+  }
+  signal?.throwIfAborted();
+  stage('checking-libraries');
+  await requireDirectory(work);
+  // install_profile.json selects this path. Only the two fixed release
+  // layouts are accepted. Refuse any pre-existing directory or leaf.
+  const directory = 'libraries/net/minecraft/server/' + spec.gameVersion;
+  const leaf = 'server-' + spec.gameVersion + (spec.source === 'forge' ? '-bundled.jar' : '.jar');
+  if (spec.serverJarPath !== directory + '/' + leaf || !/^\d+\.\d+$/.test(spec.gameVersion)) {
+    throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+  }
+  let parent = work;
+  for (const component of directory.split('/')) {
+    parent = join(parent, component);
+    await mkdir(parent, { mode: 0o700 });
+  }
+  await requireDirectory(parent);
+  const dest = join(parent, leaf);
+  const copied = await copyFileDurable(cachePath, dest, { signal, mode: 0o400 });
+  const verified = await hashRegularFile(dest, signal, spec.vanilla.size, spec.vanilla.sha1);
+  if (copied.sha256 !== spec.vanilla.sha256 || verified.sha256 !== spec.vanilla.sha256 || verified.size !== spec.vanilla.size) {
+    throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+  }
+  signal?.throwIfAborted();
+  return verified;
 }
 
 function sandboxProfile(job) {
@@ -305,7 +348,7 @@ function coreMetadata(spec, artifact, seal) {
 export async function installManagedLoader({
   services, dataDir, instanceId, root, spec, artifact, reviewedJava, operationId, beginCommit,
   signal, progress, commitWarning,
-  downloadImpl = downloadArtifact, runInstaller = executeManagedInstaller, probeImpl = probeJava,
+  downloadImpl = downloadCoreArtifact, runInstaller = executeManagedInstaller, probeImpl = probeJava,
 }) {
   if (!installerMatchesRelease(artifact, spec)) fail('INSTALLER_PLAN_STALE', '官方安装器信息已变化');
   if (!services.coreReceipts || typeof beginCommit !== 'function') fail('INSTALLER_SERVICES_UNAVAILABLE', '安装服务不可用');
@@ -353,6 +396,11 @@ export async function installManagedLoader({
       }
       return selected;
     };
+    checkedJava();
+    const installerIdentity = await lstat(installer);
+    const vanilla = await prepareServerInput({ managerRoot, spec, work, signal, downloadImpl, progress, stage });
+    signal?.throwIfAborted();
+    if (!sameFile(installerIdentity, await lstat(installer))) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
     const { java, arch, version, vendor } = checkedJava();
     const javaIdentity = await lstat(java);
     const actual = probeImpl(java);
@@ -361,6 +409,7 @@ export async function installManagedLoader({
         !sameFile(javaIdentity, await lstat(java))) {
       fail('INSTALLER_JAVA_REQUIRED', '实际 Java 启动器的版本或架构与登记信息不一致');
     }
+    signal?.throwIfAborted();
     stage('installing');
     await runInstaller({ job, work, java, installer, signal });
     signal?.throwIfAborted();
@@ -371,6 +420,10 @@ export async function installManagedLoader({
     if (spec.shim) await rename(join(work, spec.shim.path), join(payload, spec.shim.path));
 
     const files = await publishableFiles(payload, spec, signal);
+    const server = files.find(file => file.path === spec.serverJarPath);
+    if (server?.sha256 !== vanilla.sha256 || server.size !== vanilla.size) {
+      throw diagnostic('INSTALLER_INTEGRITY_FAILED');
+    }
     const manifest = {
       schemaVersion: 1, source: spec.source, gameVersion: spec.gameVersion, loaderVersion: spec.build,
       javaMajor: spec.javaMajor, argsFile: spec.argsFile, files,
