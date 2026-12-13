@@ -158,6 +158,7 @@ export interface Capabilities {
   events: { sse: boolean; replay: boolean; topics: boolean };
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
+  fabricAudit?: boolean;
   marketplace?: boolean;
   downloadSources?: boolean;
   logs: boolean;
@@ -412,6 +413,24 @@ export interface ComponentRecord {
   removalRevision?: string;
   removalPending?: boolean;
   [key: string]: unknown;
+}
+
+export interface FabricIssue {
+  kind: "missing" | "duplicate" | "client-only" | "breaks" | "version" | "uncertain";
+  modId: string;
+  dependency?: string;
+  required?: string;
+  found?: string;
+}
+
+export interface FabricAudit {
+  scanned: number;
+  recognized: number;
+  skipped: number;
+  nested: number;
+  incomplete: boolean;
+  issuesTotal: number;
+  issues: FabricIssue[];
 }
 
 export interface ComponentsResponse {

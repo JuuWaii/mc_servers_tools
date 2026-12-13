@@ -34,6 +34,7 @@ import type {
   JavaBindingResponse,
   PreflightResponse,
   ComponentsResponse,
+  FabricAudit,
   ImportedComponentInventory,
   ImportInboxResponse,
   ImportInspectResponse,
@@ -690,6 +691,12 @@ export class ApiClient {
       method: "PATCH",
       headers: { "If-Match": etag },
       body: JSON.stringify({ changes }),
+    });
+  }
+
+  auditFabricMods(instanceId: string, signal: AbortSignal): Promise<{ audit: FabricAudit }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/fabric-audit`, {
+      method: "POST", body: "{}", signal, cache: "no-store", redirect: "error",
     });
   }
 
