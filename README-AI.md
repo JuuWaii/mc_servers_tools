@@ -9,7 +9,7 @@
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
 | 原生轻量看板、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
 | 本机换包比较与文件选择 | [只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
-| 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
+| 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[资源库续传](backend/sources/resume-library.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表、续传与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
 | 开服限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |
 | 访客临时看板与邀请 | [入口和专用 Worker](frontend/src/features/watch)、[授权](backend/auth/watch.js)、[HTTP 约定](docs/WATCH_API.md) | [接口测试](backend/tests/watch-http.test.js)、[独立浏览器](tests/ui/watch.mjs) |
 | 页面、路由、请求与错误反馈 | [应用入口](frontend/src/app/App.tsx)、[功能页面](frontend/src/features)、[API 客户端](frontend/src/api) | 前端 Vitest 与生产构建 |
@@ -112,6 +112,8 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 ## 下载验证
 
 - [整合包小文件缓存](backend/sources/pack-cache.mjs) 默认关闭。沿用 [连接复用](backend/sources/loader-connections.mjs) 的来源边界。命中必须复核目标文件及摘要，独立复制到实例，继续执行授权和队列约束。`reusedBytes` 进入整包进度，不得进入网络速度。修改后运行 [缓存测试](tests/sources/node/pack-cache.test.mjs) 和 [下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，覆盖未启用、重启、损坏、暂停、清理和并发。
+
+资源库断点仅在返回 `resumeKind` 时提供原地续传。先核对官方发布信息，再由用户确认。提交时重新核对会话、版本、传输键和断点状态。不能从标签重建安装参数，不能重放旧账号权限。需要回归「下载一部分 → 退出后台 → 查看断点 → 取消核对 → 再次核对并续传 → 整包校验」，同时验证过期、并发、旧版本、实例范围限制和官方文件摘要变化。
 
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
 
