@@ -137,12 +137,13 @@ test('pool rejects credentialed or unreviewed requests and refuses an actual mis
 test('a cut on a reused TLS connection resumes only the failed library and closes the plan', async t => {
   const firstBytes = Buffer.from('verified');
   const next = Buffer.alloc(128 * 1024, 91);
+  let cut;
   const { root, requests, sockets } = await fixture(t, (req, res, n) => {
     if (n === 1) return res.end(firstBytes);
     if (n === 2) {
       res.writeHead(200, { 'content-length': next.length });
+      cut = res;
       res.write(next.subarray(0, 4096));
-      setTimeout(() => res.destroy(), 40);
       return;
     }
     const start = Number(req.headers.range?.match(/^bytes=(\d+)-$/)?.[1]);
@@ -154,7 +155,13 @@ test('a cut on a reused TLS connection resumes only the failed library and close
   await mkdir(work, { recursive: true });
   const entries = await prepareLoaderLibraries({
     managerRoot: root, job, work, spec: managedLoaderSpec('neoforge', '26.3'), resolver: resolve,
+    // Synchronize on an actual write. Slow I/O or a busy event loop must
+    // not change the prefix this test intentionally interrupts.
+    progress({ libraryIndex, bytes, attempt }) {
+      if (libraryIndex === 2 && attempt === 1 && bytes === firstBytes.length + 4096) cut.destroy();
+    },
   }, [pin('first', firstBytes), pin('second', next)]);
+  assert.equal(requests[2]?.headers.range, 'bytes=4096-');
   assert.deepEqual(await readFile(join(work, entries[1].path)), next);
   assert.equal(requests.length, 3);
   assert.equal(requests[0].socket, requests[1].socket);
@@ -307,12 +314,13 @@ test('a cut on the next mod retries only that body and leaves the verified file 
   const large = Buffer.alloc(128 * 1024, 76);
   const first = mod('ready', start);
   const next = mod('second', large);
+  let cut;
   const { root, requests, sockets } = await fixture(t, (req, res, n) => {
     if (n === 1) return res.end(start);
     if (n === 2) {
       res.writeHead(200, { 'content-length': large.length });
+      cut = res;
       res.write(large.subarray(0, 8192));
-      setTimeout(() => res.destroy(), 70);
       return;
     }
     if (req.headers.range !== 'bytes=8192-') return res.writeHead(400).end();
@@ -324,6 +332,9 @@ test('a cut on the next mod retries only that body and leaves the verified file 
     dest: join(root, label), allowedHosts: [packHost], size: file.size, adaptive: true,
     hashes: { sha512: file.sha512 }, requestImpl: pool.requestFor(file),
     resolver: resolve, retryDelayMs: 1,
+    onProgress(bytes, _, attempt) {
+      if (file === next && attempt === 1 && bytes === 8192) cut.destroy();
+    },
   });
   try {
     assert.equal((await receive(first, 'ready.jar')).attempts, 1);
@@ -333,7 +344,39 @@ test('a cut on the next mod retries only that body and leaves the verified file 
     assert.notEqual(requests[1].socket, requests[2].socket);
     assert.equal(requests[1].url, requests[2].url);
     assert.deepEqual(await readFile(join(root, 'ready.jar')), start);
+    assert.equal(requests[2].headers.range, 'bytes=8192-');
     assert.deepEqual(await readFile(join(root, 'second.jar')), large);
+  } finally {
+    pool.close();
+  }
+  assert.ok(sockets.every(socket => socket.destroyed));
+});
+
+test('an interrupted next mod before the first write retries from zero on a fresh connection', async t => {
+  const data = Buffer.from('complete');
+  const files = [mod('ready', data), mod('retry', data)];
+  const { root, requests, sockets } = await fixture(t, (_req, res, n) => {
+    if (n === 2) return res.destroy();
+    res.end(data);
+  });
+  const pool = new PackConnections(files);
+  try {
+    for (const [index, file] of files.entries()) {
+      const dest = join(root, index + '.jar');
+      const result = await downloadWithRetries(file.downloads[0], {
+        dest, allowedHosts: [packHost], size: file.size, adaptive: true,
+        hashes: { sha512: file.sha512 }, requestImpl: pool.requestFor(file),
+        resolver: resolve, retryDelayMs: 1,
+      });
+      assert.equal(result.attempts, index + 1);
+      assert.deepEqual(await readFile(dest), data);
+    }
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0].socket, requests[1].socket);
+    assert.notEqual(requests[1].socket, requests[2].socket);
+    assert.equal(requests[1].url, requests[2].url);
+    assert.equal(requests[2].headers.range, undefined);
+    assert.deepEqual(await readFile(join(root, '0.jar')), data);
   } finally {
     pool.close();
   }
