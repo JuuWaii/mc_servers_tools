@@ -156,7 +156,9 @@ it("separates installer bytes and dependency work, requires fresh trust after fa
   const running = { id: "first", instanceId: "fixture-a", kind: installKind, state: "running" };
   const counts = { done: 1048576, bytes: 1048576, total: 1048576 };
   installCore.mockResolvedValueOnce({ operation: { ...running, progress: { ...counts, phase: "download" } } });
-  getOperation.mockResolvedValueOnce({ operation: { ...running, progress: { ...counts, phase: "installing" } } })
+  getOperation.mockResolvedValueOnce({ operation: { ...running, progress: {
+    ...counts, phase: "downloading", total: 2097152,
+  } } }).mockResolvedValueOnce({ operation: { ...running, progress: { ...counts, phase: "installing" } } })
     .mockResolvedValueOnce({ operation: { ...running, state: "failed", error: {
       code: "INSTALLER_DEPENDENCY_DOWNLOAD_FAILED", message: "private https://example.invalid/?key=secret",
     } } });
@@ -165,6 +167,8 @@ it("separates installer bytes and dependency work, requires fresh trust after fa
   await user.click(trust());
   await user.click(run);
   expect(screen.getByText(/正在下载官方安装器/)).toHaveTextContent("100%");
+  const server = await screen.findByText(/正在下载 Mojang 原版服务端/, {}, { timeout: 2000 });
+  expect(server).toHaveTextContent("50% · 1.0 MiB / 2.0 MiB");
   const phase = await screen.findByText(/正在运行官方安装器并准备依赖/, {}, { timeout: 2000 });
   expect(phase).not.toHaveTextContent(/%|1048576|MiB/);
   expect(run).toBeDisabled();
@@ -173,7 +177,7 @@ it("separates installer bytes and dependency work, requires fresh trust after fa
   expect(trust()).not.toBeChecked();
   expect(run).toBeDisabled();
   expect(installCore).toHaveBeenCalledTimes(1);
-  expect(getOperation).toHaveBeenCalledTimes(2);
+  expect(getOperation).toHaveBeenCalledTimes(3);
   expect(onNotify).not.toHaveBeenCalled();
   await user.click(trust());
   expect(run).toBeEnabled();

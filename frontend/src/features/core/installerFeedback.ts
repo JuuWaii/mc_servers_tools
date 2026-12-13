@@ -2,6 +2,7 @@
 // core panel, including when connected to a backend that returns raw exit text.
 const installerStages: Record<string, string> = {
   download: "正在下载官方安装器",
+  downloading: "正在下载 Mojang 原版服务端",
   "verifying-installer": "正在校验安装器和 Java",
   installing: "正在运行官方安装器并准备依赖，可能需要几分钟",
   "checking-libraries": "正在校验依赖和启动文件",

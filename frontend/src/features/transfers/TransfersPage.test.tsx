@@ -25,6 +25,17 @@ const button = (name: string) => screen.getByRole("button", { name });
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+it("distinguishes the installer and the Mojang input without labelling other downloads", async () => {
+  show(client([
+    transfer({ id: "one", label: "forge.jar", kind: "core.installer.install" }),
+    transfer({ id: "two", label: "minecraft-server-26.3.jar", phase: "downloading", kind: "core.installer.install" }),
+    transfer({ id: "three", phase: "downloading", kind: "core.install" }),
+  ]));
+  expect(await screen.findByText("正在下载官方安装器")).toBeVisible();
+  expect(screen.getByText("正在下载 Mojang 原版服务端")).toBeVisible();
+  expect(screen.getByText("正在下载")).toBeVisible();
+});
+
 it("shows measured rate, ETA, file count, fallback and byte progress separately", async () => {
   show(client([transfer({ kind: "import.commit", instanceName: null, label: null, attempt: 3,
     files: { completed: 5, total: 11 }, fallback: "limit", connections: 1 })]));

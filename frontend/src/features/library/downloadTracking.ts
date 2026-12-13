@@ -12,7 +12,7 @@ export function downloadSize(bytes: number) {
 }
 
 export function transferText(progress: OperationRecord["progress"]) {
-  if (progress?.phase !== "download") return "";
+  if (progress?.phase !== "download" && progress?.phase !== "downloading") return "";
   const bytes = progress.bytes ?? progress.done;
   if (bytes == null) return "";
   const total = progress.total ?? 0;

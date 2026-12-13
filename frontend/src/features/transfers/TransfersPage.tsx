@@ -42,6 +42,10 @@ function remaining(seconds: number) {
 function status(item: Transfer) {
   if (item.state === "processing" && item.phase === "installing" && item.kind === "core.installer.install") return "安装器正在准备依赖";
   if (item.state === "processing" && item.phase && Object.hasOwn(phases, item.phase)) return phases[item.phase];
+  if (item.state === "downloading" && item.kind === "core.installer.install") {
+    if (item.phase === "downloading") return "正在下载 Mojang 原版服务端";
+    if (item.phase === "download") return "正在下载官方安装器";
+  }
   if (item.state === "downloading" && item.phase === "pack-download") return "正在下载整合包";
   if (item.state === "downloading" && item.files) return "正在下载包内文件";
   return states[item.state];

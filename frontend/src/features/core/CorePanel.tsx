@@ -292,7 +292,7 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
           {!stopped ? <Banner tone="warning">实例不是 stopped：安装会被后端拒绝，请先停服（不做热安装）。</Banner> : null}
           {executeInstaller ? (
             <>
-              <Banner tone="info">此步骤会运行官方安装器、下载所需库并准备服务端文件。准备完成后可继续进行启动检查。</Banner>
+              <Banner tone="info">方屿先校验并复用已下载的 Mojang 原版服务端。需要下载时，可在下载中心暂停或继续。随后会运行官方安装器，准备其他依赖。</Banner>
               {installerBlocker ? <Banner tone="warning">{installerBlocker}</Banner> : null}
             </>
           ) : plan.executable ? (
