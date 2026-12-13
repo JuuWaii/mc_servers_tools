@@ -66,7 +66,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
         guard installed != nil else { stage = .failed(.invalid); return }
         task = Task { [weak self] in
             let result: Stage
-            do { result = .available(try await MacRelease.latest()) }
+            do { result = .available(try await MacUpdateFeed.shared.current()) }
             catch { result = .failed(error as? UpdateFailure ?? .offline) }
             guard !Task.isCancelled, let self else { return }
             self.stage = result
@@ -154,7 +154,7 @@ private struct UpdateView: View {
                         Image(systemName: "externaldrive").foregroundStyle(.secondary)
                         Text(verbatim: item.fileName).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.82)
                         Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                        Text(item.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "发行校验表")
                             .foregroundStyle(.secondary)
                     }
                     Divider()

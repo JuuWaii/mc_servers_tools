@@ -40,6 +40,51 @@ private final class Stub: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class SharedQuotaStub: URLProtocol {
+    static let base = MacRelease.project + "/releases/download/v0.4.10/SHA256SUMS"
+    static let cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/1477976427/1c0ffbee-1551-4bed-939e-23ecfaaf2403?name=SHA256SUMS"
+    static let arm = String(validHash.dropFirst(7)) + "  BlockIsle-0.4.10-macos-arm64.dmg\n"
+    static let intel = String(repeating: "e", count: 64) + "  BlockIsle-0.4.10-macos-x86_64.dmg\n"
+    static let sha = Data((arm + intel).utf8)
+    static var calls: [URL] = []
+    static var storageCode = 200
+    static var payload = sha
+    static var content = "application/octet-stream"
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        Self.calls.append(url)
+        precondition(request.httpMethod == "GET" && request.httpBody == nil)
+        for name in ["Authorization", "Cookie", "Referer"] {
+            precondition(request.value(forHTTPHeaderField: name) == nil)
+        }
+        var headers = [String: String]()
+        var code = 302
+        var data = Data()
+        switch url.absoluteString {
+        case MacRelease.api.absoluteString:
+            code = 403
+            headers["X-RateLimit-Remaining"] = "0"
+            headers["X-RateLimit-Reset"] = String(Int(Date().timeIntervalSince1970) + 1200)
+        case MacRelease.latestChecksums.absoluteString:
+            headers["Location"] = Self.base
+        case Self.base:
+            headers["Location"] = Self.cdn
+        case Self.cdn:
+            code = Self.storageCode
+            headers["Content-Type"] = Self.content
+            data = Self.payload
+        default: fatalError("unexpected resource")
+        }
+        let res = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+        client!.urlProtocol(self, didReceive: res, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: data)
+        client!.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 private func mustFail(_ error: UpdateFailure, _ block: () async throws -> Void) async {
     do { try await block(); fatalError("unexpected success") }
     catch let actual { precondition(actual as? UpdateFailure == error, "expected \(error), got \(actual)") }
@@ -49,8 +94,15 @@ private func mustFail(_ error: UpdateFailure, _ block: () async throws -> Void) 
 struct UpdateTests {
     static func main() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
-        if args.first == "--live" {
-            let release = try await MacRelease.latest()
+        if args.first == "--live" || args.first == "--checksums" {
+            let release: MacRelease
+            do {
+                if args.first == "--checksums" { release = try await MacRelease.fromChecksums() }
+                else { release = try await MacUpdateFeed.shared.current() }
+            } catch {
+                print("Live request failed:", (error as? UpdateFailure)?.explanation ?? "transport", (error as NSError).code)
+                exit(2)
+            }
             precondition(args.count == 3 && release.version.description == args[1])
             try await release.verify(URL(fileURLWithPath: args[2]))
             print("Live AppKit update metadata and local SHA-256 passed for", release.fileName)
@@ -113,6 +165,51 @@ struct UpdateTests {
         Stub.content = "application/json"
         Stub.value = Data(repeating: 32, count: 512 * 1024 + 1)
         await mustFail(.invalid) { _ = try await MacRelease.latest(configuration: config) }
+        let tagged = try MacRelease.checksumTag(SharedQuotaStub.base)
+        let a = try MacRelease.checksums(SharedQuotaStub.sha, version: tagged.1, chip: .apple)
+        let b = try MacRelease.checksums(SharedQuotaStub.sha, version: tagged.1, chip: .intel)
+        precondition(a.downloadURL == arm.downloadURL && a.size == nil && a.sha256 == arm.sha256)
+        precondition(b.downloadURL == intel.downloadURL && b.sha256 == String(repeating: "e", count: 64))
+        let storage = SharedQuotaStub.cdn
+        for invalid in [storage + "#file", storage.replacingOccurrences(of: "https://", with: "http://"),
+                        storage.replacingOccurrences(of: "1477976427", with: "123"),
+                        storage.replacingOccurrences(of: "githubusercontent.com", with: "githubusercontent.com.invalid"),
+                        storage.replacingOccurrences(of: "/1c0f", with: "/%2E%2E/1c0f"), MacRelease.api.absoluteString] {
+            await mustFail(.invalid) { _ = try MacRelease.storageLocation(invalid) }
+        }
+        for invalid in [SharedQuotaStub.base + "?download", storage,
+                        SharedQuotaStub.base.replacingOccurrences(of: "v0.4.10", with: "nightly"),
+                        SharedQuotaStub.base.replacingOccurrences(of: "/JuuWaii/", with: "/unknown/")] {
+            await mustFail(.invalid) { _ = try MacRelease.checksumTag(invalid) }
+        }
+        for invalid in [SharedQuotaStub.arm, SharedQuotaStub.intel + SharedQuotaStub.intel,
+                        SharedQuotaStub.arm + SharedQuotaStub.intel + "\n",
+                        SharedQuotaStub.arm + SharedQuotaStub.intel.replacingOccurrences(of: "0.4.10", with: "0.4.11"),
+                        SharedQuotaStub.arm + SharedQuotaStub.intel.replacingOccurrences(of: "ee", with: "gg")] {
+            await mustFail(.invalid) { _ = try MacRelease.checksums(Data(invalid.utf8), version: tagged.1) }
+        }
+        try pkg.write(to: local)
+        try await a.verify(local)
+        await mustFail(.mismatch) { try await b.verify(local) }
+        try pkg.dropLast().write(to: local)
+        await mustFail(.mismatch) { try await a.verify(local) }
+        let busy = URLSessionConfiguration.ephemeral
+        busy.protocolClasses = [SharedQuotaStub.self]
+        let feed = MacUpdateFeed()
+        let firstFallback = try await feed.current(configuration: busy)
+        let secondFallback = try await feed.current(configuration: busy)
+        precondition(firstFallback == (MacChip.native == .apple ? a : b))
+        precondition(secondFallback == firstFallback)
+        let sequence = [MacRelease.latestChecksums, tagged.0, URL(string: storage)!]
+        precondition(SharedQuotaStub.calls == [MacRelease.api] + sequence + sequence)
+        SharedQuotaStub.storageCode = 302
+        await mustFail(.invalid) { _ = try await feed.current(configuration: busy) }
+        SharedQuotaStub.storageCode = 200
+        SharedQuotaStub.content = "text/html"
+        await mustFail(.invalid) { _ = try await feed.current(configuration: busy) }
+        SharedQuotaStub.content = "text/plain"
+        SharedQuotaStub.payload = Data(repeating: 100, count: MacRelease.summaryLimit + 1)
+        await mustFail(.invalid) { _ = try await feed.current(configuration: busy) }
         print("Update feed, native architecture, version ordering and file verification passed")
     }
 }

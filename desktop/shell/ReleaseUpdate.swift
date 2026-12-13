@@ -66,7 +66,7 @@ struct MacRelease: Equatable, Sendable {
 
     let version: AppReleaseVersion
     let fileName: String
-    let size: Int64
+    let size: Int64?
     let sha256: String
     let detailsURL: URL
     let downloadURL: URL
@@ -106,7 +106,7 @@ struct MacRelease: Equatable, Sendable {
                     detailsURL: details, downloadURL: download)
     }
 
-    static func latest(configuration: URLSessionConfiguration = .ephemeral) async throws -> Self {
+    private static func privateSession(_ configuration: URLSessionConfiguration) -> URLSession {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
@@ -114,7 +114,11 @@ struct MacRelease: Equatable, Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 12
         configuration.timeoutIntervalForResource = 20
-        let session = URLSession(configuration: configuration, delegate: UpdateNoRedirect(), delegateQueue: nil)
+        return URLSession(configuration: configuration, delegate: UpdateNoRedirect(), delegateQueue: nil)
+    }
+
+    static func latest(configuration: URLSessionConfiguration = .ephemeral) async throws -> Self {
+        let session = privateSession(configuration)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: api)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -124,6 +128,10 @@ struct MacRelease: Equatable, Sendable {
         guard let http = response as? HTTPURLResponse, http.url == api else { throw UpdateFailure.invalid }
         switch http.statusCode {
         case 200: break
+        case 403 where http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0":
+            let reset = TimeInterval(http.value(forHTTPHeaderField: "X-RateLimit-Reset") ?? "")
+            throw UpdateQuota(until: reset.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+                              ?? Date().addingTimeInterval(3600))
         case 403, 429: throw UpdateFailure.busy
         case 404: throw UpdateFailure.unavailable
         case 500...599: throw UpdateFailure.offline
@@ -151,7 +159,10 @@ struct MacRelease: Equatable, Sendable {
         defer { close(fd) }
         var before = stat()
         guard fstat(fd, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG else { throw UpdateFailure.fileAccess }
-        guard before.st_size == size else { throw UpdateFailure.mismatch }
+        let size = before.st_size
+        guard (1_048_576...536_870_912).contains(size), self.size.map({ $0 == size }) ?? true else {
+            throw UpdateFailure.mismatch
+        }
         var hash = SHA256()
         var left = size
         var chunk = [UInt8](repeating: 0, count: 256 * 1024)
@@ -171,6 +182,120 @@ struct MacRelease: Equatable, Sendable {
               after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
               after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else { throw UpdateFailure.changed }
         guard hex == sha256 else { throw UpdateFailure.mismatch }
+    }
+}
+
+// A shared network can exhaust GitHub's anonymous REST quota. While it is
+// exhausted, use GitHub's documented latest-release asset path exclusively.
+// Both sources are public, and neither needs account credentials.
+actor MacUpdateFeed {
+    static let shared = MacUpdateFeed()
+    private var blockedUntil = Date.distantPast
+
+    func current(configuration: URLSessionConfiguration = .ephemeral) async throws -> MacRelease {
+        if Date() >= blockedUntil {
+            do { return try await MacRelease.latest(configuration: configuration) }
+            catch let limit as UpdateQuota {
+                blockedUntil = max(Date().addingTimeInterval(60), limit.until)
+            }
+        }
+        try Task.checkCancellation()
+        return try await MacRelease.fromChecksums(configuration: configuration)
+    }
+}
+
+private struct UpdateQuota: Error {
+    let until: Date
+}
+
+extension MacRelease {
+    static let latestChecksums = URL(string: project + "/releases/latest/download/SHA256SUMS")!
+    static let summaryLimit = 1024
+
+    static func checksumTag(_ location: String) throws -> (URL, AppReleaseVersion) {
+        let prefix = project + "/releases/download/v"
+        let suffix = "/SHA256SUMS"
+        guard location.hasPrefix(prefix), location.hasSuffix(suffix),
+              let version = AppReleaseVersion(String(location.dropFirst(prefix.count).dropLast(suffix.count))),
+              let url = URL(string: prefix + version.description + suffix),
+              location == url.absoluteString else { throw UpdateFailure.invalid }
+        return (url, version)
+    }
+
+    static func storageLocation(_ location: String) throws -> URL {
+        let prefix = "https://release-assets.githubusercontent.com/github-production-release-asset/1477976427/"
+        guard location.utf8.count <= 8192, location.hasPrefix(prefix),
+              let url = URL(string: location), url.host == "release-assets.githubusercontent.com",
+              url.port == nil, url.user == nil, url.password == nil, url.fragment == nil,
+              let file = location.dropFirst(prefix.count).split(separator: "?", maxSplits: 1,
+                                                               omittingEmptySubsequences: false).first,
+              UUID(uuidString: String(file)) != nil, file.utf8.count == 36 else { throw UpdateFailure.invalid }
+        return url
+    }
+
+    static func checksums(_ data: Data, version: AppReleaseVersion, chip: MacChip = .native) throws -> Self {
+        guard data.count <= summaryLimit, let text = String(data: data, encoding: .ascii),
+              text.hasSuffix("\n") else { throw UpdateFailure.invalid }
+        let lines = text.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count == 2 else { throw UpdateFailure.invalid }
+        func name(_ arch: MacChip) -> String { "BlockIsle-\(version)-macos-\(arch.rawValue).dmg" }
+        func digest(_ arch: MacChip) throws -> String {
+            let suffix = "  " + name(arch)
+            guard let line = lines.first(where: { $0.hasSuffix(suffix) }),
+                  line.utf8.count == suffix.utf8.count + 64,
+                  line.utf8.prefix(64).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw UpdateFailure.invalid
+            }
+            return String(line.prefix(64))
+        }
+        let apple = try digest(.apple), intel = try digest(.intel)
+        let file = name(chip)
+        guard let details = URL(string: project + "/releases/tag/v\(version)"),
+              let download = URL(string: project + "/releases/download/v\(version)/\(file)") else {
+            throw UpdateFailure.invalid
+        }
+        return Self(version: version, fileName: file, size: nil, sha256: chip == .apple ? apple : intel,
+                    detailsURL: details, downloadURL: download)
+    }
+
+    static func fromChecksums(configuration: URLSessionConfiguration = .ephemeral) async throws -> Self {
+        let session = privateSession(configuration)
+        defer { session.invalidateAndCancel() }
+
+        // Handle both redirects explicitly. Never follow an arbitrary server URL,
+        // keep the temporary signed URL in memory and discard the entire session.
+        func fetch(_ url: URL) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+            try Task.checkCancellation()
+            var request = URLRequest(url: url)
+            request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
+            let (stream, reply) = try await session.bytes(for: request)
+            guard let http = reply as? HTTPURLResponse, http.url == url else { throw UpdateFailure.invalid }
+            switch http.statusCode {
+            case 403, 429: throw UpdateFailure.busy
+            case 404: throw UpdateFailure.unavailable
+            case 500...599: throw UpdateFailure.offline
+            default: return (stream, http)
+            }
+        }
+        func destination(_ url: URL) async throws -> String {
+            let (stream, response) = try await fetch(url)
+            defer { stream.task.cancel() }
+            guard [302, 307].contains(response.statusCode),
+                  let next = response.value(forHTTPHeaderField: "Location") else { throw UpdateFailure.invalid }
+            return next
+        }
+        let (tagged, version) = try checksumTag(await destination(latestChecksums))
+        let asset = try storageLocation(await destination(tagged))
+        let (bytes, http) = try await fetch(asset)
+        guard http.statusCode == 200, http.expectedContentLength <= summaryLimit,
+              ["application/octet-stream", "text/plain"].contains(http.mimeType) else { throw UpdateFailure.invalid }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < summaryLimit else { throw UpdateFailure.invalid }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        return try checksums(data, version: version)
     }
 }
 
