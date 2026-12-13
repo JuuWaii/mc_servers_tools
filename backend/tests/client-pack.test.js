@@ -12,7 +12,7 @@ import { importMrpack } from '../imports/import.mjs';
 import { artifactPath } from '../sources/cache.mjs';
 import { installComponent } from '../components/install.mjs';
 import { managedLoaderSpec, MANAGED_LOADER_MANIFEST } from '../runtime/managed-loader-spec.js';
-import { buildClientPack } from '../runtime/client-pack/service.js';
+import { buildClientPack, createClientPacks } from '../runtime/client-pack/service.js';
 import { clientArchive } from '../runtime/client-pack/archive.js';
 import { publicFile, matchFiles } from '../runtime/client-pack/modrinth.js';
 
@@ -42,7 +42,7 @@ function mod(n, client = 'optional', server = 'optional') {
   const hashes = { sha1: hash(bytes, 'sha1'), sha512: hash(bytes, 'sha512') };
   const size = bytes.length;
   return {
-    bytes, candidate: { project, version, ...hashes, size, installed: true },
+    bytes, candidate: { project, version, filename, ...hashes, size, installed: true },
     row: { path: 'mods/personal-' + n + '.jar', hashes, downloads: [url], fileSize: size, env: { client, server } },
     project: { id: project, project_type: 'mod', title: 'Example ' + n, status: 'approved',
       client_side: client, server_side: server, license: { id: 'MIT' } },
@@ -224,6 +224,94 @@ test('network failures are sanitized and server-only descriptor conflicts block 
   assert.deepEqual((await match(item)).files, []);
   item.project.client_side = 'required';
   await assert.rejects(match(item), /SIDE/);
+});
+
+test('verified installed server-only mod corrects a bad original label, without hiding client dependencies or mutations', async t => {
+  const ctx = await setup(t);
+  const client = mod(1, 'required', 'required');
+  const server = mod(2, 'unsupported', 'required');
+  server.row.env.client = 'required';
+  const items = [client, server];
+  const dir = path.join(ctx.dataDir, 'imports');
+  await mkdir(dir);
+  const file = path.join(dir, 'private-original.mrpack');
+  await writeFile(file, clientArchive(deps, items.map(item => item.row)).archive);
+  const plan = await inspectMrpack(file);
+  assert.deepEqual(plan.blockers, []);
+  await rm(ctx.root, { recursive: true });
+  await importMrpack({ plan, dataDir: ctx.dataDir, instanceId: ctx.instanceId, confirmed: true,
+    downloadImpl: async (url, { dest }) => writeFile(dest, items.find(item => item.row.downloads[0] === url).bytes) });
+  const prepare = createClientPacks({ ...ctx, lookup: lookup(...items) });
+  const run = () => prepare(ctx.instanceId, ctx.signal);
+  const blocked = async (code, title) => {
+    const result = await run();
+    assert.equal(result.archive, undefined);
+    assert.equal(result.preview.ready, false);
+    assert.equal(result.preview.code, code);
+    if (title) assert.ok(result.preview.message.includes(title), result.preview.message);
+    assert.doesNotMatch(JSON.stringify(result.preview), /private|personal|SECRET|PRIVATE|\.jar|https:/);
+  };
+
+  const { archive, preview } = await run();
+  assert.equal(preview.ready, true);
+  assert.equal(preview.excluded, 1);
+  assert.deepEqual(preview.exclusions, [{ title: 'Example 2', version: 'Version2', reason: 'modrinth', corrected: true }]);
+  assert.deepEqual(preview.mods.map(m => m.title), ['Example 1']);
+  assert.equal(preview.downloadBytes, client.bytes.length);
+  assert.doesNotMatch(JSON.stringify(preview), /personal|private|SECRET|PRIVATE|\.jar|https:/);
+  assert.doesNotMatch(archive.toString(), /Version2|Project2|Example 2|personal|private|SECRET|PRIVATE/);
+  assert.deepEqual(await readFile(path.join(ctx.root, server.row.path)), server.bytes);
+  for (const edge of [{ project_id: server.project.id }, { version_id: server.version.id }]) {
+    client.version.dependencies = [{ ...edge, dependency_type: 'required' }];
+    await blocked('DEPENDENCY', 'Example 1');
+    assert.match((await run()).preview.message, /Example 2/);
+  }
+  client.version.dependencies = [];
+  server.project.client_side = 'unknown';
+  await blocked('SIDE', 'Example 2');
+  server.project.client_side = 'unsupported';
+  server.project.server_side = 'optional';
+  await blocked('SIDE', 'Example 2');
+  server.project.server_side = 'required';
+  server.project.license.id = 'unknown';
+  await blocked('LICENSE', 'Example 2');
+  server.project.license.id = 'MIT';
+  server.version.status = 'unlisted';
+  await blocked('METADATA');
+  server.version.status = 'listed';
+  await writeFile(path.join(ctx.root, server.row.path), 'SYNTHETIC-SECRET-X');
+  await blocked('HASH');
+});
+
+test('a wrong client requirement cannot override ambiguous sides, mismatched file identity, or missing installation', async () => {
+  const original = mod(1, 'unsupported', 'required');
+  Object.assign(original.candidate, { client: 'required', server: 'required' });
+  for (const [patch, code] of [
+    [{ installed: false }, /SIDE/], [{ server: 'optional' }, /SIDE/],
+    [{ filename: 'wrong.jar' }, /SOURCE/], [{ sha1: '0'.repeat(40) }, /HASH/],
+    [{ sha512: '0'.repeat(128) }, /HASH/], [{ size: 1 }, /HASH/],
+  ]) {
+    await assert.rejects(match({ ...original, candidate: { ...original.candidate, ...patch } }), code);
+  }
+  original.project.server_side = 'unsupported';
+  await assert.rejects(match(original), /SIDE/);
+  original.project.server_side = 'required';
+  original.project.client_side = 'optional';
+  original.candidate.serverOnly = true;
+  await assert.rejects(match(original), /SIDE/);
+  original.project.client_side = 'required';
+  original.candidate.client = 'unsupported';
+  await assert.rejects(match(original), /SIDE/);
+});
+
+test('ordinary exclusions retain their own reasons without an incorrect-pack warning', async () => {
+  const a = mod(1, 'unsupported', 'required'), b = mod(2), c = mod(3);
+  b.candidate.serverOnly = true;
+  c.candidate.client = 'unsupported';
+  const { exclusions, files } = await match(a, b, c);
+  assert.deepEqual(files, []);
+  assert.deepEqual(exclusions.map(item => item.reason), ['modrinth', 'fabric', 'pack']);
+  assert.ok(exclusions.every(item => !item.corrected));
 });
 
 test('manual file, disabled component and symlink are handled without disclosing contents or contacting Modrinth', async t => {

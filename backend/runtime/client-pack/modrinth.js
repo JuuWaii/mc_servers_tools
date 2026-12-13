@@ -1,9 +1,15 @@
 import { SOURCE_CATALOG } from '../../sources/catalog.mjs';
 import { fetchJson } from '../../sources/http.mjs';
 
-export class PackIssue extends Error {}
-export function check(value, code = 'UNVERIFIED') {
-  if (!value) throw new PackIssue(code);
+export class PackIssue extends Error {
+  constructor(code, publicTitle, explanation) {
+    super(code);
+    this.publicTitle = publicTitle;
+    this.explanation = explanation;
+  }
+}
+export function check(value, code = 'UNVERIFIED', publicTitle, explanation) {
+  if (!value) throw new PackIssue(code, publicTitle, explanation);
 }
 
 const ID = /^[A-Za-z0-9]{8}$/;
@@ -40,8 +46,30 @@ export async function publicMetadata(kind, ids, signal) {
   return rows;
 }
 
+// Only override an explicit client requirement for a verified server install.
+// A Fabric '*' environment alone says nothing about whether a client needs it.
+function exclusionFor(candidate, project, title) {
+  const client = project.client_side, server = project.server_side;
+  check(sides.has(client) && sides.has(server), 'SIDE', title, 'Modrinth 未明确说明两端兼容性。');
+  check(!candidate.installed || server !== 'unsupported', 'SIDE', title, '已装入服务端，但公开记录不支持服务端。');
+  check(client !== 'required' || candidate.client !== 'unsupported' && !candidate.serverOnly,
+    'SIDE', title, 'Modrinth 列为客户端必需，但原包或文件声明不支持客户端。');
+
+  const reason = client === 'unsupported' ? 'modrinth' : candidate.serverOnly ? 'fabric'
+    : candidate.client === 'unsupported' ? 'pack' : null;
+  if (!reason) return null;
+  const corrected = candidate.client === 'required';
+  if (corrected) {
+    check(candidate.installed && candidate.server === 'required' && client === 'unsupported' && server === 'required',
+      'SIDE', title, '原包标为客户端必需，现有证据不足以确认可从玩家包中排除。');
+  }
+  check(candidate.installed || candidate.client === 'unsupported', 'SIDE', title,
+    '原包列为客户端模组，但公开记录不支持客户端，且服务端没有可核验的副本。');
+  return { title, version: candidate.version, reason, corrected };
+}
+
 export async function matchFiles(candidates, game, loader, signal, lookup = publicMetadata) {
-  if (!candidates.length) return { files: [], mods: [], excluded: 0 };
+  if (!candidates.length) return { files: [], mods: [], excluded: 0, exclusions: [] };
   const versions = new Set(candidates.map(c => c.version));
   const projects = new Set(candidates.map(c => c.project));
   check(projects.size === candidates.length && versions.size === candidates.length, 'DUPLICATE');
@@ -57,6 +85,7 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
   const byVersion = await load('versions', versions);
   const byProject = await load('projects', projects);
   const included = new Map();
+  const exclusions = [];
   for (const candidate of candidates) {
     const project = byProject.get(candidate.project);
     const version = byVersion.get(candidate.version);
@@ -65,23 +94,25 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
       Array.isArray(version.game_versions) && version.game_versions.includes(game) &&
       Array.isArray(version.loaders) && version.loaders.includes(loader) &&
       Array.isArray(version.files) && Array.isArray(version.dependencies), 'METADATA');
+    const title = (typeof project.title === 'string' && project.title.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 100)) || project.id;
     const file = version.files.find(f => f.hashes?.sha1 === candidate.sha1 &&
       f.hashes?.sha512 === candidate.sha512 && f.size === candidate.size);
-    check(file, 'HASH');
+    check(file, 'HASH', title);
     const source = publicFile(file.url);
-    check(source.project === project.id && source.version === version.id && source.filename === file.filename, 'SOURCE');
-    check(sides.has(project.client_side) && sides.has(project.server_side), 'SIDE');
-    check(candidate.client !== 'required' || project.client_side !== 'unsupported' && !candidate.serverOnly, 'SIDE');
-    check(project.client_side !== 'required' || candidate.client !== 'unsupported' && !candidate.serverOnly, 'SIDE');
-    if (project.client_side === 'unsupported' || candidate.client === 'unsupported' || candidate.serverOnly) continue;
-    check(file.file_type == null && typeof project.license?.id === 'string' && project.license.id.length > 0 &&
-      !/^(unknown|arr|LicenseRef-All-Rights-Reserved)$/i.test(project.license.id) &&
-      project.monetization_status !== 'monetized-only', 'LICENSE');
-    check(!candidate.installed || project.server_side !== 'unsupported', 'SIDE');
+    check(source.project === project.id && source.version === version.id &&
+      source.filename === file.filename && source.filename === candidate.filename, 'SOURCE', title);
+    check(file.file_type == null && typeof project.license?.id === 'string' && project.license.id.trim().length > 0 &&
+      !/^(unknown|arr|LicenseRef-All-Rights-Reserved)$/i.test(project.license.id.trim()) &&
+      project.monetization_status !== 'monetized-only', 'LICENSE', title);
+    const exclusion = exclusionFor(candidate, project, title);
+    if (exclusion) {
+      exclusions.push(exclusion);
+      continue;
+    }
     const required = project.client_side === 'required' || candidate.client === 'required';
     included.set(project.id, {
       version, file, required, server: candidate.server === 'unsupported' ? 'unsupported' : project.server_side,
-      title: typeof project.title === 'string' ? project.title.slice(0, 100) : project.id,
+      title,
     });
   }
 
@@ -97,10 +128,15 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
         : [...included.values()].find(row => row.version.id === dep.version_id);
       const exact = target && (!dep.version_id || target.version.id === dep.version_id);
       if (dep.dependency_type === 'incompatible') {
-        check(!exact, 'CONFLICT');
+        check(!exact, 'CONFLICT', item.title);
         continue;
       }
-      check(dep.dependency_type === 'required' && exact && ID.test(target.version.id), 'DEPENDENCY');
+      if (dep.dependency_type === 'required' && !exact) {
+        const excluded = exclusions.find(entry => dep.project_id
+          ? byVersion.get(entry.version).project_id === dep.project_id : entry.version === dep.version_id);
+        if (excluded) throw new PackIssue('DEPENDENCY', item.title, '依赖已排除的「' + excluded.title + '」。');
+      }
+      check(dep.dependency_type === 'required' && exact && ID.test(target.version.id), 'DEPENDENCY', item.title);
       item.needs.push(target);
     }
   }
@@ -120,5 +156,5 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
     const number = typeof version.version_number === 'string' ? version.version_number.slice(0, 80) : null;
     mods.push({ title, version: version.id, number, client });
   }
-  return { files, mods, excluded: candidates.length - included.size };
+  return { files, mods, excluded: exclusions.length, exclusions };
 }
