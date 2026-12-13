@@ -1,7 +1,9 @@
-// One clock per backend, one outstanding request per response stream. Divide
-// each short window between files first, then between that file's connections.
+// One clock per backend, one outstanding request per response stream. Give
+// each file its own share before scheduling the connections of that file.
 // No bytes or stream chunks are copied into this queue.
 const WINDOW_MS = 50;
+const MAX_BURST_MS = WINDOW_MS * 1.5;
+const BLOCK = 64 * 1024;
 export const validLimit = value => Number.isSafeInteger(value) && value >= 0 && value <= 1024 * 1024;
 
 export class Bandwidth {
@@ -9,8 +11,11 @@ export class Bandwidth {
   #credit = new Map();
   #timer;
   #last = performance.now();
-  #fraction = 0;
+  #refilled = this.#last;
+  #tokens = 0;
   #limit = 0;
+  #window = WINDOW_MS;
+  #whole = false;
 
   get limitKiBps() { return this.#limit; }
 
@@ -19,13 +24,34 @@ export class Bandwidth {
     if (this.#limit === value) return;
     this.#limit = value;
     this.#credit.clear();
-    this.#fraction = 0;
-    this.#last = performance.now();
+    this.#tokens = 0;
+    this.#last = this.#refilled = performance.now();
+    // When a window can fund a full block for each of the two active
+    // files, stagger their lanes instead of chopping every TCP chunk.
+    const pairMs = 2 * BLOCK * 1000 / (value * 1024);
+    this.#whole = pairMs <= WINDOW_MS;
+    this.#window = this.#whole ? Math.max(10, pairMs) : WINDOW_MS;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
     if (!value) this.#distribute();
-    else if (this.#pending.size) {
-      clearTimeout(this.#timer);
-      this.#timer = setTimeout(() => this.#distribute(), WINDOW_MS);
-    }
+    else this.#schedule();
+  }
+
+  #schedule() {
+    if (!this.#pending.size || this.#timer) return;
+    // Even overdue requests join the same turn: the first disk completion
+    // must not reserve the whole budget before its siblings can queue.
+    const wait = this.#window - (performance.now() - this.#last);
+    this.#timer = setTimeout(() => this.#distribute(), Math.max(1, Math.ceil(wait)));
+  }
+
+  // File credit is a claim on these same tokens, never a second bucket.
+  // Refill immediately before spending, even on the synchronous fast path,
+  // so taking a delayed grant cannot be followed by a second idle burst.
+  #refill(now) {
+    const rate = this.#limit * 1024 / 1000;
+    this.#tokens = Math.min(this.#tokens + (now - this.#refilled) * rate, MAX_BURST_MS * rate);
+    this.#refilled = now;
   }
 
   // The file identity is internal to the transfer center. No task ID or
@@ -33,11 +59,12 @@ export class Bandwidth {
   take(file, bytes, signal) {
     signal.throwIfAborted();
     if (!this.#limit) return bytes;
-    // Reuse a grant across consecutive small files of the same operation
-    // only inside its original window. A later GET never inherits an idle burst.
-    const available = performance.now() - this.#last < WINDOW_MS ? this.#credit.get(file) ?? 0 : 0;
-    if (available > 0) {
+    const now = performance.now();
+    const available = now - this.#last < this.#window ? this.#credit.get(file) ?? 0 : 0;
+    if (available > 0 && !this.#pending.has(file) && (!this.#whole || available >= Math.min(bytes, BLOCK))) {
       const count = Math.min(bytes, available);
+      this.#refill(now);
+      this.#tokens -= count;
       this.#credit.set(file, available - count);
       return count;
     }
@@ -59,40 +86,47 @@ export class Bandwidth {
       };
       group.add(request);
       signal.addEventListener('abort', abort, { once: true });
-      if (!this.#timer) {
-        const wait = WINDOW_MS - (performance.now() - this.#last);
-        if (wait <= 0) this.#distribute();
-        else this.#timer = setTimeout(() => this.#distribute(), Math.ceil(wait));
-      }
+      this.#schedule();
     });
   }
 
   release(file) { this.#credit.delete(file); }
 
   #distribute() {
-    clearTimeout(this.#timer);
     this.#timer = undefined;
     const now = performance.now();
-    // Don't bank idle time. Allow a small amount of scheduler jitter.
-    const exact = Math.min(now - this.#last, WINDOW_MS * 1.5) * this.#limit * 1024 / 1000 + this.#fraction;
-    let budget = Math.floor(exact);
+    this.#refill(now);
+    // Return unused shares to the common pool. Keep the last fraction of
+    // a block for a waiting file so smaller network chunks cannot starve it.
+    let carry = 0;
+    for (const [file, bytes] of this.#credit) {
+      if (this.#whole && bytes < BLOCK && now - this.#last < MAX_BURST_MS && this.#pending.has(file)) carry += bytes;
+      else this.#credit.delete(file);
+    }
+    let budget = Math.floor(this.#tokens) - carry;
     this.#last = now;
-    this.#fraction = exact - budget;
-    this.#credit.clear();
     let files = this.#pending.size;
     for (const [file, group] of this.#pending) {
-      let share = Math.floor(budget / files--);
-      budget -= share;
-      let lanes = group.size;
-      // At most two files with four lanes each. Even 1 KiB/s yields
-      // more than one byte per lane in a 50 ms window.
+      const earned = Math.floor(budget / files--);
+      budget -= earned;
+      let share = earned + (this.#credit.get(file) ?? 0);
       for (const request of group) {
-        const count = this.#limit ? Math.min(request.bytes, Math.floor(share / lanes--)) : request.bytes;
-        if (this.#limit) share -= count;
+        // FIFO for block grants. At low rates serve every lane on every
+        // tick, even at 1 KiB/s with two four-connection transfers.
+        if (this.#whole && share < Math.min(request.bytes, BLOCK)) break;
+        const count = !this.#limit ? request.bytes :
+          Math.min(request.bytes, this.#whole ? share : Math.floor(share / group.size));
+        if (this.#limit) {
+          share -= count;
+          this.#tokens -= count;
+        }
+        group.delete(request);
         request.grant(count);
       }
+      if (!group.size) this.#pending.delete(file);
       if (share) this.#credit.set(file, share);
+      else this.#credit.delete(file);
     }
-    this.#pending.clear();
+    this.#schedule();
   }
 }
