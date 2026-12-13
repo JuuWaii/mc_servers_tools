@@ -1,0 +1,48 @@
+.exit-advice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 13px 16px;
+  color: var(--color-text-primary);
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-inline-start: 3px solid var(--color-warning);
+  border-radius: var(--radius-md);
+  line-height: 1.55;
+  font-size: var(--text-sm);
+}
+.exit-advice__top, .exit-advice__clue h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.exit-advice__top { justify-content: space-between; gap: 8px; }
+.exit-advice__clue { display: flex; gap: 8px; align-items: baseline; flex: 1 1 23rem; min-width: 0; }
+.exit-advice__clue > svg { flex: none; align-self: start; margin-top: 2px; color: var(--color-warning); }
+.exit-advice__clue h2 { font-weight: 600; font-size: var(--text-sm); margin: 0 0 3px; color: var(--color-warning); }
+.exit-advice__clue h2 span { color: var(--color-text-primary); font-size: var(--text-base); }
+.exit-advice__tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; padding-left: 26px; }
+.exit-advice__tools summary, .exit-advice__tools .linkish {
+  width: fit-content;
+  color: var(--color-accent);
+  cursor: pointer;
+  font-size: inherit;
+  line-height: inherit;
+  padding-block: 4px;
+}
+.exit-advice__tools ol { list-style: decimal; padding-inline-start: 20px; margin: 6px 0; }
+.exit-advice__tools li + li { margin-top: 4px; }
+.exit-advice__tools p { color: var(--color-text-secondary); }
+.exit-advice__facts { font-variant-numeric: tabular-nums; }
+.exit-advice__tools .btn { margin-top: 8px; }
+.exit-advice > p[role=status] { color: var(--color-success); }
+.exit-advice textarea { display: block; width: 100%; height: auto; min-height: 7em; padding-block: 6px; margin-top: 6px; line-height: 1.6; resize: vertical; }
+@container (max-width: 540px) {
+  .exit-advice { padding: 12px; }
+  .exit-advice__tools { padding: 0; }
+  .exit-advice__tools details[open] { grid-column: 1 / -1; }
+  .exit-advice__tools details[open] + button { grid-column: 1 / -1; }
+  .exit-advice__top > .btn { width: 100%; }
+  .exit-advice .btn, .exit-advice__tools .linkish, .exit-advice__tools summary { min-height: 36px; padding-block: 7px; }
+}

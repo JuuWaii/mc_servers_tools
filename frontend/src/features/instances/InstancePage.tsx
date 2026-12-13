@@ -5,7 +5,8 @@ import { javaRebindMessage } from "../library/javaRebind";
 import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
-import { useStartupCheck, type Repairs } from "./useStartupCheck";
+import { ExitAdvice } from "./ExitAdvice";
+import { repairFor, useStartupCheck, type Repair, type Repairs } from "./useStartupCheck";
 import { InstanceActions } from "./InstanceActions";
 import { InstanceMemoryPanel } from "./InstanceMemoryPanel";
 import { PlayerConsolePanel } from "../players/PlayerConsolePanel";
@@ -196,6 +197,12 @@ export function InstancePage({
     memory: meta?.capabilities.instanceMemory ? () => openFold("instance-memory-fold") : undefined,
     migration: meta?.capabilities.migrations ? () => openFold("instance-migration-fold") : undefined,
   };
+  // Keep a single shortcut for checks that already offer the same destination.
+  const shortcut = (target: Repair, jump = repairs[target]) => {
+    const listed = !restoreBlocked && repairs[target] &&
+      check.data?.checks.some(item => !item.ok && repairFor(item.code) === target);
+    return listed ? undefined : jump;
+  };
   return (
     <section className="page instance-workspace" aria-labelledby="instance-title">
       <nav className="breadcrumbs" aria-label="面包屑">
@@ -251,10 +258,17 @@ export function InstancePage({
 
       {tab === "overview" ? (
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" className="tab-panel">
-          {instance.state === "crashed" && <div className="instance-line instance-interrupted" role="status">
-            <strong>上次进程异常退出</strong>
-            {repairs.logs && <Button onClick={repairs.logs}>查看启动日志</Button>}
-          </div>}
+          {instance.state === "crashed" && <ExitAdvice key={instance.id} diagnosis={instance.exitDiagnosis}
+            logs={repairs.logs ? seq => seq === null ? repairs.logs?.() : onTabChange("console", { kind: "log", seq }) : undefined}
+            targets={{
+              properties: shortcut("properties"),
+              memory: shortcut("memory"),
+              java: meta?.capabilities.javaBinding ? shortcut("java", () => openSection("overview", "java")) : undefined,
+              components: shortcut("components"),
+              core: restoreBlocked ? undefined : shortcut("core"),
+              prepare: !restoreBlocked && meta?.capabilities.startupEligibility ? () => openSection("overview", "prepare") : undefined,
+              disk: meta?.capabilities.metrics ? () => openFold("instance-metrics-fold") : undefined,
+            }} />}
           {instance.state === "stopped" && instance.stateReason === "stop-save-confirmed" &&
             <p className="section-hint" role="status">上次停服已确认世界保存。</p>}
           {((instance.state === "stopped" && ["stop-save-unconfirmed", "stop-forced"].includes(instance.stateReason ?? "")) ||
@@ -313,7 +327,7 @@ export function InstancePage({
                 onRolledBack={() => { refresh(); onNotify("旧核心与存档已恢复"); }} />
             </details>}
             {!running && <details className="instance-fold">
-              <summary><IconServers />运行指标</summary>
+              <summary id="instance-metrics-fold"><IconServers />运行指标</summary>
               <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />
             </details>}
             <details className="instance-fold">

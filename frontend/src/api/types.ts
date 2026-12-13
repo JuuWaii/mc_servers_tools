@@ -70,8 +70,19 @@ export interface PlayersInfo {
   max: number;
 }
 
+/** 仅限最近一次异常退出的本地排查线索，不含日志正文。 */
+export interface ExitDiagnosis {
+  code: "port" | "heap" | "native-memory" | "java-version" | "mod-conflict" | "world-lock" |
+    "eula" | "storage-full" | "permission" | "invalid-jar" | "unknown";
+  exitedAtMs: number;
+  seq: number | null;
+  scanned: number;
+  partial: boolean;
+}
+
 /** GET /api/v1/instances/{id} 的完整对象 */
 export interface InstanceDetail {
+  exitDiagnosis?: ExitDiagnosis;
   id: string;
   saveRestriction?: "folia-shutdown-only";
   nameEtag?: string;
