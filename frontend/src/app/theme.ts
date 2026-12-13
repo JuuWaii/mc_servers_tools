@@ -1,6 +1,6 @@
 // 主题：跟随系统 / 亮 / 暗。偏好是 UI 设置，不是凭证；可存 localStorage。
 // 令牌本身在 frontend/design/tokens.css，这里只切换 data-theme 并记录选择。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 
 export type ThemeChoice = "system" | "light" | "dark";
 const STORAGE_KEY = "mc001.theme";
@@ -22,25 +22,18 @@ function readChoice(): ThemeChoice {
   }
 }
 
-function resolve(choice: ThemeChoice): "light" | "dark" {
-  if (choice !== "system") return choice;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
 export function useTheme(): {
   choice: ThemeChoice;
-  resolved: "light" | "dark";
   setChoice: (choice: ThemeChoice) => void;
   cycle: () => void;
 } {
   const [choice, setChoiceState] = useState<ThemeChoice>(readChoice);
-  const [resolved, setResolved] = useState<"light" | "dark">(() => resolve(readChoice()));
 
-  useEffect(() => {
-    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+  useLayoutEffect(() => {
+    // CSS owns the resolved appearance. An OS change needs no React tree update.
+    const media = choice === "system" ? window.matchMedia?.("(prefers-color-scheme: dark)") : undefined;
     const apply = () => {
-      const nextResolved = resolve(choice);
-      setResolved(nextResolved);
+      const nextResolved = choice === "system" ? (media?.matches ? "dark" : "light") : choice;
       document.documentElement.dataset.theme = nextResolved;
       document.documentElement.style.colorScheme = nextResolved;
     };
@@ -51,9 +44,8 @@ export function useTheme(): {
       /* 主题偏好存不了不影响使用 */
     }
     if (!media) return;
-    const listener = () => apply();
-    media.addEventListener("change", listener);
-    return () => media.removeEventListener("change", listener);
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
   }, [choice]);
 
   const setChoice = useCallback((next: ThemeChoice) => setChoiceState(next), []);
@@ -64,5 +56,5 @@ export function useTheme(): {
     });
   }, []);
 
-  return { choice, resolved, setChoice, cycle };
+  return { choice, setChoice, cycle };
 }

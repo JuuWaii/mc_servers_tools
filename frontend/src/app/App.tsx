@@ -19,8 +19,7 @@ import { useTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage } from "../features/instances/InstancesPage";
-import { MarketplacePage } from "../features/marketplace/MarketplacePage";
-import { AiTranslationPanel, InstancePage, LibraryPage, SettingsPage, TransfersPage, anticipate } from "./pages";
+import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, anticipate } from "./pages";
 import type { AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
@@ -195,6 +194,10 @@ function ConnectionGate({
   );
 }
 
+function openInstance(id: string) {
+  navigate({ kind: "instance", id, tab: "overview" });
+}
+
 function AppShell({
   api,
   meta,
@@ -227,12 +230,14 @@ function AppShell({
   const [eventTick, setEventTick] = useState(0);
 
   const [instancesState, instancesReload] = useVisibleRead(async signal => {
-    const page = await api.listInstances({}, signal);
+    // The shell needs all accessible instances for search and the fleet.
+    const limit = 200;
+    const page = await api.listInstances({ limit }, signal);
     const seen = new Set<string>();
     while (page.nextCursor) {
       if (seen.has(page.nextCursor)) throw new Error("实例列表分页异常，请刷新重试。");
       seen.add(page.nextCursor);
-      const next = await api.listInstances({ cursor: page.nextCursor }, signal);
+      const next = await api.listInstances({ limit, cursor: page.nextCursor }, signal);
       page.items.push(...next.items);
       page.nextCursor = next.nextCursor;
     }
@@ -270,18 +275,6 @@ function AppShell({
     },
     [],
   );
-
-  const events = useLiveEvents({
-    enabled: meta.capabilities.events.sse,
-    token,
-    onEvent: (payload: SseEventPayload) => {
-      if (typeof payload.topic === "string" && payload.topic.startsWith("instance")) scheduleRefresh();
-    },
-    onStreamReset: () => {
-      notify("事件缓冲已重置，正在重新加载数据", "warning");
-      scheduleRefresh();
-    },
-  });
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -350,7 +343,7 @@ function AppShell({
               reload={instancesReload}
               canCreate={canCreate}
               onCreate={() => setCreateOpen(true)}
-              onOpen={(id) => navigate({ kind: "instance", id, tab: "overview" })}
+              onOpen={openInstance}
             />
           ) : null}
           {route.kind === "instance" ? (
@@ -404,11 +397,8 @@ function AppShell({
 
       <footer className="statusbar">
         <span className="statusbar__item" title={health?.app}>方屿 {meta.version ? `v${meta.version}` : ""}</span>
-        <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? (events.lastSeq != null ? `最近事件 #${events.lastSeq}` : undefined)}>
-          <span className="conn-dot" aria-hidden="true" />
-          {CONNECTION_LABEL[events.status] ?? events.status}
-          {events.status === "reconnecting" ? `（第 ${events.attempt} 次）` : ""}
-        </span>
+        <ConnectionStatus enabled={meta.capabilities.events.sse} token={token} scheduleRefresh={scheduleRefresh}
+          notifyReset={() => notify("事件缓冲已重置，正在重新加载数据", "warning")} />
         {meta.localSession === true && <span className="statusbar__scope">
           本机会话
         </span>}
@@ -438,6 +428,33 @@ function AppShell({
       />
       {toast ? <Toast message={toast.message} tone={toast.tone} onClose={() => setToast(null)} /> : null}
     </div>
+  );
+}
+
+// Non-instance traffic only changes the sequence number in the status bar.
+function ConnectionStatus({ enabled, token, scheduleRefresh, notifyReset }: {
+  enabled: boolean;
+  token: string | null;
+  scheduleRefresh: () => void;
+  notifyReset: () => void;
+}) {
+  const events = useLiveEvents({
+    enabled,
+    token,
+    onEvent: (payload: SseEventPayload) => {
+      if (typeof payload.topic === "string" && payload.topic.startsWith("instance")) scheduleRefresh();
+    },
+    onStreamReset: () => {
+      notifyReset();
+      scheduleRefresh();
+    },
+  });
+  return (
+    <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? (events.lastSeq != null ? `最近事件 #${events.lastSeq}` : undefined)}>
+      <span className="conn-dot" aria-hidden="true" />
+      {CONNECTION_LABEL[events.status] ?? events.status}
+      {events.status === "reconnecting" ? `（第 ${events.attempt} 次）` : ""}
+    </span>
   );
 }
 

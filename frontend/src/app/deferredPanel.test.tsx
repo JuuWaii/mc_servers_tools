@@ -31,3 +31,30 @@ it("recovers a failed page without reloading the shell or resetting a draft", as
   expect(screen.getByRole("textbox")).toHaveValue("未保存");
   expect(load).toHaveBeenCalledTimes(2);
 });
+
+it("loads a persistent page only on entry and retains its draft until the session changes", async () => {
+  const content = ({ active }: { active: boolean }) => <input hidden={!active} aria-label="查询" />;
+  let finish!: (value: typeof content) => void;
+  const load = vi.fn(() => new Promise<typeof content>(resolve => { finish = resolve; }));
+  const Page = deferredPanel(load, props => props.active);
+  const view = render(<Page active={false} />);
+  expect(load).not.toHaveBeenCalled();
+  expect(view.container).toBeEmptyDOMElement();
+  view.rerender(<Page active />);
+  expect(load).toHaveBeenCalledOnce();
+  view.rerender(<Page active={false} />);
+  await act(async () => { finish(content); await Page.preload(); });
+  expect(view.container).toBeEmptyDOMElement();
+  view.rerender(<Page active />);
+  const query = await screen.findByRole("textbox");
+  await userEvent.setup().type(query, "Fabric");
+  view.rerender(<Page active={false} />);
+  expect(query).not.toBeVisible();
+  view.rerender(<Page active />);
+  expect(screen.getByRole("textbox")).toHaveValue("Fabric");
+  view.rerender(<Page key="other-session" active={false} />);
+  expect(view.container).toBeEmptyDOMElement();
+  view.rerender(<Page key="other-session" active />);
+  expect(await screen.findByRole("textbox")).toHaveValue("");
+  expect(load).toHaveBeenCalledOnce();
+});
