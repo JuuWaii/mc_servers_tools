@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERRORS, ApiError, errorBody } from '../core/errors.js';
+import { createClientPacks } from '../runtime/client-pack/service.js';
 import { startClone, lookupClone } from '../runtime/instance-clone.js';
 import { uuidv4 } from '../core/ids.js';
 import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
@@ -51,6 +52,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   const hasStatic = fs.existsSync(staticIndex);
   const authFailures = new Map();
   const coreVersions = createCoreVersionCatalog();
+  const prepareClientPack = createClientPacks({ services, dataDir: config.dataDir });
   const sse = { global: 0, perSession: new Map(), streams: new Map() };
   const panelRoutes = createPanelCredentialRoutes({
     config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
@@ -400,6 +402,39 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const body = await readJson(req, config.limits.maxBodyBytes);
       const operation = startClone(services, instanceId, body, { actor: session.actor, requestId });
       return sendJson(res, 202, { operation }, requestId);
+    }
+
+    if (parts[4] === 'client-pack') {
+      requireScope(session, 'operate');
+      requireInstanceAccess(session, instanceId);
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      const download = parts.length === 6 && parts[5] === 'download';
+      if ((!download && parts.length !== 5) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
+        throw ERRORS.NOT_FOUND('未知客户端包');
+      }
+      const abort = new AbortController();
+      const disconnect = () => abort.abort();
+      res.once('close', disconnect);
+      const { preview, archive } = await prepareClientPack(instanceId, abort.signal);
+      res.off('close', disconnect);
+      if (res.destroyed) return;
+      const current = authenticate(req);
+      requireScope(current, 'read');
+      requireScope(current, 'operate');
+      requireInstanceAccess(current, instanceId);
+      if (!download) return sendJson(res, 200, preview, requestId);
+      if (!preview.ready) throw ERRORS.CONFLICT(preview.message, { code: preview.code });
+      const etag = '"' + preview.versionId + '"';
+      if (req.headers['if-match'] !== undefined && req.headers['if-match'] !== etag) {
+        throw ERRORS.CONFLICT('客户端包已变更，请重新检查。', { code: 'CHANGED' });
+      }
+      res.writeHead(200, {
+        ...securityHeaderValues(), 'content-type': 'application/zip', 'content-length': archive.length,
+        'content-disposition': 'attachment; filename="blockisle-' + instanceId + '.mrpack"',
+        'x-blockisle-sha256': createHash('sha256').update(archive).digest('hex'),
+        'cache-control': 'no-store', etag, 'x-request-id': requestId,
+      });
+      return res.end(archive);
     }
 
     if (parts.length === 5 && parts[4] === 'preflight') {

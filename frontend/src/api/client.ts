@@ -4,6 +4,7 @@
 //  - 不使用 localStorage/sessionStorage 存凭证；
 //  - 所有实例相关请求路径都带显式 instanceId（R11），不依赖「当前选中实例」；
 //  - 只有 GET 自动重试（幂等），写操作不自动重试，避免重复创建/重复执行。
+import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
@@ -202,8 +203,17 @@ export class ApiClient {
   }
 
   /** R11：路径显式携带 instanceId。 */
-  getInstance(instanceId: string, signal?: AbortSignal): Promise<InstanceResponse> {
-    return this.request<InstanceResponse>(`/instances/${encodeURIComponent(instanceId)}`, { method: "GET", signal }, true);
+  async getInstance(instanceId: string, signal?: AbortSignal): Promise<InstanceResponse> {
+    const path = `/instances/${encodeURIComponent(instanceId)}`;
+    const result = await this.request<InstanceResponse>(path, { method: "GET", signal }, true);
+    if (result.instance?.id === instanceId) {
+      bindClientPack(result.instance, (download, signal, version) =>
+        this.fetchImpl(this.baseUrl + path + "/client-pack" + (download ? "/download" : ""), {
+          method: "GET", cache: "no-store", redirect: "error", signal,
+          headers: { ...this.authHeadersInternal(), ...(version ? { "If-Match": '"' + version + '"' } : {}) },
+        }));
+    }
+    return result;
   }
 
   renameInstance(id: string, name: string, etag: string): Promise<InstanceResponse> {
