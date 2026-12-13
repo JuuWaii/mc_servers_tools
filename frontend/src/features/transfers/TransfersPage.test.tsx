@@ -17,6 +17,7 @@ function response(items: Transfer[], extra: Partial<TransferList> = {}): Transfe
 }
 function client(items: Transfer[]) {
   return {
+    prioritizeTransfer: vi.fn().mockResolvedValue({ ok: true }),
     setGameTransferLimit: vi.fn().mockResolvedValue({}),
     setTransferLimit: vi.fn().mockResolvedValue({}), controlTransferQueue: vi.fn().mockResolvedValue({ changed: 1 }),
     getTransfers: vi.fn().mockResolvedValue(response(items)), controlTransfer: vi.fn().mockResolvedValue({ ok: true }),
@@ -84,7 +85,7 @@ it("shows measured rate, ETA, file count, fallback and byte progress separately"
   expect(row.getByText("文件 5 / 11")).toBeVisible();
   expect(row.getByText("当前文件 2.0 MiB / 8.0 MiB · 25%")).toBeVisible();
   expect(row.getByText("1.0 MiB/s")).toBeVisible();
-  expect(row.getByText("约剩 6 秒")).toBeVisible();
+  expect(row.getByText("当前文件约剩 6 秒")).toBeVisible();
   expect(row.getByText(/来源限流/)).toBeVisible();
   expect(row.getByRole("progressbar")).toHaveAttribute("value", String(2 ** 21));
 });
@@ -349,4 +350,132 @@ it("refreshes after a lost update without overwriting game activity or leaking i
   await act(async () => fireEvent.click(button("刷新")));
   expect(screen.getByRole("combobox", { name: "全局总限速" })).toHaveValue("256");
   expect(screen.queryByLabelText("开服限速")).not.toBeInTheDocument();
+});
+
+const queued = (id: string, queuePosition?: number, fields: Partial<Transfer> = {}) =>
+  transfer({ id, label: id, instanceName: id, queuePosition, state: "queued", speed: 0, bytes: 0, total: null, ...fields });
+const queueData = (items: Transfer[], extra: Partial<TransferList> = {}) =>
+  response(items, { canPrioritize: true, canControlQueue: true, ...extra });
+const names = () => screen.getAllByRole("heading", { level: 3 }).map(node => node.textContent);
+
+it("orders only schedulable waits by position and keeps equal-time rows stable across reversed snapshots", async () => {
+  const api = client([]);
+  const items = [
+    queued("c", 3), queued("unknown"), queued("b", 2, { state: "waiting" }), queued("a", 1),
+    queued("paused", 5, { state: "paused" }), queued("finished", 6, { state: "failed" }),
+    queued("newer", 7, { state: "succeeded", updatedAtMs: 201000 }), queued("checking", 8, { state: "verifying" }),
+    queued("z", 4, { state: "downloading" }), queued("d", undefined, { state: "downloading" }),
+  ];
+  api.getTransfers.mockResolvedValue(queueData(items));
+  show(api);
+  await screen.findByText("排队第 1");
+  expect(names()).toEqual(["d", "z", "checking", "a", "b", "c", "unknown", "paused", "newer", "finished"]);
+  expect(screen.getAllByText(/^排队第/)).toHaveLength(3);
+  expect(screen.getAllByRole("button", { name: "优先下载" })).toHaveLength(2);
+  expect(screen.getByText(/不会中断当前下载/)).toBeVisible();
+  const before = names();
+  api.getTransfers.mockResolvedValue(queueData([...items].reverse()));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(names()).toEqual(before);
+  expect(api.prioritizeTransfer).not.toHaveBeenCalled();
+});
+
+it.each([{ canConfigure: false }, { canPrioritize: undefined }, { canControlQueue: false }])(
+  "does not show or infer global order when priority is unavailable %j", async flags => {
+    const api = client([]);
+    api.getTransfers.mockResolvedValue(queueData([queued("b", 1), queued("a", 2)], flags));
+    show(api);
+    await screen.findByText("等待下载");
+    expect(names()).toEqual(["a", "b"]);
+    expect(screen.queryByText(/排队第|优先下载|可调度/)).toBeNull();
+  },
+);
+
+it("locks priority through the acknowledgement and the new read without promoting optimistically", async () => {
+  const api = client([]);
+  const one = queued("one", 1), two = queued("two", 2);
+  api.getTransfers.mockResolvedValue(queueData([one, two]));
+  let ack!: () => void;
+  let refresh!: () => void;
+  api.prioritizeTransfer.mockImplementationOnce(() => new Promise(resolve => { ack = () => resolve({ ok: true }); }));
+  show(api);
+  const move = await screen.findByRole("button", { name: "优先下载" });
+  fireEvent.click(move);
+  fireEvent.click(move);
+  expect(api.prioritizeTransfer).toHaveBeenCalledExactlyOnceWith("two");
+  expect(move).toBeDisabled();
+  expect(names()).toEqual(["one", "two"]);
+  api.getTransfers.mockImplementationOnce(() => new Promise(resolve => {
+    refresh = () => resolve(queueData([{ ...one, queuePosition: 2 }, { ...two, queuePosition: 1 }]));
+  }));
+  await act(async () => ack());
+  expect(move).toBeDisabled();
+  expect(names()).toEqual(["one", "two"]);
+  await act(async () => refresh());
+  expect(names()).toEqual(["two", "one"]);
+  const first = screen.getAllByRole("article")[0]!;
+  expect(first).toHaveFocus();
+  expect(first).toHaveTextContent("排队第 1");
+  expect(within(first).queryByRole("button", { name: "优先下载" })).toBeNull();
+  expect(button("优先下载")).toBeEnabled();
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+});
+
+it.each([[409, "位置已变化"], [403, "没有调整队列的权限"], [404, "任务已不可用"], [503, "未能确认调整结果"]] as const)(
+  "refreshes rather than replaying a priority request on %i", async (status, message) => {
+    const api = client([]);
+    api.getTransfers.mockResolvedValue(queueData([queued("one", 1), queued("two", 2)]));
+    api.prioritizeTransfer.mockRejectedValue(new ApiError({ status, message: "/private/example", code: "ERROR" }));
+    show(api);
+    const move = await screen.findByRole("button", { name: "优先下载" });
+    api.getTransfers.mockResolvedValue(queueData([queued("one", 1)]));
+    await act(async () => fireEvent.click(move));
+    expect(screen.getByText(new RegExp(message))).toBeVisible();
+    expect(screen.queryByText(/private|two/)).toBeNull();
+    expect(api.prioritizeTransfer).toHaveBeenCalledOnce();
+    expect(api.getTransfers).toHaveBeenCalledTimes(2);
+    api.getTransfers.mockResolvedValue(queueData([queued("one", 1)], { canConfigure: false }));
+    await act(async () => fireEvent.click(button("刷新")));
+    expect(screen.queryByText(new RegExp(message))).toBeNull();
+  },
+);
+
+it("sends one empty priority POST with an encoded ID and no automatic retry", async () => {
+  const fetchImpl = vi.fn().mockRejectedValue(new TypeError("lost"));
+  await expect(new ApiClient({ fetchImpl, retries: 2 }).prioritizeTransfer("a/b")).rejects.toBeInstanceOf(NetworkError);
+  expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("/api/v1/transfers/a%2Fb/prioritize", expect.objectContaining({
+    method: "POST", redirect: "error", cache: "no-store",
+  }));
+  expect(fetchImpl.mock.calls[0]![1].body).toBeUndefined();
+});
+
+const MiB = 1024 ** 2;
+const pack = { completed: 3, total: 12, verifiedBytes: 8 * MiB, receivedBytes: 10 * MiB, totalBytes: 40 * MiB };
+
+it("separates verified, received and current file progress and accepts lower received bytes after a retry", async () => {
+  const job = transfer({ kind: "import.commit", files: { completed: 1, total: 2 }, pack, total: 4 * MiB });
+  const api = client([job]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("已完成文件 3 / 12")).toBeVisible();
+  expect(row.queryByText("文件 1 / 2")).toBeNull();
+  expect(row.getByText("整包已接收 10.0 MiB / 40.0 MiB · 25%")).toBeVisible();
+  expect(row.getByText("已校验 8.0 MiB")).toBeVisible();
+  expect(row.getByText("当前文件 2.0 MiB / 4.0 MiB · 50%")).toBeVisible();
+  expect(row.getByText("当前文件约剩 6 秒")).toBeVisible();
+  expect(row.getByRole("progressbar", { name: "整合包接收进度" })).toHaveAttribute("value", String(10 * MiB));
+  expect(row.getByRole("progressbar", { name: "当前文件进度" })).toHaveAttribute("max", String(4 * MiB));
+  api.getTransfers.mockResolvedValue(response([{ ...job, bytes: MiB, attempt: 2, pack: { ...pack, receivedBytes: 9 * MiB } }]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(row.getByText("整包已接收 9.0 MiB / 40.0 MiB · 22%")).toBeVisible();
+  expect(row.getByText("已校验 8.0 MiB")).toBeVisible();
+});
+
+it("keeps unknown pack sizes distinct from file totals and does not invent percentage or ETA", async () => {
+  show(client([transfer({ kind: "import.commit", pack: { ...pack, totalBytes: null }, total: null, eta: null })]));
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("整包已接收 10.0 MiB · 总量未知")).toBeVisible();
+  expect(row.getByText("当前文件 2.0 MiB")).toBeVisible();
+  expect(row.queryByText(/%|约剩/)).toBeNull();
+  expect(row.queryByRole("progressbar")).toBeNull();
 });

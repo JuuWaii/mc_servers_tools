@@ -894,6 +894,12 @@ export class ApiClient {
     return this.request(action === "pause" ? "/transfers/pause-all" : "/transfers/resume-all", { method: "POST" });
   }
 
+  prioritizeTransfer(id: string): Promise<{ ok: true }> {
+    return this.request(`/transfers/${encodeURIComponent(id)}/prioritize`, {
+      method: "POST", cache: "no-store", mode: "same-origin", redirect: "error",
+    });
+  }
+
   controlTransfer(id: string, action: "pause" | "resume"): Promise<{ ok: true }> {
     return this.request(`/transfers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
   }
