@@ -30,6 +30,7 @@ if (app) {
   treeHash = released.artifact.treeHash;
 }
 const { MANAGED_LOADER_MANIFEST, managedLoaderSpec } = await import(pathToFileURL(path.join(backend, 'runtime/managed-loader-spec.js')));
+const { loaderLibraries } = await import(pathToFileURL(path.join(backend, 'sources/loader-library-pins.mjs')));
 const RIPE = /Done \([^)]+\)! For help/;
 const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
@@ -160,6 +161,18 @@ async function acceptance(source) {
       assert.equal(verified.verified, true);
       assert.equal(verified.sha256, spec.vanilla.sha256);
     }
+    const libraries = loaderLibraries(spec);
+    const external = libraries.filter(entry => !entry.bundled);
+    assert.equal(libraries.length, source === 'forge' ? 49 : 30);
+    const cacheFile = entry => path.join(data, 'cache', 'loader-libraries', entry.sha256, 'blob');
+    const stats = file => fs.lstatSync(file, { bigint: true });
+    const sameFile = (a, b) => b.ino === a.ino && b.dev === a.dev && b.mtimeNs === a.mtimeNs;
+    const staged = new Map();
+    const libraryStats = info.libraries = {
+      count: libraries.length, external: external.length,
+      externalBytes: external.reduce((sum, entry) => sum + entry.size, 0),
+      lastObservedIndex: 0, unchangedExternal: 0,
+    };
     const started = performance.now();
     info.prefetch = { warm, stages: [], peakConnections: 0, bytesObserved: 0, resumedBytes: 0 };
     info.phase = 'prepare official loader installation';
@@ -174,6 +187,15 @@ async function acceptance(source) {
         if (pendingPhase) process.stderr.write(source + ' ' + pendingPhase + '\n');
       }
       if (pendingPhase === 'downloading') {
+        if (op.progress?.libraryCount) {
+          assert.equal(op.progress.libraryCount, libraries.length);
+          assert.ok(op.progress.libraryIndex >= 1 && op.progress.libraryIndex <= libraries.length);
+          const n = op.progress.libraryIndex;
+          if (libraryStats.lastObservedIndex !== n) process.stderr.write(source + ' library ' + n + '/' + libraries.length + '\n');
+          libraryStats.lastObservedIndex = n;
+        } else if (op.progress?.total === spec.vanilla.size) {
+          info.prefetch.sawServerDownload = true;
+        }
         const transfers = (await request('/transfers')).items;
         const current = transfers.find(row => row.id === accepted.id);
         if (current?.total === spec.vanilla.size) {
@@ -193,6 +215,17 @@ async function acceptance(source) {
         assert.ok(stat.isFile() && stat.size === BigInt(spec.vanilla.size));
         assert.equal(sha256(file), spec.vanilla.sha256);
         stagedServer = stat;
+        for (const item of libraries) {
+          const input = path.join(staging, jobs[0], 'work', item.path);
+          assert.equal(sha256(input), item.sha256, item.path);
+          staged.set(item.path, stats(input));
+          if (!item.bundled) {
+            const cached = cacheFile(item);
+            assert.equal(sha256(cached), item.sha256);
+            assert.equal(stats(cached).mode & 0o222n, 0n);
+            assert.notEqual(stats(cached).ino, staged.get(item.path).ino);
+          }
+        }
       }
       if (['failed', 'cancelled'].includes(op.state)) throw Error(JSON.stringify(op.error));
       return op.state === 'succeeded' ? op : null;
@@ -213,7 +246,55 @@ async function acceptance(source) {
     assert.equal(published.mtimeNs, stagedServer.mtimeNs);
     info.prefetch.unchangedInput = true;
     info.prefetch.sha256 = spec.vanilla.sha256;
-    if (warm) assert.ok(!info.prefetch.stages.some(stage => stage.phase === 'downloading'));
+    if (warm) {
+      assert.equal(info.prefetch.peakConnections, 0);
+      assert.ok(!info.prefetch.sawServerDownload);
+    }
+    const libraryBase = spec.shim ? root : path.dirname(manifestFile);
+    for (const item of libraries) {
+      const destination = path.join(libraryBase, item.path);
+      assert.equal(manifest.files.find(f => f.path === item.path)?.sha256, item.sha256);
+      assert.equal(sha256(destination), item.sha256);
+      if (!item.bundled && sameFile(staged.get(item.path), stats(destination))) libraryStats.unchangedExternal++;
+    }
+    libraryStats.installMs = Math.round(performance.now() - started);
+    if (process.env.MC001_LOADER_REPEAT === '1') {
+      // A second, never-started instance uses the same verified input cache.
+      // Verify the real published output; a fast operation alone is not proof.
+      info.phase = 'second installation from verified cache';
+      const previous = external.map(item => stats(cacheFile(item)));
+      const fresh = (await request('/instances', 'POST', {
+        name: source + ' cache test', mcVersion: spec.gameVersion, core: source, port: null,
+      }, 201)).instance;
+      const suffix = '/instances/' + fresh.id;
+      await request(suffix + '/java-binding', 'PUT', { runtimeId: registered.id, confirm: true });
+      const again = (await request(suffix + '/core/plan', 'POST', { source, gameVersion: spec.gameVersion })).plan;
+      assert.ok(again.executable && again.requiresInstallerTrust && again.artifact.hashes.sha1 === input.expectedSha1);
+      const start = performance.now();
+      const receipt = (await request(suffix + '/core', 'POST', input, 202)).operation;
+      await until('second installation', async () => {
+        const current = (await request('/operations/' + receipt.id)).operation;
+        if (['failed', 'cancelled'].includes(current.state)) throw Error(JSON.stringify(current.error));
+        return current.state === 'succeeded';
+      }, 1_200_000);
+      libraryStats.secondMs = Math.round(performance.now() - start);
+      const againRoot = fixture.inspect(fresh.id).root;
+      const againFile = path.join(againRoot, MANAGED_LOADER_MANIFEST);
+      const againManifest = JSON.parse(fs.readFileSync(againFile));
+      const againBase = spec.shim ? againRoot : path.dirname(againFile);
+      for (const item of libraries) {
+        const file = path.join(againBase, item.path);
+        assert.equal(againManifest.files.find(f => f.path === item.path)?.sha256, item.sha256);
+        assert.equal(sha256(file), item.sha256);
+        assert.notEqual(stats(file).ino, stats(path.join(libraryBase, item.path)).ino);
+      }
+      assert.equal(sha256(path.join(againBase, spec.serverJarPath)), spec.vanilla.sha256);
+      for (const [i, item] of external.entries()) {
+        assert.ok(sameFile(previous[i], stats(cacheFile(item))));
+        assert.equal(sha256(cacheFile(item)), item.sha256);
+      }
+      libraryStats.cachedAfterRepeat = previous.length;
+    }
     assert.equal(fs.existsSync(path.join(root, 'run.sh')), false);
     assert.equal(fs.existsSync(path.join(root, 'user_jvm_args.txt')), false);
     assert.equal(fixture.inspect(game.id).root, root);
