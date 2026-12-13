@@ -2100,7 +2100,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         try require(stale && !FileManager.default.fileExists(atPath: file.path), "stale preview is rejected")
         let fromUI = try await js("""
             const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-            const button = label => [...document.querySelectorAll('button')].find(b => !b.disabled && b.textContent.trim() === label);
+            const button = label => [...document.querySelectorAll('.client-pack button')].find(b => !b.disabled && b.textContent.trim() === label);
             for (const label of ['查看清单','下载客户端包']) {
               for (let i = 0; i < 120; i++) {
                 if (button(label) && (label === '查看清单' || button('重新检查'))) { button(label).click(); break; }
@@ -2109,13 +2109,15 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
               }
             }
             for (let i = 0; i < 120; i++) {
-              if (document.body.innerText.includes('客户端包已保存')) return true;
+              if (document.querySelector('.client-pack [role=status]')?.textContent.includes('客户端包已保存')) return true;
+              if (document.querySelector('.client-pack [role=alert]')) throw Error('client save was rejected');
               await wait(100);
             }
             return false;
             """)
+        guard fromUI else { throw Check.failed("native save status missing") }
         let data = try Data(contentsOf: file)
-        try require(fromUI && data.starts(with: [0x50, 0x4b, 3, 4]), "preview and save from instance UI")
+        try require(data.starts(with: [0x50, 0x4b, 3, 4]), "preview and save from instance UI")
         let collided = try await js("""
             const result = await window.webkit.messageHandlers.saveClientPack.postMessage({instanceId:instance});
             return result.reason === 'CLIENT_PACK_DESTINATION_EXISTS';
@@ -2254,7 +2256,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 if let dict = value as? [String: Any] {
                     emit(["stage": "smoke-check", "title": dict["title"] ?? "", "text": dict["text"] ?? "", "theme": dict["theme"] ?? "", "eulaBridge": dict["eulaBridge"] ?? false])
                     let text = (dict["text"] as? String) ?? ""
-                    let ok = dict["title"] as? String == "方屿 BlockIsle" && (text.contains("实例概览") || text.contains("实例"))
+                    let title = dict["title"] as? String
+                    let knownTitle = title == "方屿 BlockIsle" ||
+                        (self.attachedVersionLabel != nil && title == "MC-001 服务器控制台")
+                    let ok = knownTitle && text.contains("实例")
                     if ok && smokeStopAndQuit { self.stopAndQuit() }
                     else { self.finish(code: ok ? 0 : 4) }
                 } else {
