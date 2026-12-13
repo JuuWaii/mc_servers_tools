@@ -1,11 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { checkClientPack, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
+import type { ApiClient } from "../../api/client";
+import { deferredPanel } from "../../app/deferredPanel";
 import type { InstanceDetail } from "../../api/types";
 import { formatBytes } from "../../components/primitives";
 import { PackComparison } from "./PackComparison";
 import "./client-pack.css";
 
-type Props = { instance: InstanceDetail };
+const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
+type Props = { instance: InstanceDetail; shareApi?: ApiClient };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
@@ -87,12 +90,14 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
   </details>;
 }
 
-export function ClientPack({ instance }: Props) {
+export function ClientPack({ instance, shareApi }: Props) {
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key} instance={instance} />;
+  return <ClientTools key={key} instance={instance} shareApi={shareApi} />;
 }
 
-function ClientTools({ instance }: Props) {
+function ClientTools({ instance, shareApi }: Props) {
+  const [sharing, setSharing] = useState<ApiClient>();
+  useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
   const [busy, setBusy] = useState<Action>();
   const [stage, setStage] = useState<Stage>();
@@ -183,12 +188,15 @@ function ClientTools({ instance }: Props) {
       </div>
       <div className="client-pack__buttons">
         <button type="button" ref={checkButton} disabled={!!busy} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
+        {shareApi && <button type="button" disabled={!!busy} onClick={() => setSharing(shareApi)}>分享给玩家</button>}
         <button type="button" ref={downloadButton} className="client-pack__download" disabled={!!busy} onClick={() => run("download")}>
           下载客户端包
         </button>
       </div>
     </div>
     <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。</p>
+    {shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
+      planLabel={plan ? summary(plan) : undefined} onPlan={setPlan} onClose={() => setSharing(undefined)} />}
     {stage && <Progress stage={stage} plain={plain} cancel={cancel} />}
     {error && <div className="client-pack__feedback">
       <div>

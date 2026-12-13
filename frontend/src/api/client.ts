@@ -4,6 +4,7 @@
 //  - 不使用 localStorage/sessionStorage 存凭证；
 //  - 所有实例相关请求路径都带显式 instanceId（R11），不依赖「当前选中实例」；
 //  - 只有 GET 自动重试（幂等），写操作不自动重试，避免重复创建/重复执行。
+import type { IssuedPackShare, PackShare } from "./pack-share-admin";
 import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
@@ -194,6 +195,27 @@ export class ApiClient {
 
   getMeta(): Promise<Meta> {
     return this.request<Meta>("/meta", { method: "GET" }, true);
+  }
+
+  listPackShares(instanceId: string, signal: AbortSignal): Promise<{ items: PackShare[] }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/pack-shares`, {
+      method: "GET", signal, cache: "no-store", redirect: "error", mode: "same-origin",
+    });
+  }
+
+  async createPackShare(instanceId: string, versionId: string, signal: AbortSignal): Promise<IssuedPackShare> {
+    if (!/^[a-f0-9]{64}$/.test(versionId)) throw new Error("请重新核对客户端清单。");
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/pack-shares`, {
+      method: "POST", signal, cache: "no-store", redirect: "error", mode: "same-origin",
+      body: JSON.stringify({ versionId, confirm: true }),
+    });
+  }
+
+  async revokePackShare(instanceId: string, id: string, signal: AbortSignal): Promise<{ revoked: true }> {
+    if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("请刷新分享列表。");
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/pack-shares/${id}`, {
+      method: "DELETE", signal, cache: "no-store", redirect: "error", mode: "same-origin",
+    });
   }
 
   listWatchInvitations(signal: AbortSignal): Promise<{ items: Invitation[] }> {

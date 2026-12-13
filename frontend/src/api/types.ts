@@ -201,6 +201,7 @@ export interface Capabilities {
 }
 
 export interface Meta {
+  canManagePackShares?: true;
   canManageWatch?: boolean;
   canInspectDownloadResources?: boolean;
   canDownloadCore?: boolean;
