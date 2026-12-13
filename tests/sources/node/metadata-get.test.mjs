@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fetchJson, fetchText, pinnedHttpsRequest, safeGet } from '../../../backend/sources/http.mjs';
+import { fetchJson, fetchText, pinnedHttpsRequest, safeGet, withMetadataCleanup } from '../../../backend/sources/http.mjs';
 import { resolveServer as neoForge } from '../../../backend/sources/providers/neoforge.mjs';
 import { listFoliaVersions } from '../../../backend/sources/providers/folia.mjs';
 
@@ -257,6 +257,33 @@ test('caller abort interrupts each stage without a late retry or exception detai
     if (phase === 'backoff') await delay(180);
     assert.equal(requests, ['before', 'dns'].includes(phase) ? 0 : 1);
   }
+});
+
+test('cancelled queue workers keep their own cleanup barrier only until the GET deadline', { timeout: 3000 }, async () => {
+  const abort = new AbortController();
+  let started, finish, calls = 0, waiting = true;
+  const entered = new Promise(resolve => { started = resolve; });
+  const responsePending = new Promise(resolve => { finish = resolve; });
+  const worker = withMetadataCleanup(abort.signal, () => fetchText(url, {
+    ...options, signal: abort.signal, timeoutMs: 250,
+    requestImpl: async () => { calls++; started(); return responsePending; },
+  }));
+  const rejected = assert.rejects(worker, sanitized('CANCELED')).then(() => { waiting = false; });
+  await entered;
+  abort.abort();
+  // A different source job must still run, even while this transport hangs.
+  const next = new AbortController();
+  const result = await withMetadataCleanup(next.signal, () => fetchText(url, {
+    ...options, signal: next.signal, requestImpl: async () => response('ready'),
+  }));
+  assert.equal(result.text, 'ready');
+  assert.equal(waiting, true);
+  await rejected;
+  const late = response('discard');
+  finish(late);
+  await delay(5);
+  assert.equal(late.stream.destroyed, true);
+  assert.equal(calls, 1);
 });
 
 test('a hanging TLS/header attempt yields to another IP inside one metadata budget', { timeout: 8000 }, async () => {

@@ -371,6 +371,38 @@ async function readStreamCapped(stream, headers, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
+// Cancellation is visible immediately. A queued source operation must also
+// keep its worker and retry barrier until the transport has released the
+// cancelled reads. Never let a non-cooperative transport extend its deadline.
+const draining = new WeakMap();
+
+function trackInterruptedRead(owner, pending, expiresAt) {
+  const reads = draining.get(owner);
+  if (!reads) return;
+  reads.set(pending, expiresAt);
+  const remove = () => reads.delete(pending);
+  pending.then(remove, remove);
+}
+
+export async function withMetadataCleanup(signal, run) {
+  const reads = new Map();
+  draining.set(signal, reads);
+  try {
+    return await run();
+  } finally {
+    draining.delete(signal);
+    if (signal.aborted && reads.size) {
+      const left = Math.ceil(Math.max(...reads.values()) - performance.now());
+      if (left > 0) {
+        let timer;
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, left); });
+        try { await Promise.race([Promise.allSettled(reads.keys()), timeout]); }
+        finally { clearTimeout(timer); }
+      }
+    }
+  }
+}
+
 const METADATA_MAX_MS = 12_000;
 const METADATA_DELAYS = [150, 350];
 
@@ -429,7 +461,7 @@ function metadataError(error) {
 // The abort race also bounds DNS resolution and transports that ignore signal.
 // safeGet checks the same signal after each await, so a late DNS answer cannot
 // start another connection. The body shares the original wall-clock budget.
-async function metadataAttempt(url, options, maxBytes, headerMs) {
+async function metadataAttempt(url, options, maxBytes, headerMs, owner, expiresAt) {
   const deadline = createTimeout(options.signal, headerMs, true);
   const signal = deadline.signal;
   let stream;
@@ -454,9 +486,11 @@ async function metadataAttempt(url, options, maxBytes, headerMs) {
     if (declared != null && Number(declared) !== buf.length) throw new SourcePolicyError("SIZE_MISMATCH");
     return { buf, finalUrl, chain };
   }
+  const reading = read();
   try {
-    return await Promise.race([read(), aborted]);
+    return await Promise.race([reading, aborted]);
   } finally {
+    if (signal.aborted) trackInterruptedRead(owner, reading, expiresAt);
     signal.removeEventListener("abort", interrupt);
     deadline.dispose();
     stream?.destroy?.();
@@ -485,7 +519,7 @@ async function metadataGet(url, {
       try {
         return await metadataAttempt(url, {
           allowedHosts, headers, signal: deadline.signal, resolver, requestImpl, metadataAddresses, timeoutMs: remaining,
-        }, maxBytes, wait === undefined ? remaining : Math.min(remaining, 4000));
+        }, maxBytes, wait === undefined ? remaining : Math.min(remaining, 4000), signal, end);
       } catch (error) {
         throwIfSourceAborted(deadline.signal);
         // No retry for HTTP responses (including 429/503), policy, parsing,

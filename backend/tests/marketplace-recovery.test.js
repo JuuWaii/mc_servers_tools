@@ -182,6 +182,10 @@ test('pack cancellation reports settling, then allows a new user-confirmed key a
   assert.equal(settling.operation.state, 'cancelled');
   assert.equal(settling.settling, true);
   assert.equal(settling.retryable, false);
+  const duplicate = await request(packPath, { body: pack, key: randomUUID() });
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.error.code, 'MARKETPLACE_ATTEMPT_UNRESOLVED');
+  assert.equal(branch.reads, 1);
   release();
   await operations.whenSettled(id);
   const settled = (await request(getAttempt(key))).body;

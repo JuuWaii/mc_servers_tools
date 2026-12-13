@@ -9,6 +9,7 @@
  */
 
 import { transferFor } from './transfer-center.mjs';
+import { withMetadataCleanup } from './http.mjs';
 
 const MAX_ACTIVE = 2;
 let parked = 0;
@@ -103,9 +104,9 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
       };
     }
     try {
-      return await run({
+      return await withMetadataCleanup(signal, () => run({
         signal, progress, operationId: op.id, beginCommit, commitWarning,
-      });
+      }));
     } finally {
       if (task) task.worker = null;
       if (held) release();
