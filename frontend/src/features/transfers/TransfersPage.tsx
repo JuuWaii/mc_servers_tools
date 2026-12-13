@@ -1,0 +1,208 @@
+import { useMemo, useRef, useState } from "react";
+import { ApiClient } from "../../api/client";
+import { ApiError } from "../../api/errors";
+import { useVisibleRead } from "../../app/useVisibleRead";
+import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
+import type { Parallelism, Transfer, TransferState } from "./types";
+import "./transfers.css";
+
+const names: Record<string, string> = {
+  "core.install": "安装服务端核心", "core.library.download": "下载服务端核心",
+  "core.installer.install": "安装加载器", "core.installer.download": "下载加载器",
+  "runtime.library.install": "下载 Java", "runtime.provision": "配置 Java",
+  "components.install": "安装组件", "components.upgrade": "更新组件", "import.commit": "导入整合包",
+};
+const states: Record<TransferState, string> = {
+  preparing: "正在准备", waiting: "排队中", queued: "排队中", downloading: "正在下载", retrying: "等待重连",
+  paused: "已暂停", verifying: "正在校验", processing: "正在处理", failed: "未完成", cancelled: "已取消", succeeded: "已完成",
+};
+const phases: Record<string, string> = {
+  "verifying-installer": "核对安装器", "checking-libraries": "检查依赖", publishing: "写入文件", bind: "绑定 Java",
+  installing: "安装中", "pack-inspect": "检查整合包",
+};
+const fallback = {
+  limit: "来源限流或繁忙，已降为单连接", network: "连接不稳定，已降为单连接", range: "来源未接受分段，改为完整下载",
+};
+const when = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const isFinished = (item: Transfer) => ["succeeded", "failed", "cancelled"].includes(item.state);
+
+function size(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KiB";
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MiB";
+  return (bytes / 1024 ** 3).toFixed(2) + " GiB";
+}
+
+function remaining(seconds: number) {
+  if (seconds < 60) return seconds + " 秒";
+  if (seconds < 3600) return Math.ceil(seconds / 60) + " 分钟";
+  return Math.floor(seconds / 3600) + " 小时 " + Math.floor(seconds % 3600 / 60) + " 分钟";
+}
+
+function status(item: Transfer) {
+  if (item.state === "processing" && item.phase === "installing" && item.kind === "core.installer.install") return "安装器正在准备依赖";
+  if (item.state === "processing" && item.phase && Object.hasOwn(phases, item.phase)) return phases[item.phase];
+  if (item.state === "downloading" && item.phase === "pack-download") return "正在下载整合包";
+  if (item.state === "downloading" && item.files) return "正在下载包内文件";
+  return states[item.state];
+}
+
+function advice(item: Transfer) {
+  if (item.state === "failed") {
+    const code = item.errorCode ?? "";
+    if (/HASH|CHECKSUM|SIZE_MISMATCH|INTEGRITY/.test(code)) return "文件校验未通过。请核对来源和版本后重新下载。";
+    if (/DISK|SPACE|ENOSPC|EDQUOT/.test(code)) return "请先腾出磁盘空间，再从原入口重试。";
+    if (/TIMEOUT|NETWORK|HTTP_ERROR|DOWNLOAD_FAILED/.test(code)) return "请检查网络和下载来源，稍后从原入口重试。";
+    return "请回到原入口查看失败原因，确认后再试。";
+  }
+  if (item.state === "paused") return item.resumable
+    ? "已保留当前进度。来源不支持续传时会重新下载这个文件。"
+    : "继续时将重新下载当前文件。";
+  if (item.state === "retrying") return "正在等待下载来源恢复，无需再次提交。";
+  if (item.fallback && item.state === "downloading") return fallback[item.fallback];
+  return null;
+}
+
+function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; reload: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const pending = useRef(false);
+  const done = isFinished(item);
+  const paused = item.state === "paused";
+  const active = item.state === "downloading";
+  const total = item.total && item.total > 0 ? item.total : null;
+  const percent = total ? Math.min(100, Math.floor(item.bytes * 100 / total)) : null;
+  const message = advice(item);
+  const title = names[item.kind] ?? "下载文件";
+  const context = item.instanceName || (item.kind === "import.commit" ? "新实例" : "全局资源库");
+
+  async function act(action: "pause" | "resume" | "cancel") {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError(false);
+    try {
+      if (action === "cancel") await api.cancelOperation(item.id);
+      else await api.controlTransfer(item.id, action);
+    } catch { setError(true); }
+    finally {
+      pending.current = false;
+      setBusy(false);
+      setConfirm(false);
+      reload();
+    }
+  }
+
+  return <article className="transfer-row" data-state={item.state} aria-label={context + " · " + title}>
+    <div className="transfer-name">
+      <h3>{item.label || title}</h3>
+      <span>{context}{item.label ? " · " + title : ""}</span>
+      <time dateTime={new Date(item.createdAtMs).toISOString()}>{when.format(item.createdAtMs)}</time>
+    </div>
+    <div className="transfer-meter">
+      <div className="transfer-line">
+        <strong>{status(item)}</strong>
+        {item.files && <span>文件 {item.files.completed} / {item.files.total}</span>}
+        {item.attempt > 1 && !done && <span>第 {item.attempt} 次连接</span>}
+        {active && item.connections > 0 && <span>{item.connections} 个连接</span>}
+      </div>
+      {!done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
+        <progress aria-label={title + "文件进度"} value={Math.min(total, item.bytes)} max={total} />}
+      <div className="transfer-line">
+        {(total || item.bytes > 0) && <span>
+          {item.files && "当前文件 "}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
+        </span>}
+        {active && item.speed > 0 && <span>{size(item.speed)}/s</span>}
+        {active && item.eta !== null && <span>约剩 {remaining(item.eta)}</span>}
+        {active && item.resumedBytes > 0 && <span>复用 {size(item.resumedBytes)}</span>}
+      </div>
+      {message && <p>{message}</p>}
+      {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
+    </div>
+    {!done && (item.pausable || item.cancellable) && <div className="transfer-actions">
+      {confirm && item.cancellable ? <>
+        <span>取消整个任务并清除断点？</span>
+        <Button disabled={busy} onClick={() => setConfirm(false)}>返回</Button>
+        <Button variant="danger" disabled={busy} onClick={() => void act("cancel")}>确认取消</Button>
+      </> : <>
+        {item.pausable && <Button disabled={busy} variant={paused ? "primary" : "secondary"}
+          onClick={() => void act(paused ? "resume" : "pause")}>{paused ? "继续" : "暂停"}</Button>}
+        {item.cancellable && <Button disabled={busy} variant="ghost" onClick={() => setConfirm(true)}>取消</Button>}
+      </>}
+    </div>}
+  </article>;
+}
+
+// Browsers receive the authenticated app client. The native shell can inject
+// request credentials itself, so embedding this page there needs no props.
+export function TransfersPage({ api }: { api?: ApiClient } = {}) {
+  const client = useMemo(() => api ?? new ApiClient(), [api]);
+  const [state, reload] = useVisibleRead(signal => client.getTransfers(signal), [client], {
+    interval: snapshot => snapshot.error instanceof ApiError && [401, 403, 404].includes(snapshot.error.status)
+      ? undefined : snapshot.data?.items.some(item => !isFinished(item)) ? 1000 : 5000,
+  });
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const data = state.data;
+  const active = data?.items.filter(item => !isFinished(item)) ?? [];
+  const history = data?.items.filter(isFinished) ?? [];
+  const speed = active.reduce((sum, row) => sum + row.speed, 0);
+  const downloading = active.filter(item => item.state === "downloading").length;
+  const queued = active.filter(item => item.state === "queued" || item.state === "waiting").length;
+  const paused = active.filter(item => item.state === "paused").length;
+
+  async function choose(value: Parallelism) {
+    if (saving || !data?.canConfigure || data.parallelism === value) return;
+    setSaving(true);
+    setFailed(false);
+    try { await client.setTransferParallelism(value); }
+    catch { setFailed(true); }
+    finally { setSaving(false); reload(); }
+  }
+
+  const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
+  return <section className="page transfers" aria-labelledby="transfers-title">
+    <header className="page__header">
+      <div>
+        <h1 id="transfers-title" className="page__title" tabIndex={-1}>下载中心</h1>
+        <p className="page__subtitle">离开页面后下载会继续。这里显示本次后台运行期间你有权查看的任务。</p>
+      </div>
+      <Button onClick={reload}>刷新</Button>
+    </header>
+    {!data && state.status === "loading" && <Spinner label="正在读取下载队列" />}
+    {state.status === "error" && (state.error instanceof ApiError && state.error.status === 404
+      ? <p role="alert">当前后台不支持下载中心，请先更新并重启后台。</p>
+      : <ErrorState error={state.error} onRetry={reload} />)}
+    {data && <>
+      <div className="transfer-toolbar">
+        <div className="transfer-summary">
+          <strong>{speed > 0 ? size(speed) + "/s" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
+          <span>下载 {downloading}</span><span>排队 {queued}</span><span>暂停 {paused}</span>
+        </div>
+        {data.resumable && (data.canConfigure ? <label>每个大文件
+          <select value={data.parallelism} disabled={saving} onChange={event => void choose(Number(event.currentTarget.value) as Parallelism)}>
+            <option value="1">单连接 · 保守</option>
+            <option value="2">双连接 · 均衡</option>
+            <option value="4">四连接 · 加速</option>
+          </select>
+        </label> : <span>每个大文件最多 {data.parallelism} 个连接</span>)}
+      </div>
+      {failed && <p role="alert">未能确认设置，请刷新后核对连接数。</p>}
+      {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
+      <details className="transfer-help">
+        <summary>并行下载与断点保留规则</summary>
+        <p>全局设置对后续文件生效，最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
+        <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
+      </details>
+      {active.length > 0 ? <section aria-label="当前任务">
+        <h2>当前任务 <span>{active.length}</span></h2>
+        {active.map(renderRow)}
+      </section> : <EmptyState title="没有进行中的下载" description="从资源库、资源市场或实例中下载核心、Java 和组件后，可以在这里查看进度。" />}
+      {history.length > 0 && <section aria-label="最近结束">
+        <h2>最近结束 <span>{history.length}</span></h2>
+        {history.map(renderRow)}
+      </section>}
+    </>}
+  </section>;
+}

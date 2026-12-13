@@ -1,0 +1,35 @@
+export type Parallelism = 1 | 2 | 4;
+export type TransferState = "preparing" | "waiting" | "queued" | "downloading" | "retrying" |
+  "paused" | "verifying" | "processing" | "failed" | "cancelled" | "succeeded";
+
+export interface Transfer {
+  id: string;
+  kind: string;
+  instanceId: string | null;
+  instanceName: string | null;
+  label: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  state: TransferState;
+  phase: string | null;
+  errorCode: string | null;
+  bytes: number;
+  total: number | null;
+  files: { completed: number; total: number } | null;
+  attempt: number;
+  speed: number;
+  eta: number | null;
+  connections: number;
+  resumedBytes: number;
+  fallback: "range" | "limit" | "network" | null;
+  cancellable: boolean;
+  pausable: boolean;
+  resumable: boolean;
+}
+
+export interface TransferList {
+  items: Transfer[];
+  canConfigure: boolean;
+  resumable: boolean;
+  parallelism: Parallelism;
+}

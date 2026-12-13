@@ -6,6 +6,7 @@
 //  - 只有 GET 自动重试（幂等），写操作不自动重试，避免重复创建/重复执行。
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
+import type { Parallelism, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
 import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
 import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
@@ -825,6 +826,18 @@ export class ApiClient {
 
   lookupClone(id: string, attemptId: string): Promise<{ operation: OperationRecord }> {
     return this.request(`/instances/${encodeURIComponent(id)}/clone?attemptId=${encodeURIComponent(attemptId)}`, { method: "GET" }, true);
+  }
+
+  getTransfers(signal?: AbortSignal): Promise<TransferList> {
+    return this.request("/transfers", { method: "GET", signal }, true);
+  }
+
+  setTransferParallelism(parallelism: Parallelism): Promise<{ parallelism: Parallelism }> {
+    return this.request("/transfers/preferences", { method: "PUT", body: JSON.stringify({ parallelism }) });
+  }
+
+  controlTransfer(id: string, action: "pause" | "resume"): Promise<{ ok: true }> {
+    return this.request(`/transfers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
   }
 
   cancelOperation(id: string): Promise<{ operation: OperationRecord }> {
