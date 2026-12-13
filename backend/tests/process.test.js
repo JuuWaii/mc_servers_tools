@@ -451,7 +451,24 @@ test('real Java fixture: start/ready/console/logs/graceful stop with identity', 
   assert.equal(notRunning.body.error.code, 'INSTANCE_NOT_RUNNING');
 });
 
-test('restart checks trust before stopping; a saved restart of A preserves B and its process', async () => {
+// The two JVMs here run the tiny stdin fixture. Keep heap planning stable
+// when builds or other acceptance suites are running on the same host.
+// The memory pressure test below has its own sample and checks admission.
+function provisionFixturePair(t) {
+  const pm = ctx.processManager;
+  const previous = pm.memory.sampleHost;
+  const existing = new Set(pm.children.keys());
+  pm.memory.sampleHost = () => ({ totalMiB: 4096, availableMiB: 3968 });
+  t.after(async () => {
+    pm.memory.sampleHost = previous;
+    // A failed assertion must not leave a reservation in the shared context.
+    const ids = [...pm.children.keys()].filter(id => !existing.has(id));
+    await Promise.all(ids.map(id => pm.stop(id, { graceful: true, timeoutMs: 2000 })));
+  });
+}
+
+test('restart checks trust before stopping; a saved restart of A preserves B and its process', async (t) => {
+  provisionFixturePair(t);
   const a = await createInstance({ name: '隔离A', mcVersion: '1.25.0', core: 'vanilla', port: 32011 });
   const b = await createInstance({ name: '隔离B', mcVersion: '1.25.0', core: 'vanilla', port: 32012 });
   assert.equal(a.status, 201);
@@ -510,7 +527,7 @@ test('restart checks trust before stopping; a saved restart of A preserves B and
     }),
   );
   assert.equal(startA.status, 200);
-  assert.equal(startB.status, 200);
+  assert.equal(startB.status, 200, startB.body.error?.code);
   assert.notEqual(startA.body.result.pid, startB.body.result.pid);
 
   // Isolated mutable roots: a file written for A never appears under B.
@@ -1150,7 +1167,8 @@ async function allocateTwoHighLoopbackPorts() {
 // R10 real-runtime measurement (tests-only): two isolated fixture JVMs, A bound
 // 17 then changed to 21 through the real API while running; running A must stay
 // pinned, B PID/files unchanged, and a separate stop/start must pick 21.
-test('R10 A/B isolated JDK17/21 fixture: live binding pin then stop/start picks new 21', async () => {
+test('R10 A/B isolated JDK17/21 fixture: live binding pin then stop/start picks new 21', async (t) => {
+  provisionFixturePair(t);
   const rootFiles = (root) => ['server/server.jar', '.mc-core.json', 'server.properties', 'eula.txt'].map((rel) => {
     const file = path.join(root, rel);
     return { rel, sha256: sha256File(file), size: fs.statSync(file).size };
