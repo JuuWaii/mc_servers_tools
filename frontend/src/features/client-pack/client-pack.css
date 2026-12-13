@@ -80,3 +80,7 @@
   .client-pack__buttons { gap: 8px; }
   .client-pack button { padding: 8px 10px; }
 }
+.client-pack__inventory { width: 100%; font-size: var(--text-sm); }
+.client-pack__inventory summary { padding-block: 5px; cursor: pointer; color: var(--pack-sea); font-weight: 550; }
+.client-pack__inventory nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.client-pack__inventory button:disabled { cursor: default; }
