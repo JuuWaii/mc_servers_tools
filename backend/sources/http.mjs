@@ -184,6 +184,7 @@ export async function pinnedHttpsRequest(rawUrl, {
   method = "GET",
   body = undefined,
   streamingBody = false,
+  connectionPool,
 } = {}) {
   if (!allowedHosts || allowedHosts.length === 0) {
     throw new SourcePolicyError("NO_ALLOWLIST", "allowedHosts is required");
@@ -193,6 +194,11 @@ export async function pinnedHttpsRequest(rawUrl, {
   const addresses = await resolvePublicAddresses(v.host, resolver);
   const chosen = pickAddress(addresses);
   const family = isIP(chosen.address);
+  let agent = false;
+  if (connectionPool) {
+    throwIfSourceAborted(signal);
+    agent = connectionPool.agentFor(v.url, chosen.address, method, headers, body, userAgent);
+  }
   const { signal: combined, dispose, clearDeadline } = createTimeout(signal, timeoutMs);
   if (combined.aborted) {
     dispose();
@@ -206,7 +212,7 @@ export async function pinnedHttpsRequest(rawUrl, {
         port: 443,
         path: `${v.url.pathname}${v.url.search}`,
         method,
-        agent: false,
+        agent,
         servername: v.host,
         timeout: timeoutMs,
         headers: {

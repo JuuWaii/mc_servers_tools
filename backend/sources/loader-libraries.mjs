@@ -4,6 +4,7 @@ import { copyFileDurable, fsyncDir } from '../imports/durable.mjs';
 import { extractEntryToFile } from '../imports/zip.mjs';
 import { pinnedHttpsRequest, SourcePolicyError } from './http.mjs';
 import { downloadWithRetries } from './verified-transfer.mjs';
+import { LoaderConnections } from './loader-connections.mjs';
 import { loaderLibraries } from './loader-library-pins.mjs';
 
 function check(ok, code = 'HASH_MISMATCH') {
@@ -19,7 +20,7 @@ async function directory(path, create = false) {
   check(info.isDirectory() && !(info.mode & 0o022) && await realpath(path) === path);
 }
 
-async function download(entry, dest, { signal, resolver, requestImpl = pinnedHttpsRequest }, displayName, onProgress) {
+async function download(entry, dest, { signal, resolver, requestImpl }, displayName, onProgress) {
   const { url, size, sha1, sha256 } = entry;
   const result = await downloadWithRetries(url, {
     dest, size, maxBytes: size, mode: 0o400, hashes: { sha1, sha256 },
@@ -68,6 +69,17 @@ async function cachedLibrary(entry, cache, options, displayName, onProgress) {
 
 export async function prepareLoaderLibraries(options, rows) {
   const entries = loaderLibraries(options.spec, rows);
+  const pool = new LoaderConnections(entries);
+  const requestImpl = options.requestImpl ?? ((url, request) =>
+    pinnedHttpsRequest(url, { ...request, connectionPool: pool }));
+  try {
+    return await stageLibraries({ ...options, requestImpl }, entries);
+  } finally {
+    pool.close();
+  }
+}
+
+async function stageLibraries(options, entries) {
   const { managerRoot, work, spec, signal, progress } = options;
   const cache = join(managerRoot, 'cache', 'loader-libraries');
   await directory(dirname(cache), true);
