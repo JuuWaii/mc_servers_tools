@@ -205,7 +205,7 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs }:
         {data.items.map(item => <PartialRow key={item.id} item={item} busy={loading || removing}
           onDelete={() => { setFeedback(undefined); setSelection({ item, snapshot: data }); }} />)}
       </>}
-      {data && !data.items.length && <p>这里只显示未被任务占用的断点。暂停的下载可在「当前任务」中继续。</p>}
+      {data && !data.items.length && <p>这里只显示未被任务占用的断点。暂停的下载可在「暂停的任务」中继续。</p>}
     </div>
     <Dialog open={!!selected} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}
       description="只删除这份未完成的下载进度。以后下载该文件需从头开始，不影响已下载的文件或缓存。"

@@ -2,6 +2,14 @@ export type Parallelism = 1 | 2 | 4;
 export type TransferState = "preparing" | "waiting" | "queued" | "downloading" | "retrying" |
   "paused" | "verifying" | "processing" | "failed" | "cancelled" | "succeeded";
 
+export interface PackProgress {
+  completed: number;
+  total: number;
+  verifiedBytes: number;
+  receivedBytes: number;
+  totalBytes: number | null;
+}
+
 export interface Transfer {
   id: string;
   kind: string;
@@ -15,6 +23,8 @@ export interface Transfer {
   errorCode: string | null;
   bytes: number;
   total: number | null;
+  queuePosition?: number;
+  pack?: PackProgress;
   files: { completed: number; total: number } | null;
   attempt: number;
   speed: number;
@@ -40,6 +50,7 @@ export interface TransferList {
   limitReason?: "disabled" | "idle" | "normal" | "game";
   canControlQueue?: boolean;
   canManagePartials?: boolean;
+  canPrioritize?: true;
   resumable: boolean;
   parallelism: Parallelism;
 }

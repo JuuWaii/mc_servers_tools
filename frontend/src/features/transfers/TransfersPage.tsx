@@ -1,12 +1,13 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
+import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import { SavedPartials } from "./SavedPartials";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
-import type { Transfer, TransferState } from "./types";
+import type { PackProgress, Transfer, TransferList, TransferState } from "./types";
 import "./transfers.css";
 
 const names: Record<string, string> = {
@@ -43,7 +44,7 @@ function remaining(seconds: number) {
   return Math.floor(seconds / 3600) + " 小时 " + Math.floor(seconds % 3600 / 60) + " 分钟";
 }
 
-function status(item: Transfer) {
+function status(item: Transfer, pack?: PackProgress) {
   if (item.state === "paused" && item.batchPaused) return "随队列暂停";
   if (item.state === "processing" && item.phase === "installing" && item.kind === "core.installer.install") return "安装器正在准备依赖";
   if (item.state === "processing" && item.phase && Object.hasOwn(phases, item.phase)) return phases[item.phase];
@@ -52,7 +53,7 @@ function status(item: Transfer) {
     if (item.phase === "download") return "正在下载官方安装器";
   }
   if (item.state === "downloading" && item.phase === "pack-download") return "正在下载整合包";
-  if (item.state === "downloading" && item.files) return "正在下载包内文件";
+  if (item.state === "downloading" && (pack || item.files)) return "正在下载包内文件";
   return states[item.state];
 }
 
@@ -73,7 +74,30 @@ function advice(item: Transfer) {
   return null;
 }
 
-function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; reload: () => void }) {
+function packProgress(item: Transfer) {
+  const pack = item.kind === "import.commit" && item.pack;
+  if (!pack || ![pack.total, pack.completed, pack.verifiedBytes, pack.receivedBytes].every(n => Number.isSafeInteger(n) && n >= 0)
+    || pack.completed > pack.total || pack.verifiedBytes > pack.receivedBytes) return;
+  return pack;
+}
+
+function PackMeter({ pack, done }: { pack: PackProgress; done: boolean }) {
+  const { receivedBytes, totalBytes, verifiedBytes } = pack;
+  const total = totalBytes && Number.isSafeInteger(totalBytes) && totalBytes >= receivedBytes ? totalBytes : null;
+  return <div className="transfer-pack">
+    <div className="transfer-line">
+      <span>整包已接收 {size(receivedBytes)}{total ? " / " + size(total) + " · " + Math.floor(receivedBytes * 100 / total) + "%" : " · 总量未知"}</span>
+      <span>已校验 {size(verifiedBytes)}</span>
+    </div>
+    {!done && total && <progress aria-label="整合包接收进度" value={receivedBytes} max={total} />}
+  </div>;
+}
+
+type RowProps = { item: Transfer; api: ApiClient; reload: () => void; position?: number;
+  prioritize?: () => void; moving?: string | null };
+
+function TransferRow({ item, api, reload, position, prioritize, moving }: RowProps) {
+  const row = useRef<HTMLElement>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -83,8 +107,16 @@ function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; re
   const active = item.state === "downloading";
   const total = item.total && item.total > 0 ? item.total : null;
   const percent = total ? Math.min(100, Math.floor(item.bytes * 100 / total)) : null;
-  const message = advice(item);
+  const pack = packProgress(item);
+  const files = pack ?? item.files;
   const title = names[item.kind] ?? "下载文件";
+  const fileMeter = !done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
+    <progress aria-label={files ? "当前文件进度" : title + "文件进度"} value={Math.min(total, item.bytes)} max={total} />;
+  const message = advice(item);
+  const prioritizing = moving === item.id;
+  useEffect(() => {
+    if (position === 1 && row.current === document.activeElement) row.current?.scrollIntoView?.({ block: "nearest" });
+  }, [position]);
   const context = item.instanceName || (item.kind === "import.commit" ? "新实例" : "全局资源库");
 
   async function act(action: "pause" | "resume" | "cancel") {
@@ -104,7 +136,7 @@ function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; re
     }
   }
 
-  return <article className="transfer-row" data-state={item.state} aria-label={context + " · " + title}>
+  return <article ref={row} tabIndex={-1} className="transfer-row" data-state={item.state} aria-label={context + " · " + title}>
     <div className="transfer-name">
       <h3>{item.label || title}</h3>
       <span>{context}{item.label ? " · " + title : ""}</span>
@@ -112,37 +144,124 @@ function TransferRow({ item, api, reload }: { item: Transfer; api: ApiClient; re
     </div>
     <div className="transfer-meter">
       <div className="transfer-line">
-        <strong>{status(item)}</strong>
-        {item.files && <span>文件 {item.files.completed} / {item.files.total}</span>}
+        <strong>{position ? "排队第 " + position : status(item, pack)}</strong>
+        {files && <span>{pack ? "已完成文件 " : "文件 "}{files.completed} / {files.total}</span>}
         {item.attempt > 1 && !done && <span>第 {item.attempt} 次连接</span>}
         {active && item.connections > 0 && <span>{item.connections} 个连接</span>}
       </div>
-      {!done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
-        <progress aria-label={title + "文件进度"} value={Math.min(total, item.bytes)} max={total} />}
+      {pack ? <PackMeter pack={pack} done={done} /> : fileMeter}
       <div className="transfer-line">
         {(total || item.bytes > 0) && <span>
-          {item.files && "当前文件 "}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
+          {files && (done ? "最近文件 " : "当前文件 ")}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
         </span>}
         {active && item.meter === "stalled" && <span>等待来源继续传输</span>}
         {active && item.speed > 0 && <span>{size(item.speed)}/s</span>}
-        {active && item.eta !== null && <span>约剩 {remaining(item.eta)}</span>}
+        {active && item.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(item.eta)}</span>}
         {active && item.resumedBytes > 0 && <span>复用 {size(item.resumedBytes)}</span>}
       </div>
+      {pack && fileMeter}
       {message && <p>{message}</p>}
       {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
     </div>
-    {!done && (item.pausable || item.cancellable) && <div className="transfer-actions">
+    {!done && (prioritize || item.pausable || item.cancellable) && <div className="transfer-actions">
       {confirm && item.cancellable ? <>
         <span>取消整个任务并清除断点？</span>
         <Button disabled={busy} onClick={() => setConfirm(false)}>返回</Button>
         <Button variant="danger" disabled={busy} onClick={() => void act("cancel")}>确认取消</Button>
       </> : <>
-        {item.pausable && <Button disabled={busy} variant={paused ? "primary" : "secondary"}
+        {prioritize && <Button disabled={busy || Boolean(moving)} onClick={() => {
+          row.current?.focus({ preventScroll: true });
+          prioritize();
+        }}>{prioritizing ? "调整中…" : "优先下载"}</Button>}
+        {item.pausable && <Button disabled={busy || prioritizing} variant={paused ? "primary" : "secondary"}
           onClick={() => void act(paused ? "resume" : "pause")}>{paused ? "继续" : "暂停"}</Button>}
-        {item.cancellable && <Button disabled={busy} variant="ghost" onClick={() => setConfirm(true)}>取消</Button>}
+        {item.cancellable && <Button disabled={busy || prioritizing} variant="ghost" onClick={() => setConfirm(true)}>取消</Button>}
       </>}
     </div>}
   </article>;
+}
+
+const waiting = (item: Transfer) => item.state === "waiting" || item.state === "queued";
+function byCreation(a: Transfer, b: Transfer) {
+  return a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id);
+}
+
+function priorityError(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 409) return "任务位置已变化，请核对最新队列。";
+    if (error.status === 403) return "当前会话没有调整队列的权限。";
+    if (error.status === 404) return "该任务已不可用，请核对最新队列。";
+  }
+  return "未能确认调整结果，请核对最新队列后再试。";
+}
+
+function ActiveJobs({ active, data, api, reload, snapshot }: {
+  active: Transfer[]; data: TransferList; api: ApiClient; reload: () => void;
+  snapshot: AsyncState<TransferList>;
+}) {
+  const [moving, setMoving] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = window.setTimeout(() => setNotice(""), 8000);
+    return () => window.clearTimeout(timeout);
+  }, [notice]);
+  const writing = useRef(false);
+  const allowed = data.canConfigure === true && data.canPrioritize === true && data.canControlQueue !== false;
+  function position(item: Transfer) {
+    const rank = item.queuePosition;
+    return allowed && waiting(item) && rank !== undefined && Number.isSafeInteger(rank) && rank > 0 ? rank : undefined;
+  }
+  const queue = active.filter(waiting).sort((a, b) =>
+    (position(a) ?? Number.MAX_SAFE_INTEGER) - (position(b) ?? Number.MAX_SAFE_INTEGER) || byCreation(a, b));
+  const inFlight = active.filter(item => !waiting(item) && item.state !== "paused")
+    .sort((a, b) => Number(b.state === "downloading") - Number(a.state === "downloading") || byCreation(a, b));
+  const paused = active.filter(item => item.state === "paused").sort(byCreation);
+
+  // A completed write invalidates the displayed order. Wait for a new read
+  // before another move, even when the acknowledgement was lost.
+  useEffect(() => {
+    if (!writing.current && snapshot.status === "success") setMoving(null);
+    if (!allowed) setNotice("");
+  }, [snapshot, allowed]);
+
+  async function prioritize(item: Transfer) {
+    if (writing.current || moving || (position(item) ?? 0) < 2) return;
+    writing.current = true;
+    setMoving(item.id);
+    setNotice("");
+    try {
+      const result = await api.prioritizeTransfer(item.id);
+      if (result?.ok !== true) throw new Error();
+      setNotice("已调整优先顺序。");
+    } catch (error) {
+      setNotice(priorityError(error));
+    } finally {
+      writing.current = false;
+      reload();
+    }
+  }
+
+  function group(title: string, jobs: Transfer[]) {
+    if (!jobs.length) return null;
+    return <section aria-label={title}>
+      <h2>{title} <span>{jobs.length}</span></h2>
+      {jobs === queue && queue.some(item => position(item)) &&
+        <p className="transfer-order">排队序号只计算当前可见、可调度的任务。优先下载会将任务移至队首，不会中断当前下载。</p>}
+      {jobs.map(item => {
+        const rank = position(item);
+        return <TransferRow key={item.id} item={item} api={api} reload={reload} position={rank} moving={moving}
+          prioritize={rank && rank > 1 ? () => void prioritize(item) : undefined} />;
+      })}
+    </section>;
+  }
+  return <section aria-label="当前任务" className="transfer-groups">
+    {!active.length && <EmptyState title="没有进行中的下载" description="从资源库、资源市场或实例中下载核心、Java 和组件后，可以在这里查看进度。" />}
+    {group("进行中", inFlight)}
+    {allowed && notice && <p className="transfer-order" role="status">{notice}</p>}
+    {group("等待下载", queue)}
+    {group("暂停的任务", paused)}
+  </section>;
 }
 
 // Browsers receive the authenticated app client. The native shell can inject
@@ -155,11 +274,11 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
   });
   const data = state.data;
   const active = data?.items.filter(item => !isFinished(item)) ?? [];
-  const history = data?.items.filter(isFinished) ?? [];
+  const history = data?.items.filter(isFinished).sort((a, b) => b.updatedAtMs - a.updatedAtMs || byCreation(a, b)) ?? [];
   const speed = active.reduce((sum, row) => sum + row.speed, 0);
   const downloading = active.filter(item => item.state === "downloading").length;
   const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || item.meter === "stalled");
-  const queued = active.filter(item => item.state === "queued" || item.state === "waiting").length;
+  const queued = active.filter(waiting).length;
   const paused = active.filter(item => item.state === "paused").length;
 
   const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
@@ -199,13 +318,11 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
         {data.canConfigure && data.gameLimitKiBps !== undefined && <p>只有当前后台启动并管理的服务器会触发开服限速。启动游戏进程时立即切换，停服保存期间仍然有效。后台重启后，失去管理的旧进程不计入。</p>}
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
+        {data.items.some(item => item.pack) && <p>整包接收量包含已校验的文件和当前文件已接收的部分，重试时可能回退。每行的速度和剩余时间仅针对当前文件。</p>}
         <p>最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
-      {active.length > 0 ? <section aria-label="当前任务">
-        <h2>当前任务 <span>{active.length}</span></h2>
-        {active.map(renderRow)}
-      </section> : <EmptyState title="没有进行中的下载" description="从资源库、资源市场或实例中下载核心、Java 和组件后，可以在这里查看进度。" />}
+      <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} />
       {history.length > 0 && <section aria-label="最近结束">
         <h2>最近结束 <span>{history.length}</span></h2>
         {history.map(renderRow)}
