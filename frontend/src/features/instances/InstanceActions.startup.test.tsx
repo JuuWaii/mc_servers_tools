@@ -269,15 +269,17 @@ describe("维护倒计时", () => {
     });
     Object.assign(api, { planMaintenance: plan, cancelMaintenance: cancel, getMaintenance: get });
     const changed = vi.fn();
-    const build = (canOperateInstances: boolean, capability: boolean) => {
+    const build = (canOperateInstances: boolean, capability: boolean, startedAtMs: number | null = 125_000) => {
       const meta = { ...baseMeta, canOperateInstances,
         capabilities: { ...baseMeta.capabilities, actions: { start: true, stop: true, restart: true }, maintenanceCountdown: capability }
       } as unknown as Meta;
-      return <InstanceActions api={api} instance={{ ...instance, state: "running" }} meta={meta}
+      return <InstanceActions api={api} instance={{ ...instance, state: "running",
+        isolation: { rootDir: "", pid: 201, startedAtMs, trustBoundary: "same-user-process" } }} meta={meta}
         onChanged={changed} onNotify={() => {}} onOpenBinding={() => {}} />;
     };
     const ui = render(build(operate, true));
     return { get, plan, cancel, api, changed, user: userEvent.setup(),
+      changeRun: (at: number | null) => ui.rerender(build(operate, true, at)),
       permission: (flag: boolean, capability = true) => ui.rerender(build(flag, capability)) };
   };
 
@@ -292,7 +294,7 @@ describe("维护倒计时", () => {
     await user.click(button("安排 5 分钟后停服"));
     expect(await screen.findByText("停服倒计时")).toBeVisible();
     expect(screen.getByRole("timer")).toHaveTextContent(/^(5:00|4:59)$/);
-    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "stop", delaySeconds: 300, confirm: true });
+    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "stop", delaySeconds: 300, expectedStartedAtMs: 125_000, confirm: true });
     expect(api.performAction).not.toHaveBeenCalled();
     await user.click(button("取消倒计时"));
     await user.click(button("保留计划"));
@@ -316,8 +318,23 @@ describe("维护倒计时", () => {
     await user.click(await screen.findByRole("checkbox"));
     await user.click(button("安排 10 分钟后重启"));
     expect(await screen.findByText("重启倒计时")).toBeVisible();
-    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "restart", delaySeconds: 600, confirm: true,
+    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "restart", delaySeconds: 600, expectedStartedAtMs: 125_000, confirm: true,
       coreReceiptId: "receipt-1", trustJar: true });
+    expect(api.performAction).not.toHaveBeenCalled();
+  });
+
+  it.each(["停止", "重启"])("invalidates an open %s confirmation on process replacement even if the PID was reused", async action => {
+    const { user, changeRun, plan, api } = setup();
+    await user.click(button(action));
+    await user.selectOptions(choose(), "60");
+    if (action === "重启") await user.click(await screen.findByRole("checkbox"));
+    const submit = button(action === "重启" ? "安排 1 分钟后重启" : "安排 1 分钟后停服");
+    await waitFor(() => expect(submit).toBeEnabled());
+    changeRun(125_900);
+    expect(screen.getByText(/原进程已变化/)).toBeVisible();
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(plan).not.toHaveBeenCalled();
     expect(api.performAction).not.toHaveBeenCalled();
   });
 
@@ -354,6 +371,14 @@ describe("维护倒计时", () => {
     permission(false);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([["memory", /内存预算不足/], ["launch-changed", /请重新检查 Java/],
+    ["unexpected_reason", /请核对实例状态/]] as const)("explains %s without exposing unrecognized reason text", async (reason, message) => {
+    setup({ ...planned, state: "failed", reason });
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText("unexpected_reason")).toBeNull();
+    expect(screen.queryByRole("button", { name: "取消倒计时" })).toBeNull();
   });
 
   it("prevents a second schedule and will not offer to cancel an executing operation", async () => {

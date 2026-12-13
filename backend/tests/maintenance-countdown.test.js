@@ -23,7 +23,7 @@ import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
 
 const migrations = fileURLToPath(new URL('../db/migrations/', import.meta.url));
-const stop = { action: 'stop', delaySeconds: 60, confirm: true };
+const stop = { action: 'stop', delaySeconds: 60, confirm: true, expectedStartedAtMs: 125_000 };
 const cancel = id => ({ id, confirm: true });
 const tick = async (t, ms) => { t.mock.timers.tick(ms); await turn(); };
 
@@ -63,10 +63,10 @@ function fixture(t) {
       stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: Object.assign(new EventEmitter(), {
         writable: true, write(text, done) { commands.push(text.trim()); done?.(); return true; },
       }) });
-    const rec = { child, procStartText, startToken: randomUUID(), stopping: false };
+    const rec = { child, startedAtMs: stop.expectedStartedAtMs, procStartText, startToken: randomUUID(), stopping: false };
     acquireInstanceLock(db, id, { pid: process.pid, bootId: String(pm.bootEpoch) });
     db.prepare(`INSERT INTO instance_process(instance_id,pid,start_token,bound_java_path,started_at_ms,proc_start_text,boot_epoch)
-      VALUES (?,?,?,?,?,?,?)`).run(id, process.pid, rec.startToken, jarPath, Date.now(), procStartText, String(pm.bootEpoch));
+      VALUES (?,?,?,?,?,?,?)`).run(id, process.pid, rec.startToken, jarPath, rec.startedAtMs, procStartText, String(pm.bootEpoch));
     pm.children.set(id, rec);
     pm.observeChild(id, rec);
     const finish = (saved = true) => {
@@ -115,10 +115,15 @@ test('HTTP read/operate ACL, exact bodies, reauthentication, conflict and stale 
   assert.equal((await request(null, { token: reader.token, id: f.b.id })).status, 403);
   assert.equal((await request(stop, { token: writer.token, id: f.b.id })).status, 403);
   for (const { token } of [reader, denied]) assert.equal((await request(stop, { token })).status, 403);
-  for (const bad of [{ ...stop, confirm: false }, { ...stop, delaySeconds: '60' }, { ...stop, delaySeconds: 0 },
+  for (const bad of [{ ...stop, confirm: false }, { ...stop, expectedStartedAtMs: undefined },
+    { ...stop, expectedStartedAtMs: '125000' }, { ...stop, expectedStartedAtMs: 0 }, { ...stop, delaySeconds: '60' }, { ...stop, delaySeconds: 0 },
     { ...stop, delaySeconds: 120 }, { ...stop, command: 'kill' }, { ...stop, action: 'kill' },
     { ...stop, action: 'restart' }, { ...f.restart, trustJar: false }, { ...f.restart, coreReceiptId: 1 }]) {
     assert.equal((await request(bad)).status, 400);
+  }
+  for (const intent of [stop, f.restart]) {
+    assert.equal((await request({ ...intent, expectedStartedAtMs: 124_999 })).status, 409);
+    assert.equal((await request()).body.countdown, null);
   }
   assert.equal((await request(stop, { suffix: '?delaySeconds=60' })).status, 400);
   assert.equal((await request({ ...f.restart, coreReceiptId: randomUUID() })).status, 409);
@@ -346,7 +351,7 @@ test('loopback API and a managed Node child: fixed announcements, normal stop an
     const startToken = randomUUID();
     f.db.prepare('UPDATE instance_process SET pid=?, proc_start_text=?, start_token=? WHERE instance_id=?')
       .run(child.pid, procStartText, startToken, id);
-    const rec = { child, startToken, procStartText, stopping: false };
+    const rec = { child, startToken, procStartText, startedAtMs: stop.expectedStartedAtMs, stopping: false };
     f.pm.children.set(id, rec);
     f.pm.observeChild(id, rec);
     let output = '';

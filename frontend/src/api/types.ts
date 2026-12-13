@@ -334,7 +334,7 @@ export interface LogsPage {
 }
 
 export type MaintenanceDelay = 60 | 300 | 600 | 1800;
-export type MaintenanceRequest = { confirm: true; delaySeconds: MaintenanceDelay } & (
+export type MaintenanceRequest = { confirm: true; delaySeconds: MaintenanceDelay; expectedStartedAtMs: number } & (
   | { action: "stop" }
   | { action: "restart"; trustJar: true; coreReceiptId: string }
 );

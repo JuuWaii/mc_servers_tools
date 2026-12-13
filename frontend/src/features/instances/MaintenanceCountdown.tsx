@@ -65,13 +65,25 @@ export function useMaintenance(api: ApiClient, id: string, enabled: boolean, run
   return { job, at, snapshot, active: active(job), update, reload, read };
 }
 
+const explanations: Record<string, string> = {
+  "process-changed": "原进程已变化或无法核对，计划不会用于新的进程。",
+  "access-lost": "创建计划的会话已失效或失去权限，请重新核对服务器状态。",
+  busy: "有备份或其他维护任务占用实例，请等任务结束再试。",
+  "launch-changed": "启动条件已变化，请重新检查 Java、核心和开服准备。",
+  missed: "已错过执行时间，请重新安排。",
+  shutdown: "后台正在退出，本次计划已终止。",
+  memory: "重启时内存预算不足，请在「概览 → 内存设置」刷新采样。",
+  timeout: "正常退出或重启超时，请先查看实例状态和日志。",
+  "save-unconfirmed": "无法确认保存和正常退出。请核对日志和存档后再开服。",
+};
+
 function outcome(job: MaintenanceCountdown) {
   const name = job.action === "stop" ? "停服" : "重启";
   if (job.state === "succeeded") return job.action === "stop" ? "已按计划停服" : "已按计划重新启动进程";
   if (job.state === "cancelled") return name + "倒计时已取消";
   if (job.state === "executing") return "正在按计划" + name;
   if (job.state === "waiting") return name + "倒计时";
-  return "未能确认按计划" + name + "，请检查实例状态和日志";
+  return "未能确认按计划" + name;
 }
 
 function Remaining({ seconds }: { seconds: number }) {
@@ -145,8 +157,10 @@ export function MaintenanceStatus({ api, id, control, canOperate, onChanged }: {
   return <>
     <div className="maintenance-strip" data-tone={warning ? "warning" : "default"}>
       <strong>{outcome(job)}</strong>
+      {job.state === "failed" && <span>{job.reason && Object.hasOwn(explanations, job.reason)
+        ? explanations[job.reason] : "请核对实例状态、日志和启动条件。"}</span>}
       {waiting && <Remaining seconds={seconds} />}
-      {pending && <span>{job.notice === "sent" ? "已发送游戏内提醒" : "未确认游戏内提醒，请自行通知玩家"}</span>}
+      {pending && <span>{job.notice === "sent" ? "已提交游戏内提醒" : "未确认游戏内提醒，请自行通知玩家"}</span>}
       {cancellable && <Button onClick={() => confirm(job.id)} disabled={busy}>取消倒计时</Button>}
       {!pending && <Button variant="ghost" onClick={() => dismiss(job.id)}>收起结果</Button>}
     </div>

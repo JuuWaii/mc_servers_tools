@@ -80,8 +80,9 @@ export class MaintenanceCountdown {
     const { action, delaySeconds } = body;
     const restart = action === 'restart';
     if (body.confirm !== true || !DELAYS.includes(delaySeconds) ||
-        (restart ? body.trustJar !== true || !isUuid(body.coreReceiptId) || Object.keys(body).length !== 5
-          : action !== 'stop' || Object.keys(body).length !== 3)) {
+        !Number.isSafeInteger(body.expectedStartedAtMs) || body.expectedStartedAtMs < 1 ||
+        (restart ? body.trustJar !== true || !isUuid(body.coreReceiptId) || Object.keys(body).length !== 6
+          : action !== 'stop' || Object.keys(body).length !== 4)) {
       throw ERRORS.BAD_REQUEST('请选择正常停服或重启、指定时长并确认，重启还需信任当前核心。');
     }
     const prior = this.#plans.get(id);
@@ -92,6 +93,9 @@ export class MaintenanceCountdown {
     const plan = { id, actor, sessionId, view, started: this.elapsed(), rec: this.pm.children.get(id),
       reminders: REMINDERS.filter(seconds => seconds < delaySeconds) };
     try {
+      // Bind the confirmation to the exact run the operator saw, including the
+      // gap between opening the dialog and submitting a fresh core receipt.
+      if (plan.rec?.startedAtMs !== body.expectedStartedAtMs) throw new Rejected('process-changed');
       plan.receiptId = this.pm.coreReceipts.getActive(id)?.id ?? null;
       plan.bindingId = this.pm.bindings.activeForInstance(id)?.id ?? null;
       if (restart && (plan.receiptId !== body.coreReceiptId || !plan.bindingId)) throw new Rejected('launch-changed');

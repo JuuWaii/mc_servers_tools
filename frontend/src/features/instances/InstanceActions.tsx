@@ -116,12 +116,14 @@ export function InstanceActions({
   const scheduling = meta?.capabilities.maintenanceCountdown === true;
   const maintenance = useMaintenance(api, instance.id, scheduling, running);
   const [delay, setDelay] = useState<Delay>(0);
-  const canDelay = scheduling && running && operate && !!maintenance.snapshot && !maintenance.active;
+  const [reviewedRun, setReviewedRun] = useState<number | null>(null);
+  const sameRun = reviewedRun !== null && reviewedRun === instance.isolation?.startedAtMs;
+  const canDelay = scheduling && running && operate && sameRun && !!maintenance.snapshot && !maintenance.active;
   const timing = (action: "stop" | "restart") => (scheduling && running && operate) || delay
     ? <>
         <DelayPicker action={action} delay={delay} setDelay={setDelay}
           busy={busy || !scheduling || !running || !operate} active={maintenance.active} />
-        {delay > 0 && !canDelay && <p className="section-hint">当前不能安排倒计时，请重新核对运行状态和计划。</p>}
+        {delay > 0 && !canDelay && <p className="section-hint">{sameRun ? "当前不能安排倒计时，请重新核对运行状态和计划。" : "原进程已变化或信息不完整。请关闭此窗口并重新核对运行状态。"}</p>}
       </> : null;
 
   const stopping = instance.state === "stopping";
@@ -134,6 +136,7 @@ export function InstanceActions({
 
   function close() {
     setDelay(0);
+    setReviewedRun(null);
     setDialog(null);
     setError(null);
     setBusy(false);
@@ -147,6 +150,7 @@ export function InstanceActions({
   function openLaunch(action: "start" | "restart") {
     setConfirmedReceipt(null);
     setError(null);
+    setReviewedRun(action === "restart" ? instance.isolation?.startedAtMs ?? null : null);
     setDialog(action);
     void loadEligibility();
   }
@@ -174,8 +178,9 @@ export function InstanceActions({
         throw new Error("核心凭证已变化，请重新核对。本次没有提交启动。");
       }
       if (delay) {
+        if (reviewedRun === null) return;
         const planned = await api.planMaintenance(instance.id, {
-          action: "restart", delaySeconds: delay, confirm: true, trustJar: true, coreReceiptId: fresh.receipt.id,
+          action: "restart", delaySeconds: delay, expectedStartedAtMs: reviewedRun, confirm: true, trustJar: true, coreReceiptId: fresh.receipt.id,
         });
         maintenance.update(planned);
         onNotify("已安排重启，执行前可以取消倒计时。");
@@ -207,7 +212,8 @@ export function InstanceActions({
     setError(null);
     try {
       if (delay) {
-        const planned = await api.planMaintenance(instance.id, { action: "stop", delaySeconds: delay, confirm: true });
+        if (reviewedRun === null) return;
+        const planned = await api.planMaintenance(instance.id, { action: "stop", delaySeconds: delay, expectedStartedAtMs: reviewedRun, confirm: true });
         maintenance.update(planned);
         onNotify("已安排停服，执行前可以取消倒计时。");
         close();
@@ -236,7 +242,8 @@ export function InstanceActions({
     typeof value === "string" && value.startsWith("COMPONENT_JOURNAL_"));
   const cause = error instanceof ApiError ? error.details?.reason : null;
   const repair = detailCode === "RESTART_STOP_UNCONFIRMED" ? "logs" : repairFor(detailCode) ?? repairFor(cause) ?? repairFor(code);
-  const errorHint = detailCode === "RESTART_STOP_UNCONFIRMED" ? "未启动新进程。请等待旧进程退出，核对保存日志后再手动启动。"
+  const errorHint = delay && cause === "process-changed" ? "原进程已变化，请关闭窗口后重新核对。"
+    : detailCode === "RESTART_STOP_UNCONFIRMED" ? "未启动新进程。请等待旧进程退出，核对保存日志后再手动启动。"
     : code === "FORBIDDEN" ? "当前会话没有操作权限。"
     : code === "EULA_REQUIRED" || code === "EULA_CONSENT_REQUIRED" ? "请在服务器所在 Mac 上确认本实例的协议。"
     : repair === "properties" ? "请停服后核对端口和监听设置，再重新启动。" : null;
@@ -262,7 +269,10 @@ export function InstanceActions({
       <div className="instance-header__actions">
         {children}
         <Button variant={canOpenStart && blockedChecks.length ? "secondary" : "primary"}
-          onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
+          onClick={() => { if (canStop) {
+            setReviewedRun(instance.isolation?.startedAtMs ?? null);
+            setDialog("stop");
+          } else openLaunch("start"); }}
           disabled={busy || stopping || (canStop ? !stopEnabled : !allowStartReview)}
           disabledReason={
             !operate ? "当前会话没有操作权限" : stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)

@@ -13,8 +13,8 @@ it("sends the confirmed plan to its instance and keeps cancellation tied to the 
       headers: { "Content-Type": "application/json" },
     });
   } });
-  const stop = { action: "stop", delaySeconds: 60, confirm: true } as const;
-  const restart = { action: "restart", delaySeconds: 1800, confirm: true, trustJar: true, coreReceiptId: "abc" } as const;
+  const stop = { action: "stop", delaySeconds: 60, expectedStartedAtMs: 1200, confirm: true } as const;
+  const restart = { action: "restart", delaySeconds: 1800, expectedStartedAtMs: 1200, confirm: true, trustJar: true, coreReceiptId: "abc" } as const;
   expect(await api.getMaintenance("mc /1")).toEqual({ nowMs: 8900, countdown: null });
   await api.planMaintenance("mc /1", stop);
   await api.cancelMaintenance("mc /1", "plan-a");
@@ -34,7 +34,7 @@ it("never retries a lost creation or cancels a newer job after a conflict", asyn
       status: 409, headers: { "Content-Type": "application/json" },
     });
   } });
-  await expect(api.planMaintenance("a", { action: "stop", delaySeconds: 60, confirm: true })).rejects.toBeDefined();
+  await expect(api.planMaintenance("a", { action: "stop", delaySeconds: 60, expectedStartedAtMs: 1200, confirm: true })).rejects.toBeDefined();
   expect(calls).toBe(1);
   await expect(api.cancelMaintenance("a", "old")).rejects.toMatchObject({ status: 409 });
   expect(calls).toBe(2);
