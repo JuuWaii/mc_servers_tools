@@ -27,7 +27,7 @@ const phases: Record<string, string> = {
 const fallback = {
   limit: "来源限流或繁忙，已降为单连接", network: "连接不稳定，已降为单连接", range: "来源未接受分段，改为完整下载",
 };
-const when = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const when = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const isFinished = (item: Transfer) => ["succeeded", "failed", "cancelled"].includes(item.state);
 
 function size(bytes: number) {

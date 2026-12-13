@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve } from "node:path";
 
 import { downloadWithRetries } from "../sources/verified-transfer.mjs";
 import { transferFor } from "../sources/transfer-center.mjs";
+import { selectedPackFiles, packTitle } from "./pack-selection.mjs";
 import { PackConnections } from "../sources/loader-connections.mjs";
 import { managedServerProperties } from "../runtime/managed-server-properties.js";
 import {
@@ -205,15 +206,11 @@ export async function importMrpack({
     action: plan.overrides?.eulaFile ? "not-copied" : "absent",
   };
   try {
-    const files = (plan.files || []).filter((f) => {
-      if (f.action === "install") return true;
-      if (f.action === "optional") return includeOptional.has(f.path);
-      return false;
-    });
+    const files = selectedPackFiles(plan, includeOptional);
     const pool = downloadImpl ? null : new PackConnections(files);
     const task = transferFor(signal);
     try {
-      task?.beginPack(files);
+      task?.beginPack(files, packTitle(plan));
       for (let i = 0; i < files.length; i++) {
         if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
         const file = files[i];

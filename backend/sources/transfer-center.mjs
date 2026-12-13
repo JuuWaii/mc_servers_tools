@@ -58,8 +58,10 @@ class Task {
 
   // Only selected index downloads count. The same operation may already have
   // fetched the outer archive. Retain only counters, never the import plan.
-  beginPack(files) {
-    if (this.op.kind !== 'import.commit' || files.length < 2) return;
+  beginPack(files, label = null) {
+    if (this.op.kind !== 'import.commit' || !files.length) return;
+    this.packLabel = label;
+    if (files.length < 2) return;
     let totalBytes = 0;
     for (const { size } of files) {
       if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(totalBytes + size)) {
@@ -98,7 +100,7 @@ class Task {
     // on retry and remains populated after verification for legacy clients.
     const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(this.bytes)
       ? this.bytes : 0;
-    return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.label ?? null,
+    return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
       bytes: this.bytes, total: this.total, attempt: this.attempt, files, ...timing,
       ...(this.#pack ? { pack: { ...this.#pack, receivedBytes: this.#pack.verifiedBytes + current } } : {}),
       connections: state === 'downloading' ? this.connections : 0,

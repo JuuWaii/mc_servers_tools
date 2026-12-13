@@ -98,7 +98,7 @@ export function prioritizeTransfer(center, items, id) {
  * Create + start an operation. Returns immediately.
  * @param {object} opts {services, kind, instanceId, run({signal,progress})}
  */
-export function runOperation({ services, kind, instanceId = null, run, writeCompanion = null, remoteFile = false }) {
+export function runOperation({ services, kind, instanceId = null, run, writeCompanion = null, remoteFile = false, queuedPack = null }) {
   if (!services?.operations) {
     throw new OperationQueueError("OPERATIONS_UNAVAILABLE", "runtime operations service is unavailable");
   }
@@ -119,6 +119,10 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
     if (task) {
       task.status = 'waiting';
       task.hasFile = remoteFile;
+      if (kind === "import.commit" && queuedPack) {
+        task.hasFile = true;
+        task.beginPack(queuedPack.files, queuedPack.label);
+      }
     }
     await acquire(signal);
     let held = true;

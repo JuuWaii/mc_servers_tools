@@ -10,6 +10,7 @@ import { join, relative, resolve, sep } from "node:path";
 
 import { STAGE_ID, privateDesktopImportRoot } from "./desktop-stages.mjs";
 export { reapDesktopImportStages } from "./desktop-stages.mjs";
+import { selectedPackFiles, packTitle } from "./pack-selection.mjs";
 import { inspectMrpack } from "./mrpack.mjs";
 import { inspectDirectory } from "./directory.mjs";
 import { inspectServerZip } from "./serverzip.mjs";
@@ -237,9 +238,12 @@ async function handleCommit(req, res, session, config, services) {
   }
   let op;
   try {
+    const selected = plan.status === "ready-for-confirmation" && !plan.blockers?.length
+      ? selectedPackFiles(plan, includeOptional) : [];
     op = runOperation({
       services,
       kind: "import.commit",
+      queuedPack: selected.length ? { files: selected, label: packTitle(plan) } : null,
       instanceId: instanceId ?? null,
       run: async ({ signal, progress, beginCommit }) => {
         const result = await commitImport({

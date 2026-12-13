@@ -12,6 +12,7 @@ import { InstanceRepository } from '../db/repositories.js';
 import { OperationService } from '../runtime/operations.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
+import { putPlan } from '../imports/plans.mjs';
 import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
 import { capacity, runOperation } from '../sources/operations.mjs';
 import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
@@ -94,8 +95,43 @@ async function fixture(t) {
     const op = submit({}, () => latch.promise);
     return { op, release: latch.resolve };
   }
-  return { operations, instances, instanceId, tokenStore, center, request, promote, starts, submit, gate, block };
+  return { server, operations, instances, instanceId, tokenStore, center, request, promote, starts, submit, gate, block };
 }
+
+test('selected .mrpack downloads can move before first contact without revealing the submitted name or archive paths', async t => {
+  const { block, request, promote, server } = await fixture(t);
+  block(); block();
+  const optional = { action: 'optional', size: 100, path: 'private-a.jar' };
+  const plan = { format: 'modrinth-mrpack', status: 'ready-for-confirmation', blockers: [],
+    game: { minecraft: '1.21.4' }, loader: { kind: 'fabric-loader' },
+    files: [optional, { action: 'install', size: 23, path: 'private-b.jar' }] };
+  async function enqueue(p, includeOptional = []) {
+    const { planId } = putPlan(p, { owner: 'owner' });
+    const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/v1/imports', {
+      method: 'POST', headers: { authorization: 'Bearer owner', 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true, planId, name: 'private-instance', includeOptional }),
+    });
+    const json = await res.json();
+    assert.equal(res.status, 202, JSON.stringify(json));
+    return json.operation;
+  }
+  const one = await enqueue(plan);
+  const local = await enqueue({ ...plan, files: [optional] });
+  const two = await enqueue(plan, [optional.path]);
+  const hidden = await enqueue({ ...plan, format: 'server-zip' });
+  const view = await request();
+  checkPositions(view, [one, two]);
+  assert.doesNotMatch(JSON.stringify(view), /private-|\.jar/);
+  assert.equal(view.items.find(x => x.id === one.id).pack, undefined);
+  const batch = view.items.find(x => x.id === two.id);
+  assert.equal(batch.label, 'Fabric 1.21.4');
+  assert.deepEqual(batch.pack, { completed: 0, total: 2, verifiedBytes: 0, receivedBytes: 0, totalBytes: 123 });
+  await promote(local, 404);
+  await promote(hidden, 404);
+  await promote(two);
+  checkPositions(await request(), [two, one]);
+  assert.ok(!(await request('', 200, 'scoped')).items.some(x => x.kind === 'import.commit'));
+});
 
 function checkPositions(view, expected) {
   assert.equal(view.canPrioritize, true);
