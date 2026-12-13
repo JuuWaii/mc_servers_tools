@@ -17,7 +17,8 @@ import { createTokenStore } from '../auth/token.js';
 const TOKEN = 'cd'.repeat(32);
 const MIGRATIONS = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const AUTH = { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' };
-const JAVA = '/usr/bin/java';
+const JDK_ROOT = fileURLToPath(new URL('../../.local/managed-jdks', import.meta.url));
+const JAVA = path.join(JDK_ROOT, 'temurin-21', 'Contents', 'Home', 'bin', 'java');
 
 let ctx;
 
@@ -47,7 +48,7 @@ before(async () => {
   const runtimes = new RuntimeRepository(db);
   const bindings = new JavaBindingRepository(db);
   const instanceService = new InstanceService({ instances, audit, bus, dataDir: dir, bindings });
-  const javaService = new JavaService({ runtimes, bindings, instances, audit, bus, dataDir: dir });
+  const javaService = new JavaService({ runtimes, bindings, instances, audit, bus, dataDir: dir, javaRoots: [JDK_ROOT] });
   const app = createApp({
     config,
     bus,
@@ -106,7 +107,7 @@ test('relative path / non-java path is rejected, never executed', async () => {
   assert.equal(notJava.status, 400);
 });
 
-test('import /usr/bin/java records real path, vendor, version and arch', async () => {
+test('import a native JDK records real path, vendor, version and arch', async () => {
   const r = await json(
     await fetch(`${ctx.base}/api/v1/runtimes/import`, {
       method: 'POST',
@@ -120,8 +121,9 @@ test('import /usr/bin/java records real path, vendor, version and arch', async (
   assert.ok(runtime.realPath.endsWith('/java'));
   assert.equal(runtime.absPath, runtime.realPath);
   if (process.platform === 'darwin') {
-    assert.notEqual(runtime.absPath, JAVA);
-    if (process.arch === 'arm64' && runtime.arch === 'x86_64') assert.equal(runtime.rosetta, true);
+    assert.notEqual(runtime.absPath, '/usr/bin/java');
+    assert.equal(runtime.rosetta, false);
+    assert.equal(runtime.arch, process.arch === 'arm64' ? 'arm64' : 'x86_64');
   }
   assert.ok(Number.isInteger(runtime.major) && runtime.major >= 8);
   assert.ok(['arm64', 'x86_64', 'unknown'].includes(runtime.arch));

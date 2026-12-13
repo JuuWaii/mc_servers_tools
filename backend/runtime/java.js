@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { macArchitectures } from './mac-binary.js';
 import { ERRORS } from '../core/errors.js';
 
 export const STRIPPED_ENV = Object.freeze([
@@ -94,12 +95,81 @@ export function resolveJavaExecutable(input) {
   return real;
 }
 
+// A stable path is part of the binding, but the installation can change on
+// disk. Check registry metadata without I/O in the startup projection, then
+// check the actual executable again immediately before a child can run.
+export function javaRebindIssue(runtime) {
+  if (process.platform !== 'darwin' || !runtime) return null;
+  if ((runtime.realPath ?? runtime.resolvedAbsPath) === '/usr/bin/java') {
+    return { code: 'JAVA_SYSTEM_BINDING_REQUIRES_REBIND',
+      message: '旧绑定指向系统 Java 入口，请重新登记具体 Java 并绑定实例。' };
+  }
+  const host = nativeJavaArch();
+  const arch = [runtime.arch ?? runtime.resolvedArch, runtime.binaryArch].map(normalizeArch)
+    .find(value => value !== 'unknown' && value !== host);
+  if (arch) return { code: 'JAVA_NATIVE_ARCH_REQUIRED', message: nativeGuidance(host, arch) };
+  return null;
+}
+
+function nativeGuidance(host, arch = null) {
+  const found = arch ? '当前 Java 是 ' + arch + ' 版本。' : '未找到适合这台 Mac 的 Java。';
+  return found + '请在「Java 运行时」下载 ' + host + ' 版，或在实例中自动配置 Java。';
+}
+
+export function assertNativeJava(file) {
+  if (process.platform !== 'darwin') return;
+  const host = nativeJavaArch();
+  const home = path.dirname(path.dirname(file));
+  const paths = [file, ...['lib/libjli.dylib', 'lib/server/libjvm.dylib',
+    'jre/lib/jli/libjli.dylib', 'jre/lib/server/libjvm.dylib'].map(relative => path.join(home, relative))];
+  let binary = 'unknown';
+  for (const current of paths) {
+    if (current !== file && !fs.existsSync(current)) continue;
+    let slices;
+    try {
+      const real = fs.realpathSync(current);
+      if (real === '/usr/bin/java') throw new Error('dispatcher');
+      slices = macArchitectures(real);
+    } catch {
+      throw ERRORS.JAVA_PROBE_FAILED('无法检查 Java 文件，请重新登记或自动配置 Java。');
+    }
+    // User-provided scripts have no Mach-O slices. A script still has to
+    // pass the existing fixed probe and report a native JVM before binding.
+    if (current === file && slices === null) continue;
+    if (!slices?.includes(host)) throw ERRORS.JAVA_PROBE_FAILED(nativeGuidance(host, slices?.[0]));
+    if (current === file) binary = host;
+  }
+  return binary;
+}
+
+export function assertNativeJavaBinding(binding, { inspectFile = true } = {}) {
+  const issue = javaRebindIssue(binding);
+  if (issue) throw ERRORS.CONFLICT(issue.message, { code: issue.code });
+  if (inspectFile) assertNativeJava(binding.realPath ?? binding.resolvedAbsPath);
+}
+
+// macOS's /usr/bin/java stub may dispatch straight into an Intel-only JDK,
+// even when the stub itself is universal. Discover a home without running
+// the default JVM. The caller rechecks its allowlist and pins the real path.
+function systemLauncher(resolveHome, env) {
+  if (!resolveHome) throw ERRORS.JAVA_IMPORT_INVALID('请登记具体 JDK 的 bin/java 路径。');
+  const arch = nativeJavaArch();
+  const result = spawnSync('/usr/libexec/java_home', ['-F', '-a', arch], {
+    env: buildJavaEnv(env), timeout: 5000, maxBuffer: 16384, encoding: 'utf8',
+  });
+  if (result.status !== 0 || !result.stdout?.trim()) throw ERRORS.JAVA_PROBE_FAILED(nativeGuidance(arch));
+  return resolveHome(result.stdout.trim());
+}
+
 /**
  * Run the fixed probe and parse vendor/version/arch. Returns a runtime record
  * draft (not persisted).
  */
 export function probeJava(absPath, { env = process.env, resolveDispatchedJava } = {}) {
-  const realPath = resolveJavaExecutable(absPath);
+  const launcher = resolveJavaExecutable(absPath);
+  const dispatched = process.platform === 'darwin' && launcher === '/usr/bin/java';
+  const realPath = dispatched ? systemLauncher(resolveDispatchedJava, env) : launcher;
+  const macArch = assertNativeJava(realPath);
   const result = spawnSync(realPath, PROBE_ARGV, {
     env: buildJavaEnv(env),
     timeout: PROBE_TIMEOUT_MS,
@@ -121,23 +191,31 @@ export function probeJava(absPath, { env = process.env, resolveDispatchedJava } 
   const major = Number(version.replace(/^1\./, '').match(/^\d+(?=[._+\-]|$)/)?.[0]);
   if (!Number.isSafeInteger(major) || major < 1) throw ERRORS.JAVA_PROBE_FAILED('无法识别 Java 主版本');
   const osArch = normalizeArch(arch);
-  const resolved = resolveDispatchedJava ? resolveDispatchedJava(javaHome) : realPath;
-  const binaryArch = probeBinaryArch(resolved, osArch);
-  const rosetta = process.platform === 'darwin' && osArch === 'x86_64' && isAppleSilicon();
+  if (process.platform === 'darwin' && osArch !== nativeJavaArch()) {
+    throw ERRORS.JAVA_PROBE_FAILED(nativeGuidance(nativeJavaArch(), osArch));
+  }
+  const resolved = dispatched ? resolveDispatchedJava(javaHome) : realPath;
+  if (resolved !== realPath) {
+    // Some Java 8 JDKs report the embedded jre/ as java.home.
+    if (major !== 8 || resolved !== path.resolve(realPath, '../../jre/bin/java')) {
+      throw ERRORS.JAVA_PROBE_FAILED('Java 报告的安装位置已变化，请直接选择 JDK 的 bin/java。');
+    }
+    assertNativeJava(resolved);
+  }
+  const binaryArch = macArch ?? probeBinaryArch(resolved, osArch);
   const warnings = [];
   if (binaryArch !== 'unknown' && binaryArch !== osArch) {
     warnings.push(`binary_arch=${binaryArch} vs os_arch=${osArch}（按实际 JVM 架构记录）`);
   }
-  if (rosetta) warnings.push('x86_64 JVM 通过 Rosetta 运行');
   return {
     realPath: resolved,
-    absPath: resolveDispatchedJava ? resolved : absPath,
+    absPath: dispatched ? resolved : absPath,
     vendor,
     version: properties['java.runtime.version'] || version,
     major,
     arch: osArch, // actual JVM architecture
     binaryArch,
-    rosetta,
+    rosetta: false,
     warnings,
     javaHome: javaHome ?? null,
     probedAtMs: Date.now(),
@@ -170,8 +248,9 @@ function isAppleSilicon() {
   return result.stdout?.trim() === '1';
 }
 
+let detectedArch;
 export function nativeJavaArch() {
-  return process.platform === 'darwin' && isAppleSilicon() ? 'arm64' : normalizeArch(os.arch());
+  return detectedArch ??= process.platform === 'darwin' && isAppleSilicon() ? 'arm64' : normalizeArch(os.arch());
 }
 
 export function isAllowedJavaPath(realPath, extraRoots = [], { includeDefaults = true } = {}) {

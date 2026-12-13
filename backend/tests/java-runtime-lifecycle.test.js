@@ -10,6 +10,7 @@ import tar from 'tar-stream';
 
 import { openDatabase } from '../db/database.js';
 import { AuditRepository, InstanceRepository, JavaBindingRepository, RuntimeRepository } from '../db/repositories.js';
+import { nativeJavaArch } from '../runtime/java.js';
 import { JavaInstaller } from '../runtime/java-installer.js';
 import { JavaService } from '../runtime/java-service.js';
 import { OperationService } from '../runtime/operations.js';
@@ -119,8 +120,9 @@ function auditFault(f, action) {
 
 test('archive installation validates Java 8 build, architecture and cancellation before publishing', async (t) => {
   const f = await fixture(t);
-  const java8 = await archive(f, { major: 8, arch: 'arm64', build: '1.8.0_482-b08' });
-  const java21 = await archive(f, { major: 21, arch: 'x86_64' });
+  const arch = nativeJavaArch();
+  const java8 = await archive(f, { major: 8, arch, build: '1.8.0_482-b08' });
+  const java21 = await archive(f, { major: 21, arch });
   const j8 = await f.install(java8);
   assert.equal(j8.state, 'succeeded', JSON.stringify(j8.error));
   const [old] = f.runtimes.list();
@@ -128,10 +130,10 @@ test('archive installation validates Java 8 build, architecture and cancellation
   assert.equal(old.version, '1.8.0_482-b08');
   const original = fs.readFileSync(old.absPath);
 
-  const wrongArch = await f.install({ ...java21, expectedArch: 'arm64' });
+  const wrongArch = await f.install({ ...java21, expectedArch: arch === 'arm64' ? 'x86_64' : 'arm64' });
   assert.equal(wrongArch.state, 'failed');
   assert.equal(wrongArch.error.code, 'RUNTIME_ARCHIVE_INVALID');
-  assert.match(wrongArch.error.message, /x86_64/);
+  assert.match(wrongArch.error.message, new RegExp(arch));
   const wrongMajor = await f.install({ ...java21, expectedMajor: 17 });
   assert.equal(wrongMajor.error.code, 'JAVA_VERSION_MAJOR_MISMATCH');
 

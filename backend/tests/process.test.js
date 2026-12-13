@@ -109,7 +109,7 @@ async function createInstance(body) {
 }
 
 function buildFixtureJar(targetFile, saveOnStop = false) {
-  const javaHome = execFileSync('/usr/libexec/java_home', { encoding: 'utf8' }).trim();
+  const javaHome = path.dirname(path.dirname(J21));
   const javac = path.join(javaHome, 'bin', 'javac');
   const jar = path.join(javaHome, 'bin', 'jar');
   const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-fixture-'));

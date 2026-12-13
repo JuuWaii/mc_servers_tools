@@ -9,7 +9,7 @@ import path from 'node:path';
 import { uuidv7 } from '../core/ids.js';
 import { ERRORS } from '../core/errors.js';
 import { requiredJavaMajor } from './java-service.js';
-import { buildJavaEnv } from './java.js';
+import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { isPortAvailable } from './isolation.js';
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
 import { summarizeManagedGenerationTree } from './generation-managed-baseline-envelope.js';
@@ -217,6 +217,7 @@ export class MigrationService {
       }
     }
     if (port === null) throw ERRORS.CONFLICT('没有可用的独立试运行端口（40000-40099）');
+    assertNativeJavaBinding(binding);
     const candidateProps = path.join(migration.candidateDir, 'server.properties');
     const propsFd=fs.openSync(candidateProps,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
     try{

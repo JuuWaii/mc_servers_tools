@@ -7,7 +7,7 @@ import {
 import { dirname, join, basename } from 'node:path';
 
 import { fsyncDir, fsyncTree, writeFileDurable } from '../imports/durable.mjs';
-import { buildJavaEnv, probeJava, resolveJavaExecutable } from '../runtime/java.js';
+import { assertNativeJava, buildJavaEnv, probeJava, resolveJavaExecutable } from '../runtime/java.js';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
 import { downloadArtifact } from './download.mjs';
 import { InstallerDiagnostics, INSTALLER_GUIDANCE } from './installer-diagnostics.mjs';
@@ -133,6 +133,7 @@ export async function executeManagedInstaller({ job, work, java, installer, sign
   if (process.platform !== 'darwin' || !(await lstatOrNull(SANDBOX))?.isFile()) {
     fail('INSTALLER_SANDBOX_UNAVAILABLE', '当前系统无法隔离运行安装器');
   }
+  assertNativeJava(java);
   const profile = join(job, 'installer.sb');
   await writeFileDurable(profile, sandboxProfile(job), { mode: 0o600 });
   const tmp = join(job, 'tmp');

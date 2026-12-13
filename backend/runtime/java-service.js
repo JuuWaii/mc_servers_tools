@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { uuidv7 } from '../core/ids.js';
 import { ERRORS } from '../core/errors.js';
-import { buildJavaEnv, isAllowedJavaPath, probeJava, resolveJavaExecutable, STRIPPED_ENV } from './java.js';
+import { assertNativeJavaBinding, buildJavaEnv, isAllowedJavaPath, javaRebindIssue, probeJava, resolveJavaExecutable, STRIPPED_ENV } from './java.js';
 import { JavaRuntimeGc } from './java-gc.js';
 
 const REQUIRED_MAJOR = [
@@ -22,14 +22,6 @@ const REQUIRED_MAJOR = [
 export function requiredJavaMajor(mcVersion) {
   for (const [re, major] of REQUIRED_MAJOR) if (re.test(mcVersion)) return major;
   return null;
-}
-
-function needsSystemRebind(runtime) {
-  return process.platform === 'darwin' && runtime?.realPath === '/usr/bin/java';
-}
-
-function isBindable(runtime) {
-  return runtime?.state === 'active' && !needsSystemRebind(runtime);
 }
 
 /**
@@ -77,7 +69,9 @@ export class JavaService {
   list() {
     return this.runtimes.list().map((runtime) => {
       const { refCount, activeRefCount, recoverable, quarantinedAtMs } = this.gc.status(runtime);
-      return { ...runtime, refCount, activeRefCount, recoverable, quarantinedAtMs, needsRebind: needsSystemRebind(runtime) };
+      const issue = javaRebindIssue(runtime);
+      return { ...runtime, refCount, activeRefCount, recoverable, quarantinedAtMs,
+        needsRebind: Boolean(issue), rebindReason: issue?.message ?? null };
     });
   }
 
@@ -93,8 +87,7 @@ export class JavaService {
       return resolved;
     };
     const launcher = allowedLauncher(input.absPath);
-    // macOS /usr/bin/java dispatches to the current default JDK. Persist the
-    // selected installation so changing the system default cannot move a binding.
+    // Pin a native installation before probing. A changed system default must not move a binding.
     const systemDispatcher = process.platform === 'darwin' && launcher === '/usr/bin/java';
     const resolveDispatchedJava = (javaHome) => {
       if (!javaHome || !path.isAbsolute(javaHome)) throw ERRORS.JAVA_PROBE_FAILED('系统 Java 未报告 JDK 根目录');
@@ -104,6 +97,11 @@ export class JavaService {
     };
     const probe = probeJava(launcher, systemDispatcher ? { resolveDispatchedJava } : undefined);
     const existing = this.list().find((r) => r.realPath === probe.realPath);
+    if (existing?.needsRebind || (existing && (existing.arch !== probe.arch || existing.major !== probe.major))) {
+      throw ERRORS.CONFLICT('这个目录的 Java 已变更。请使用实例的「自动配置 Java」，或登记另一个原生 JDK 目录。', {
+        code: 'JAVA_INSTALLATION_CHANGED',
+      });
+    }
     if (existing) return { runtime: existing, existing: true };
 
     const now = Date.now();
@@ -174,7 +172,7 @@ export class JavaService {
         : null,
       javaBindingRunning: projectRunningJavaBinding(this.instances.db, instanceId),
       effectiveLaunchPlan: binding?.launchPlanJson ? JSON.parse(binding.launchPlanJson) : null,
-      compatibleRuntimes: this.list().filter(isBindable),
+      compatibleRuntimes: this.list().filter(runtime => runtime.state === 'active' && !runtime.needsRebind),
     };
   }
 
@@ -199,12 +197,8 @@ export class JavaService {
     if (!instance || instance.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
     const runtimeId = typeof input.runtimeId === 'string' ? input.runtimeId : null;
     const runtime = runtimeId ? this.runtimes.get(runtimeId) : null;
-    if (needsSystemRebind(runtime)) {
-      throw ERRORS.CONFLICT('旧 Java 绑定使用可变的系统入口，请重新登记系统 Java 并重新绑定实例', {
-        code: 'JAVA_SYSTEM_BINDING_REQUIRES_REBIND',
-      });
-    }
-    if (!isBindable(runtime)) throw ERRORS.JAVA_RUNTIME_NOT_FOUND();
+    if (runtime?.state !== 'active') throw ERRORS.JAVA_RUNTIME_NOT_FOUND();
+    assertNativeJavaBinding(runtime);
     const required = requiredJavaMajor(instance.mcVersion);
     const compatibility = {
       requiredMajor: required,

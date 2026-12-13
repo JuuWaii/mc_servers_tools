@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +41,7 @@ after(() => {
 });
 
 function buildFixtureJar() {
-  const javaHome = execFileSync('/usr/libexec/java_home', { encoding: 'utf8' }).trim();
+  const javaHome = path.dirname(path.dirname(J21));
   const javac = path.join(javaHome, 'bin', 'javac');
   const jar = path.join(javaHome, 'bin', 'jar');
   const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-mig-fixture-'));

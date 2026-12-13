@@ -8,6 +8,7 @@ import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { javaRebindIssue } from './java.js';
 import { verifyActiveConsent } from './eula-consent.js';
 import { restoreStartBlock } from '../storage/restore-recovery.js';
 
@@ -36,7 +37,8 @@ export async function buildStartupEligibility({ db, instances, bindings, coreRec
   checks.push(check('STORAGE_RESTORE_CLEAR', !restore, restore?.reason ?? null));
 
   const binding = bindings?.activeForInstance?.(instanceId) ?? null;
-  checks.push(check('JAVA_BINDING_READY', Boolean(binding), binding ? null : 'JAVA_BINDING_REQUIRED'));
+  const javaIssue = javaRebindIssue(binding);
+  checks.push(check('JAVA_BINDING_READY', Boolean(binding && !javaIssue), javaIssue?.code ?? 'JAVA_BINDING_REQUIRED'));
 
   let consentPresent = false;
   try {

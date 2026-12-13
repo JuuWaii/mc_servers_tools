@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ApiError, ERRORS } from '../core/errors.js';
-import { buildJavaEnv } from './java.js';
+import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { InstanceMemory } from './instance-memory.js';
 import { LogBuffer, LogLineFramer } from './log-buffer.js';
 import { queryMinecraftPlayerStatus } from './minecraft-player-status.js';
@@ -248,11 +248,7 @@ function strictProperty(blocks, key, { pattern, reason, required = true }) {
 
 function assertLaunchBinding(binding) {
   if (!binding) throw ERRORS.JAVA_BINDING_REQUIRED();
-  if (process.platform === 'darwin' && binding.resolvedAbsPath === '/usr/bin/java') {
-    throw ERRORS.CONFLICT('此绑定指向 macOS 系统 Java 启动器，请重新登记具体 Java 可执行文件并绑定实例', {
-      code: 'JAVA_SYSTEM_BINDING_REQUIRES_REBIND',
-    });
-  }
+  assertNativeJavaBinding(binding, { inspectFile: false });
 }
 
 function checkStartMigration(db, instanceId) {
@@ -768,6 +764,7 @@ export class ProcessManager {
         throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
       }
       effective = readEffectiveLaunchConfig(instance);
+      assertNativeJavaBinding(currentBinding);
       heap = this.memory.reserve(instance, currentBinding, { creditCurrentRss: false });
     } catch (error) {
       if (runId) cancelGenerationSpawn(this.db, instanceId, runId);
