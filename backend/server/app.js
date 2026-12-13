@@ -17,6 +17,7 @@ import { buildStartupEligibility } from '../runtime/startup-eligibility.js';
 import { buildMigrationPublicationStatus } from '../runtime/migration-publication-status.js';
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
+import { assertWatchTransport, canManageWatch, handleWatch } from '../auth/watch-routes.js';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
@@ -116,16 +117,18 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   });
 
   async function handle(req, res) {
-    const requestId = pickRequestId(req);
-    res.locals = { requestId };
     securityHeaders(res);
+    const url = parseUrl(req);
+    const isWatch = url.pathname === '/api/v1/watch' || url.pathname.startsWith('/api/v1/watch/');
+    const requestId = isWatch ? uuidv4() : pickRequestId(req);
+    res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
     res.setHeader('x-api-version', '1');
 
-    const url = parseUrl(req);
     assertHost(req, state.port);
     const corsOrigin = allowedOrigin(req, config, state.port);
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
+    if (isWatch) assertWatchTransport(req, url, config);
     if (req.headers.origin && corsOrigin) res.setHeader('access-control-allow-origin', corsOrigin);
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/v1/')) {
       if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
@@ -162,6 +165,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
 
     if (!url.pathname.startsWith('/api/v1/')) throw ERRORS.NOT_FOUND('未知资源');
 
+    if (isWatch) {
+      return handleWatch(req, url, { services, tokenStore, authenticate, config,
+        send: (status, body) => sendJson(res, status, body, requestId) });
+    }
+
     // Panel credential boundary runs before normal session auth so a panel token can
     // never fall back to, or be confused with, a regular scoped session.
     if (url.pathname === '/api/v1/auth/panel-credential' || url.pathname === '/api/v1/panel'
@@ -194,6 +202,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
         canOperateInstances: tokenStore.hasScope(session, 'operate'),
         canDeleteInstance: tokenStore.hasScope(session, 'admin'),
+        canManageWatch: canManageWatch(req, session, tokenStore, services),
         canRenameInstance: Boolean(services.instanceLocks && services.instanceService?.rename)
           && tokenStore.hasScope(session, 'operate'),
         localSession: session.clientName === 'static-local' && session.expiresAtMs === null

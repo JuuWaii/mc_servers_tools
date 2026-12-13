@@ -2,13 +2,34 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { projectWatchItem } from '../auth/watch.js';
 
 const LIMIT = 1024;
 const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
 
+// The enclosing socket has already checked its private key. Check the live
+// static identity separately; a paired client can choose its own clientName.
+function desktopGlance(input, { tokenStore, isClosing, instances, processManager }) {
+  if (Object.keys(input).length !== 3 || typeof input.sessionToken !== 'string' ||
+      !input.sessionToken || input.sessionToken.trim() !== input.sessionToken) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  if (isClosing()) return { ok: false, reason: 'DAEMON_CLOSING' };
+  const header = 'Bearer ' + input.sessionToken;
+  const session = tokenStore.staticStore?.verify(header) && tokenStore.verify(header);
+  if (session?.clientName !== 'static-local' || session.expiresAtMs !== null || session.instanceIds !== null ||
+      !['read', 'operate', 'admin'].every(scope => tokenStore.hasScope(session, scope))) {
+    return { ok: false, reason: 'FORBIDDEN' };
+  }
+  const sampledAtMs = Date.now();
+  const { total, rows } = instances.desktopGlance();
+  const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
+  return { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
+}
+
 // This channel has no HTTP equivalent. The endpoint and credential are made
 // available to the native shell through a same-user private file only.
-export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest, directoryRequest, revealDownload, exit }) {
+export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest, directoryRequest, revealDownload, glance, exit }) {
   const runtime = fs.realpathSync(path.join(dataDir, 'runtime'));
   const record = path.join(runtime, 'desktop-control.json');
   const root = fs.mkdtempSync(path.join('/private/tmp', 'mc01-ipc-'));
@@ -33,6 +54,13 @@ export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest
           typeof input.token !== 'string' || !/^[a-f0-9]{64}$/.test(input.token) ||
           !timingSafeEqual(key, Buffer.from(input.token, 'hex'))) {
         socket.end('{"ok":false,"reason":"unauthorized"}\n');
+        return;
+      }
+      if (input.action === 'desktop.glance' && glance) {
+        let result;
+        try { result = desktopGlance(input, glance); }
+        catch { result = { ok: false, reason: 'DESKTOP_GLANCE_UNAVAILABLE' }; }
+        socket.end(JSON.stringify(result) + '\n');
         return;
       }
       if (input.action === 'imports.inspect-directory' && directoryRequest) {

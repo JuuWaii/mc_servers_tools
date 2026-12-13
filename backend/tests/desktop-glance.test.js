@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+import { SessionStore } from '../auth/sessions.js';
+import { openDatabase } from '../db/database.js';
+import { InstanceRepository } from '../db/repositories.js';
+import { ProcessManager } from '../runtime/process-manager.js';
+import { openDesktopControl } from '../server/desktop-control.js';
+
+const darwin = { skip: process.platform !== 'darwin' };
+const migrations = fileURLToPath(new URL('../db/migrations/', import.meta.url));
+const secret = () => randomBytes(32).toString('hex');
+
+async function ipc({ endpoint, token }, sessionToken, extra = {}) {
+  const socket = net.createConnection(endpoint);
+  socket.setTimeout(4000, () => socket.destroy(new Error('IPC timeout')));
+  socket.end(JSON.stringify({ action: 'desktop.glance', token, sessionToken, ...extra }) + '\n');
+  let text = '';
+  socket.setEncoding('utf8');
+  for await (const chunk of socket) text += chunk;
+  assert.equal(text.split('\n').length, 2);
+  assert.ok(text.endsWith('\n'));
+  return JSON.parse(text);
+}
+
+async function fixture(t) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'glance-'));
+  const runtime = join(dataDir, 'runtime');
+  await mkdir(runtime);
+  const db = openDatabase(join(dataDir, 'test.sqlite'), migrations);
+  const instances = new InstanceRepository(db);
+  const admin = secret();
+  const tokenStore = new SessionStore({ db, staticToken: admin });
+  const processManager = new ProcessManager({ db, instances, dataDir });
+  const glance = { tokenStore, processManager, instances, isClosing: () => false };
+  const calls = [];
+  const server = await openDesktopControl({
+    dataDir, nonce: randomUUID(), glance,
+    shutdown: () => { calls.push('shutdown'); return { ok: false, reason: 'test' }; },
+    directoryRequest: input => { calls.push(input.action); return { ok: true }; },
+    revealDownload: input => { calls.push(input.action); return {}; },
+    eulaRequest: input => { calls.push(input.action); return { ok: true }; },
+  });
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    db.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const control = JSON.parse(await readFile(join(runtime, 'desktop-control.json'), 'utf8'));
+  const read = extra => ipc(control, admin, extra);
+  return { admin, db, instances, processManager, tokenStore, glance, read, calls };
+}
+
+test('glance checks both current secrets, global static scopes, closure and the exact request shape', darwin, async t => {
+  const { admin, db, tokenStore, glance, read, calls } = await fixture(t);
+  assert.deepEqual(await read({ token: secret() }), { ok: false, reason: 'unauthorized' });
+  for (const extra of [{ sessionToken: undefined }, { instanceIds: [] }, { limit: 1 }, { sessionToken: 1 }]) {
+    assert.deepEqual(await read(extra), { ok: false, reason: 'invalid-request' });
+  }
+  const denied = { ok: false, reason: 'FORBIDDEN' };
+  const { code } = tokenStore.createPairingCode({ scopes: ['read', 'operate', 'admin'] });
+  const paired = tokenStore.redeem({ code, clientName: 'static-local' });
+  assert.deepEqual(await read({ sessionToken: paired.token }), denied);
+  db.prepare('UPDATE auth_session SET expires_at_ms = ?').run(Date.now() - 1);
+  assert.deepEqual(await read({ sessionToken: paired.token }), denied);
+  for (const restrictions of [{ scopes: ['read'] }, { instanceIds: [randomUUID()] }]) {
+    glance.tokenStore = new SessionStore({ db, staticToken: [{ token: admin, ...restrictions }] });
+    assert.deepEqual(await read(), denied);
+  }
+  glance.tokenStore = new SessionStore({ db, staticToken: secret() });
+  assert.deepEqual(await read(), denied);
+  glance.tokenStore = tokenStore;
+  glance.isClosing = () => true;
+  assert.deepEqual(await read(), { ok: false, reason: 'DAEMON_CLOSING' });
+  glance.isClosing = () => false;
+  glance.instances = { desktopGlance() { throw new Error(admin); } };
+  assert.deepEqual(await read(), { ok: false, reason: 'DESKTOP_GLANCE_UNAVAILABLE' });
+  assert.deepEqual(await read({ action: 'desktop.glance.other' }), { ok: false, reason: 'invalid-request' });
+  assert.deepEqual(calls, []);
+  for (const action of ['eula.cancel', 'downloads.reveal', 'imports.inspect-directory', 'shutdown']) {
+    await read({ action });
+  }
+  assert.deepEqual(calls, ['eula.cancel', 'downloads.reveal', 'imports.inspect-directory', 'shutdown']);
+});
+
+test('a read-only snapshot counts the entire catalog and projects only eight stable, active-first rows', darwin, async t => {
+  const { db, instances, processManager, read } = await fixture(t);
+  const empty = await read();
+  assert.deepEqual(empty, { ok: true, daemonPid: process.pid, sampledAtMs: empty.sampledAtMs, total: 0, items: [] });
+  const now = Date.now();
+  const insert = (name, state, updatedAtMs, deletedAtMs = null) => instances.insert({
+    id: randomUUID(), name, state, updatedAtMs, deletedAtMs, core: 'paper', mcVersion: '1.21.4',
+    createdAtMs: 1, rootDir: '/private/synthetic', stateReason: 'hidden status',
+  });
+  db.exec('BEGIN');
+  for (let n = 0; n < 300; n++) insert('Idle ' + n, 'stopped', 100 + n);
+  insert('Deleted', 'running', 900, now);
+  const running = insert('Live', 'running', 3);
+  const ties = [insert('Starting', 'starting', 2), insert('Stopping', 'stopping', 2)];
+  insert('Old', 'running', 1);
+  db.exec('COMMIT');
+  db.exec('PRAGMA query_only=ON');
+  const rec = { child: { exitCode: null, signalCode: null }, startedAtMs: now - 30500, stopping: false,
+    playerSample: { startedAtMs: now, counts: { online: 0, max: 40, players: ['hidden'] } } };
+  processManager.children.set(running.id, rec);
+  const sample = t.mock.method(processManager, 'watchSnapshot');
+  const response = await read();
+  assert.equal(sample.mock.callCount(), 8);
+  assert.equal(response.total, 304);
+  assert.equal(response.daemonPid, process.pid);
+  assert.ok(response.sampledAtMs >= now);
+  assert.deepEqual(response.items.map(item => item.name), [
+    'Live', ...ties.sort((a, b) => b.id.localeCompare(a.id)).map(row => row.name), 'Old',
+    'Idle 299', 'Idle 298', 'Idle 297', 'Idle 296',
+  ]);
+  assert.deepEqual(response.items[0], { name: 'Live', core: 'paper', mcVersion: '1.21.4', state: 'running',
+    playersOnline: 0, playersMax: 40, uptimeSeconds: Math.floor((response.sampledAtMs - rec.startedAtMs) / 1000), tps: null });
+  assert.equal(response.items[3].state, 'unknown');
+  assert.doesNotMatch(JSON.stringify(response), /private|hidden|Deleted|instanceId|rootDir|port|token/);
+  rec.playerSample.startedAtMs -= 10_000;
+  const again = await read();
+  assert.equal(again.items[0].playersOnline, null);
+  assert.deepEqual(again.items.slice(1), response.items.slice(1));
+  assert.equal(db.prepare('SELECT count(*) n FROM audit_log').get().n, 0);
+});
+
+async function ready(file) {
+  for (let i = 0; i < 120; i++) {
+    try { return JSON.parse(await readFile(file, 'utf8')); } catch { await delay(50); }
+  }
+  throw new Error('isolated daemon did not start');
+}
+
+test('production daemon serves glance only on the original private socket and issues no invitations', darwin, async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'glance-daemon-'));
+  const admin = secret();
+  const origin = 'https://remote.example.test';
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../server/main.js', import.meta.url))], {
+    env: { PATH: process.env.PATH, HOME: dataDir, TMPDIR: dataDir, MC001_DATA_DIR: dataDir, MC001_TOKEN: admin,
+      MC001_SHELL_NONCE: randomUUID(), MC001_REMOTE: '1', MC001_REMOTE_ORIGINS: origin },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = once(child, 'exit');
+  let logs = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { logs += chunk; });
+  try {
+    const { port } = await ready(join(dataDir, 'daemon.json'));
+    const control = await ready(join(dataDir, 'runtime', 'desktop-control.json'));
+    const http = async (path, body, remote = false) => fetch('http://127.0.0.1:' + port + '/api/v1/' + path, {
+      method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
+      headers: { authorization: 'Bearer ' + admin, 'content-type': 'application/json', ...(remote && { origin }) },
+    });
+    const created = await http('instances', { name: '松林', core: 'vanilla', mcVersion: '26.3' });
+    assert.equal(created.status, 201);
+    const summary = await ipc(control, admin);
+    assert.equal(summary.daemonPid, child.pid);
+    assert.equal(summary.total, 1);
+    assert.deepEqual(summary.items, [{ name: '松林', core: 'vanilla', mcVersion: '26.3', state: 'stopped',
+      playersOnline: null, playersMax: null, uptimeSeconds: null, tps: null }]);
+    for (const path of ['desktop/glance', 'desktop.glance', 'admin/glance', 'watch/glance']) {
+      assert.equal((await http(path)).status, 404, path);
+      // The invitation namespace rejects non-guest remote paths before routing.
+      const expected = path === 'watch/glance' ? 403 : 404;
+      assert.equal((await http(path, undefined, true)).status, expected, path);
+      assert.equal((await http(path, { action: 'desktop.glance' }, true)).status, expected, path);
+    }
+    assert.deepEqual(await (await http('watch/invitations')).json(), { items: [] });
+    assert.ok(!logs.includes(admin) && !logs.includes(control.token));
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    const [code] = await exited;
+    await rm(dataDir, { recursive: true, force: true });
+    assert.equal(code, 0);
+  }
+});
