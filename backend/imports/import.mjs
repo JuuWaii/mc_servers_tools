@@ -18,6 +18,7 @@ import { mkdir, open, readdir, rename, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { downloadWithRetries } from "../sources/verified-transfer.mjs";
+import { transferFor } from "../sources/transfer-center.mjs";
 import { PackConnections } from "../sources/loader-connections.mjs";
 import { managedServerProperties } from "../runtime/managed-server-properties.js";
 import {
@@ -210,7 +211,9 @@ export async function importMrpack({
       return false;
     });
     const pool = downloadImpl ? null : new PackConnections(files);
+    const task = transferFor(signal);
     try {
+      task?.beginPack(files);
       for (let i = 0; i < files.length; i++) {
         if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
         const file = files[i];
@@ -243,10 +246,12 @@ export async function importMrpack({
         });
         const actual = await hashActual(dest);
         installedFiles.push({ path: file.path, ...actual });
+        task?.verifyPackFile(actual.size);
         onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
           fileTotalBytes: undefined, attempt: undefined });
       }
     } finally {
+      task?.endPack();
       pool?.close();
     }
 
