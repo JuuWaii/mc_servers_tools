@@ -113,8 +113,8 @@ const clock = new Intl.DateTimeFormat("zh-CN", {
 });
 
 function evidence(info: ExitDiagnosis) {
-  const range = info.scanned ? "检查了 " + info.scanned + " 行" : "没有可检查的日志行";
-  const line = info.seq === null ? "" : " · 线索位于第 " + info.seq + " 行";
+  const range = info.scanned ? "本轮检查了 " + info.scanned + " 行" : "没有可检查的日志行";
+  const line = info.seq === null ? "" : " · 线索对应控制台第 " + info.seq + " 行";
   return "退出时间（本机）" + clock.format(info.exitedAtMs) + " · " + range + line;
 }
 

@@ -113,7 +113,7 @@ describe("instance overview exit handling", () => {
     expect(report().getByText(/已复制排查摘要/)).toBeVisible();
     const text = write.mock.calls[0]![0];
     expect(text).toContain("Java 堆内存可能不足");
-    expect(text).toContain("检查了 17 行 · 线索位于第 42 行");
+    expect(text).toContain("本轮检查了 17 行 · 线索对应控制台第 42 行");
     expect(text).toContain("无法据此确定退出原因");
     expect(text).not.toMatch(/private|25565|1\.21\.4|vanilla/);
     await user.click(copy());
