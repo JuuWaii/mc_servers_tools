@@ -32,6 +32,7 @@ class Task {
   #packMeter = null;
   #packWritten = 0;
   #lastSampleAttempt = 1;
+  #pausedBytes = 0;
 
   constructor(center, op) {
     this.center = center;
@@ -120,13 +121,14 @@ class Task {
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
     // bytes is an absolute file offset including resumed data. It can shrink
     // on retry and remains populated after verification for legacy clients.
-    const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(this.bytes)
-      ? this.bytes : 0;
+    const displayedBytes = state === 'paused' ? this.#pausedBytes : this.bytes;
+    const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(displayedBytes)
+      ? displayedBytes : 0;
     const packRate = this.#packFileActive && state === 'downloading' && !this.signal.aborted
       ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
       : null;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
-      bytes: this.bytes, total: this.total, attempt: this.attempt, files, ...timing,
+      bytes: displayedBytes, total: this.total, attempt: this.attempt, files, ...timing,
       ...(packRate ? { packRate } : {}),
       ...(this.#pack ? { pack: { ...this.#pack, receivedBytes: this.#pack.verifiedBytes + current } } : {}),
       connections: state === 'downloading' ? this.connections : 0,
@@ -141,6 +143,7 @@ class Task {
     this.pause = action === 'pause';
     this.batchSession = this.pause ? batchSession : null;
     if (this.pause) {
+      this.#pausedBytes = this.bytes;
       this.resetTiming();
       this.round?.abort();
     } else {

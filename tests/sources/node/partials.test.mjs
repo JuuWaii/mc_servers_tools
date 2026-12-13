@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
-import { chmod, link, lstat, mkdtemp, readFile, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdtemp, open, readFile, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,6 +62,43 @@ test('legacy sparse ranges report only written islands, with stable opaque IDs a
   await assert.rejects(center.removePartial(id, allow), conflict);
   assert.deepEqual(await items(center), []);
   assert.deepEqual(await readdir(center.store.root), ['preferences.json']);
+});
+
+test('pause while a range write drains freezes the UI but preserves the completed disk write at shutdown', async t => {
+  const f = await fixture(t, { size: data.length });
+  await f.center.configure({ parallelism: 1 });
+  const file = f.task();
+  const probe = await open(import.meta.filename, 'r');
+  const proto = Object.getPrototypeOf(probe);
+  await probe.close();
+  const write = proto.write;
+  let paused, written = 0;
+  t.mock.method(proto, 'write', async function (...args) {
+    if (typeof args[3] !== 'number') return write.apply(this, args);
+    if (!paused) {
+      file.control('pause');
+      paused = file.view();
+    }
+    const result = await write.apply(this, args);
+    written += result.bytesWritten;
+    return result;
+  });
+  const stopped = assert.rejects(file.start(), { code: 'CANCELED' });
+  try {
+    await waitFor(async () => paused && written > 0 && (await f.leftovers()).length === 2);
+    assert.equal(file.view().bytes, paused.bytes);
+    assert.equal(file.view().state, 'paused');
+  } finally {
+    f.center.closing = true;
+    file.op.controller.abort();
+    await stopped;
+  }
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  const [saved] = await items(next);
+  assert.equal(saved.bytes, written);
+  assert.ok(saved.bytes > paused.bytes);
+  assert.equal(file.view().bytes, saved.bytes);
 });
 
 test('a paused or queued file is not disposable; restart lists it but only a new matching operation resumes', async t => {

@@ -302,8 +302,12 @@ export async function downloadRanges(url, options, task) {
   } finally {
     await writing;
     try {
-      if (!published && parts && received(parts) > 0 && (preserve || signal.aborted)) await checkpoint();
-      else await slot.clear();
+      if (!published && parts && received(parts) > 0 && (preserve || signal.aborted)) {
+        await checkpoint();
+        // A positioned write already in flight when paused can outlive the
+        // progress callback. Only acknowledge it once the checkpoint is durable.
+        if (signal.aborted) task.bytes = received(parts);
+      } else await slot.clear();
     } finally { await file.close(); }
   }
 }
