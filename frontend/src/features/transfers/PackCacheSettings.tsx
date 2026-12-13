@@ -125,7 +125,7 @@ export const PackCacheSettings = memo(function PackCacheSettings({ client }: { c
       <p>默认关闭。开启后，仅复用 Modrinth 官方 CDN 中已校验且小于 8 MiB 的适用文件。大文件断点单独管理。</p>
       <div className="pack-cache__usage">
         {data?.available && <span><strong>{formatBytes(data.bytes)}</strong> / {formatBytes(data.limitBytes)}
-          {" · "}{data.files} / {data.limitFiles} 个文件 · 最多保留 {retention(data.retentionHours)}</span>}
+          {" · "}{data.files} / {data.limitFiles} 个文件 · 有效期 {retention(data.retentionHours)}</span>}
         {data && !data.available && <span role="status">缓存暂不可用，请检查数据目录权限与可用空间后刷新。</span>}
         {!feedback?.unavailable && <button ref={refresh} type="button" className="btn btn--ghost" disabled={!!busy || confirm} onClick={() => void run("read")}>
           <IconRefresh size={14} /> {busy === "read" ? "正在读取…" : "刷新缓存用量"}
@@ -147,7 +147,7 @@ export const PackCacheSettings = memo(function PackCacheSettings({ client }: { c
             {busy === "clear" ? "正在清理…" : "清理小文件缓存"}
           </button>
         </div>
-        <p id={panelId + "-note"}>关闭后不再读写缓存，已有文件仍可清理。保存设置不会发起下载或重启任务。</p>
+        <p id={panelId + "-note"}>启用时会清理过期文件。关闭后停止复用和自动清理，可随时手动清理。保存设置不会启动下载。</p>
       </>}
       {feedback && <p role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
     </div>

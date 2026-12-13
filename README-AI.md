@@ -111,6 +111,8 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 ## 下载验证
 
+- [整合包小文件缓存](backend/sources/pack-cache.mjs) 默认关闭。沿用 [连接复用](backend/sources/loader-connections.mjs) 的来源边界。命中必须复核目标文件及摘要，独立复制到实例，继续执行授权和队列约束。`reusedBytes` 进入整包进度，不得进入网络速度。修改后运行 [缓存测试](tests/sources/node/pack-cache.test.mjs) 和 [下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，覆盖未启用、重启、损坏、暂停、清理和并发。
+
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
 
 ```sh

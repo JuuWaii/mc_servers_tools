@@ -53,6 +53,7 @@ jobs:
             tests/sources/node/cache.test.mjs tests/sources/node/transfers.test.mjs tests/sources/node/range-balance.test.mjs \
             tests/sources/node/bandwidth-clock.test.mjs tests/sources/node/bandwidth.test.mjs \
             tests/sources/node/transfer-rate.test.mjs tests/sources/node/game-limit.test.mjs \
+            tests/sources/node/pack-cache.test.mjs \
             tests/sources/node/managed-loader-install.test.mjs tests/sources/node/loader-connections.test.mjs tests/sources/node/metadata-get.test.mjs \
             desktop/shell/content-recovery.test.mjs
           (cd frontend && node node_modules/vitest/vitest.mjs run)

@@ -584,7 +584,7 @@ it("edits reuse separately, preserving unsaved choices and custom speed across r
   const input = screen.getByLabelText("自定义总限速");
   fireEvent.change(input, { target: { value: "1.5" } });
   await click(cacheToggle());
-  expect(screen.getByRole("region", { name: "整合包小文件复用" })).toHaveTextContent("6.0 MiB / 1.0 GiB · 4 / 1024 个文件 · 最多保留 7 天");
+  expect(screen.getByRole("region", { name: "整合包小文件复用" })).toHaveTextContent("6.0 MiB / 1.0 GiB · 4 / 1024 个文件 · 有效期 7 天");
   expect(check()).not.toBeChecked();
   expect(button("保存复用设置")).toBeDisabled();
   await click(check());
@@ -640,7 +640,7 @@ it("guards unavailable, invalid and ambiguous snapshots, reconciling a lost save
   api.getPackCache.mockResolvedValueOnce({ ...usage, enabled: true, bytes: 0, files: 0, retentionHours: 36, limitFiles: 20 });
   await click(button("刷新缓存用量"));
   expect(check()).toBeChecked();
-  expect(screen.getByText(/0 \/ 20 个文件 · 最多保留 36 小时/)).toBeVisible();
+  expect(screen.getByText(/0 \/ 20 个文件 · 有效期 36 小时/)).toBeVisible();
   expect(button("清理小文件缓存")).toBeDisabled();
   expect(button("保存复用设置")).toBeDisabled();
   expect(api.setPackCacheEnabled).toHaveBeenCalledOnce();
