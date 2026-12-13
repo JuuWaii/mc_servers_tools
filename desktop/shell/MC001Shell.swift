@@ -38,7 +38,80 @@ func emit(_ dict: [String: Any]) {
     }
 }
 
-private enum BackupSaveError: String, Error, LocalizedError {
+// A page may select the current instance and a previously displayed version.
+// The shell supplies all paths, headers and filenames. Only the macOS save
+// panel can supply a destination. No URL or filesystem path comes from JS.
+private struct ArchiveExport {
+    enum Kind {
+        case world(UUID)
+        case client(String?)
+    }
+    let instanceId: UUID
+    let kind: Kind
+
+    init?(action: String, body: Any) {
+        guard let ids = body as? [String: String],
+              let instance = ids["instanceId"], let uuid = UUID(uuidString: instance) else { return nil }
+        instanceId = uuid
+        switch action {
+        case "saveBackupArchive":
+            guard Set(ids.keys) == ["instanceId", "backupId"], let backup = ids["backupId"],
+                  let identifier = UUID(uuidString: backup) else { return nil }
+            kind = .world(identifier)
+        case "saveClientPack":
+            guard Set(ids.keys).isSubset(of: ["instanceId", "versionId"]) else { return nil }
+            let version = ids["versionId"]
+            if let version, !Self.isDigest(version) { return nil }
+            kind = .client(version)
+        default: return nil
+        }
+    }
+
+    static func isDigest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    var isClient: Bool { if case .client = kind { return true }; return false }
+    var instance: String { instanceId.uuidString.lowercased() }
+    var filename: String {
+        switch kind {
+        case .world(let id): return "mc001-backup-\(id.uuidString.lowercased()).tar.gz"
+        case .client: return "blockisle-\(instance).mrpack"
+        }
+    }
+    var endpoint: String {
+        let root = "/api/v1/instances/\(instance)"
+        switch kind {
+        case .world(let id): return "\(root)/backups/\(id.uuidString.lowercased())/download"
+        case .client: return "\(root)/client-pack/download"
+        }
+    }
+    var mimeType: String { isClient ? "application/zip" : "application/gzip" }
+    var maxBytes: Int64 { isClient ? 4 * 1024 * 1024 : 2_147_483_648 }
+    var etag: String? {
+        if case .client(let version?) = kind { return "\"\(version)\"" }
+        return nil
+    }
+
+    func validate(_ response: HTTPURLResponse) throws -> String? {
+        if isClient && [409, 412].contains(response.statusCode) { throw ExportError.changed }
+        guard response.statusCode == 200 else { throw ExportError.unavailable }
+        guard response.value(forHTTPHeaderField: "Content-Type") == mimeType,
+              response.value(forHTTPHeaderField: "Content-Disposition") == "attachment; filename=\"\(filename)\"",
+              [nil, "identity"].contains(response.value(forHTTPHeaderField: "Content-Encoding")) else {
+            throw ExportError.invalidResponse
+        }
+        guard isClient else { return nil }
+        if let etag, response.value(forHTTPHeaderField: "ETag") != etag { throw ExportError.changed }
+        guard (30...maxBytes).contains(response.expectedContentLength),
+              let digest = response.value(forHTTPHeaderField: "X-BlockIsle-SHA256"), Self.isDigest(digest) else {
+            throw ExportError.invalidResponse
+        }
+        return digest
+    }
+}
+
+private enum ExportError: String, Error, LocalizedError {
+    case changed = "CLIENT_PACK_CHANGED"
     case cancelled = "BACKUP_SAVE_CANCELLED"
     case destinationExists = "BACKUP_DESTINATION_EXISTS"
     case destinationUnavailable = "BACKUP_DESTINATION_UNAVAILABLE"
@@ -50,7 +123,7 @@ private enum BackupSaveError: String, Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .destinationExists: return "该位置已有同名文件，请选择新文件名。"
-        default: return "无法保存备份。"
+        default: return "无法保存文件。"
         }
     }
 
@@ -65,7 +138,7 @@ private enum BackupSaveError: String, Error, LocalizedError {
 
 /// Keep the selected directory open through the transfer. Publish an already
 /// synced file with a no-replace rename in that same directory.
-private final class BackupSaveDestination {
+private final class ExportDestination {
     private let parent: URL
     private let folder: Int32
     private let name: String
@@ -74,10 +147,10 @@ private final class BackupSaveDestination {
         let parent = url.deletingLastPathComponent()
         let name = url.lastPathComponent
         guard url.isFileURL, !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
-            throw BackupSaveError.destinationUnavailable
+            throw ExportError.destinationUnavailable
         }
         let folder = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard folder >= 0 else { throw BackupSaveError.diskError(errno) }
+        guard folder >= 0 else { throw ExportError.diskError(errno) }
         do { try Self.requireAbsent(folder, name) }
         catch { close(folder); throw error }
         self.parent = parent
@@ -89,29 +162,32 @@ private final class BackupSaveDestination {
 
     private static func requireAbsent(_ folder: Int32, _ name: String) throws {
         var item = stat()
-        if fstatat(folder, name, &item, AT_SYMLINK_NOFOLLOW) == 0 { throw BackupSaveError.destinationExists }
-        guard errno == ENOENT else { throw BackupSaveError.diskError(errno) }
+        if fstatat(folder, name, &item, AT_SYMLINK_NOFOLLOW) == 0 { throw ExportError.destinationExists }
+        guard errno == ENOENT else { throw ExportError.diskError(errno) }
     }
 
-    func save(_ downloaded: URL, length: Int64, cancelled: () -> Bool,
+    func save(_ downloaded: URL, length: Int64, clientDigest: String? = nil, cancelled: () -> Bool,
               commit: (() throws -> Void) throws -> Void) throws {
         let source = open(downloaded.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard source >= 0 else { throw BackupSaveError.transferFailed }
+        guard source >= 0 else { throw ExportError.transferFailed }
         defer { close(source) }
         var st = stat()
-        // The backup endpoint sends a bounded gzip file (up to 2 GiB),
-        // usually with chunked transfer and without Content-Length.
+        // World backups may be chunked. A client pack must be length-delimited,
+        // bounded, a ZIP and exactly the bytes hashed by the authenticated service.
+        let client = clientDigest != nil
+        let magic: [UInt8] = client ? [0x50, 0x4b, 3, 4] : [0x1f, 0x8b, 8]
         guard fstat(source, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size >= 18, st.st_size <= 2_147_483_648,
-              length < 0 || length == st.st_size else { throw BackupSaveError.invalidResponse }
-        var header = [UInt8](repeating: 0, count: 3)
-        guard pread(source, &header, header.count, 0) == header.count, header == [0x1f, 0x8b, 8] else {
-            throw BackupSaveError.invalidResponse
+              st.st_size >= (client ? 30 : 18), st.st_size <= (client ? 4_194_304 : 2_147_483_648),
+              (length < 0 && !client) || length == st.st_size else { throw ExportError.invalidResponse }
+        var header = [UInt8](repeating: 0, count: magic.count)
+        guard pread(source, &header, header.count, 0) == header.count, header == magic else {
+            throw ExportError.invalidResponse
         }
 
-        let scratch = ".mc001-backup-" + UUID().uuidString + ".partial"
+        var digest = SHA256()
+        let scratch = ".blockisle-export-" + UUID().uuidString + ".partial"
         let fd = openat(folder, scratch, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw BackupSaveError.diskError(errno) }
+        guard fd >= 0 else { throw ExportError.diskError(errno) }
         func ownsScratch() -> Bool {
             var opened = stat()
             var named = stat()
@@ -125,35 +201,39 @@ private final class BackupSaveDestination {
         var bytes = [UInt8](repeating: 0, count: 256 * 1024)
         var copied: Int64 = 0
         while true {
-            if cancelled() { throw BackupSaveError.cancelled }
+            if cancelled() { throw ExportError.cancelled }
             let count = read(source, &bytes, bytes.count)
             if count < 0 && errno == EINTR { continue }
-            guard count >= 0 else { throw BackupSaveError.transferFailed }
+            guard count >= 0 else { throw ExportError.transferFailed }
             if count == 0 { break }
             copied += Int64(count)
-            guard copied <= st.st_size else { throw BackupSaveError.invalidResponse }
+            guard copied <= st.st_size else { throw ExportError.invalidResponse }
             try bytes.withUnsafeBytes { buffer in
-                guard let base = buffer.baseAddress else { throw BackupSaveError.transferFailed }
+                guard let base = buffer.baseAddress else { throw ExportError.transferFailed }
+                if client { digest.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: count)) }
                 var written = 0
                 while written < count {
                     let amount = write(fd, base.advanced(by: written), count - written)
                     if amount < 0 && errno == EINTR { continue }
-                    guard amount > 0 else { throw BackupSaveError.diskError(errno) }
+                    guard amount > 0 else { throw ExportError.diskError(errno) }
                     written += amount
                 }
             }
         }
-        guard copied == st.st_size else { throw BackupSaveError.invalidResponse }
-        guard fsync(fd) == 0 else { throw BackupSaveError.diskError(errno) }
+        guard copied == st.st_size else { throw ExportError.invalidResponse }
+        if let clientDigest, digest.finalize().map({ String(format: "%02x", $0) }).joined() != clientDigest {
+            throw ExportError.invalidResponse
+        }
+        guard fsync(fd) == 0 else { throw ExportError.diskError(errno) }
         try commit {
             var held = stat()
             var current = stat()
             guard fstat(folder, &held) == 0, lstat(parent.path, &current) == 0,
                   held.st_dev == current.st_dev, held.st_ino == current.st_ino, ownsScratch() else {
-                throw BackupSaveError.destinationUnavailable
+                throw ExportError.destinationUnavailable
             }
             guard renameatx_np(folder, scratch, folder, name, UInt32(RENAME_EXCL)) == 0 else {
-                throw BackupSaveError.diskError(errno)
+                throw ExportError.diskError(errno)
             }
             // Publication has succeeded. A directory sync error must not be
             // reported as a failed save or trigger removal of the user's file.
@@ -162,28 +242,28 @@ private final class BackupSaveDestination {
     }
 }
 
-private final class BackupSavePanelDelegate: NSObject, NSOpenSavePanelDelegate {
+private final class ExportPanelDelegate: NSObject, NSOpenSavePanelDelegate {
     func panel(_ sender: Any, validate url: URL) throws {
-        _ = try BackupSaveDestination(url)
+        _ = try ExportDestination(url)
     }
 }
 
 /// URLSession downloads to its own temporary file. Only complete, verified HTTP
 /// responses are copied to the selected directory, without buffering the archive.
-private final class NativeBackupDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let request: URLRequest
-    private let filename: String
-    private let destination: BackupSaveDestination
+    private let archive: ArchiveExport
+    private let destination: ExportDestination
     private let completion: @Sendable ([String: String]) -> Void
     private let guardLock = NSLock()
     private var cancelled = false
     private var task: URLSessionDownloadTask?
     private var outcome: [String: String]?
 
-    init(request: URLRequest, filename: String, destination: BackupSaveDestination,
+    init(request: URLRequest, archive: ArchiveExport, destination: ExportDestination,
          completion: @escaping @Sendable ([String: String]) -> Void) {
         self.request = request
-        self.filename = filename
+        self.archive = archive
         self.destination = destination
         self.completion = completion
     }
@@ -195,7 +275,7 @@ private final class NativeBackupDownload: NSObject, URLSessionDownloadDelegate, 
         configuration.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
                                                    "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
         configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 60 * 60
+        configuration.timeoutIntervalForResource = archive.isClient ? 120 : 60 * 60
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
@@ -217,34 +297,37 @@ private final class NativeBackupDownload: NSObject, URLSessionDownloadDelegate, 
         completionHandler(nil)
     }
 
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > archive.maxBytes || totalBytesExpectedToWrite > archive.maxBytes {
+            outcome = ["state": "error", "reason": ExportError.invalidResponse.rawValue]
+            downloadTask.cancel()
+        }
+    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         do {
             guard let response = downloadTask.response as? HTTPURLResponse, response.url == request.url else {
-                throw BackupSaveError.invalidResponse
+                throw ExportError.invalidResponse
             }
-            guard response.statusCode == 200 else { throw BackupSaveError.unavailable }
-            guard response.value(forHTTPHeaderField: "Content-Type") == "application/gzip",
-                  response.value(forHTTPHeaderField: "Content-Disposition") == "attachment; filename=\"\(filename)\"",
-                  [nil, "identity"].contains(response.value(forHTTPHeaderField: "Content-Encoding")) else {
-                throw BackupSaveError.invalidResponse
-            }
-            try destination.save(location, length: response.expectedContentLength, cancelled: isCancelled) { publish in
+            let digest = try archive.validate(response)
+            try destination.save(location, length: response.expectedContentLength, clientDigest: digest, cancelled: isCancelled) { publish in
                 try guardLock.withLock {
-                    if cancelled { throw BackupSaveError.cancelled }
+                    if cancelled { throw ExportError.cancelled }
                     try publish()
                 }
             }
             outcome = ["state": "saved"]
-        } catch let error as BackupSaveError {
+        } catch let error as ExportError {
             outcome = error == .cancelled ? ["state": "cancelled"] : ["state": "error", "reason": error.rawValue]
         } catch {
-            outcome = ["state": "error", "reason": BackupSaveError.transferFailed.rawValue]
+            outcome = ["state": "error", "reason": ExportError.transferFailed.rawValue]
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         completion(outcome ?? (isCancelled() ? ["state": "cancelled"]
-            : ["state": "error", "reason": BackupSaveError.transferFailed.rawValue]))
+            : ["state": "error", "reason": ExportError.transferFailed.rawValue]))
         session.finishTasksAndInvalidate()
     }
 }
@@ -335,7 +418,7 @@ private final class RecoveryHealthSession: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private enum BackupSaveSmokeChoice {
+private enum ArchiveSaveSmokeChoice {
     case cancel
     case save(URL)
 }
@@ -372,10 +455,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var eulaInProgress = false
     private var directoryPickerInProgress = false
     private var directoryPickerSmokeChoice: URL?
-    private var backupSaveInProgress = false
-    private var backupDownload: NativeBackupDownload?
-    private var backupQuitPending = false
-    private var backupSaveSmokeChoice: BackupSaveSmokeChoice?
+    private var archiveSaveInProgress = false
+    private var archiveDownload: NativeArchiveDownload?
+    private var archiveQuitPending = false
+    private var archiveSaveSmokeChoice: ArchiveSaveSmokeChoice?
     private var lockFD: Int32 = -1
     private var window: NSWindow?
     private var webView: WKWebView?
@@ -1079,14 +1162,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             replyHandler(true, nil)
             return
         }
-        if message.name == "saveBackupArchive" {
-            guard let ids = message.body as? [String: String], Set(ids.keys) == ["instanceId", "backupId"],
-                  let instance = ids["instanceId"], let instanceId = UUID(uuidString: instance),
-                  let backup = ids["backupId"], let backupId = UUID(uuidString: backup) else {
+        if message.name == "saveBackupArchive" || message.name == "saveClientPack" {
+            guard let archive = ArchiveExport(action: message.name, body: message.body) else {
                 respond("error", reason: "FORBIDDEN")
                 return
             }
-            saveBackupArchive(instanceId: instanceId, backupId: backupId, identity: identity, replyHandler: replyHandler)
+            saveArchive(archive, identity: identity) { value, error in
+                guard archive.isClient, var result = value as? [String: String],
+                      let reason = result["reason"], reason.hasPrefix("BACKUP_") else {
+                    replyHandler(value, error)
+                    return
+                }
+                result["reason"] = "CLIENT_PACK_" + reason.dropFirst("BACKUP_".count)
+                replyHandler(result, error)
+            }
             return
         }
         if message.name == "revealDownloadResource" {
@@ -1191,25 +1280,26 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
     }
 
-    private func saveBackupArchive(instanceId: UUID, backupId: UUID, identity: DaemonIdentity,
-                                   replyHandler: @escaping (Any?, String?) -> Void) {
+    private func saveArchive(_ archive: ArchiveExport, identity: DaemonIdentity,
+                             replyHandler: @escaping (Any?, String?) -> Void) {
         guard let window, window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
-              !backupSaveInProgress, !directoryPickerInProgress, !eulaInProgress, !stopInProgress else {
+              !archiveSaveInProgress, !directoryPickerInProgress, !eulaInProgress, !stopInProgress else {
             replyHandler(["state": "error", "reason": "BACKUP_SAVE_BUSY"], nil)
             return
         }
-        backupSaveInProgress = true
+        archiveSaveInProgress = true
         let lifetime = pageLifetime
-        let filename = "mc001-backup-\(backupId.uuidString.lowercased()).tar.gz"
+        let filename = archive.filename
         let panel = NSSavePanel()
-        let validator = BackupSavePanelDelegate()
+        let validator = ExportPanelDelegate()
         panel.delegate = validator
-        panel.title = "保存世界备份"
-        panel.prompt = "保存备份"
-        panel.allowedContentTypes = [.gzip]
+        panel.title = archive.isClient ? "导出玩家客户端" : "保存世界备份"
+        panel.prompt = archive.isClient ? "保存客户端包" : "保存备份"
+        panel.allowedContentTypes = archive.isClient ? [UTType(filenameExtension: "mrpack") ?? .data] : [.gzip]
+        panel.allowsOtherFileTypes = false
         panel.nameFieldStringValue = filename
         panel.canCreateDirectories = true
-        let smokeChoice = isSmoke ? backupSaveSmokeChoice : nil
+        let smokeChoice = isSmoke ? archiveSaveSmokeChoice : nil
         if case let .save(url) = smokeChoice {
             panel.directoryURL = url.deletingLastPathComponent()
             panel.nameFieldStringValue = url.lastPathComponent
@@ -1224,37 +1314,40 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             else if case let .save(url) = smokeChoice { selected = url }
             else { selected = nil }
             guard lifetime.isCurrent, let destinationURL = selected else {
-                self.finishBackupSave(["state": "cancelled"], replyHandler)
+                self.finishArchiveSave(["state": "cancelled"], replyHandler)
                 return
             }
-            let instance = instanceId.uuidString.lowercased()
-            let backup = backupId.uuidString.lowercased()
+            guard !archive.isClient || destinationURL.pathExtension.lowercased() == "mrpack" else {
+                self.finishArchiveSave(["state": "error", "reason": "CLIENT_PACK_EXTENSION"], replyHandler)
+                return
+            }
             guard !self.stopInProgress, !self.token.isEmpty, let current = self.readDaemonIdentity(),
                   current["pid"] as? Int == Int(identity.pid), current["nonce"] as? String == identity.nonce,
                   current["port"] as? Int == daemonPort, (1...65535).contains(daemonPort),
                   let start = try? self.runPS(["ps", "-p", String(identity.pid), "-o", "lstart="])
                     .trimmingCharacters(in: .whitespacesAndNewlines), start == identity.start,
-                  let url = URL(string: "http://127.0.0.1:\(daemonPort)/api/v1/instances/\(instance)/backups/\(backup)/download") else {
-                self.finishBackupSave(["state": "error", "reason": "BACKUP_DAEMON_UNAVAILABLE"], replyHandler)
+                  let url = URL(string: "http://127.0.0.1:\(daemonPort)\(archive.endpoint)") else {
+                self.finishArchiveSave(["state": "error", "reason": "BACKUP_DAEMON_UNAVAILABLE"], replyHandler)
                 return
             }
             do {
-                let destination = try BackupSaveDestination(destinationURL)
+                let destination = try ExportDestination(destinationURL)
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
                 request.setValue("Bearer " + self.token, forHTTPHeaderField: "Authorization")
-                request.setValue("application/gzip", forHTTPHeaderField: "Accept")
+                request.setValue(archive.mimeType, forHTTPHeaderField: "Accept")
+                if let tag = archive.etag { request.setValue(tag, forHTTPHeaderField: "If-Match") }
                 request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                let download = NativeBackupDownload(request: request, filename: filename, destination: destination) { result in
+                let download = NativeArchiveDownload(request: request, archive: archive, destination: destination) { result in
                     DispatchQueue.main.async {
-                        self.finishBackupSave(result, replyHandler)
+                        self.finishArchiveSave(result, replyHandler)
                     }
                 }
-                self.backupDownload = download
+                self.archiveDownload = download
                 download.start()
-            } catch let error as BackupSaveError {
-                self.finishBackupSave(["state": "error", "reason": error.rawValue], replyHandler)
+            } catch let error as ExportError {
+                self.finishArchiveSave(["state": "error", "reason": error.rawValue], replyHandler)
             } catch {
-                self.finishBackupSave(["state": "error", "reason": BackupSaveError.destinationUnavailable.rawValue], replyHandler)
+                self.finishArchiveSave(["state": "error", "reason": ExportError.destinationUnavailable.rawValue], replyHandler)
             }
         }
         if smokeChoice != nil {
@@ -1264,12 +1357,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
     }
 
-    private func finishBackupSave(_ result: [String: String], _ reply: (Any?, String?) -> Void) {
-        backupDownload = nil
-        backupSaveInProgress = false
+    private func finishArchiveSave(_ result: [String: String], _ reply: (Any?, String?) -> Void) {
+        archiveDownload = nil
+        archiveSaveInProgress = false
         reply(result, nil)
-        if backupQuitPending {
-            backupQuitPending = false
+        if archiveQuitPending {
+            archiveQuitPending = false
             NSApp.reply(toApplicationShouldTerminate: true)
         }
     }
@@ -1277,8 +1370,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     func finishTransferBeforeQuitting() -> NSApplication.TerminateReply {
         quitting = true
         suspendRecovery()
-        let transfer = backupDownload
-        backupQuitPending = transfer != nil
+        let transfer = archiveDownload
+        archiveQuitPending = transfer != nil
         invalidatePageOperations()
         return transfer == nil ? .terminateNow : .terminateLater
     }
@@ -1458,7 +1551,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private func invalidatePageOperations() {
         pageLifetime.invalidate()
         instanceMenuContext = nil
-        backupDownload?.cancel()
+        archiveDownload?.cancel()
         if let sheet = window?.attachedSheet {
             if let panel = sheet as? NSSavePanel { panel.cancel(nil) }
             else { window?.endSheet(sheet, returnCode: .cancel) }
@@ -1602,6 +1695,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "setInstanceMenuContext")
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "revealDownloadResource")
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveBackupArchive")
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveClientPack")
         }
         config.userContentController.addUserScript(
             WKUserScript(source: authInjectionJS(token: token, port: daemonPort), injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -1888,16 +1982,16 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             """, ["instance": instance, "backup": backup]) as? Bool == true
         try require(forbidden, "WebKit rejects extra path")
 
-        backupSaveSmokeChoice = .cancel
+        archiveSaveSmokeChoice = .cancel
         let cancelled = try await clickAndWait(for: "已取消保存备份")
         try require(cancelled && !FileManager.default.fileExists(atPath: destination.path), "native save panel cancels")
 
-        backupSaveSmokeChoice = .save(destination)
+        archiveSaveSmokeChoice = .save(destination)
         let saved = try await clickAndWait(for: "备份已保存")
         try require(saved && FileManager.default.fileExists(atPath: destination.path), "archive button saves through native panel")
 
         let missing = destination.deletingLastPathComponent().appendingPathComponent("missing.tar.gz")
-        backupSaveSmokeChoice = .save(missing)
+        archiveSaveSmokeChoice = .save(missing)
         let failed = try await js("""
             const result = await window.webkit.messageHandlers.saveBackupArchive.postMessage({ instanceId: instance, backupId: missing });
             return result.state === 'error' && result.reason === 'BACKUP_UNAVAILABLE';
@@ -1905,17 +1999,90 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         try require(failed && !FileManager.default.fileExists(atPath: missing.path), "HTTP failure leaves no file")
 
         let occupied = destination.deletingLastPathComponent().appendingPathComponent("occupied.tar.gz")
-        let output = try BackupSaveDestination(occupied)
+        let output = try ExportDestination(occupied)
         let original = Data("original".utf8)
         try original.write(to: occupied, options: .withoutOverwriting)
         do {
             try output.save(destination, length: -1, cancelled: { false }, commit: { try $0() })
             throw Check.failed("destination unexpectedly replaced")
-        } catch BackupSaveError.destinationExists {}
+        } catch ExportError.destinationExists {}
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: occupied.deletingLastPathComponent().path)
         let unchanged = try Data(contentsOf: occupied) == original
         try require(unchanged && !leftovers.contains(where: { $0.hasSuffix(".partial") }), "late destination collision preserves existing bytes and clears staging")
-        backupSaveSmokeChoice = nil
+        archiveSaveSmokeChoice = nil
+    }
+
+    @MainActor
+    private func smokeClientPack(_ web: WKWebView, instance: String, folder: URL) async throws {
+        enum Check: Error { case failed(String) }
+        func require(_ result: Bool, _ label: String) throws {
+            guard result else { throw Check.failed(label) }
+            emit(["stage": "client-pack-check", "check": label, "ok": true])
+        }
+        func js(_ code: String) async throws -> Bool {
+            try await web.callAsyncJavaScript(code, arguments: ["instance": instance],
+                                               in: nil, contentWorld: .page) as? Bool == true
+        }
+        restoreMainWindow(NSApp)
+        let file = folder.appendingPathComponent("方屿-客户端.mrpack")
+        archiveSaveSmokeChoice = .cancel
+        defer { archiveSaveSmokeChoice = nil }
+        let blocked = try await js("""
+            location.hash = '#/instance/' + instance + '/overview';
+            const bridge = window.webkit.messageHandlers.saveClientPack;
+            for (const extra of [{path:'/tmp/file'}, {url:'https://invalid.example/'}, {versionId:'*'}]) {
+              const r = await bridge.postMessage({instanceId:instance, ...extra});
+              if (r.state !== 'error' || r.reason !== 'FORBIDDEN') return false;
+            }
+            return true;
+            """)
+        try require(blocked, "reject URL, path and wildcard injection")
+        let cancelled = try await js("""
+            return (await window.webkit.messageHandlers.saveClientPack.postMessage({instanceId:instance})).state === 'cancelled';
+            """)
+        try require(cancelled && !FileManager.default.fileExists(atPath: file.path), "cancel saves nothing")
+        archiveSaveSmokeChoice = .save(file)
+        let stale = try await js("""
+            const r = await window.webkit.messageHandlers.saveClientPack.postMessage({
+              instanceId:instance, versionId:'0'.repeat(64)
+            });
+            return r.state === 'error' && r.reason === 'CLIENT_PACK_CHANGED';
+            """)
+        try require(stale && !FileManager.default.fileExists(atPath: file.path), "stale preview is rejected")
+        let fromUI = try await js("""
+            const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const button = label => [...document.querySelectorAll('button')].find(b => !b.disabled && b.textContent.trim() === label);
+            for (const label of ['查看清单','下载客户端包']) {
+              for (let i = 0; i < 120; i++) {
+                if (button(label) && (label === '查看清单' || button('重新检查'))) { button(label).click(); break; }
+                if (i === 119) throw new Error('client action unavailable: ' + label);
+                await wait(100);
+              }
+            }
+            for (let i = 0; i < 120; i++) {
+              if (document.body.innerText.includes('客户端包已保存')) return true;
+              await wait(100);
+            }
+            return false;
+            """)
+        let data = try Data(contentsOf: file)
+        try require(fromUI && data.starts(with: [0x50, 0x4b, 3, 4]), "preview and save from instance UI")
+        let collided = try await js("""
+            const result = await window.webkit.messageHandlers.saveClientPack.postMessage({instanceId:instance});
+            return result.reason === 'CLIENT_PACK_DESTINATION_EXISTS';
+            """)
+        let unchanged = try Data(contentsOf: file) == data
+        try require(collided && unchanged, "never overwrite existing client packs")
+        let rejected = folder.appendingPathComponent("invalid.mrpack")
+        let output = try ExportDestination(rejected)
+        do {
+            try output.save(file, length: Int64(data.count), clientDigest: String(repeating: "a", count: 64),
+                            cancelled: { false }, commit: { try $0() })
+            throw Check.failed("corrupt digest accepted")
+        } catch ExportError.invalidResponse {}
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        try require(!files.contains(where: { $0.hasSuffix(".partial") || $0 == rejected.lastPathComponent }),
+                    "checksum failure cleans partial files")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1941,6 +2108,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
                     let file = folder.appendingPathComponent("saved-测试.tar.gz")
                     try await self.smokeBackupSave(webView, instance: instance, backup: backup, destination: file)
+                    if env["MC001_SHELL_SMOKE_CLIENT_PACK"] == "1" {
+                        try await self.smokeClientPack(webView, instance: instance, folder: folder)
+                    }
                     self.finish(code: 0)
                 } catch {
                     emit(["stage": "backup-save-failure", "reason": String(describing: error)])

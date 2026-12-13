@@ -1,6 +1,6 @@
 // Uses an isolated bundled backend and the real AppKit/WKWebView save flow.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -119,7 +119,7 @@ try {
 
   shell = start(path.join(app, 'Contents/MacOS/mc001-shell'), [], {
     ...baseEnv, MC001_SHELL_SMOKE: '1', MC001_SHELL_SMOKE_BACKUP_INSTANCE: a.instance.id,
-    MC001_SHELL_SMOKE_BACKUP_ID: snapshot.id,
+    MC001_SHELL_SMOKE_BACKUP_ID: snapshot.id, MC001_SHELL_SMOKE_CLIENT_PACK: '1',
   });
   const mark = await until(() => {
     assert.equal(shell.child.exitCode, null, shell.capture.stdout + shell.capture.stderr);
@@ -137,6 +137,16 @@ try {
   assert.equal(entries.some(record => record.stage === 'blocked-navigation'), false);
   const checks = entries.filter(record => record.stage === 'backup-save-check').map(record => record.check);
   assert.equal(checks.length, 5);
+  const clientChecks = entries.filter(record => record.stage === 'client-pack-check').map(record => record.check);
+  assert.equal(clientChecks.length, 6);
+  const client = path.join(data, 'save-check/方屿-客户端.mrpack');
+  const unpacked = execFileSync('/usr/bin/unzip', ['-Z1', client], { encoding: 'utf8' }).trim();
+  assert.equal(unpacked, 'modrinth.index.json');
+  const index = JSON.parse(execFileSync('/usr/bin/unzip', ['-p', client, unpacked], { encoding: 'utf8' }));
+  assert.deepEqual(index.dependencies, { minecraft: '1.21.4' });
+  assert.deepEqual(index.files, []);
+  report('client', { checks: clientChecks, version: index.dependencies.minecraft, bytes: fs.statSync(client).size,
+    sha256: digest(client), scriptedSaveSelection: true });
   const file = path.join(data, 'save-check/saved-测试.tar.gz');
   const bytes = fs.readFileSync(file);
   assert.equal(bytes.subarray(0, 3).toString('hex'), '1f8b08');
