@@ -714,7 +714,13 @@ ol {
   position: absolute;
   inset: 0;
 }
-.server-island { width: 42px; flex: none; }
+.server-island {
+  display: inline-block;
+  width: 42px;
+  aspect-ratio: 1;
+  flex: none;
+  background: url("../components/server-islands.svg?inline") 0 0 / 500% 100% no-repeat;
+}
 .fleet-row .pill { justify-self: start; }
 .fleet-core { overflow-wrap: anywhere; }
 .fleet-core span, .fleet-port, .fleet-players { color: var(--color-text-secondary); }

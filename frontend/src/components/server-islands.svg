@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 52">
+  <!-- Five 52 × 52 tiles. Reuse one image across the entire instance list. -->
+  <defs>
+    <g id="base">
+      <path fill="#8095aa" d="M6 30l20 10v9L6 39z"/>
+      <path fill="#526883" d="M46 30L26 40v9l20-10z"/>
+      <path fill="#a6b6c3" d="M26 20l20 10-20 10L6 30z"/>
+    </g>
+    <g id="terrain">
+      <use href="#base"/>
+      <path d="M3 25l23 11.5v7L3 32z"/>
+      <path fill="currentColor" d="M49 25L26 36.5v7L49 32z"/>
+      <path fill="var(--top)" d="M26 13.5L49 25 26 36.5 3 25z"/>
+      <path d="M8 21l11 5.5v5L8 26z"/>
+      <path fill="currentColor" d="M30 21l-11 5.5v5L30 26z"/>
+      <path fill="var(--top)" d="M19 15.5L30 21l-11 5.5L8 21z"/>
+    </g>
+    <g id="tree">
+      <path d="M0 1l15-9 16 7-16 8z" fill="#205848" opacity=".17"/>
+      <path fill="#bc8559" d="M-4-16l4 2V3l-4-2z"/>
+      <path fill="#956041" d="M4-16l-4 2V3l4-2z"/>
+      <path fill="#38997e" d="M-16-23l16 8v12l-16-8z"/>
+      <path fill="#236d67" d="M16-23L0-15v12l16-8z"/>
+      <path fill="#60b792" d="M0-31l16 8-16 8-16-8z"/>
+      <path fill="#38997e" d="M-12-33l12 6v11l-12-6z"/>
+      <path fill="#236d67" d="M12-33L0-27v11l12-6z"/>
+      <path fill="#60b792" d="M0-39l12 6-12 6-12-6z"/>
+      <path fill="#38997e" d="M-7-43l7 3.5v11L-7-32z"/>
+      <path fill="#236d67" d="M7-43l-7 3.5v11L7-32z"/>
+      <path fill="#60b792" d="M0-46.5L7-43l-7 3.5L-7-43z"/>
+    </g>
+    <g id="pines">
+      <use href="#tree" transform="translate(18 22) scale(.4)"/>
+      <use href="#tree" transform="translate(30 25) scale(.29)"/>
+    </g>
+    <g id="stone">
+      <path fill="#8095aa" d="M31 28l4 2v3l-4-2z"/>
+      <path fill="#526883" d="M39 28l-4 2v3l4-2z"/>
+      <path fill="#a6b6c3" d="M35 26l4 2-4 2-4-2z"/>
+    </g>
+  </defs>
+  <g>
+    <use href="#terrain" fill="#75b45b" color="#4e9458" style="--top:#a6d873"/>
+    <use href="#pines"/>
+    <use href="#stone"/>
+  </g>
+  <g transform="translate(52 0)">
+    <use href="#terrain" fill="#78b6eb" color="#5588bf" style="--top:#c3e6ff"/>
+    <use href="#pines"/>
+    <use href="#stone"/>
+  </g>
+  <g transform="translate(104 0)">
+    <use href="#terrain" fill="#ea9a56" color="#b56745" style="--top:#ffce83"/>
+    <path fill="#bc8559" d="M11 9l7 3.5v12L11 21zM24 18l5 2.5v7L24 25z"/>
+    <path fill="#956041" d="M25 9l-7 3.5v12l7-3.5zM34 18l-5 2.5v7l5-2.5z"/>
+    <path fill="#d5aa72" d="M29 15.5L34 18l-5 2.5L24 18z"/>
+    <path fill="#ea9a56" d="M10 7l8 4v4l-8-4z"/>
+    <path fill="#b56745" d="M26 7l-8 4v4l8-4z"/>
+    <path fill="#ffce83" d="M18 3l8 4-8 4-8-4z"/>
+    <use href="#stone"/>
+  </g>
+  <g transform="translate(156 0)">
+    <use href="#terrain" fill="#9575c9" color="#6953a1" style="--top:#c6b0f5"/>
+    <path fill="#bc8559" d="M16 11l3 1.5v10L16 21z"/>
+    <path fill="#956041" d="M22 11l-3 1.5v10l3-1.5z"/>
+    <path fill="#f584aa" d="M9 9l10 5v6L9 15z"/>
+    <path fill="#c45886" d="M29 9l-10 5v6l10-5z"/>
+    <path fill="#ffc3cd" d="M19 4l10 5-10 5L9 9z"/>
+    <path fill="#9575c9" d="M25 19l5 2.5v5L25 24z"/>
+    <path fill="#6953a1" d="M35 19l-5 2.5v5l5-2.5z"/>
+    <path fill="#c6b0f5" d="M30 16.5L35 19l-5 2.5L25 19z"/>
+    <use href="#stone"/>
+  </g>
+  <g transform="translate(208 0)">
+    <use href="#terrain" fill="#4caeab" color="#287b88" style="--top:#7fd5c9"/>
+    <use href="#pines"/>
+    <use href="#stone"/>
+  </g>
+</svg>

@@ -3,7 +3,10 @@ import { Button, Spinner } from "../components/primitives";
 
 // Cache code only. Keep the shell, session data and navigation mounted even
 // when the page is loading, a request fails, or the user immediately goes back.
-export function deferredPanel<Props extends object>(load: () => Promise<ComponentType<Props>>) {
+export function deferredPanel<Props extends object>(
+  load: () => Promise<ComponentType<Props>>,
+  isActive?: (props: Props) => boolean,
+) {
   let loaded: ComponentType<Props> | undefined;
   let pending: Promise<void> | undefined;
   function preload() {
@@ -12,9 +15,10 @@ export function deferredPanel<Props extends object>(load: () => Promise<Componen
   function Panel(props: Props) {
     const [attempt, retry] = useState(0);
     const [failed, setFailed] = useState(false);
-    const [Ready, setReady] = useState(() => loaded);
+    const active = isActive?.(props) ?? true;
+    const [Ready, setReady] = useState(() => active ? loaded : undefined);
     useEffect(() => {
-      if (Ready) return;
+      if (!active || Ready) return;
       let current = true;
       void preload().then(() => {
         if (!current) return;
@@ -22,8 +26,9 @@ export function deferredPanel<Props extends object>(load: () => Promise<Componen
         else setFailed(true);
       });
       return () => { current = false; };
-    }, [attempt, Ready]);
+    }, [active, attempt, Ready]);
     if (Ready) return <Ready {...props} />;
+    if (!active) return null;
     if (failed) return <div className="center-block" role="alert">
       <p>页面加载失败，请检查管理器连接。</p>
       <Button onClick={() => { setFailed(false); retry(n => n + 1); }}>重新加载此页</Button>

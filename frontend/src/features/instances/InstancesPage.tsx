@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceListResponse, InstanceSummary, Meta } from "../../api/types";
 import type { AsyncState } from "../../app/hooks";
@@ -35,27 +35,89 @@ const sortModes = {
 };
 type SortMode = keyof typeof sortModes;
 
-function compare(a: InstanceSummary, b: InstanceSummary, order: Exclude<SortMode, "default">) {
-  if (order === "name") return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
-  if (order === "port") return (a.port ?? 65536) - (b.port ?? 65536);
-  return Number(matches(b, order)) - Number(matches(a, order));
+function selectRows(items: InstanceSummary[], filter: Filter, order: SortMode) {
+  const visible = items.filter(item => matches(item, filter));
+  if (order === "default") return visible;
+  if (order === "name") {
+    const names = new Intl.Collator("zh-CN", { numeric: true });
+    return visible.sort((a, b) => names.compare(a.name, b.name));
+  }
+  if (order === "port") return visible.sort((a, b) => (a.port ?? 65536) - (b.port ?? 65536));
+  return visible.sort((a, b) => Number(matches(b, order)) - Number(matches(a, order)));
 }
 
-function Players({ api, instance, enabled }: { api: ApiClient; instance: InstanceSummary; enabled: boolean }) {
-  const shouldSample = enabled && instance.state === "running" && !instance.players;
-  const [{ data }] = useVisibleRead(signal => api.getInstanceMetrics(instance.id, signal),
-    [api, instance.id], { enabled: shouldSample, interval: 15_000 });
-  const players = instance.players ?? (data?.metrics.instanceId === instance.id ? data.metrics.players : null);
-  const ratio = players?.online != null && players.max != null && players.max > 0
-    ? Math.min(1, Math.max(0, players.online / players.max)) : null;
-  return <span className="fleet-players" title="在线玩家 / 人数上限">
+function SampledPlayers({ api, id }: { api: ApiClient; id: string }) {
+  // One backend process sample per running server. Observe only rows that
+  // need that fallback and warm them a few rows before they scroll into view.
+  const cell = useRef<HTMLSpanElement>(null);
+  const [nearby, setNearby] = useState(typeof IntersectionObserver === "undefined");
+  useLayoutEffect(() => {
+    const target = cell.current;
+    if (!target || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(entries => {
+      const latest = entries.at(-1);
+      if (latest) setNearby(latest.isIntersecting);
+    }, { root: target.closest("main"), rootMargin: "350px 0px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, []);
+  const [{ data }] = useVisibleRead(signal => api.getInstanceMetrics(id, signal), [api, id],
+    { enabled: nearby, interval: 15_000 });
+  const players = data?.metrics.instanceId === id ? data.metrics.players : null;
+  return <Players ref={cell} online={players?.online} max={players?.max} />;
+}
+
+function Players({ ref, online, max }: { ref?: Ref<HTMLSpanElement>; online?: number | null; max?: number | null }) {
+  const ratio = online != null && max != null && max > 0
+    ? Math.min(1, Math.max(0, online / max)) : null;
+  return <span ref={ref} className="fleet-players" title="在线玩家 / 人数上限">
     <span className="fleet-mobile-label">玩家 </span>
-    {players?.online == null ? "—" : `${players.online} / ${players.max ?? "—"}`}
+    {online == null ? "—" : `${online} / ${max ?? "—"}`}
     {ratio != null && <span className="fleet-meter" aria-hidden="true">
       <span style={{ width: (ratio * 100) + "%" }} />
     </span>}
   </span>;
 }
+
+// Each snapshot contains new objects. Pass only the values a row displays or
+// acts on, so updates elsewhere don't rebuild unchanged rows or reset sampling.
+const FleetRow = memo(function FleetRow({
+  api, onOpen, id, name, state, stateReason, core, mcVersion, port, online, max, pid, sample, showConsole, showTasks,
+}: Pick<InstanceSummary, "id" | "name" | "state" | "stateReason" | "mcVersion" | "port"> & {
+  api: ApiClient;
+  onOpen: (id: string) => void;
+  core: string;
+  online?: number;
+  max?: number;
+  pid?: number | null;
+  sample: boolean;
+  showConsole: boolean;
+  showTasks: boolean;
+}) {
+  const label = core === "neoforge" ? "NeoForge" : core.charAt(0).toUpperCase() + core.slice(1);
+  return <li className="fleet-row" data-state={state}>
+    <button className="fleet-open" {...anticipate("instance")} type="button" onClick={() => onOpen(id)} title={name}>
+      <ServerIsland id={id} /><span className="fleet-name">{name}</span>
+    </button>
+    <StatusPill state={state} reason={stateReason} />
+    <span className="fleet-core">{label} <span>{mcVersion}</span></span>
+    <span className="fleet-port"><span className="fleet-mobile-label">端口 </span>{port ?? "—"}</span>
+    {sample ? <SampledPlayers key={pid} api={api} id={id} /> : <Players online={online} max={max} />}
+    <div className="fleet-actions">
+      {showConsole ? <button className="icon-btn" type="button"
+        title="玩家与终端" aria-label={`打开 ${name} 的玩家与终端`}
+        onClick={() => navigate({ kind: "instance", id, tab: "console" })}>
+        <IconTerminal size={18} />
+      </button> : null}
+      {showTasks ? <button className="icon-btn" type="button"
+        title="任务记录" aria-label={`打开 ${name} 的任务记录`}
+        onClick={() => navigate({ kind: "instance", id, tab: "tasks" })}>
+        <IconTasks size={18} />
+      </button> : null}
+      <IconChevronRight size={15} />
+    </div>
+  </li>;
+});
 
 export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, canCreate }: {
   api: ApiClient;
@@ -69,8 +131,7 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
   const [filter, setFilter] = useState<Filter>("all");
   const [order, setOrder] = useState<SortMode>("default");
   const items = instances.data?.items ?? [];
-  const visible = items.filter(item => matches(item, filter));
-  if (order !== "default") visible.sort((a, b) => compare(a, b, order));
+  const visible = useMemo(() => selectRows(items, filter, order), [items, filter, order]);
   const openImport = () => navigate({ kind: "library", section: "imports" });
 
   if (instances.status === "error") return <ErrorState error={instances.error} onRetry={reload} />;
@@ -128,32 +189,13 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
           <span>实例名称</span><span>状态</span><span>核心与版本</span><span>端口</span><span>在线玩家</span><span />
         </div>
         <ul>
-          {visible.map(item => {
-            const core = typeof item.core === "string" ? item.core : item.core.type;
-            const label = core === "neoforge" ? "NeoForge" : core.charAt(0).toUpperCase() + core.slice(1);
-            return <li className="fleet-row" data-state={item.state} key={item.id}>
-              <button className="fleet-open" {...anticipate("instance")} type="button" onClick={() => onOpen(item.id)} title={item.name}>
-                <ServerIsland id={item.id} /><span className="fleet-name">{item.name}</span>
-              </button>
-              <StatusPill state={item.state} reason={item.stateReason} />
-              <span className="fleet-core">{label} <span>{item.mcVersion}</span></span>
-              <span className="fleet-port"><span className="fleet-mobile-label">端口 </span>{item.port ?? "—"}</span>
-              <Players key={`${item.state}-${item.isolation?.pid ?? ""}`} api={api} instance={item} enabled={meta.capabilities.metrics === true} />
-              <div className="fleet-actions">
-                {meta.capabilities.console || meta.capabilities.logs ? <button className="icon-btn" type="button"
-                  title="玩家与终端" aria-label={`打开 ${item.name} 的玩家与终端`}
-                  onClick={() => navigate({ kind: "instance", id: item.id, tab: "console" })}>
-                  <IconTerminal size={18} />
-                </button> : null}
-                {meta.capabilities.instanceTasks ? <button className="icon-btn" type="button"
-                  title="任务记录" aria-label={`打开 ${item.name} 的任务记录`}
-                  onClick={() => navigate({ kind: "instance", id: item.id, tab: "tasks" })}>
-                  <IconTasks size={18} />
-                </button> : null}
-                <IconChevronRight size={15} />
-              </div>
-            </li>;
-          })}
+          {visible.map(item => <FleetRow key={item.id} api={api} onOpen={onOpen}
+            id={item.id} name={item.name} state={item.state} stateReason={item.stateReason}
+            core={typeof item.core === "string" ? item.core : item.core.type} mcVersion={item.mcVersion} port={item.port}
+            online={item.players?.online} max={item.players?.max} pid={item.isolation?.pid}
+            sample={meta.capabilities.metrics === true && item.state === "running" && !item.players}
+            showConsole={Boolean(meta.capabilities.console || meta.capabilities.logs)}
+            showTasks={Boolean(meta.capabilities.instanceTasks)} />)}
         </ul>
       </div> : <div className="fleet-no-match">
         <p>没有符合当前筛选条件的实例。</p>

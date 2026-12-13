@@ -30,29 +30,9 @@ function Tree({ x, y, scale = 1 }: { x: number; y: number; scale?: number }) {
   </g>;
 }
 
-const biomes: Palette[] = [grass, ["#c3e6ff", "#78b6eb", "#5588bf"], ["#ffce83", "#ea9a56", "#b56745"],
-  ["#c6b0f5", "#9575c9", "#6953a1"], ["#7fd5c9", "#4caeab", "#287b88"]];
 export function ServerIsland({ id }: { id: string }) {
-  const index = Array.from(id).reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % biomes.length;
-  const terrain = biomes[index] ?? grass;
-  return <svg className="server-island" viewBox="0 0 52 52" aria-hidden="true">
-    <Block x={26} y={30} radius={20} height={9} colors={stone} />
-    <Block x={26} y={25} radius={23} height={7} colors={terrain} />
-    <Block x={19} y={21} radius={11} height={5} colors={terrain} />
-    {index === 2 ? <>
-      <Block x={18} y={9} radius={7} height={12} colors={earth} />
-      <Block x={18} y={7} radius={8} height={4} colors={terrain} />
-      <Block x={29} y={18} radius={5} height={7} colors={earth} />
-    </> : index === 3 ? <>
-      <Block x={19} y={11} radius={3} height={10} colors={earth} />
-      <Block x={19} y={9} radius={10} height={6} colors={["#ffc3cd", "#f584aa", "#c45886"]} />
-      <Block x={30} y={19} radius={5} height={5} colors={terrain} />
-    </> : <>
-      <Tree x={18} y={22} scale={0.4} />
-      <Tree x={30} y={25} scale={0.29} />
-    </>}
-    <Block x={35} y={28} radius={4} height={3} colors={stone} />
-  </svg>;
+  const tile = Array.from(id).reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % 5;
+  return <span className="server-island" style={{ backgroundPositionX: tile * 25 + "%" }} aria-hidden="true" />;
 }
 
 export function WorldArt() {
