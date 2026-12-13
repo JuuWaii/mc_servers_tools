@@ -6,9 +6,26 @@
 
 玩家可在 [Prism Launcher 的整合包导入界面](https://prismlauncher.org/wiki/getting-started/download-modpacks/)选择「添加实例 → 导入」，打开收到的文件，在启动器里按提示下载所需内容，使用拥有 Java 版的账号启动，再添加服务器。服务器地址由服主另行告知。原版玩家也可以在 [Minecraft 官方启动器](https://www.minecraft.net/download)中直接选择相同游戏版本。
 
-文件采用 [Modrinth 整合包格式 v1](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack)。ZIP 中只有 `modrinth.index.json`，内含版本、公开下载地址、大小及 SHA-1、SHA-512。包内没有游戏本体、JAR、插件、存档、私有配置、账号、实例名、服务器地址或宿主路径。默认文件名含实例 UUID，分享前可以改名。需要配套脚本、资源包、着色器、覆盖文件或定制配置的整合包，请向作者获取完整客户端。
+文件采用 [Modrinth 整合包格式 v1](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack)。ZIP 中只有 `modrinth.index.json`，内含版本、公开下载地址、大小及 SHA-1、SHA-512。包内没有游戏本体、JAR、插件、存档、私有配置、账号、实例名、服务器地址或宿主路径。通过界面保存时默认使用 `BlockIsle-client-清单版本前12位.mrpack`。未提前核对版本的桌面保存会建议 `BlockIsle-client.mrpack`。需要配套脚本、资源包、着色器、覆盖文件或定制配置的整合包，请向作者获取完整客户端。
 
 核对模组时，方屿会并行请求同一批模组的公开项目资料和版本资料。两者都通过核验后才能导出。核对过程中可以点「中止核对」，浏览器获取或校验文件时可以点「中止下载」。在 Mac 桌面应用的系统保存窗口中点「取消」即可放弃保存。
+
+## 给老玩家换包
+
+例如，周末联机服把 Fabric 升了一个版本，又加了两个玩家需要的模组。你想知道朋友手里的包还能不能用。
+
+1. 在「实例 → 概览 → 玩家客户端」点「查看清单」，确认当前服务端的版本。检查模组来源时，方屿会查询公开版本资料。
+2. 点「比较旧客户端包」，选择上次发给玩家的 `.mrpack`。本次比较在当前设备的内存中完成，不上传文件、读取压缩包外的路径或访问旧清单中的网址。可随时中止比较。
+3. 先看游戏和加载器的版本，再看新增、替换、移除与必需性变化。改动多时可按类型筛选、翻页。下载量只计算新增和替换的模组，启动器还可能需要其他文件。
+4. 如果有变化，下载新包，再点「复制变更与指引」。简版列出前 8 项，超过 8 项可复制全部。把说明和新包发给玩家，请他们在启动器中新建实例导入。保留旧实例，确认进服无误后再处理旧文件。
+
+![本机比较示例。Fabric 加载器升级，新增两个模组，另有一个从可选变为必需。](images/client-changes.png)
+
+*截图使用隔离测试服的清单和一份模拟旧清单。实际结果由你选择的文件和服务端版本决定。*
+
+**看到「清单一致」** 代表两个包中的游戏、加载器和模组清单相符。它无法判断玩家后来装了哪些文件，也不会修改启动器、下载模组或删除旧实例。
+
+**选不到文件或读不出来** 时，请使用方屿直接导出的文件。可以重命名，但不要解压、改写或重新打包。文件上限为 4 MiB，最多 512 个模组。普通整合包可以用导入功能处理。校验通过只表示内部数据一致，仍应从可信的服主获取文件。旧后台缺少模组校验字段时，先更新后台或直接下载当前包。
 
 ## 版本和来源
 
@@ -29,8 +46,8 @@
 
 两个接口均要求当前会话具备本实例的 `read` 和 `operate` 权限。全部操作只读，无需停服或启动 Java。
 
-- `GET /api/v1/instances/{uuid}/client-pack` 返回 `ready`。不可用时包含 `code` 与可操作的 `message`。可用时返回 `dependencies`、`mods`、`downloadBytes`、`excluded`、`configuredOnly`、`imported` 和 `versionId`。`excluded` 为数量，`exclusions` 逐项列出公开名称、版本 ID、原因（`modrinth`、`fabric` 或 `pack`）以及是否纠正了原包的客户端必需标记（`corrected`）。
-- `GET /api/v1/instances/{uuid}/client-pack/download` 重新核验文件和会话。预览后使用带双引号的 `If-Match` 绑定 64 位小写十六进制 `versionId`。方案变更或无法验证时返回 409。成功返回 `application/zip`、`Content-Length`、`Content-Disposition`、`Cache-Control: no-store`、带双引号的 `ETag` 及 `x-blockisle-sha256`。ETag 表示清单方案，后者校验整个 ZIP 文件。
+- `GET /api/v1/instances/{uuid}/client-pack` 返回 `ready`。不可用时包含 `code` 与可操作的 `message`。可用时返回 `dependencies`、`mods`、`downloadBytes`、`excluded`、`configuredOnly`、`imported` 和 `versionId`。`mods` 中的 `project`、`version`、`size`、`sha512` 和 `client` 用于本地比对。`excluded` 为数量，`exclusions` 逐项列出公开名称、版本 ID、原因（`modrinth`、`fabric` 或 `pack`）以及是否纠正了原包的客户端必需标记（`corrected`）。
+- `GET /api/v1/instances/{uuid}/client-pack/download` 重新核验文件和会话。预览后使用带双引号的 `If-Match` 绑定 64 位小写十六进制 `versionId`。方案变更或无法验证时返回 409。成功返回 `application/zip`、`Content-Length`、`Content-Disposition`、`Cache-Control: no-store`、带双引号的 `ETag` 及 `x-blockisle-sha256`。ETag 表示清单方案，后者校验整个 ZIP 文件。为兼容旧版客户端，直接请求下载接口时响应头中的文件名仍含实例 UUID。界面校验响应头后另拟分享文件名。
 - WebKit 消息 `saveClientPack` 只传 `instanceId` 和可选的 `versionId`。客户端处理 `saved`、`cancelled` 或 `error`，出现 `CLIENT_PACK_CHANGED` 时要求重新检查。原生取消或失败后不会触发第二次浏览器下载。
 - 前端入口为 `<ClientPack instance={instance} />`。使用 `ApiClient.getInstance` 返回的原始实例详情对象，保留其与当前会话请求的关联。组件不会自动联网扫描。
 

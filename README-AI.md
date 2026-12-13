@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
 | 原生轻量看板、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
+| 本机换包比较与文件选择 | [只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
+| 开服限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |
 | 访客临时看板与邀请 | [入口和专用 Worker](frontend/src/features/watch)、[授权](backend/auth/watch.js)、[HTTP 约定](docs/WATCH_API.md) | [接口测试](backend/tests/watch-http.test.js)、[独立浏览器](tests/ui/watch.mjs) |
 | 页面、路由、请求与错误反馈 | [应用入口](frontend/src/app/App.tsx)、[功能页面](frontend/src/features)、[API 客户端](frontend/src/api) | 前端 Vitest 与生产构建 |
 | HTTP、授权、数据库、实例进程 | [HTTP 应用](backend/server/app.js)、[会话](backend/auth)、[数据库](backend/db)、[实例运行时](backend/runtime) | [后端测试](backend/tests)与 [HTTP API](docs/API.md) |
@@ -21,7 +23,7 @@
 ## 主要修改路径
 
 - 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
-- [客户端包](backend/runtime/client-pack) 使用只读检查、来源验证与条件下载。修改导出时同时覆盖服务端专用模组、加载器版本、变更冲突、权限撤销、浏览器下载与 AppKit 保存。详见[客户端说明](docs/CLIENT_PACK.md)。
+- [客户端包](backend/runtime/client-pack) 使用只读检查、来源验证与条件下载。修改导出时同时覆盖服务端专用模组、加载器版本、变更冲突、权限撤销、浏览器下载与 AppKit 保存。旧包在浏览器内存中校验，不能添加文件上传、远程解析、沿用旧包 URL 下载或解压执行的路径。详见[客户端说明](docs/CLIENT_PACK.md)。
 - 界面使用「方屿 BlockIsle」。保留 `MC001` 数据路径、环境变量、旧会话协议、旧版本识别和应用标识。图标源文件为 [draw-icon.swift](desktop/shell/draw-icon.swift)。测试名含历史版本号时先确认其用途。
 - [原生组件检查](desktop/shell/native-components.mjs) 遍历所有打包文件。更换依赖后请用 [安装包验证脚本](tests/release/verify-native-package.mjs) 检查两种架构。Apple 芯片上不要用 Intel 版 Node 或 Java 运行测试。跨架构静态检查无法代替目标机器上的执行测试。
 - 桌面端手动更新使用 [ReleaseUpdate.swift](desktop/shell/ReleaseUpdate.swift) 与 [UpdatePanel.swift](desktop/shell/UpdatePanel.swift)。仅查询固定仓库的最新正式版。保留架构、下载链接、版本、大小范围和摘要校验。REST 返回匿名配额耗尽时，根据 GitHub 的[发行文件链接规则](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)读取 `SHA256SUMS`。该文件需包含两个架构的同版本 DMG、64 位小写十六进制摘要、双空格和 LF 换行。仓库迁移时同步检查固定仓库编号与域名。用 `node --test tests/release/update.test.mjs` 验证，联网探测独立运行。
