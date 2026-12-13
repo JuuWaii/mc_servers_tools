@@ -1,9 +1,10 @@
-import type { Meta } from "../../api/types";
+import type { InstanceSummary, Meta } from "../../api/types";
 import type { ApiClient } from "../../api/client";
 import type { ThemeChoice } from "../../app/theme";
 import { Button } from "../../components/primitives";
 import { IconMonitor, IconMoon, IconSun } from "../../components/icons";
 import { AiSettingsPanel } from "./AiSettingsPanel";
+import { WatchSettings } from "../watch/WatchSettings";
 import "./settings.css";
 
 const sections = [
@@ -18,9 +19,10 @@ const themes = [
   { value: "dark", label: "暗色", icon: IconMoon },
 ] as const;
 
-export function SettingsPage({ api, meta, themeChoice, onThemeChange, auth, onAiSettingsChanged }: {
+export function SettingsPage({ api, meta, instances, themeChoice, onThemeChange, auth, onAiSettingsChanged }: {
   api: ApiClient;
   meta: Meta | null;
+  instances: InstanceSummary[];
   themeChoice: ThemeChoice;
   onThemeChange: (choice: ThemeChoice) => void;
   auth: { hasToken: boolean; onOpenToken: () => void; onClearToken: () => void };
@@ -67,6 +69,7 @@ export function SettingsPage({ api, meta, themeChoice, onThemeChange, auth, onAi
             {auth.hasToken ? <Button variant="ghost" onClick={auth.onClearToken}>清除内存中的令牌</Button> : null}
           </div>
         </div>
+        {meta?.canManageWatch === true && <WatchSettings api={api} instances={instances} />}
         <details className="settings-details">
           <summary>连接详情</summary>
           <dl className="settings-definition">
