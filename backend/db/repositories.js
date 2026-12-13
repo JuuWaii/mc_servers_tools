@@ -59,6 +59,19 @@ export class InstanceRepository {
     return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance WHERE id = ?`).get(id));
   }
 
+  // One SQLite snapshot for the total and the bounded desktop selection.
+  // Never load paths, logs, JVM bindings or the rest of the instance list.
+  desktopGlance() {
+    const rows = this.db.prepare(`
+      SELECT id, name, core, mc_version AS mcVersion, state, server_port AS port,
+             (SELECT count(*) FROM instance WHERE deleted_at_ms IS NULL) AS total
+      FROM instance WHERE deleted_at_ms IS NULL
+      ORDER BY CASE WHEN state IN ('running', 'starting', 'stopping') THEN 0 ELSE 1 END,
+               updated_at_ms DESC, id DESC
+      LIMIT 8`).all();
+    return { total: rows[0]?.total ?? 0, rows };
+  }
+
   otherNames(id) {
     return this.db.prepare('SELECT name FROM instance WHERE id <> ? AND deleted_at_ms IS NULL').iterate(id);
   }

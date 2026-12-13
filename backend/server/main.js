@@ -406,6 +406,7 @@ async function main() {
       await reapDesktopImportStages(config.dataDir).catch(() => {});
       await openDesktopControl({
         dataDir: config.dataDir, nonce: config.shellNonce, shutdown: shutdownAll, exit: () => process.exit(0),
+        glance: { tokenStore, instances, processManager, isClosing: () => closing },
         directoryRequest: ({ stageId, sessionToken }, signal) => inspectDesktopImportDirectory({
           dataDir: config.dataDir, stageId, signal,
           session: typeof sessionToken === 'string' ? tokenStore.verify(`Bearer ${sessionToken}`) : null,

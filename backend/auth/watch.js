@@ -22,7 +22,7 @@ function displayName(value, port) {
   return value.trim();
 }
 
-function project(row, sample, now) {
+export function projectWatchItem(row, sample, now) {
   let state = states.has(row.state) ? row.state : 'unknown';
   if (sample?.stopping) state = 'stopping';
   else if ((state === 'running' && !sample) || (state === 'stopped' && sample)) state = 'unknown';
@@ -161,7 +161,7 @@ export class WatchService {
     spend(grant.reads, sampledAtMs, 60);
     const rows = this.#rows(grant);
     if (!rows) throw invalid();
-    const items = rows.map(row => project(row, this.#processes.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
+    const items = rows.map(row => projectWatchItem(row, this.#processes.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
     return { sampledAtMs, expiresAtMs: grant.expiresAtMs, items };
   }
 }
