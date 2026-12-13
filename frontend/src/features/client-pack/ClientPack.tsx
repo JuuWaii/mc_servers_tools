@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { checkClientPack, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
 import type { InstanceDetail } from "../../api/types";
 import { formatBytes } from "../../components/primitives";
+import { PackComparison } from "./PackComparison";
 import "./client-pack.css";
 
 type Props = { instance: InstanceDetail };
@@ -64,8 +65,30 @@ function Progress({ stage, cancel, plain }: { stage: Stage; cancel: () => void; 
   </div>;
 }
 
+// Keep long inventories out of the way of the two sharing workflows.
+function Inventory<T extends { version: string }>({ label, items, render }: {
+  label: string; items: T[]; render: (item: T) => ReactNode;
+}) {
+  const [page, setPage] = useState(0);
+  const size = 8;
+  const count = Math.ceil(items.length / size);
+  const list = <ul aria-label={label}>
+    {items.slice(page * size, (page + 1) * size).map(item => <li key={item.version}>{render(item)}</li>)}
+  </ul>;
+  if (count <= 1) return list;
+  return <details className="client-pack__inventory">
+    <summary>{label} · {items.length} 项</summary>
+    {list}
+    <nav aria-label={label + "分页"}>
+      <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>上一页</button>
+      <span aria-live="polite">第 {page + 1} / {count} 页</span>
+      <button type="button" disabled={page + 1 === count} onClick={() => setPage(page + 1)}>下一页</button>
+    </nav>
+  </details>;
+}
+
 export function ClientPack({ instance }: Props) {
-  const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.loaderVersion].join("/");
+  const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
   return <ClientTools key={key} instance={instance} />;
 }
 
@@ -119,6 +142,9 @@ function ClientTools({ instance }: Props) {
       // A plain client can be generated and checked in one server request.
       // Modded clients must resolve the public manifest before opening a sheet.
       if (action === "check" || (!plain && !checked)) {
+        // A fresh check invalidates the previous snapshot and any local comparison,
+        // even if the user stops the check or the new version ID is unchanged.
+        setPlan(undefined);
         checked = await checkClientPack(instance, signal);
         if (signal.aborted) return;
         setPlan(checked);
@@ -184,15 +210,16 @@ function ClientTools({ instance }: Props) {
         {plan.downloadBytes > 0 && " · 模组下载量约 " + formatBytes(plan.downloadBytes)}</p>
       {!!plan.exclusions?.length && <div className="client-pack__excluded">
         <strong>仅从玩家包排除，服务端文件不变</strong>
-        <ul>{plan.exclusions.map(item => <li key={item.version}>
+        <Inventory items={plan.exclusions} label="排除原因" render={item => <>
           <b>{item.title}</b> · {exclusionReasons[item.reason]}
           {item.corrected && <p>原包误标为客户端必需，已核实仅服务端需要。</p>}
-        </li>)}</ul>
+        </>} />
       </div>}
-      {plan.mods.length > 0 && <ul aria-label="玩家模组">{plan.mods.map(m => <li key={m.version}>
+      {plan.mods.length > 0 && <Inventory items={plan.mods} label="玩家模组" render={m => <>
         <span>{m.client === "required" ? "必需" : "可选"}</span> {m.title} · {m.number || m.version}
-      </li>)}</ul>}
+      </>} />}
       <button type="button" disabled={!!busy} onClick={() => run("copy")}>复制指引和清单</button>
     </div>}
+    {plan && <PackComparison key={plan.versionId} plan={plan} disabled={!!busy} />}
   </section>;
 }
