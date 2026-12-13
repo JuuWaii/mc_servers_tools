@@ -14,12 +14,14 @@ export function BindingDialog({
   open,
   api,
   instanceId,
+  warning,
   onClose,
   onSaved,
 }: {
   open: boolean;
   api: ApiClient;
   instanceId: string;
+  warning?: { id: string; message: string };
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
@@ -48,7 +50,8 @@ export function BindingDialog({
   const candidates = binding?.compatibleRuntimes ?? [];
   const runtimes = candidates.filter(item => !javaRebindMessage(item));
   const rebind = javaRebindMessage(current) ??
-    javaRebindMessage(candidates.find(item => item.id === current?.runtimeId));
+    javaRebindMessage(candidates.find(item => item.id === current?.runtimeId)) ??
+    (warning && warning.id === current?.runtimeId ? warning.message : null);
   const selected = runtimes.find((item) => item.id === selectedId) ?? null;
   const changed = selected !== null && current?.runtimeId !== selected.id;
   const onProvisioned = useCallback(() => {

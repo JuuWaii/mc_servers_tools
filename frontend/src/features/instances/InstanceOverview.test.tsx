@@ -30,6 +30,17 @@ describe("instance overview", () => {
     expect(properties).toHaveBeenCalledOnce();
   });
 
+  it("distinguishes architecture and system launcher issues without probing Java", () => {
+    const view = (reasonCode: string) => <LaunchChecklist instance={instance} meta={meta} repairs={{ java: vi.fn() }}
+      check={{ ...check, data: { ...check.data!, checks: [{ code: "JAVA_BINDING_READY", ok: false, reasonCode }] } }} />;
+    const { rerender } = render(view("JAVA_NATIVE_ARCH_REQUIRED"));
+    expect(screen.getByText(/架构不匹配/)).toBeVisible();
+    expect(screen.queryByText(/系统 Java 入口/)).toBeNull();
+    rerender(view("JAVA_SYSTEM_BINDING_REQUIRES_REBIND"));
+    expect(screen.getByText(/系统 Java 入口/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "配置 Java" })).toBeEnabled();
+  });
+
   it("prioritizes an uncertain world over first-launch guidance", async () => {
     const tasks = vi.fn();
     const blocked = { ...check, data: { ...check.data!, checks: [...check.data!.checks,

@@ -1,3 +1,4 @@
+import { javaRebindMessage } from "../library/javaRebind";
 // task43 本地启动面板：只读 startup eligibility + 当前 DB receipt 显式确认；
 // fail-closed：无 startupEligibility 能力时不回退到 EULA 布尔，也不允许本面板启动。
 // EULA 同意通过桌面原生确认提交，启动仍由原有门禁独立核验。
@@ -292,7 +293,7 @@ export function InstanceActions({
               {restoreBlocked && <Banner tone="warning">世界恢复结果尚未确认，请保留原件并核对恢复任务。</Banner>}
               {!restoreBlocked && blockedChecks.some((check) => check.code === "JAVA_BINDING_READY" || check.code === "JAVA_LOADER_COMPATIBLE") ? (
                 <Banner tone="warning">
-                  配置实例所需的 Java。
+                  {javaRebindMessage(instance.javaBinding, blockedChecks) ?? "配置实例所需的 Java。"}
                   {operate && meta?.capabilities.javaBinding !== false && <Button variant="ghost" onClick={() => { close(); onOpenBinding(); }}>打开 Java 绑定</Button>}
                 </Banner>
               ) : null}

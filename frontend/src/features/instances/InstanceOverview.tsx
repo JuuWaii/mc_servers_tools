@@ -1,3 +1,4 @@
+import { javaRebindMessage } from "../library/javaRebind";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
 import { useEffect, useRef } from "react";
 import type { ApiClient } from "../../api/client";
@@ -58,10 +59,11 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
     {missing.map(({ code }) => {
       if (code === "EULA_CONSENT_PRESENT") return <LocalEulaInstructions key={code} instanceId={instance.id}
         compact allowConfirmation={operate && meta.localSession !== false} busy={loading} onRefresh={refresh} />;
+      const rebind = code === "JAVA_BINDING_READY" ? javaRebindMessage(instance.javaBinding, missing) : null;
       const action = repairFor(code);
       const run = action && repairs[action];
       return <div className="instance-line launch-checks__step" key={code}>
-        <span>{requirements[code] ?? "另有启动条件尚未满足，请检查实例状态"}</span>
+        <span>{rebind ?? requirements[code] ?? "另有启动条件尚未满足，请检查实例状态"}</span>
         {action && run ? <Button onClick={run}>{repairLabel[action]}</Button>
           : operate && action ? <span className="section-hint">请在有权限的管理器中处理</span> : null}
       </div>;

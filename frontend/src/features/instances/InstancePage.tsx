@@ -157,6 +157,7 @@ export function InstancePage({
   }
 
   const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
+  const rebind = javaRebindMessage(instance.javaBinding, check.loading ? undefined : check.data?.checks);
   const operate = canOperate(meta);
   const running = instance.state === "running";
   const launchable = instance.state === "stopped" || instance.state === "crashed";
@@ -267,8 +268,8 @@ export function InstancePage({
               }} />
             </details>}
             <details className="instance-fold">
-              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{javaRebindMessage(instance.javaBinding) ? "需重新绑定" : instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
-              <JavaBindingPanel meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
+              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{rebind ? "需重新绑定" : instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
+              <JavaBindingPanel rebind={rebind} meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
             </details>
             {meta?.capabilities.instanceMemory && <details className="instance-fold">
               <summary id="instance-memory-fold"><IconSliders />内存设置</summary>
@@ -394,7 +395,8 @@ export function InstancePage({
       <DeleteInstanceDialog key={instance.nameEtag} open={deleteOpen} api={api} instance={instance}
         onClose={() => setDeleteOpen(false)}
         onDeleted={result => onDeleted(result.purged ? "实例与数据已永久删除。" : "实例已删除，数据保留在归档回收目录。")} />
-      <BindingDialog open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
+      <BindingDialog warning={rebind && instance.javaBinding ? { id: instance.javaBinding.runtimeId, message: rebind } : undefined}
+        open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
         onSaved={message => { onNotify(message); setTaskRevision(String(Date.now())); refresh(); }} />
     </section>
   );
@@ -410,6 +412,7 @@ function Fact({ label, value, mono = false }: { label: string; value: string; mo
 }
 
 function JavaBindingPanel({
+  rebind,
   meta,
   instance,
   onOpenDialog,
@@ -417,6 +420,7 @@ function JavaBindingPanel({
 }: {
   meta: Meta | null;
   instance: InstanceDetail;
+  rebind: string | null;
   onOpenDialog: () => void;
   onNotify: (message: string) => void;
 }) {
@@ -441,8 +445,8 @@ function JavaBindingPanel({
           运行中与下次启动不一致：运行中实例的 Java 版本固定，切换只影响下一次启动。
         </p>
       ) : null}
-      {javaRebindMessage(javaBinding) && <p className="binding-grid__note binding-grid__note--warning" role="status">
-        {javaRebindMessage(javaBinding)}
+      {rebind && <p className="binding-grid__note binding-grid__note--warning" role="status">
+        {rebind}
       </p>}
       <div className="binding-grid__actions">
         <Button variant="secondary" onClick={onOpenDialog} disabled={!capability} disabledReason={"当前会话无法更改 Java 绑定"}>
