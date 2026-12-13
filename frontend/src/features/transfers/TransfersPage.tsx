@@ -185,13 +185,16 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
         <QueueControls data={data} client={client} reload={reload} />
         <TransferSettings data={data} client={client} reload={reload} />
         {data.limitKiBps !== undefined && <p className="transfer-scope">
-          总限速即时作用于所有受管文件和分段，速度只汇总可见任务。连接数从下个文件生效。
+          {data.canConfigure && data.gameLimitKiBps !== undefined
+            ? "本机开服时取两个上限中较低的值，最后一台服务器退出后恢复普通限速。"
+            : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}连接数从下个文件生效。
         </p>}
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
       <details className="transfer-help">
         <summary>并行下载与断点保留规则</summary>
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
+        {data.canConfigure && data.gameLimitKiBps !== undefined && <p>只有当前后台启动并管理的服务器会触发开服限速。启动游戏进程时立即切换，停服保存期间仍然有效。后台重启后，失去管理的旧进程不计入。</p>}
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         <p>最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>

@@ -222,7 +222,9 @@ async function main() {
     .filter(Boolean);
   const javaInstaller = new JavaInstaller({ dataDir: config.dataDir, runtimes, audit, bus, operations, archiveRoots: jdkArchiveRoots });
   const javaProvisioner = new JavaProvisioner({ javaService, javaInstaller, operations, locks: instanceLocks });
-  const processManager = new ProcessManager({ db, instances, bindings, audit, bus, dataDir: config.dataDir, allowHotBackups: config.backupsEnabled && config.allowHotBackups, locks: instanceLocks, coreReceipts });
+  const processManager = new ProcessManager({ db, instances, bindings, audit, bus, dataDir: config.dataDir,
+    allowHotBackups: config.backupsEnabled && config.allowHotBackups, locks: instanceLocks, coreReceipts,
+    onGameActivity: active => transfers.setGameActive(active) });
   const instanceService = new InstanceService({ instances, audit, bus, dataDir: config.dataDir, bindings,
     saveRestriction: instance => processManager.saveRestriction(instance) });
   processManager.reconcileOrdinaryProcesses();

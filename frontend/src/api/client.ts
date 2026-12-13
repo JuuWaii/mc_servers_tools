@@ -866,6 +866,10 @@ export class ApiClient {
     return this.request("/transfers/preferences", { method: "PUT", body: JSON.stringify({ limitKiBps }) });
   }
 
+  setGameTransferLimit(gameLimitKiBps: number): Promise<{ gameLimitKiBps: number }> {
+    return this.request("/transfers/preferences", { method: "PUT", body: JSON.stringify({ gameLimitKiBps }) });
+  }
+
   controlTransferQueue(action: "pause" | "resume"): Promise<{ changed: number }> {
     return this.request(action === "pause" ? "/transfers/pause-all" : "/transfers/resume-all", { method: "POST" });
   }

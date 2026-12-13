@@ -7,6 +7,7 @@
 .transfer-summary,
 .transfer-toolbar label,
 .transfer-options,
+.transfer-effective,
 .transfer-custom,
 .transfer-queue,
 .transfer-line,
@@ -60,8 +61,15 @@
   .transfer-trend__info { text-align: start; }
   .transfer-trend svg { max-width: none; }
 }
-.transfer-options, .transfer-custom, .transfer-scope {
+.transfer-options, .transfer-effective, .transfer-custom, .transfer-scope {
   flex-basis: 100%;
+  min-width: 0;
+}
+.transfer-effective { gap: var(--space-1) var(--space-3); }
+.transfer-effective strong { color: var(--color-text-primary); }
+.transfer-toolbar :is(input, select):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 .transfer-toolbar p { margin: 0; }
 .transfer-queue [role="status"]:empty { display: none; }
@@ -130,6 +138,7 @@
   .transfer-actions .btn { min-height: 36px; }
   .transfer-toolbar { padding: var(--space-3); }
   .transfer-options label { width: 100%; justify-content: space-between; }
-  .transfer-custom > span { flex-basis: 100%; }
+  .transfer-effective > *, .transfer-custom > span { flex-basis: 100%; }
+  .transfer-toolbar select { max-width: 100%; }
   .transfer-queue .btn, .transfer-toolbar input, .transfer-toolbar select { min-height: 36px; }
 }

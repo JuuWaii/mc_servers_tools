@@ -58,7 +58,8 @@ test('ordinary recovery clears an exited JVM record and preserves a live unknown
         .run(id, process.pid, 'previous-boot');
     }
 
-    const manager = new ProcessManager({ db, instances, dataDir: dir });
+    const manager = new ProcessManager({ db, instances, dataDir: dir,
+      onGameActivity: () => assert.fail('detached records must not activate game download limits') });
     manager.reconcileOrdinaryProcesses();
     assert.equal(instances.get('exited').state, 'crashed');
     assert.equal(instances.get('live').state, 'running');

@@ -373,7 +373,11 @@ function resolveInstanceLogsDir(instance) {
 }
 
 export class ProcessManager {
-  constructor({ db, instances, bindings, audit, bus, dataDir, logCapacity = 2000, allowHotBackups = false, locks = null, coreReceipts = null, memory = new InstanceMemory({ db }) }) {
+  #liveGames = new Set();
+  #onGameActivity;
+
+  constructor({ db, instances, bindings, audit, bus, dataDir, logCapacity = 2000, allowHotBackups = false, locks = null, coreReceipts = null, memory = new InstanceMemory({ db }), onGameActivity }) {
+    this.#onGameActivity = onGameActivity;
     this.db = db;
     this.instances = instances;
     this.bindings = bindings;
@@ -819,6 +823,7 @@ export class ProcessManager {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      this.watchGameProcess(child);
       await new Promise((resolve, reject) => {
         child.once('spawn', resolve);
         child.once('error', reject);
@@ -906,6 +911,22 @@ export class ProcessManager {
     this.bus.publish('instance.state', { instanceId, state: 'running', pid: child.pid, startedAtMs: startedAt }, { instanceId });
 
     return { pid: child.pid, state: 'running', startedAtMs: startedAt, jarSha256 };
+  }
+
+  // Only the game spawn path calls this, never Java probes, installers or
+  // detached database rows. A failed spawn does not emit 'spawn'. Track the
+  // actual child even if launch bookkeeping fails or stdout drains after exit.
+  watchGameProcess(child) {
+    if (!this.#onGameActivity) return;
+    child.once('spawn', () => {
+      if (this.#liveGames.has(child)) return;
+      this.#liveGames.add(child);
+      child.once('exit', () => {
+        this.#liveGames.delete(child);
+        if (!this.#liveGames.size) this.#onGameActivity(false);
+      });
+      if (this.#liveGames.size === 1) this.#onGameActivity(true);
+    });
   }
 
   observeChild(instanceId, processRecord) {

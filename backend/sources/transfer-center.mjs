@@ -157,6 +157,9 @@ export class TransferCenter {
   #waiting = new Set();
   #active = 0;
   #saving = false;
+  #gameActive = false;
+  #limitKiBps = 0;
+  #gameLimitKiBps = 0;
   bandwidth = new Bandwidth();
   parallelism = 2;
   closing = false;
@@ -166,32 +169,63 @@ export class TransferCenter {
   async initialize() {
     const saved = await this.store.read(preferences);
     if ([1, 2, 4].includes(saved?.parallelism)) this.parallelism = saved.parallelism;
-    if (validLimit(saved?.limitKiBps)) this.bandwidth.setLimit(saved.limitKiBps);
+    if (validLimit(saved?.limitKiBps)) this.#limitKiBps = saved.limitKiBps;
+    if (validLimit(saved?.gameLimitKiBps)) this.#gameLimitKiBps = saved.gameLimitKiBps;
+    this.#applyLimit();
     await this.store.sweep();
     this.available = true;
   }
 
-  get limitKiBps() { return this.bandwidth.limitKiBps; }
+  // The legacy field always means the configured normal rate. Never persist
+  // the effective cap or any information about running instances.
+  get limitKiBps() { return this.#limitKiBps; }
+
+  get limitReason() {
+    if (!this.#gameLimitKiBps) return 'disabled';
+    if (!this.#gameActive) return 'idle';
+    return this.#limitKiBps && this.#limitKiBps <= this.#gameLimitKiBps ? 'normal' : 'game';
+  }
+
+  preferences(includeGame) {
+    const base = { parallelism: this.parallelism, limitKiBps: this.limitKiBps };
+    if (!includeGame) return base;
+    return { ...base, gameLimitKiBps: this.#gameLimitKiBps,
+      effectiveLimitKiBps: this.bandwidth.limitKiBps, limitReason: this.limitReason };
+  }
+
+  setGameActive(active) {
+    this.#gameActive = active;
+    this.#applyLimit();
+  }
+
+  #applyLimit() {
+    const effective = this.limitReason === 'game' ? this.#gameLimitKiBps : this.#limitKiBps;
+    if (effective === this.bandwidth.limitKiBps) return;
+    this.bandwidth.setLimit(effective);
+    for (const task of this.#recent.values()) task.meter.reset();
+  }
 
   async configure(input, authorize) {
     if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
-        Object.keys(input).some(key => !['parallelism', 'limitKiBps'].includes(key)) ||
+        Object.keys(input).some(key => !['parallelism', 'limitKiBps', 'gameLimitKiBps'].includes(key)) ||
         (Object.hasOwn(input, 'parallelism') && ![1, 2, 4].includes(input.parallelism)) ||
-        (Object.hasOwn(input, 'limitKiBps') && !validLimit(input.limitKiBps))) {
-      throw ERRORS.BAD_REQUEST('连接数可选 1、2、4。总限速须为 0 至 1048576 的整数，单位 KiB/s，0 表示不限速。');
+        (Object.hasOwn(input, 'limitKiBps') && !validLimit(input.limitKiBps)) ||
+        (Object.hasOwn(input, 'gameLimitKiBps') && !validLimit(input.gameLimitKiBps))) {
+      throw ERRORS.BAD_REQUEST('连接数可选 1、2、4。限速须为 0 至 1048576 的整数，单位 KiB/s。0 表示不启用该上限。');
     }
     if (this.#saving) throw ERRORS.CONFLICT('正在保存下载设置，请稍后重试。');
-    const next = { parallelism: this.parallelism, limitKiBps: this.limitKiBps, ...input };
+    const next = { parallelism: input.parallelism ?? this.parallelism, limitKiBps: input.limitKiBps ?? this.limitKiBps };
+    const gameLimit = input.gameLimitKiBps ?? this.#gameLimitKiBps;
+    if (gameLimit) next.gameLimitKiBps = gameLimit;
     this.#saving = true;
     try {
       await this.store.write(preferences, next, authorize);
       this.parallelism = next.parallelism;
-      if (next.limitKiBps !== this.limitKiBps) {
-        this.bandwidth.setLimit(next.limitKiBps);
-        for (const task of this.#recent.values()) {
-          task.meter.reset();
-        }
-      }
+      this.#limitKiBps = next.limitKiBps;
+      this.#gameLimitKiBps = gameLimit;
+      // A game may have started or exited during fsync. Apply the latest
+      // activity to the committed settings, without touching paused jobs.
+      this.#applyLimit();
       this.available = true;
     } finally { this.#saving = false; }
   }
