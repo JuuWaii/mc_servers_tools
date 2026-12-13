@@ -56,7 +56,9 @@ function failure(error: unknown) {
 
 type Status = { phase: "idle" | "busy" } | { phase: "failed"; message: string } | { phase: "done"; audit: FabricAudit };
 
-export function FabricAuditPanel({ api, instanceId }: { api: ApiClient; instanceId: string }) {
+type FindDependency = { onFind?: (dependency: string) => void };
+
+export function FabricAuditPanel({ api, instanceId, onFind }: { api: ApiClient; instanceId: string } & FindDependency) {
   const [status, setStatus] = useState<Status>({ phase: "idle" });
   const request = useRef<AbortController | null>(null);
   const start = useRef<HTMLButtonElement>(null);
@@ -106,7 +108,7 @@ export function FabricAuditPanel({ api, instanceId }: { api: ApiClient; instance
     </div>
     {busy && <p role="status">正在核对模组 ID、前置依赖和版本…</p>}
     {status.phase === "failed" && <p role="alert">{status.message}</p>}
-    {status.phase === "done" && <Result audit={status.audit} />}
+    {status.phase === "done" && <Result audit={status.audit} onFind={onFind} />}
   </section>;
 }
 
@@ -114,12 +116,12 @@ function headline({ scanned, incomplete, issuesTotal, issues }: FabricAudit) {
   if (!incomplete && issuesTotal && issuesTotal === issues.length && issues.every(i => i.kind === "client-only")) {
     return "仅发现客户端模组提示 · " + issuesTotal + " 项";
   }
-  if (issuesTotal) return (incomplete ? "部分结果 · " : "") + issuesTotal + " 项需核对";
+  if (issuesTotal) return (incomplete ? "部分结果 · " : "") + "有 " + issuesTotal + " 项需要核对";
   if (incomplete) return "检查不完整，暂无法判断";
   return scanned ? "已检查的声明中未发现问题" : "未找到已启用的模组文件";
 }
 
-function Result({ audit }: { audit: FabricAudit }) {
+function Result({ audit, onFind }: { audit: FabricAudit } & FindDependency) {
   return <div className="fabric-audit__result">
     <div role="status">
       <strong>{headline(audit)}</strong>
@@ -127,19 +129,22 @@ function Result({ audit }: { audit: FabricAudit }) {
     </div>
     {audit.incomplete && <p className="fabric-audit__warning">部分文件或依赖无法核实，未列出的项目也可能需要检查。</p>}
     <p>顶层指模组目录中直接启用的文件，内嵌模组随其他模组提供。静态检查不阻止开服，也不能保证兼容。文件变动后请重新检查。</p>
-    {audit.issues.length > 0 && <Issues audit={audit} />}
+    {audit.issues.length > 0 && <Issues audit={audit} onFind={!audit.skipped && audit.recognized === audit.scanned ? onFind : undefined} />}
   </div>;
 }
 
 const pageSize = 6;
 
-function Issues({ audit: { issues, issuesTotal } }: { audit: FabricAudit }) {
+const runtimeIds = new Set(["java", "minecraft", "fabricloader", "fabric-loader"]);
+
+function Issues({ audit: { issues, issuesTotal }, onFind }: { audit: FabricAudit } & FindDependency) {
   const [page, setPage] = useState(0);
   const [copy, setCopy] = useState<"pending" | "done" | "manual">();
   const heading = useRef<HTMLHeadingElement>(null);
   const offset = page * pageSize;
   const rows = issues.slice(offset, offset + pageSize);
   const truncated = issuesTotal > issues.length;
+  const range = rows.length === 1 ? String(offset + 1) : (offset + 1) + "–" + (offset + rows.length);
   const text = issues.map(({ kind, modId, dependency }) =>
     guidance[kind][0] + " · " + modId + (dependency ? " → " + dependency : "")).join("\n");
   async function share() {
@@ -158,7 +163,7 @@ function Issues({ audit: { issues, issuesTotal } }: { audit: FabricAudit }) {
   }
   return <>
     <div className="fabric-audit__bar">
-      <h4 ref={heading} tabIndex={-1}>检查项 · 第 {offset + 1}–{offset + rows.length} 项</h4>
+      <h4 ref={heading} tabIndex={-1}>检查详情{issues.length > pageSize && " · 第 " + range + " 项"}</h4>
       <Button disabled={copy === "pending"} onClick={() => void share()}>复制 ID 清单（{issues.length} 项）</Button>
     </div>
     {truncated && <p className="fabric-audit__warning">共 {issuesTotal} 项，仅展示和复制前 {issues.length} 项。调整后请重新检查。</p>}
@@ -179,6 +184,8 @@ function Issues({ audit: { issues, issuesTotal } }: { audit: FabricAudit }) {
             {found && <span>发现 <code>{found}</code></span>}
           </div>}
           <p>{guidance[kind][1]}</p>
+          {onFind && kind === "missing" && dependency && dependency !== modId && !runtimeIds.has(dependency) &&
+            <Button onClick={() => onFind(dependency)}>查找前置模组</Button>}
         </div>
       </li>)}
     </ul>

@@ -30,6 +30,8 @@ type InstallDialogProps = {
   onInstalled: (message: string) => void;
   mode?: "install" | "upgrade";
   component?: ComponentRecord | null;
+  initialDependency?: string;
+  onSubmitting?: () => void;
 };
 
 const PLUGIN_CORES = new Set(["paper", "purpur", "folia"]);
@@ -44,13 +46,13 @@ export function ComponentInstallDialog(props: InstallDialogProps) {
   return <OpenComponentInstallDialog key={target} {...props} />;
 }
 
-function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled, mode = "install", component = null }: InstallDialogProps) {
+function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled, mode = "install", component = null, initialDependency, onSubmitting }: InstallDialogProps) {
   const upgrading = mode === "upgrade" && component !== null;
   const core = instance.core.type;
   const loader = (instance.core.loader ?? core).replace(/-loader$/, "");
   const projectType = PLUGIN_CORES.has(core) ? "plugin" : MOD_CORES.has(core) && loader === core ? "mod" : null;
   const [tab, setTab] = useState<"search" | "local">("search");
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(upgrading ? "" : initialDependency ?? "");
   const [lookup, setLookup] = useState<SearchState>({ status: "idle" });
   const [plan, setPlan] = useState<ComponentPlan | null>(null);
   const [planning, setPlanning] = useState(false);
@@ -194,6 +196,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     ++epoch.current;
     ++readEpoch.current;
     task.submit(async () => {
+      onSubmitting?.();
       const created = upgrading && component
         ? await api.upgradeComponent(instance.id, component.id, body)
         : await api.installComponent(instance.id, body);
@@ -304,8 +307,13 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
 
           {tab === "search" ? (
             <div className="form">
+              {initialDependency && <p id="dependency-search-hint" className="field-hint">
+                前置 ID 仅供搜索，可修改。点击「搜索」或按回车才会将关键词发送至 Modrinth。请核对项目来源、版本和服务端适用环境。
+              </p>}
               <div className="search-row">
-                <input className="field__input" value={q} maxLength={120} onChange={(e) => { setQ(e.target.value); clearSearch(); }} placeholder="搜索项目（如 spark）" aria-label="搜索项目" onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void search(); }} />
+                <input className="field__input" value={q} data-initial-focus={!!initialDependency}
+                  aria-describedby={initialDependency ? "dependency-search-hint" : undefined}
+                  autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={120} onChange={(e) => { setQ(e.target.value); clearSearch(); }} placeholder="搜索项目（如 spark）" aria-label="搜索项目" onKeyDown={(e) => { if (e.key === "Enter" && !e.repeat && !e.nativeEvent.isComposing) void search(); }} />
                 <Button variant="secondary" onClick={() => void search()} disabled={searching || !q.trim()}>
                   {searching ? "搜索中…" : "搜索"}
                 </Button>

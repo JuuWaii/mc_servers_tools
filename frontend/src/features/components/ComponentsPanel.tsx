@@ -51,7 +51,7 @@ export function ComponentsPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [rollbackNotice, setRollbackNotice] = useState<RollbackNotice | null>(null);
-  const [installOpen, setInstallOpen] = useState(false);
+  const [install, setInstall] = useState<{ instanceId: string; lookup?: { dependency: string; revision: string } } | null>(null);
   const [upgradeTarget, setUpgradeTarget] = useState<ComponentRecord | null>(null);
   const [settingsTarget, setSettingsTarget] = useState<{ instanceId: string; componentId: string } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<{ instanceId: string; component: ComponentRecord } | null>(null);
@@ -68,7 +68,7 @@ export function ComponentsPanel({
     setRemoveTarget(null);
     setRemoveError(null);
     setSettingsTarget(null);
-    setInstallOpen(false);
+    setInstall(null);
     setUpgradeTarget(null);
   }, [instance.id]);
   const closeRemove = useCallback(() => {
@@ -89,6 +89,15 @@ export function ComponentsPanel({
     ? components.find(component => component.id === settingsTarget.componentId && !component.removalPending) : undefined;
   const currentRemoveTarget = removeTarget?.instanceId === instance.id ? removeTarget.component : null;
   const canAudit = instance.core?.type === "fabric" && meta?.canOperateInstances === true && meta.capabilities.fabricAudit === true;
+  const auditReady = canAudit && listEnabled && state.status === "success" && response && !busyId && !pendingRemoval && !upgradeTarget;
+  const revision = JSON.stringify([instance.id, state.loadedAtMs, instance.state, instance.updatedAtMs,
+    instance.mcVersion, instance.core?.loader, instance.core?.loaderVersion, instance.javaBinding?.runtimeId]);
+  const canFind = auditReady && stopped && capability?.install === true && meta.capabilities.marketplace === true &&
+    (instance.core.loader ?? "fabric").replace(/-loader$/, "") === "fabric";
+  const staleLookup = !!install?.lookup && (!canFind || install.lookup.revision !== revision);
+  useEffect(() => {
+    if (staleLookup) setInstall(null);
+  }, [staleLookup]);
   const upgradeCapability = operate && capability?.upgrade === true;
 
   function upgradeReadiness(component: ComponentRecord): { ok: boolean; reason?: string } {
@@ -176,7 +185,7 @@ export function ComponentsPanel({
         <div className="table-actions">
           <Button
             variant="primary"
-            onClick={() => setInstallOpen(true)}
+            onClick={() => setInstall({ instanceId: instance.id })}
             disabled={!operate || capability?.install !== true || Boolean(pendingRemoval)}
             disabledReason={pendingRemoval ? "请先完成待处理的组件移除" : !operate ? "没有操作权限" : "当前管理器不支持安装组件"}
           >
@@ -189,10 +198,9 @@ export function ComponentsPanel({
       </div>
 
       {/* Discard the snapshot and abort pending reads when the installation changes or the list is refreshed. */}
-      {canAudit && state.status === "success" && response && !busyId && !pendingRemoval && !upgradeTarget && !installOpen &&
-        <FabricAuditPanel api={api} instanceId={instance.id}
-          key={JSON.stringify([instance.id, state.loadedAtMs, instance.state, instance.updatedAtMs,
-            instance.mcVersion, instance.core.loaderVersion, instance.javaBinding?.runtimeId])} />}
+      {auditReady && (!install || install.lookup) &&
+        <FabricAuditPanel key={revision} api={api} instanceId={instance.id}
+          onFind={canFind ? dependency => setInstall({ instanceId: instance.id, lookup: { dependency, revision } }) : undefined} />}
       {state.status === "loading" && !response ? <Spinner label="正在读取组件" /> : null}
       {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
       {error ? <ErrorState error={error} compact /> : null}
@@ -361,11 +369,13 @@ export function ComponentsPanel({
         }}
       />
       <ComponentInstallDialog
-        open={installOpen}
+        open={install?.instanceId === instance.id && !staleLookup}
+        initialDependency={install?.lookup?.dependency}
+        onSubmitting={install?.lookup ? () => setInstall({ instanceId: instance.id }) : undefined}
         api={api}
         meta={meta}
         instance={instance}
-        onClose={() => setInstallOpen(false)}
+        onClose={() => setInstall(null)}
         onInstalled={(message) => {
           onNotify(message);
           reload();

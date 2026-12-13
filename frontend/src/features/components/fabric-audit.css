@@ -33,6 +33,7 @@
   gap: 2px 8px;
   padding-block: 10px;
 }
+.fabric-audit li .btn { margin-top: 6px; }
 .fabric-audit li + li { border-top: 1px solid var(--color-divider); }
 .fabric-audit__ids { gap: 0 18px; }
 .fabric-audit__ids span { min-width: 0; }

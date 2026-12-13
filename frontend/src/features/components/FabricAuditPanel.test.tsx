@@ -6,7 +6,7 @@ import { ApiError } from "../../api/errors";
 import type { FabricAudit, FabricIssue, InstanceDetail, Meta } from "../../api/types";
 import { ComponentsPanel } from "./ComponentsPanel";
 
-const instance = { id: "private-id", name: "私人实例", state: "stopped", core: { type: "fabric" } } as InstanceDetail;
+const instance = { id: "private-id", name: "私人实例", mcVersion: "1.21.4", state: "stopped", core: { type: "fabric" } } as InstanceDetail;
 const meta = { canOperateInstances: true, capabilities: {
   fabricAudit: true, components: { list: true, install: true, lifecycle: true, upgrade: true },
 } } as Meta;
@@ -23,6 +23,18 @@ function setup() {
   const component = { id: "test", file: "private.jar", enabled: true, kind: "mod" };
   const client = {
     auditFabricMods: audit,
+    searchMarketplace: vi.fn().mockResolvedValue({
+      source: "modrinth", kind: "mod", canInstall: true,
+      target: { id: instance.id, core: "fabric", loader: "fabric", gameVersion: instance.mcVersion },
+      results: [{ id: "AB123456", title: "Forest API", slug: "forest", compatibleVersionId: "CD123456" }],
+    }),
+    planComponent: vi.fn().mockResolvedValue({ plan: {
+      source: "modrinth", kind: "mod", installable: true, project: { id: "AB123456" },
+      version: { id: "CD123456" }, file: { sha512: "a".repeat(128) }, blockers: [], warnings: [],
+    } }),
+    installComponent: vi.fn().mockResolvedValue({ operation: {
+      id: "pending", state: "queued", instanceId: instance.id, kind: "components.install",
+    } }),
     listComponents: vi.fn(async () => ({ components: [component], restartRequired: false })),
     componentAction: vi.fn(async () => ({ component: { ...component, enabled: false }, restartRequired: true })),
     getImportedComponentInventory: vi.fn(async () => ({ imported: null })),
@@ -65,7 +77,7 @@ it("shows all six kinds with distinct client, conflict range and uncertainty gui
     { kind: "uncertain", modId: "unknown", required: "/private/name", found: "x\nsecret" }], { skipped: 1, recognized: 7 }));
   (await screen.findByText("检查 Fabric 模组")).focus();
   await user.keyboard("{Enter}");
-  await screen.findByText("部分结果 · 6 项需核对");
+  await screen.findByText("部分结果 · 有 6 项需要核对");
   expect(audit).toHaveBeenCalledExactlyOnceWith("private-id", expect.any(AbortSignal));
   expect(region()).toHaveTextContent("顶层 JAR 8 个 · 识别 7 个 · 跳过 1 个 · 另读内嵌模组 13 个");
   expect(region()).toHaveTextContent("冲突范围 <2");
@@ -182,3 +194,112 @@ it("clears the old result when a deployed component changes", async () => {
   expect(client.componentAction).toHaveBeenCalledWith(instance.id, "test", "disable");
   expect(screen.queryByText("sea-island")).toBeNull();
 });
+
+const searchMeta: Meta = { ...meta, capabilities: { ...meta.capabilities, marketplace: true } };
+const input = () => screen.getByRole("textbox", { name: "搜索项目" });
+async function lookup() {
+  const view = setup();
+  view.change(instance, searchMeta);
+  await start();
+  const find = await screen.findByRole("button", { name: "查找前置模组" });
+  find.focus();
+  const user = userEvent.setup();
+  await user.keyboard("{Enter}");
+  return { ...view, find, user };
+}
+
+it("prefills an editable local hint, searches only on explicit confirmation and clears it on close", async () => {
+  const { user, client, find } = await lookup();
+  expect(region()).not.toHaveTextContent("1–1");
+  expect(input()).toHaveFocus();
+  expect(input()).toHaveValue("fabric_api");
+  expect(input()).toHaveAccessibleDescription(/仅供搜索.*Modrinth.*来源、版本和服务端适用环境/);
+  expect(button("确认安装")).toBeDisabled();
+  await user.clear(input());
+  await user.type(input(), "forest api");
+  fireEvent.keyDown(input(), { key: "Enter", isComposing: true });
+  fireEvent.keyDown(input(), { key: "Enter", repeat: true });
+  await user.click(screen.getByRole("tab", { name: "本地 JAR" }));
+  await user.click(screen.getByRole("tab", { name: "来源搜索" }));
+  expect(client.searchMarketplace).not.toHaveBeenCalled();
+  await user.click(button("搜索"));
+  expect(client.searchMarketplace).toHaveBeenCalledExactlyOnceWith({
+    kind: "mod", q: "forest api", instanceId: instance.id, offset: 0, verifyRelease: true,
+  });
+  expect(button("生成安装计划")).toBeEnabled();
+  expect(client.planComponent).not.toHaveBeenCalled();
+  expect(client.installComponent).not.toHaveBeenCalled();
+  await user.keyboard("{Escape}");
+  expect(find).toHaveFocus();
+  await user.click(button("安装组件"));
+  expect(input()).toHaveValue("");
+  expect(screen.queryByText(/前置 ID 仅供搜索/)).toBeNull();
+  expect(client.searchMarketplace).toHaveBeenCalledOnce();
+});
+
+it("keeps the pinned install plan and confirmation separate, invalidates search when switching source", async () => {
+  const { user, client } = await lookup();
+  await user.keyboard("{Enter}");
+  expect(client.searchMarketplace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ q: "fabric_api" }));
+  await user.click(button("生成安装计划"));
+  expect(client.planComponent).toHaveBeenCalledWith(instance.id, {
+    source: "modrinth", projectIdOrSlug: "AB123456", versionId: "CD123456", kind: "mod",
+  });
+  expect(button("确认安装")).toBeEnabled();
+  await user.click(screen.getByRole("tab", { name: "本地 JAR" }));
+  expect(button("确认安装")).toBeDisabled();
+  await user.click(screen.getByRole("tab", { name: "来源搜索" }));
+  expect(screen.queryByText("生成安装计划")).toBeNull();
+  expect(client.installComponent).not.toHaveBeenCalled();
+  await user.click(button("搜索"));
+  await user.click(button("生成安装计划"));
+  await user.click(button("确认安装"));
+  expect(client.installComponent).toHaveBeenCalledExactlyOnceWith(instance.id, {
+    source: "modrinth", projectIdOrSlug: "AB123456", versionId: "CD123456", kind: "mod",
+    expectedSha512: "a".repeat(128), confirm: true,
+  });
+  expect(screen.queryByText("查找前置模组")).toBeNull();
+  expect(await screen.findByText("正在排队")).toBeVisible();
+});
+
+it("does not offer a search for unresolved, unrelated or built-in IDs", async () => {
+  const { change, audit } = setup();
+  change(instance, searchMeta);
+  audit.mockResolvedValue(result([
+    { ...issue, kind: "uncertain" }, { ...issue, kind: "version" }, { ...issue, kind: "breaks" },
+    { ...issue, dependency: undefined }, { ...issue, dependency: "minecraft" }, { ...issue, dependency: "fabricloader" },
+  ]));
+  await start();
+  await screen.findByText("检查详情");
+  expect(screen.queryByText("查找前置模组")).toBeNull();
+  audit.mockResolvedValue(result([issue], { skipped: 2, recognized: 6, incomplete: true }));
+  fireEvent.click(button("重新检查"));
+  await screen.findByText("fabric_api");
+  expect(screen.queryByText("查找前置模组")).toBeNull();
+});
+
+it.each(["running", "revoked", "marketplace", "install", "switch", "loader"])(
+  "does not retain the prefill when the target or access changes: %s", async reason => {
+    const { change, client } = await lookup();
+    expect(input()).toHaveValue("fabric_api");
+    const next = { ...searchMeta, capabilities: { ...searchMeta.capabilities } };
+    const target = { ...instance };
+    if (reason === "running") target.state = "running";
+    if (reason === "switch") target.id = "different";
+    if (reason === "loader") target.core = { ...instance.core, loader: "forge" };
+    if (reason === "revoked") next.canOperateInstances = false;
+    if (reason === "marketplace") next.capabilities.marketplace = false;
+    if (reason === "install") next.capabilities.components = { ...meta.capabilities.components!, install: false };
+    change(target, next);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    if (reason !== "revoked") {
+      if (screen.queryByText("检查 Fabric 模组") || !screen.queryByText("检查详情")) await start();
+      await screen.findByText("检查详情");
+      if (reason !== "switch") expect(screen.queryByText("查找前置模组")).toBeNull();
+    }
+    change(instance, searchMeta);
+    await screen.findByText("private.jar");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(client.searchMarketplace).not.toHaveBeenCalled();
+  },
+);
