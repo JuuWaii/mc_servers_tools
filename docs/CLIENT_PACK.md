@@ -1,0 +1,42 @@
+# 方屿 BlockIsle · 玩家客户端包
+
+## 服主和玩家
+
+在实例页的「玩家客户端」选择「下载客户端包」，将生成的 `.mrpack` 分享给玩家。也可先选「查看清单」，核对游戏版本、加载器、必需和可选模组，再复制安装指引。服务端变更后请重新检查。浏览器需要支持 Web Crypto 的本机或 HTTPS 环境。
+
+玩家可在 [Prism Launcher 的整合包导入界面](https://prismlauncher.org/wiki/getting-started/download-modpacks/)选择「添加实例 → 导入」，打开收到的文件，在启动器里按提示下载所需内容，使用拥有 Java 版的账号启动，再添加服务器。服务器地址由服主另行告知。原版玩家也可以在 [Minecraft 官方启动器](https://www.minecraft.net/download)中直接选择相同游戏版本。
+
+文件采用 [Modrinth 整合包格式 v1](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack)。ZIP 中只有 `modrinth.index.json`，内含版本、公开下载地址、大小及 SHA-1、SHA-512。包内没有游戏本体、JAR、插件、存档、私有配置、账号、实例名、服务器地址或宿主路径。默认文件名含实例 UUID，分享前可以改名。需要配套脚本、资源包、着色器、覆盖文件或定制配置的整合包，请向作者获取完整客户端。
+
+## 版本和来源
+
+| 服务端 | 提供给玩家的内容 |
+| --- | --- |
+| Vanilla、Paper、Purpur、Folia | 相同 Minecraft 版本的原版客户端，不打包插件 |
+| Fabric | Minecraft 与 `fabric-loader`。核对已安装启动器的收据和 Fabric 官方 URL 中的加载器版本 |
+| Forge、NeoForge | Minecraft 与 `forge` 或 `neoforge`。已安装受管核心须匹配项目支持的确切安装器与启动清单 |
+
+- 有活动安装收据时重新检查核心文件或启动清单的 SHA-256、大小和版本。没有收据且没有对应核心文件时，可按实例明确配置的版本生成方案，清单标注尚未核验安装；加载器缺失或只有 `latest` 时拒绝猜测。检查针对磁盘上的配置和文件，未证明正在运行的进程已加载这些内容。
+- 启用的模组必须能追溯到组件安装记录或原始整合包。先核对本地文件及其记录，再经项目现有的受限 HTTPS 适配器向 Modrinth 批量查询[公开版本](https://docs.modrinth.com/api/operations/getversions/)与[公开项目](https://docs.modrinth.com/api/operations/getprojects/)。只发送记录中的项目和版本 ID，不上传文件、未知 JAR 的摘要、实例标识或本机凭据。
+- 精确匹配游戏、加载器、项目类型、发布状态、文件大小及两种摘要。仅采用公开版本记录中经校验的 `cdn.modrinth.com` 文件地址。排除服务端专用项，额外检查已安装 Fabric 模组的环境声明。双端兼容性不明、来源不可信、授权缺失或显式保留所有权利、依赖缺失、版本冲突、重复项目和文件变更均中止生成。必需项目依赖的可选项目会提升为必需。仅核对公开记录中的依赖关系，无法保证模组作者未声明的依赖、运行期行为或所有启动器的兼容性。
+- 导入过 `.mrpack` 的模组服从校验过的原始缓存或导入收件箱读取清单，保留原包仅客户端和可选的模组。原包缺失时恢复原始下载缓存或将相同字节的原包按原名放回收件箱。手工 JAR 请换成组件页中相符的公开版本。不要通过修改索引绕过检查。
+- 每实例同时检查一次，后台最多三次，单次限时 45 秒。最多 512 个候选模组、每个 512 MiB、原包 1 GiB、累计读取上限 4 GiB。目录链接、嵌套模组目录及无法安全读取的文件不参与导出，检查会失败并提示处理。
+
+## 接口与验证
+
+两个接口均要求当前会话具备本实例的 `read` 和 `operate` 权限。全部操作只读，无需停服或启动 Java。
+
+- `GET /api/v1/instances/{uuid}/client-pack` 返回 `ready`。不可用时包含 `code` 与可操作的 `message`。可用时返回 `dependencies`、`mods`、`downloadBytes`、`excluded`、`configuredOnly`、`imported` 和 `versionId`。
+- `GET /api/v1/instances/{uuid}/client-pack/download` 重新核验文件和会话。预览后使用带双引号的 `If-Match` 绑定 64 位小写十六进制 `versionId`。方案变更或无法验证时返回 409。成功返回 `application/zip`、`Content-Length`、`Content-Disposition`、`Cache-Control: no-store`、带双引号的 `ETag` 及 `x-blockisle-sha256`。ETag 表示清单方案，后者校验整个 ZIP 文件。
+- WebKit 消息 `saveClientPack` 只传 `instanceId` 和可选的 `versionId`。客户端处理 `saved`、`cancelled` 或 `error`，出现 `CLIENT_PACK_CHANGED` 时要求重新检查。原生取消或失败后不会触发第二次浏览器下载。
+- 前端入口为 `<ClientPack instance={instance} />`。使用 `ApiClient.getInstance` 返回的原始实例详情对象，保留其与当前会话请求的关联。组件不会自动联网扫描。
+
+在仓库根目录运行以下离线回归。
+
+```sh
+node --test backend/tests/client-pack.test.js backend/tests/api.test.js backend/tests/import.test.js
+npm --prefix frontend run typecheck
+npm --prefix frontend test -- src/features/client-pack src/api/client.test.ts
+```
+
+联网验收可以在隔离数据根创建 1.21.4 Fabric 0.16.14 实例，通过受管组件安装 Modrinth Fabric API 的 `p96k10UR` 版本。下载后检查 ZIP 唯一条目、公开 URL 和双摘要，使用导入器在新的隔离目录回灌并重新导出，比对两个文件的 SHA-256。只修改测试实例中的模组副本，确认再次下载被拒绝。
