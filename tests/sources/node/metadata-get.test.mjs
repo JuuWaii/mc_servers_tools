@@ -88,7 +88,7 @@ test('NeoForge metadata survives a real pre-TLS reset and mid-body disconnect wi
   });
   let lookups = 0;
   const result = await neoForge({ gameVersion: '26.3', opts: {
-    resolver: async () => answer(++lookups === 2 ? [...addresses].reverse() : addresses),
+    timeoutMs: 12_000, resolver: async () => answer(++lookups === 2 ? [...addresses].reverse() : addresses),
   } });
   assert.deepEqual(pins, [...addresses, addresses[0]]);
   assert.equal(lookups, 4);
@@ -99,7 +99,7 @@ test('NeoForge metadata survives a real pre-TLS reset and mid-body disconnect wi
   assert.equal(result.artifact.hashes.sha1, 'a'.repeat(40));
   for (certificate of ['untrusted', 'wrong-name']) {
     const previous = pins.length;
-    await assert.rejects(fetchText(url, options), sanitized('NETWORK_ERROR'));
+    await assert.rejects(fetchText(url, { ...options, timeoutMs: 12_000 }), sanitized('NETWORK_ERROR'));
     assert.equal(pins.length, previous + 1);
     assert.equal(paths.length, 3);
   }
@@ -284,6 +284,19 @@ test('cancelled queue workers keep their own cleanup barrier only until the GET 
   await delay(5);
   assert.equal(late.stream.destroyed, true);
   assert.equal(calls, 1);
+});
+
+test('a slow but healthy release redirect is not interrupted at four seconds', { timeout: 15_000 }, async () => {
+  const calls = [];
+  const { text } = await fetchText(url, { ...options, requestImpl: async (current, { signal, timeoutMs }) => {
+    calls.push(new URL(current).pathname);
+    assert.ok(timeoutMs > 12_000 && timeoutMs <= 30_000);
+    if (calls.length === 1) return response('', 302, { location: '/checksums' });
+    await delay(4300, null, { signal });
+    return response('verified');
+  } });
+  assert.equal(text, 'verified');
+  assert.deepEqual(calls, ['/test', '/checksums']);
 });
 
 test('a hanging TLS/header attempt yields to another IP inside one metadata budget', { timeout: 8000 }, async () => {

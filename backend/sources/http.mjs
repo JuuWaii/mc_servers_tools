@@ -385,6 +385,9 @@ function trackInterruptedRead(owner, pending, expiresAt) {
 }
 
 export async function withMetadataCleanup(signal, run) {
+  // Older operation adapters can omit cancellation altogether. If nested,
+  // the outer scope already owns the transport cleanup.
+  if (!signal || draining.has(signal)) return run();
   const reads = new Map();
   draining.set(signal, reads);
   try {
@@ -403,7 +406,10 @@ export async function withMetadataCleanup(signal, run) {
   }
 }
 
-const METADATA_MAX_MS = 12_000;
+// The whole GET (including redirects and retries) shares the original 30 s
+// default. Four seconds per attempt was too short for healthy, slow releases
+// with a second HTTPS handshake. Preserve short budgets supplied by callers.
+const METADATA_MAX_MS = DEFAULT_TIMEOUT_MS;
 const METADATA_DELAYS = [150, 350];
 
 function officialMetadataHosts(hosts) {
@@ -516,10 +522,11 @@ async function metadataGet(url, {
       const remaining = Math.ceil(end - performance.now());
       if (remaining < 1) throw new SourcePolicyError("TIMEOUT", "request timed out");
       const wait = official ? METADATA_DELAYS[attempt] : undefined;
+      const headerMs = wait === undefined ? remaining : Math.min(remaining, Math.max(4000, Math.floor(limit / 4)));
       try {
         return await metadataAttempt(url, {
           allowedHosts, headers, signal: deadline.signal, resolver, requestImpl, metadataAddresses, timeoutMs: remaining,
-        }, maxBytes, wait === undefined ? remaining : Math.min(remaining, 4000), signal, end);
+        }, maxBytes, headerMs, signal, end);
       } catch (error) {
         throwIfSourceAborted(deadline.signal);
         // No retry for HTTP responses (including 429/503), policy, parsing,
