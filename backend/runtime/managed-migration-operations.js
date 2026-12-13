@@ -7,7 +7,7 @@ import { verifyActiveConsent } from './eula-consent.js';
 import { openGenerationDirectoryMover } from './generation-native-move.js';
 import { MigrationRuntimeBinding } from './migration-runtime-binding.js';
 import { abandonUnstartedManagedCandidate, isManagedCandidate } from './managed-candidate-abandon.js';
-import { readPostpublishRollback, rollbackPublishedGeneration } from './generation-postpublish-rollback.js';
+import { readPostpublishRollback } from './new-instance-generation-db-evidence.js';
 
 const CLOSED_VERSIONS = new Set(['1.21.4', '1.21.5']);
 const BUILD = /^\d{1,9}$/;
@@ -152,6 +152,7 @@ export function createManagedMigrationOperations({
       operations.start(op, async ({ signal, progress, beginCommit }) => {
         progress({ phase: 'verify-rollback', migrationId });
         try {
+          const { rollbackPublishedGeneration } = await import('./generation-postpublish-rollback.js');
           const result = await instanceLocks.withLock(instanceId, { purpose: 'core-write', operationId: op.id, waitMs: 0, signal },
             ({ ownerToken }) => rollbackPublishedGeneration({
               db, dataDir, instanceId, migrationId, operationId: op.id, expectedReceiptId: input.expectedReceiptId,

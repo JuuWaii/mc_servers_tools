@@ -1,7 +1,6 @@
 // HTTP app: /api/v1 REST + SSE + /app static hosting (optional).
 // Loopback only. Host/Origin checks, body limits, security headers, auth
 // failure rate limiting, per-session instance ACL and bounded SSE are baseline.
-import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { staticEncoding } from './static-encoding.js';
 import fs from 'node:fs';
@@ -22,6 +21,10 @@ import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin }
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
+
+// Node 22's ESM namespace eagerly reads http.WebSocket and its event classes,
+// loading the Undici client even for a server that only uses HTTP and SSE.
+const { createServer } = process.getBuiltinModule('node:http');
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
@@ -79,7 +82,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     : panelRoutes;
 
   let activeRequests = 0;
-  const server = http.createServer((req, res) => {
+  const server = createServer((req, res) => {
     if (services.isClosing?.()) {
       const requestId = uuidv4();
       sendJson(res, 503, { error: { code: 'DAEMON_CLOSING', message: '后台正在停止', requestId } }, requestId);

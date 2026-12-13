@@ -2,6 +2,10 @@
 // evidence. One joined SELECT (coherent SQLite snapshot) derives db old/new/
 // partial/unknown from real receipt + instance metadata + txn phase/nonce.
 // No writes, markers, schema migrations, FS, HTTP, or publication authorization.
+export function readPostpublishRollback(db, instanceId) {
+  return db.prepare('SELECT * FROM instance_generation_postpublish_rollback WHERE instance_id=?').get(instanceId);
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function fail(code, message) { const e = new Error(message); e.code = code; throw e; }
 function deepFreeze(v) {
