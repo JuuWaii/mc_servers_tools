@@ -373,14 +373,21 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`。未传的设置保留。只写旧字段时保持旧响应，含开服限速时增加下述三项。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
+| POST | `/api/v1/transfers/{id}/prioritize` | 不限实例的 read + operate + admin。无正文和查询参数。将等待中的下载移到当前会话可调度的首位，成功返回 200 和 `{"ok":true}`。 |
 
 有全局 read、operate 和 admin 权限且未限定实例的会话，在列表和含开服限速的设置响应中可见 `gameLimitKiBps`（0 关闭）、`effectiveLimitKiBps`（当前有效总上限）和 `limitReason`（`disabled`、`idle`、`normal` 或 `game`）。后两项只读，实际游戏进程启停时自动更新。开服限速单位与范围同普通上限，两项都启用时取较低值。[用法和兼容性](DOWNLOADS.md)
 
 `limitKiBps` 为整数，0 表示不限速，1 至 1048576 表示所有受管文件共享的 KiB/s 上限。设置成功后对正在传输的文件也生效。`parallelism` 可选 1、2、4，影响后续文件。空对象、未知字段、非整数和越界值返回 400。同时有其他设置正在保存时返回 409。旧后台未提供限速和队列字段时不显示这些控制。
 
-`canControlQueue` 表示会话可使用队列操作。批量暂停只处理请求到达时可见且可暂停的任务，不阻止后续提交。批量恢复只处理本会话此前批量暂停且现在仍可操作的任务（`batchPaused` 和 `pausable` 均为真）。单独暂停、其他会话暂停、不可取消的写入阶段和已结束的任务均跳过。有权操作的用户仍可逐项继续。
+`canControlQueue` 表示会话可使用批量暂停与恢复。批量暂停只处理请求到达时可见且可暂停的任务，不阻止后续提交。批量恢复只处理本会话此前批量暂停且现在仍可操作的任务（`batchPaused` 和 `pausable` 均为真）。单独暂停、其他会话暂停、不可取消的写入阶段和已结束的任务均跳过。有权操作的用户仍可逐项继续。
+
+只有具备全局配置权限的会话才会收到 `canPrioritize: true`。列表中，`queuePosition` 按当前会话可见、可调度的下载从 1 连续编号，与列表展示顺序无关。仅在该能力存在且位置大于 1 时提供置顶。服务端重新检查会话和当前队列。权限不足返回 403，任务不可见或不存在返回 404，已在可调度首位或已无法置顶返回 409，客户端应刷新列表。
+
+置顶仅调整等待来源操作名额的任务（`waiting`），例如核心下载、在线组件安装和市场整合包导入。隐藏任务、已暂停任务及非下载操作保留各自槽位，其余可调度任务保持相对顺序。已经释放名额并离队的暂停任务在恢复后重新排队。置顶不抢占正在执行的操作，不改变文件连接等待队列（`queued`，包括 Java 下载），也不保证下一次连接或完成的顺序。
 
 `id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
+
+多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加当前文件已接收的字节，重试时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
 #### 保留的断点
 
