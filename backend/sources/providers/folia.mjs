@@ -14,22 +14,17 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 let versionCache = { atMs: 0, versions: [] };
 
 async function buildsFor(version, opts = {}) {
-  let lastError;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const { json } = await fetchJson(
-        `https://fill.papermc.io/v3/projects/folia/versions/${encodeURIComponent(version)}/builds`,
-        { allowedHosts: BUILD_HOSTS, maxBytes: 2 * 1024 * 1024, ...opts }
-      );
-      return Array.isArray(json) ? json : [];
-    } catch (e) {
-      if (e.code === "HTTP_ERROR" && e.detail?.status === 404) return [];
-      lastError = e;
-      if (!["NETWORK_ERROR", "TIMEOUT", "ECONNRESET"].includes(e.code) || attempt === 3) throw e;
-      await new Promise((r) => setTimeout(r, 250 * attempt));
-    }
+  // The official metadata reader owns the entire retry and deadline budget.
+  try {
+    const { json } = await fetchJson(
+      `https://fill.papermc.io/v3/projects/folia/versions/${encodeURIComponent(version)}/builds`,
+      { allowedHosts: BUILD_HOSTS, maxBytes: 2 * 1024 * 1024, ...opts }
+    );
+    return Array.isArray(json) ? json : [];
+  } catch (e) {
+    if (e.code === "HTTP_ERROR" && e.detail?.status === 404) return [];
+    throw e;
   }
-  throw lastError;
 }
 
 export async function listFoliaVersions(opts = {}) {

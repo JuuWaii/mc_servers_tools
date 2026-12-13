@@ -19,8 +19,9 @@ import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import https from "node:https";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
-import { USER_AGENT } from "./catalog.mjs";
+import { SOURCE_CATALOG, USER_AGENT } from "./catalog.mjs";
 
 export const DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -91,13 +92,28 @@ export function validateUrl(rawUrl, allowedHosts) {
   return { ok: problems.length === 0, url: u, host, problems };
 }
 
+// Keep enough information to distinguish a transient socket failure from a
+// certificate rejection without putting the original exception in public DTOs.
+const transientFailures = new WeakSet();
+const transientCodes = new Set([
+  "ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "ETIMEOUT", "EAI_AGAIN",
+  "EHOSTUNREACH", "ENETUNREACH", "ECONNREFUSED", "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_TLS_HANDSHAKE_TIMEOUT", "TIMEOUT",
+]);
+
+function transportFailure(code, cause) {
+  const error = new SourcePolicyError(code, code === "DNS_FAILED" ? "DNS resolution failed" : "HTTPS request failed");
+  if (transientCodes.has(cause?.code)) transientFailures.add(error);
+  return error;
+}
+
 /** Resolve a host and require every address to be public. Returns the list. */
 export async function resolvePublicAddresses(host, resolver = dnsLookup) {
   let addresses;
   try {
     addresses = await resolver(host, { all: true, verbatim: true });
   } catch (e) {
-    throw new SourcePolicyError("DNS_FAILED", `DNS resolution failed for ${host}: ${e.message}`);
+    throw transportFailure("DNS_FAILED", e);
   }
   if (!addresses || addresses.length === 0) {
     throw new SourcePolicyError("DNS_FAILED", `no addresses resolved for ${host}`);
@@ -149,12 +165,12 @@ export function throwIfSourceAborted(signal) {
   if (signal?.aborted) throw abortError(signal);
 }
 
-function createTimeout(signal, timeoutMs) {
+function createTimeout(signal, timeoutMs, keepAlive = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort(new SourcePolicyError("TIMEOUT", `request timed out after ${timeoutMs}ms`));
   }, timeoutMs);
-  timer.unref?.();
+  if (!keepAlive) timer.unref?.();
   const onAbort = () => controller.abort(abortError(signal));
   if (signal) {
     if (signal.aborted) controller.abort(abortError(signal));
@@ -250,7 +266,7 @@ export async function pinnedHttpsRequest(rawUrl, {
       dispose();
       reject(err instanceof SourcePolicyError
         ? err
-        : new SourcePolicyError("NETWORK_ERROR", err.message));
+        : transportFailure("NETWORK_ERROR", err));
     });
     req.end(body);
   });
@@ -270,6 +286,7 @@ export async function safeGet(rawUrl, {
   resolver = dnsLookup,
   requestImpl = pinnedHttpsRequest,
   userAgent = USER_AGENT,
+  metadataAddresses,
 } = {}) {
   if (!allowedHosts || !allowedHosts.length) {
     throw new SourcePolicyError("NO_ALLOWLIST", "allowedHosts is required");
@@ -286,11 +303,12 @@ export async function safeGet(rawUrl, {
     }
     let res;
     try {
-      await resolvePublicAddresses(v.host, resolver);
+      const addresses = await resolvePublicAddresses(v.host, resolver);
       throwIfSourceAborted(signal);
+      const pinned = metadataAddresses ? metadataResolver(v.host, addresses, metadataAddresses, hop) : resolver;
       chain.push(current);
       res = await requestImpl(current, {
-        allowedHosts, headers, timeoutMs, signal, resolver, userAgent, streamingBody,
+        allowedHosts, headers, timeoutMs, signal, resolver: pinned, userAgent, streamingBody,
       });
     } catch (error) {
       throwIfSourceAborted(signal);
@@ -302,7 +320,8 @@ export async function safeGet(rawUrl, {
     }
     if (res.status >= 300 && res.status < 400) {
       const loc = headerValue(res.headers, "location");
-      res.stream?.resume?.();
+      if (metadataAddresses) res.stream?.destroy?.();
+      else res.stream?.resume?.();
       if (!loc) throw new SourcePolicyError("REDIRECT_BLOCKED", "redirect without Location");
       if (hop >= maxRedirects) {
         throw new SourcePolicyError("REDIRECT_BLOCKED", "too many redirects", { chain });
@@ -352,49 +371,144 @@ async function readStreamCapped(stream, headers, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
-export async function fetchJson(rawUrl, {
-  allowedHosts,
-  maxBytes = 8 * 1024 * 1024,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-  headers = {},
-  signal,
-  resolver,
-  requestImpl,
-} = {}) {
-  const { status, headers: responseHeaders, stream, finalUrl, chain } = await safeGet(rawUrl, {
-    allowedHosts, headers, timeoutMs, signal, resolver, requestImpl,
+const METADATA_MAX_MS = 12_000;
+const METADATA_DELAYS = [150, 350];
+
+function officialMetadataHosts(hosts) {
+  return Array.isArray(hosts) && hosts.length > 0 && Object.values(SOURCE_CATALOG).some(
+    source => source.status !== "disabled" && hosts.every(host => source.hosts.includes(host))
+  );
+}
+
+// Revalidate the complete DNS answer on each hop. Then pin the selected public
+// IP without a second system lookup. Separate histories for each hop also work
+// when a redirect goes back to the same hostname.
+function metadataResolver(host, addresses, history, hop) {
+  const key = hop + ":" + host;
+  const seen = history.get(key) ?? new Set();
+  const candidates = addresses.map(({ address }) => {
+    const family = isIP(address);
+    if (family === 6) {
+      // Canonicalize before comparing IPv6 answers. Do not turn a mapped
+      // private IPv4, a zone address or a reserved prefix into a fallback.
+      if (address.includes("%")) throw new SourcePolicyError("PRIVATE_ADDRESS");
+      address = new URL("https://[" + address + "]/").hostname.slice(1, -1);
+      if (!/^[23][\da-f]{3}:/.test(address) || /^(2002:|2001::)/.test(address) || !isPublicAddress(address)) {
+        throw new SourcePolicyError("PRIVATE_ADDRESS");
+      }
+    }
+    return { address, family };
   });
-  if (status !== 200) {
-    stream?.resume?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
+  const unused = candidates.filter(a => !seen.has(a.address));
+  const last = [...seen].at(-1);
+  const others = candidates.filter(a => a.address !== last);
+  const selected = pickAddress(unused.length ? unused : others.length ? others : candidates);
+  seen.delete(selected.address);
+  seen.add(selected.address);
+  history.set(key, seen);
+  return async hostname => {
+    if (hostname !== host) throw new SourcePolicyError("URL_NOT_ALLOWED");
+    return [selected];
+  };
+}
+
+const metadataFailures = new Set([
+  "DNS_FAILED", "PRIVATE_ADDRESS", "PRIVATE_ADDRESS_BLOCKED", "NO_ALLOWLIST", "URL_NOT_ALLOWED",
+  "REDIRECT_BLOCKED", "RESPONSE_TOO_LARGE", "SIZE_MISMATCH", "TIMEOUT", "CANCELED",
+]);
+
+function metadataError(error) {
+  if (error?.code === "HTTP_ERROR" && Number.isInteger(error.detail?.status)) {
+    const status = error.detail.status;
+    return new SourcePolicyError("HTTP_ERROR", "HTTP " + status, { status });
   }
-  const buf = await readStreamCapped(stream, responseHeaders, maxBytes);
-  let json;
+  const code = metadataFailures.has(error?.code) ? error.code : "NETWORK_ERROR";
+  return new SourcePolicyError(code, "无法读取下载源元数据。");
+}
+
+// The abort race also bounds DNS resolution and transports that ignore signal.
+// safeGet checks the same signal after each await, so a late DNS answer cannot
+// start another connection. The body shares the original wall-clock budget.
+async function metadataAttempt(url, options, maxBytes, headerMs) {
+  const deadline = createTimeout(options.signal, headerMs, true);
+  const signal = deadline.signal;
+  let stream;
+  let interrupt;
+  const aborted = new Promise((_, reject) => {
+    interrupt = () => {
+      reject(abortError(signal));
+      stream?.destroy?.();
+    };
+    signal.addEventListener("abort", interrupt, { once: true });
+  });
+  async function read() {
+    const response = await safeGet(url, { ...options, signal });
+    stream = response.stream;
+    deadline.clearDeadline();
+    throwIfSourceAborted(signal);
+    const { status, headers, finalUrl, chain } = response;
+    if (status !== 200) throw new SourcePolicyError("HTTP_ERROR", "source rejected metadata request", { status });
+    const buf = await readStreamCapped(stream, headers, maxBytes);
+    throwIfSourceAborted(signal);
+    const declared = headerValue(headers, "content-length");
+    if (declared != null && Number(declared) !== buf.length) throw new SourcePolicyError("SIZE_MISMATCH");
+    return { buf, finalUrl, chain };
+  }
   try {
-    json = JSON.parse(buf.toString("utf8"));
-  } catch (e) {
-    throw new SourcePolicyError("BAD_JSON", `invalid JSON from ${finalUrl}: ${e.message}`);
+    return await Promise.race([read(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", interrupt);
+    deadline.dispose();
+    stream?.destroy?.();
   }
+}
+
+async function metadataGet(url, {
+  allowedHosts, maxBytes, timeoutMs = DEFAULT_TIMEOUT_MS, headers = {}, signal, resolver, requestImpl,
+  retryMetadata = true, method = "GET", body,
+}) {
+  throwIfSourceAborted(signal);
+  if (method !== "GET" || body !== undefined || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    throw new SourcePolicyError("BAD_ARGUMENT", "expected a GET with a positive timeout");
+  }
+  const official = retryMetadata && officialMetadataHosts(allowedHosts);
+  const limit = official ? Math.min(timeoutMs, METADATA_MAX_MS) : timeoutMs;
+  const metadataAddresses = official ? new Map() : undefined;
+  const end = performance.now() + limit;
+  const deadline = createTimeout(signal, limit, true);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      throwIfSourceAborted(deadline.signal);
+      const remaining = Math.ceil(end - performance.now());
+      if (remaining < 1) throw new SourcePolicyError("TIMEOUT", "request timed out");
+      const wait = official ? METADATA_DELAYS[attempt] : undefined;
+      try {
+        return await metadataAttempt(url, {
+          allowedHosts, headers, signal: deadline.signal, resolver, requestImpl, metadataAddresses, timeoutMs: remaining,
+        }, maxBytes, wait === undefined ? remaining : Math.min(remaining, 4000));
+      } catch (error) {
+        throwIfSourceAborted(deadline.signal);
+        // No retry for HTTP responses (including 429/503), policy, parsing,
+        // trust or integrity failures. Never infer transience from error text.
+        const transient = transientFailures.has(error) || transientCodes.has(error?.code);
+        if (!transient || wait === undefined || performance.now() + wait >= end) throw metadataError(error);
+        try { await delay(wait, undefined, { signal: deadline.signal }); }
+        catch { throw abortError(deadline.signal); }
+      }
+    }
+  } finally { deadline.dispose(); }
+}
+
+export async function fetchJson(rawUrl, { maxBytes = 8 * 1024 * 1024, ...options } = {}) {
+  const { buf, finalUrl, chain } = await metadataGet(rawUrl, { ...options, maxBytes });
+  let json;
+  try { json = JSON.parse(buf.toString("utf8")); }
+  catch { throw new SourcePolicyError("BAD_JSON", "下载源返回的 JSON 无效。"); }
   return { json, finalUrl, chain };
 }
 
-export async function fetchText(rawUrl, {
-  allowedHosts,
-  maxBytes = 64 * 1024,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-  headers = {},
-  signal,
-  resolver,
-  requestImpl,
-} = {}) {
-  const { status, headers: responseHeaders, stream, finalUrl, chain } = await safeGet(rawUrl, {
-    allowedHosts, headers, timeoutMs, signal, resolver, requestImpl,
-  });
-  if (status !== 200) {
-    stream?.resume?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status });
-  }
-  const buf = await readStreamCapped(stream, responseHeaders, maxBytes);
+export async function fetchText(rawUrl, { maxBytes = 64 * 1024, ...options } = {}) {
+  const { buf, finalUrl, chain } = await metadataGet(rawUrl, { ...options, maxBytes });
   return { text: buf.toString("utf8").trim(), finalUrl, chain };
 }
 

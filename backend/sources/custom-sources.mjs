@@ -161,7 +161,7 @@ async function readManifest(row, services, signal) {
   try {
     ({ json: manifest } = await fetchJson(row.manifest_url, {
       ...transport(host, services.customSourceTransport), signal, maxBytes: MAX_MANIFEST_BYTES,
-      timeoutMs: 10_000, headers: { accept: "application/json" },
+      timeoutMs: 10_000, retryMetadata: false, headers: { accept: "application/json" },
     }));
   } catch (error) {
     if (signal?.aborted) throw error;
