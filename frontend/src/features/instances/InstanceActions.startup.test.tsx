@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { InstanceActions } from "./InstanceActions";
 import type { ApiClient } from "../../api/client";
-import type { InstanceDetail, Meta, StartupEligibility } from "../../api/types";
+import type { InstanceDetail, Meta, StartupEligibility, MaintenanceCountdown, MaintenanceRequest, MaintenanceSnapshot } from "../../api/types";
 
 const instance = { id: "inst-1", name: "本地测试", state: "stopped", javaBinding: null, mcVersion: "1.21.4" } as unknown as InstanceDetail;
 const baseMeta = { capabilities: { actions: { start: true, stop: true }, startupEligibility: true } } as unknown as Meta;
@@ -247,4 +247,120 @@ it("the overview shortcut rechecks before review, and a changed EULA blocks conf
   expect(screen.getByText("确认启动")).toBeDisabled();
   expect(screen.queryByRole("checkbox")).toBeNull();
   expect(api.performAction).not.toHaveBeenCalled();
+});
+
+describe("维护倒计时", () => {
+  const planned: MaintenanceCountdown = {
+    id: "timer-one", state: "waiting", action: "stop", notice: "sent",
+    scheduledAtMs: 500_000, dueAtMs: 800_000,
+  };
+  const setup = (initial: MaintenanceCountdown | null = null, operate = true) => {
+    const api = makeApi(async () => eligibility());
+    let current = initial;
+    const read = async (): Promise<MaintenanceSnapshot> => ({ nowMs: 500_000, countdown: current });
+    const get = vi.fn(read);
+    const plan = vi.fn(async (_id: string, request: MaintenanceRequest) => {
+      current = { ...planned, action: request.action, dueAtMs: planned.scheduledAtMs + request.delaySeconds * 1000 };
+      return read();
+    });
+    const cancel = vi.fn(async () => {
+      current = { ...planned, state: "cancelled" };
+      return read();
+    });
+    Object.assign(api, { planMaintenance: plan, cancelMaintenance: cancel, getMaintenance: get });
+    const changed = vi.fn();
+    const build = (canOperateInstances: boolean, capability: boolean) => {
+      const meta = { ...baseMeta, canOperateInstances,
+        capabilities: { ...baseMeta.capabilities, actions: { start: true, stop: true, restart: true }, maintenanceCountdown: capability }
+      } as unknown as Meta;
+      return <InstanceActions api={api} instance={{ ...instance, state: "running" }} meta={meta}
+        onChanged={changed} onNotify={() => {}} onOpenBinding={() => {}} />;
+    };
+    const ui = render(build(operate, true));
+    return { get, plan, cancel, api, changed, user: userEvent.setup(),
+      permission: (flag: boolean, capability = true) => ui.rerender(build(flag, capability)) };
+  };
+
+  const button = (name: string) => screen.getByRole("button", { name });
+  const choose = () => screen.getByRole("combobox", { name: "执行时间" });
+
+  it("uses server-relative time and only cancels the confirmed plan", async () => {
+    const { user, plan, cancel, api, changed } = setup();
+    await user.click(button("停止"));
+    expect(choose()).toHaveValue("0");
+    await user.selectOptions(choose(), "300");
+    await user.click(button("安排 5 分钟后停服"));
+    expect(await screen.findByText("停服倒计时")).toBeVisible();
+    expect(screen.getByRole("timer")).toHaveTextContent(/^(5:00|4:59)$/);
+    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "stop", delaySeconds: 300, confirm: true });
+    expect(api.performAction).not.toHaveBeenCalled();
+    await user.click(button("取消倒计时"));
+    await user.click(button("保留计划"));
+    expect(cancel).not.toHaveBeenCalled();
+    await user.click(button("取消倒计时"));
+    await user.click(button("确认取消倒计时"));
+    expect(await screen.findByText("停服倒计时已取消")).toBeVisible();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith("inst-1", "timer-one");
+    expect(changed).toHaveBeenCalled();
+    await user.click(button("收起结果"));
+    expect(screen.queryByText("停服倒计时已取消")).toBeNull();
+    await user.click(button("停止"));
+    expect(choose()).toHaveValue("0");
+  });
+
+  it("checks trusted identity again when scheduling restart", async () => {
+    const { user, plan, api } = setup();
+    await user.click(button("重启"));
+    await user.selectOptions(choose(), "600");
+    expect(button("安排 10 分钟后重启")).toBeDisabled();
+    await user.click(await screen.findByRole("checkbox"));
+    await user.click(button("安排 10 分钟后重启"));
+    expect(await screen.findByText("重启倒计时")).toBeVisible();
+    expect(plan).toHaveBeenCalledExactlyOnceWith("inst-1", { action: "restart", delaySeconds: 600, confirm: true,
+      coreReceiptId: "receipt-1", trustJar: true });
+    expect(api.performAction).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse trust after a file receipt changes", async () => {
+    const { user, api, plan } = setup();
+    await user.click(button("重启"));
+    await user.selectOptions(choose(), "1800");
+    await user.click(await screen.findByRole("checkbox"));
+    api.getStartupEligibility.mockResolvedValueOnce(eligibility("receipt-1", "different"));
+    await user.click(button("安排 30 分钟后重启"));
+    await waitFor(() => expect(button("安排 30 分钟后重启")).toBeDisabled());
+    expect(plan).not.toHaveBeenCalled();
+    expect(api.performAction).not.toHaveBeenCalled();
+  });
+
+  it("does not downgrade a delayed stop to an immediate action when capabilities disappear", async () => {
+    const { user, permission, plan, api } = setup();
+    await user.click(button("停止"));
+    await user.selectOptions(choose(), "60");
+    permission(true, false);
+    expect(button("安排 1 分钟后停服")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "停止实例" })).toBeNull();
+    expect(plan).not.toHaveBeenCalled();
+    expect(api.performAction).not.toHaveBeenCalled();
+  });
+
+  it("renders an active plan in read-only mode and drops confirmations as soon as permission is revoked", async () => {
+    const { user, permission, cancel } = setup({ ...planned, notice: "unavailable" }, false);
+    expect(await screen.findByText(/未确认游戏内提醒/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取消倒计时" })).toBeNull();
+    permission(true);
+    await user.click(button("取消倒计时"));
+    expect(button("确认取消倒计时")).toBeEnabled();
+    permission(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("prevents a second schedule and will not offer to cancel an executing operation", async () => {
+    const { user } = setup({ ...planned, state: "executing" });
+    expect(await screen.findByText("正在按计划停服")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取消倒计时" })).toBeNull();
+    await user.click(button("停止"));
+    expect(screen.getByRole("option", { name: "5 分钟后" })).toBeDisabled();
+  });
 });

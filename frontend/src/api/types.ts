@@ -157,6 +157,7 @@ export interface InstanceResponse {
 export interface Capabilities {
   instances: { create: boolean; list: boolean; get: boolean };
   events: { sse: boolean; replay: boolean; topics: boolean };
+  maintenanceCountdown?: boolean;
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
@@ -330,6 +331,27 @@ export interface LogsPage {
   firstSeq: number;
   lastSeq: number;
   dropped: number;
+}
+
+export type MaintenanceDelay = 60 | 300 | 600 | 1800;
+export type MaintenanceRequest = { confirm: true; delaySeconds: MaintenanceDelay } & (
+  | { action: "stop" }
+  | { action: "restart"; trustJar: true; coreReceiptId: string }
+);
+
+export interface MaintenanceCountdown {
+  id: string;
+  action: "stop" | "restart";
+  state: "waiting" | "executing" | "cancelled" | "succeeded" | "failed";
+  scheduledAtMs: number;
+  dueAtMs: number;
+  notice: "sent" | "unavailable";
+  reason?: string;
+}
+
+export interface MaintenanceSnapshot {
+  nowMs: number;
+  countdown: MaintenanceCountdown | null;
 }
 
 export interface ActionRequest {

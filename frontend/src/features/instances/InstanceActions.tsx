@@ -2,6 +2,7 @@ import { javaRebindMessage } from "../library/javaRebind";
 // task43 本地启动面板：只读 startup eligibility + 当前 DB receipt 显式确认；
 // fail-closed：无 startupEligibility 能力时不回退到 EULA 布尔，也不允许本面板启动。
 // EULA 同意通过桌面原生确认提交，启动仍由原有门禁独立核验。
+import { DelayPicker, MaintenanceStatus, useMaintenance, type Delay } from "./MaintenanceCountdown";
 import { useImperativeHandle, useState, type ReactNode, type Ref } from "react";
 import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
@@ -112,6 +113,17 @@ export function InstanceActions({
   const capabilities = meta?.capabilities.actions;
   const startupCapability = meta?.capabilities.startupEligibility === true;
   const running = instance.state === "running";
+  const scheduling = meta?.capabilities.maintenanceCountdown === true;
+  const maintenance = useMaintenance(api, instance.id, scheduling, running);
+  const [delay, setDelay] = useState<Delay>(0);
+  const canDelay = scheduling && running && operate && !!maintenance.snapshot && !maintenance.active;
+  const timing = (action: "stop" | "restart") => (scheduling && running && operate) || delay
+    ? <>
+        <DelayPicker action={action} delay={delay} setDelay={setDelay}
+          busy={busy || !scheduling || !running || !operate} active={maintenance.active} />
+        {delay > 0 && !canDelay && <p className="section-hint">当前不能安排倒计时，请重新核对运行状态和计划。</p>}
+      </> : null;
+
   const stopping = instance.state === "stopping";
   const canStop = running || instance.state === "starting";
   const canOpenStart = instance.state === "stopped" || instance.state === "crashed";
@@ -121,6 +133,7 @@ export function InstanceActions({
   const stopEnabled = operate && Boolean(capabilities?.stop);
 
   function close() {
+    setDelay(0);
     setDialog(null);
     setError(null);
     setBusy(false);
@@ -143,7 +156,7 @@ export function InstanceActions({
   }
 
   async function start() {
-    if (!canStart || !eligibility?.receipt) return;
+    if (!canStart || !eligibility?.receipt || (delay && (!restarting || !canDelay))) return;
     const action = restarting ? "restart" : "start";
     setBusy(true);
     setError(null);
@@ -160,6 +173,15 @@ export function InstanceActions({
         setConfirmedReceipt(null);
         throw new Error("核心凭证已变化，请重新核对。本次没有提交启动。");
       }
+      if (delay) {
+        const planned = await api.planMaintenance(instance.id, {
+          action: "restart", delaySeconds: delay, confirm: true, trustJar: true, coreReceiptId: fresh.receipt.id,
+        });
+        maintenance.update(planned);
+        onNotify("已安排重启，执行前可以取消倒计时。");
+        close();
+        return;
+      }
       await api.performAction(instance.id, {
         action,
         trustJar: true,
@@ -169,6 +191,7 @@ export function InstanceActions({
       close();
       onChanged();
     } catch (caught) {
+      if (delay) maintenance.reload();
       setError(caught);
       setConfirmedReceipt(null);
       onChanged();
@@ -179,9 +202,17 @@ export function InstanceActions({
   }
 
   async function stop() {
+    if (busy || !stopEnabled || !canStop || (delay && !canDelay)) return;
     setBusy(true);
     setError(null);
     try {
+      if (delay) {
+        const planned = await api.planMaintenance(instance.id, { action: "stop", delaySeconds: delay, confirm: true });
+        maintenance.update(planned);
+        onNotify("已安排停服，执行前可以取消倒计时。");
+        close();
+        return;
+      }
       // Older managers can escalate on timeout. Never shorten their deadline.
       const { result } = await api.performAction(instance.id,
         capabilities?.stopTracking ? { action: "stop", timeoutMs: 3000 } : { action: "stop" });
@@ -191,6 +222,7 @@ export function InstanceActions({
         : "尚未确认进程退出，请核对实例状态。");
       close();
     } catch (caught) {
+      if (delay) maintenance.reload();
       setError(caught instanceof ApiError ? caught : new Error("停服结果未确认，请刷新实例状态并检查日志。"));
     } finally {
       onChanged();
@@ -272,6 +304,8 @@ export function InstanceActions({
         </div>
       ) : null}
 
+      {scheduling && <MaintenanceStatus key={instance.id} api={api} id={instance.id}
+        control={maintenance} canOperate={operate} onChanged={onChanged} />}
       <Dialog
         open={dialog === "start" || restarting}
         title={restarting ? "重启实例" : "启动实例"}
@@ -283,13 +317,14 @@ export function InstanceActions({
             <Button variant="secondary" onClick={close} disabled={busy}>
               取消
             </Button>
-            <Button variant="primary" onClick={() => void start()} disabled={!canStart}>
-              {busy ? "正在处理…" : restarting ? "保存并重启" : "确认启动"}
+            <Button variant="primary" onClick={() => void start()} disabled={!canStart || (!!delay && !canDelay)}>
+              {busy ? "正在处理…" : delay ? `安排 ${delay / 60} 分钟后重启` : restarting ? "保存并重启" : "确认启动"}
             </Button>
           </>
         }
       >
         <div className="form">
+          {restarting && timing("restart")}
           {eligibilityLoading ? <Spinner label="读取启动资格" /> : null}
           {eligibilityError ? <ErrorState error={eligibilityError} onRetry={() => void loadEligibility()} compact /> : null}
 
@@ -399,12 +434,13 @@ export function InstanceActions({
             <Button variant="secondary" onClick={close} disabled={busy} data-cancel="true">
               取消
             </Button>
-            <Button variant="danger" onClick={() => void stop()} disabled={busy || !canStop}>
-              {busy ? "提交中…" : "停止实例"}
+            <Button variant="danger" onClick={() => void stop()} disabled={busy || !canStop || !stopEnabled || (!!delay && !canDelay)}>
+              {busy ? "提交中…" : delay ? `安排 ${delay / 60} 分钟后停服` : "停止实例"}
             </Button>
           </>
         }
       >
+        {timing("stop")}
         {error ? (
           <div>
             <ErrorState error={error} compact />

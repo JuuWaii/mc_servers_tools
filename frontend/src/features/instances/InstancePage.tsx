@@ -235,7 +235,7 @@ export function InstancePage({
             <span>更新于 {formatRelative(instance.updatedAtMs)}</span>
           </p>
         </div>
-        <InstanceActions
+        <InstanceActions key={instance.id}
           reviewStart={reviewStart}
           check={check}
           repairs={repairs}
