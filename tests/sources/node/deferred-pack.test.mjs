@@ -55,9 +55,9 @@ async function prepare(t) {
   const requests = [];
   const commits = [];
   const view = () => transfers.list()[0];
-  function launch({ fail = false, managedLaunch = false, beforeCommit } = {}) {
+  function launch({ fail = false, managedLaunch = false, beforeCommit, name = 'Fixture', confirmed = true, session } = {}) {
     return runOperation({ kind: 'import.commit', services, remoteFile: true, run: ctx => commitImport({
-      services, plan, name: 'Fixture', signal: ctx.signal, confirmed: true, managedLaunch,
+      services, plan, name, signal: ctx.signal, confirmed, session, managedLaunch,
       onProgress: ctx.progress, beginCommit() {
         beforeCommit?.();
         ctx.beginCommit();
@@ -76,6 +76,45 @@ async function prepare(t) {
   }
   return { dataDir, archive, root, transfers, operations, view, launch, rows, locks, gate, requests, commits };
 }
+
+test('a fully cached managed import still requires authorization and explicit confirmation before reserving a new instance', async t => {
+  const f = await prepare(t);
+  await f.transfers.configurePackCache(true, () => true);
+  f.gate.resolve();
+  const first = f.launch({ managedLaunch: true });
+  await first.done;
+  assert.equal(first.state, 'succeeded');
+  const original = f.rows();
+  for (const [input, code] of [[{ confirmed: false }, 'IMPORT_CONFIRMATION_REQUIRED'],
+    [{ session: { instanceIds: [original[0].id] } }, 'INSTANCE_FORBIDDEN']]) {
+    const refused = f.launch({ ...input, name: 'Second', managedLaunch: true });
+    await refused.done;
+    assert.equal(refused.error.code, code);
+    assert.deepEqual(f.rows(), original);
+    assert.equal(f.commits.length, 1);
+  }
+  const next = f.launch({ name: 'Second', managedLaunch: true, beforeCommit() {
+    assert.deepEqual(f.rows(), original);
+    assert.equal(f.view().pack.reusedFiles, 2);
+    assert.equal(f.view().pack.receivedBytes, 9);
+  } });
+  await next.done;
+  assert.equal(next.state, 'succeeded', JSON.stringify(next.error));
+  assert.equal(f.view().id, next.id);
+  assert.equal(f.view().pack.reusedBytes, 9);
+  assert.deepEqual(f.requests, [0, 1]);
+  assert.equal(f.commits.length, 2);
+  assert.deepEqual(f.locks(), []);
+  const rows = f.rows();
+  assert.equal(rows.length, 2);
+  assert.notEqual(rows[0].port, rows[1].port);
+  await f.transfers.clearPackCache(() => true);
+  for (const row of rows) {
+    assert.equal(row.state, 'stopped');
+    assert.deepEqual(await readFile(join(f.root, row.id, 'mods/0.jar')), bodies[0]);
+    assert.match(await readFile(join(f.root, row.id, 'eula.txt'), 'utf8'), /eula=false/);
+  }
+});
 
 test('a parked pack releases the worker and can be cancelled without an instance, lock, journal or reserved port', async t => {
   const f = await prepare(t);

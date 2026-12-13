@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { Agent, createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,10 +10,13 @@ import { connect } from 'node:tls';
 import test from 'node:test';
 
 import { managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
+import { clientArchive } from '../../../backend/runtime/client-pack/archive.js';
+import { importMrpack } from '../../../backend/imports/import.mjs';
+import { inspectMrpack } from '../../../backend/imports/mrpack.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
 import { LoaderConnections, PackConnections } from '../../../backend/sources/loader-connections.mjs';
 import { prepareLoaderLibraries } from '../../../backend/sources/loader-libraries.mjs';
-import { pinnedHttpsRequest } from '../../../backend/sources/http.mjs';
+import { downloadVerified, pinnedHttpsRequest } from '../../../backend/sources/http.mjs';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { waitFor } from '../transfer-fixture.mjs';
 
@@ -380,5 +383,57 @@ test('an interrupted next mod before the first write retries from zero on a fres
   } finally {
     pool.close();
   }
+  assert.ok(sockets.every(socket => socket.destroyed));
+});
+
+test('two TLS pack downloads become zero requests after restart, then one for a mixed pack', async t => {
+  const { root, requests, sockets } = await fixture(t, (req, res) => {
+    const name = req.url.split('/').at(-1).split('.')[0];
+    res.end(Buffer.from(name.repeat(8192)));
+  });
+  const prepare = async name => {
+    const center = new TransferCenter(root);
+    await center.initialize();
+    if (name === 'cold') await center.configurePackCache(true, () => true);
+    const files = (name === 'mixed' ? ['first', 'third'] : ['first', 'second']).map(key => {
+      const data = Buffer.from(key.repeat(8192));
+      const source = mod(key, data);
+      return { path: 'mods/' + name + key + '.jar', fileSize: source.size, downloads: source.downloads,
+        hashes: { sha1: createHash('sha1').update(data).digest('hex'), sha512: source.sha512 } };
+    });
+    const archive = join(root, name + '.mrpack');
+    await writeFile(archive, clientArchive({ minecraft: '1.21.4' }, files).archive);
+    const plan = await inspectMrpack(archive);
+    const pool = new PackConnections(plan.files);
+    const op = { id: name, kind: 'import.commit', controller: new AbortController(), instanceId: null,
+      state: 'running', progress: {}, cancellable: true };
+    center.register(op);
+    try {
+      await importMrpack({
+        dataDir: root, instanceId: name, plan, confirmed: true, signal: op.controller.signal,
+        downloadImpl: (url, options) => downloadVerified(url, { ...options, resolver: resolve,
+          requestImpl: pool.requestFor(plan.files.find(f => f.downloads[0] === url)) }),
+      });
+      op.state = 'succeeded';
+      return center.list()[0].pack;
+    } finally {
+      center.finish(op);
+      pool.close();
+    }
+  };
+  assert.equal((await prepare('cold')).reusedFiles, undefined);
+  assert.equal(requests.length, 2);
+  assert.equal(sockets.length, 1);
+  const hot = await prepare('hot');
+  assert.equal(requests.length, 2);
+  assert.equal(hot.reusedFiles, 2);
+  assert.equal(hot.reusedBytes, 11 * 8192);
+  assert.equal(hot.verifiedBytes, hot.totalBytes);
+  const mixed = await prepare('mixed');
+  assert.equal(requests.length, 3);
+  assert.equal(sockets.length, 2);
+  assert.equal(mixed.reusedFiles, 1);
+  assert.equal(mixed.reusedBytes, 5 * 8192);
+  assert.equal(mixed.receivedBytes, 10 * 8192);
   assert.ok(sockets.every(socket => socket.destroyed));
 });

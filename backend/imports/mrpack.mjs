@@ -303,6 +303,11 @@ export async function inspectMrpack(file, {
       sha512,
       downloads: cleanUrls,
     });
+    // Keep non-standard digest declarations local to this inspected plan.
+    // Extra algorithms must not silently disappear when reusing bytes.
+    if (Object.keys(hashes).some(key => key !== "sha1" && key !== "sha512")) {
+      Object.defineProperty(plan.files.at(-1), "packHashes", { value: hashes });
+    }
   }
   const baseSize = plan.overrides.base.reduce((n, o) => n + o.size, 0);
   const serverSize = plan.overrides.server.reduce((n, o) => n + o.size, 0);

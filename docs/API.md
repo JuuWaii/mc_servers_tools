@@ -416,6 +416,9 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
 | GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs}`，仅列出未被任务占用的保留断点。 |
 | DELETE | `/api/v1/transfers/partials/{id}` | 同上。使用列表中当前版本的标识，无正文和查询参数。清除该断点成功返回 200 和 `{"removed":true}`。 |
+| GET | `/api/v1/transfers/pack-cache` | 不限实例的 read + operate + admin。无正文，按需读取整合包小文件缓存设置、用量和上限。 |
+| PUT | `/api/v1/transfers/pack-cache` | 同上。只接受 `{"enabled":true}` 或 `{"enabled":false}`，成功返回更新后的设置和用量。 |
+| POST | `/api/v1/transfers/pack-cache/clear` | 同上。只接受 `{"confirm":true}`，清理后返回设置和剩余用量。不会改动实例文件、原包、下载断点或其他缓存。 |
 | PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`。未传的设置保留。只写旧字段时保持旧响应，含开服限速时增加下述三项。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
@@ -436,6 +439,22 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加当前文件已接收的字节，重试时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
 有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上，跨文件统计。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
+
+#### 整合包小文件复用
+
+仅当 `GET /api/v1/meta` 的 `capabilities.packReuse === true` 且下载列表的 `canConfigure === true` 时提供管理入口。三个接口均不接受查询参数。成功返回 HTTP 200，示例响应如下。
+
+```json
+{"enabled":false,"available":true,"bytes":0,"files":0,"limitBytes":1073741824,"limitFiles":1024,"retentionHours":168}
+```
+
+`enabled` 默认关闭，保存在本机，后台重启后沿用。关闭即停止导入时的缓存读写，已有内容仍可查看用量或手动清理。清理不会关闭选项。开关和清理均不会发起下载、安装或重放导入任务。仅进入管理界面或主动刷新时查询用量，不随任务列表轮询。`available:false` 表示当前无法安全访问目录，计数不可用，不能据此判断已释放空间。权限不足返回 403，保存或清理冲突返回 409，请刷新后再试。
+
+开启后，确认导入 `.mrpack` 时，只有直接来自 `https://cdn.modrinth.com/data/`、无查询参数或片段、明确声明大小且小于 8 MiB、提供有效 SHA-1 和 SHA-512 的文件才可复用。写入前核对下载来源和文件内容。缓存键由来源、长度及摘要计算，不记录完整网址、实例、任务或本机路径。命中时重新核验独立副本，损坏或不可用则回到原下载和校验流程。不会绕过实例授权、导入确认、端口分配或 EULA。未命中的网络传输继续共享限速。
+
+缓存最多保留 1 GiB 和 1024 份，超额优先清理最早写入的文件。复用不会刷新写入时间。超过 7 天的文件不可复用，启用时在启动或后续访问时清扫。关闭期间保留在磁盘上的文件可手动清理。`bytes` 为受管文件长度之和，实际可回收磁盘空间可能不同。
+
+发生复用时，任务的 `pack.reusedFiles` 和 `pack.reusedBytes` 分别为本次已复用文件数和字节数。它们已经包含在 `completed`、`verifiedBytes` 和 `receivedBytes` 中，不要重复累加，也不计入网络速度。单文件全部命中时也会返回 `pack`。未命中时沿用原有字段。
 
 #### 保留的断点
 
