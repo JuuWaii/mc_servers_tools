@@ -1,0 +1,115 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { parentPort, workerData } from 'node:worker_threads';
+import { auditFabricMetadata } from './fabric-audit.mjs';
+import { inspectFabricJar, scanBudget } from './fabric-audit-jar.mjs';
+
+const MiB = 1024 ** 2;
+const changed = Symbol('changed');
+const stat = path => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+const safe = info => info.isFile() && info.nlink === 1n && info.uid === BigInt(process.getuid());
+const same = (a, b) => a?.dev === b?.dev && a?.ino === b?.ino && a?.mode === b?.mode &&
+  a?.ctimeNs === b?.ctimeNs && a?.mtimeNs === b?.mtimeNs && a?.size === b?.size && a?.nlink === b?.nlink;
+
+function directory(path) {
+  const info = stat(path);
+  if (!info?.isDirectory() || info.uid !== BigInt(process.getuid()) || realpathSync(path) !== path) throw changed;
+  return info;
+}
+
+// Check every managed path component, not just the final JAR. Directory
+// membership and every candidate's identity must still match at publication.
+function inventory(dataDir, instanceId, scan) {
+  if (!stat(dataDir)?.isDirectory()) throw changed;
+  const base = realpathSync(dataDir);
+  const instances = join(base, 'instances');
+  const root = join(instances, instanceId);
+  const mods = join(root, 'mods');
+  const parents = [base, instances, root].map(path => ({ path, info: directory(path) }));
+  const before = stat(mods) && directory(mods);
+  function verifyRoot() {
+    if (!stat(dataDir)?.isDirectory() || realpathSync(dataDir) !== base) throw changed;
+    for (const { path, info } of parents) {
+      const current = directory(path);
+      if (info.dev !== current.dev || info.ino !== current.ino) throw changed;
+    }
+    if (!same(before, stat(mods))) throw changed;
+  }
+  const files = [];
+  if (before) {
+    const dir = opendirSync(mods);
+    try {
+      verifyRoot();
+      let count = 0;
+      for (let entry; (entry = dir.readSync());) {
+        if (++count > 4096) { scan.complete = false; break; }
+        const name = entry.name;
+        if (name.startsWith('.') || !name.endsWith('.jar') || entry.isDirectory()) continue;
+        if (files.length >= 512) { scan.complete = false; break; }
+        if (name.includes('\uFFFD')) { scan.complete = false; continue; }
+        const path = join(mods, name);
+        const info = stat(path);
+        if (!info) throw changed;
+        files.push({ path, info });
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+  return {
+    files, verifyRoot,
+    verify() {
+      verifyRoot();
+      for (const file of files) if (!same(file.info, stat(file.path))) throw changed;
+      verifyRoot();
+    },
+  };
+}
+
+async function inspect(file, verifyRoot, scan) {
+  const { info, path } = file;
+  const size = Number(info.size);
+  if (!safe(info) || size < 22 || size > 256 * MiB || size > scan.remaining) return false;
+  scan.remaining -= size;
+  let fd;
+  try {
+    verifyRoot();
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const check = () => {
+      const actual = fstatSync(fd, { bigint: true });
+      if (!safe(actual) || !same(info, actual) || !same(info, stat(path))) throw changed;
+    };
+    verifyRoot();
+    check();
+    const recognized = await inspectFabricJar(fd, size, scan);
+    check();
+    return recognized;
+  } catch (error) {
+    if (error === changed) throw error;
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+async function run({ dataDir, instanceId, versions }) {
+  const scan = { records: [], complete: true, remaining: 2048 * MiB, budget: scanBudget() };
+  const snapshot = inventory(dataDir, instanceId, scan);
+  let recognized = 0;
+  for (const file of snapshot.files) {
+    if (await inspect(file, snapshot.verifyRoot, scan)) recognized++;
+    else scan.complete = false;
+  }
+  const result = auditFabricMetadata({ records: scan.records, ...versions, complete: scan.complete });
+  snapshot.verify();
+  const scanned = snapshot.files.length;
+  return { scanned, recognized, skipped: scanned - recognized, nested: scan.records.length - recognized,
+    incomplete: !scan.complete || result.incomplete, issuesTotal: result.issuesTotal, issues: result.issues.slice(0, 100) };
+}
+
+try {
+  parentPort.postMessage({ audit: await run(workerData) });
+} catch (error) {
+  // No path, untrusted text, archive name or exception leaves this worker.
+  parentPort.postMessage({ changed: error === changed });
+}

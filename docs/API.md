@@ -190,8 +190,32 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | GET | `/api/v1/instances` | read | 分页；`?state=`；返回摘要 |
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
 | GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
+| POST | `/api/v1/instances/{id}/components/fabric-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Fabric 模组](#fabric-模组检查) |
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
 | GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
+
+#### Fabric 模组检查
+
+`GET /api/v1/meta` 的 `capabilities.fabricAudit === true` 表示后台支持此接口。在 Fabric 实例的组件页由用户主动发起，不接受文件名、路径、版本或查询参数。成功返回 HTTP 200，例如：
+
+```json
+{
+  "audit": {
+    "scanned": 4, "recognized": 4, "skipped": 0, "nested": 56,
+    "incomplete": false, "issuesTotal": 2,
+    "issues": [
+      { "kind": "missing", "modId": "application", "dependency": "absent", "required": "*" },
+      { "kind": "client-only", "modId": "client_mod" }
+    ]
+  }
+}
+```
+
+- `scanned` 是检查的顶层 JAR 数，`recognized` 是识别到可用元数据的顶层数量，`skipped` 为其余无法检查的数量。`nested` 单独统计读到的内嵌模组。只查看实例 `mods` 目录直接包含的非隐藏、小写 `.jar` 文件。不会扫描子目录、停用文件或跟随链接。
+- 按 [Fabric 元数据规范](https://wiki.fabricmc.net/documentation:fabric_mod_json) 和 [Loader 的发现逻辑](https://github.com/FabricMC/fabric-loader/blob/master/src/main/java/net/fabricmc/loader/impl/discovery/ModDiscoverer.java) 读取根部 `fabric.mod.json`（格式版本 1）及服务端可发现的父模组在 `jars` 中声明的内嵌库。检查顶层模组的 `depends`、`breaks`，考虑 `provides` 与客户端环境。内嵌模组只作为候选提供者，不把可选模块自身的 Java 要求套用给整个实例。版本取自实例、已安装核心凭证或配置的加载器版本、下次启动绑定的 Java。运行中检查也只反映当前文件和配置。
+- `issuesTotal` 是发现项总数，`issues` 最多返回 100 项。每项含 `kind` 和 `modId`，按需提供 `dependency`、`required`、`found`。类型包括缺失依赖 `missing`、重复 ID `duplicate`、客户端专用 `client-only`、明确冲突 `breaks`、版本不符 `version` 和无法判定 `uncertain`。覆盖不足或存在无法判定项时 `incomplete` 为真。未覆盖完整文件集时，不能断言缺失或版本不符。静态检查不能保证兼容，不会阻止开服、执行 JAR、联网下载或更改文件。
+- 每次最多遍历 4,096 个目录项，检查 512 份顶层 JAR（单份 256 MiB、合计 2 GiB）、1,024 份声明的内嵌库（深度 3、单份 16 MiB、合计 64 MiB）。ZIP 目录每份最多 50,000 项，合计 300,000 项。元数据每份最多 256 KiB，合计 8 MiB。超出扫描范围时应查看 `incomplete`。
+- 后台同时只运行一次检查，重复请求返回 429。非 Fabric 实例、实例繁忙或文件集变化返回 409。无法安全检查或超过 8 秒返回 503。请求断开时取消检查。结果只用于本次响应，不持久化。
 
 #### 市场安装恢复
 

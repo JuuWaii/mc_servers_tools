@@ -295,6 +295,32 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       if (handled) return undefined;
     }
     if (parts[2] === 'instances' && parts[4] === 'components') {
+      if (parts.length === 6 && parts[5] === 'fabric-audit') {
+        if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+        const instanceId = parts[3];
+        const authorize = current => {
+          requireScope(current, 'operate');
+          requireInstanceAccess(current, instanceId);
+        };
+        authorize(session);
+        if (url.search || Object.keys(await readJson(req, 1024)).length) {
+          throw ERRORS.BAD_REQUEST('模组检查只接受空对象，不能指定文件或路径。');
+        }
+        const { auditFabricInstance } = await import('../components/fabric-audit-service.mjs');
+        if (res.destroyed) return;
+        authorize(authenticate(req));
+        const abort = new AbortController();
+        const disconnect = () => abort.abort();
+        res.once('close', disconnect);
+        try {
+          const audit = await auditFabricInstance(services, config.dataDir, instanceId, abort.signal);
+          if (res.destroyed) return;
+          authorize(authenticate(req));
+          return sendJson(res, 200, { audit }, requestId);
+        } finally {
+          res.off('close', disconnect);
+        }
+      }
       const handled = await dispatchModule('components', {
         req,
         res,
@@ -1336,6 +1362,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       serverProperties: Boolean(services.configService?.readServerProperties),
       files: true,
       backups: config.backupsEnabled,
+      fabricAudit: true,
       components: { list: true, install: true, lifecycle: true, upgrade: true, remove: true,
         settings: Boolean(services.configService?.readEditableSnapshot) },
       marketplace: true,
