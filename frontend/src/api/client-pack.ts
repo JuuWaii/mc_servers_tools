@@ -109,7 +109,8 @@ export async function saveClientPack(instance: InstanceDetail, signal: AbortSign
   const link = document.createElement("a");
   try {
     link.href = url;
-    link.download = filename;
+    // Never include an internal instance ID or server name in the shared copy.
+    link.download = "BlockIsle-client-" + etag.slice(1, 13) + ".mrpack";
     document.body.append(link);
     link.click();
   } finally {

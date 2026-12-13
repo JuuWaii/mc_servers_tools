@@ -65,7 +65,7 @@ describe("玩家客户端", () => {
       method: "GET", redirect: "error", cache: "no-store",
       headers: { Authorization: "Bearer temporary-session", "If-Match": '"' + plan.versionId + '"' },
     }));
-    expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe("blockisle-" + id + ".mrpack");
+    expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe("BlockIsle-client-" + plan.versionId.slice(0, 12) + ".mrpack");
   });
 
   it.each(["saved", "cancelled", "error"])("原生保存 %s 只传实例 ID，取消或失败不触发浏览器下载", async state => {

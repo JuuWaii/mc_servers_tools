@@ -446,6 +446,14 @@ private struct InstanceMenuContext {
     let actions: Set<InstanceMenuAction>
 }
 
+private final class ConsoleOpenValidator: NSObject, NSOpenSavePanelDelegate {
+    let purpose: ConsoleFilePurpose
+    init(_ purpose: ConsoleFilePurpose) { self.purpose = purpose }
+    func panel(_ sender: Any, validate url: URL) throws {
+        try purpose.validate(url)
+    }
+}
+
 final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, NSMenuDelegate, NSMenuItemValidation, NSWindowDelegate {
     private var daemon: Process?
     private var daemonOwned = false
@@ -1473,10 +1481,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         panel.prompt = archive.isClient ? "保存客户端包" : "保存备份"
         panel.allowedContentTypes = archive.isClient ? [UTType(filenameExtension: "mrpack") ?? .data] : [.gzip]
         panel.allowsOtherFileTypes = false
-        if archive.isClient, let current = instanceMenuContext, current.instanceId == archive.instance {
-            let name = current.name.filter { $0.isLetter || $0.isNumber || "-_ ".contains($0) }
-                .trimmingCharacters(in: .whitespaces)
-            panel.nameFieldStringValue = name.isEmpty ? filename : "BlockIsle-\(String(name.prefix(40))).mrpack"
+        if case .client(let version) = archive.kind {
+            // Suggestions are safe to forward to players, even before renaming the file.
+            panel.nameFieldStringValue = version.map { "BlockIsle-client-\($0.prefix(12)).mrpack" } ?? "BlockIsle-client.mrpack"
         } else {
             panel.nameFieldStringValue = filename
         }
@@ -2468,6 +2475,50 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             emit(["stage": "blocked-navigation", "url": url.absoluteString, "scheme": url.scheme ?? ""])
         }
         decisionHandler(.cancel)
+    }
+
+    // On macOS the default WKUIDelegate response to a file input is Cancel.
+    // Give WebKit a single user-selected file only while the initiating route
+    // and verified window are still current. Guest pages never get this bridge.
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let origin = frame.securityOrigin
+        guard !parameters.allowsMultipleSelection, !parameters.allowsDirectories,
+              frame.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1", origin.port == daemonPort,
+              webView === self.webView, let url = webView.url,
+              let purpose = ConsoleFilePurpose(page: url, port: daemonPort),
+              let window, !windowClosed, window.isVisible, window.isKeyWindow, NSApp.isActive,
+              !window.isMiniaturized, window.attachedSheet == nil, recovery.phase == .ready,
+              verifiedDaemon != nil, !quitting, !stopInProgress, !directoryPickerInProgress,
+              !eulaInProgress, !archiveSaveInProgress else { completionHandler(nil); return }
+
+        let lifetime = pageLifetime
+        let validator = ConsoleOpenValidator(purpose)
+        let panel = NSOpenPanel()
+        panel.title = purpose.title
+        panel.message = purpose.hint
+        panel.prompt = "选择文件"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.resolvesAliases = false
+        panel.allowedContentTypes = purpose.extensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowsOtherFileTypes = false
+        panel.delegate = validator
+        directoryPickerInProgress = true
+        panel.beginSheetModal(for: window) { [weak self, weak webView, validator] reply in
+            defer { self?.directoryPickerInProgress = false }
+            guard reply == .OK, let self, let webView, webView === self.webView,
+                  self.window === window, !self.windowClosed, window.isVisible, !self.quitting,
+                  !self.stopInProgress, self.recovery.phase == .ready, self.verifiedDaemon != nil,
+                  let selected = validator.purpose.selectedFile(panel.urls, from: url,
+                      current: webView.url, isCurrent: lifetime.isCurrent) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler([selected])
+        }
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
