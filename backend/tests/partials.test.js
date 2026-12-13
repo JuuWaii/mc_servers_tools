@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { SessionStore } from '../auth/sessions.js';
@@ -9,6 +12,7 @@ import { ERRORS } from '../core/errors.js';
 import { openDatabase } from '../db/database.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
+import { TransferCenter } from '../sources/transfer-center.mjs';
 
 const id = 'ab01'.repeat(16);
 const list = '/partials';
@@ -75,6 +79,55 @@ async function fixture(t) {
   }
   return { admin, tokenStore, db, pair, call, calls, center, services };
 }
+
+test('HTTP cleanup respects real transfer leases, a changed checkpoint and a fresh daemon identity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-checkpoint-http-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { admin, services, call, pair } = await fixture(t);
+  const key = 'c1'.repeat(32);
+  const total = 16 * 1024 * 1024;
+  const open = async () => {
+    const center = new TransferCenter(root);
+    await center.initialize();
+    services.operations.transfers = center;
+    return center;
+  };
+  const first = await open();
+  await first.configure({ limitKiBps: 768 });
+  const part = join(first.store.root, key + '.part');
+  const marker = join(first.store.root, key + '.json');
+  const save = async (reservation, n) => {
+    await writeFile(part, Buffer.alloc(n), { mode: 0o600 });
+    await reservation.checkpoint({ tag: '"private"', size: total, parts: [{ start: 0, next: n, end: total }] });
+    reservation.release();
+  };
+  const latest = async () => (await call(admin, list)).body.items;
+  await save(await first.store.reserve(key), 4096);
+  const [before] = await latest();
+  assert.equal(before.bytes, 4096);
+  assert.notEqual(before.id, key);
+  const current = await open();
+  const [candidate] = await latest();
+  assert.notEqual(candidate.id, before.id);
+  const url = entry => list + '/' + entry.id;
+  assert.equal((await call(admin, url(before), 'DELETE')).status, 409);
+  const lease = await current.store.reserve(key);
+  assert.deepEqual(await latest(), []);
+  assert.equal((await call(admin, url(candidate), 'DELETE')).status, 409);
+  assert.equal((await lease.load()).parts[0].next, 4096);
+  await save(lease, 6144);
+  assert.equal((await call(admin, url(candidate), 'DELETE')).status, 409);
+  const [fresh] = await latest();
+  assert.equal(fresh.bytes, 6144);
+  assert.equal((await call(pair(['read']).token, url(fresh), 'DELETE')).status, 403);
+  assert.equal((await readFile(part)).length, 6144);
+  const removed = await call(admin, url(fresh), 'DELETE');
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.body, { removed: true });
+  assert.deepEqual(await latest(), []);
+  for (const name of [part, marker]) await assert.rejects(readFile(name), { code: 'ENOENT' });
+  assert.equal((await call(admin, '')).body.limitKiBps, 768);
+});
 
 test('normal polling only advertises the capability; explicit requests return just public fields', async t => {
   const { admin, call, calls, pair } = await fixture(t);
