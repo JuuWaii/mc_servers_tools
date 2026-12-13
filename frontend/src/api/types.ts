@@ -1097,6 +1097,15 @@ export interface InstanceMemory {
   setting: InstanceMemorySetting;
   limits: { minMiB: number; maxMiB: number };
   budget: { budgetMiB: number; systemReserveMiB: number; otherCommittedMiB: number };
+  capacity?: {
+    minimumHeapMiB: number;
+    preferredHeapMiB: number;
+    baseNativeMiB: number;
+    maxFittingHeapMiB: number | null;
+    minimumRequiredMiB: number;
+    requestedMiB: number;
+    shortfallMiB: number;
+  } | null;
   running: {
     mode: InstanceHeapPlan["mode"] | null;
     initialMiB: number | null;
