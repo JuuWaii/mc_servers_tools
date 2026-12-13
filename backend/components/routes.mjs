@@ -193,6 +193,10 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
   if (body.kind != null && body.kind !== kind) {
     throw new HttpError(409, "COMPONENT_KIND_MISMATCH", "请求的组件类型与 Modrinth 项目类型不同");
   }
+  if (body.versionId && /^[a-zA-Z0-9]{8}$/.test(body.projectIdOrSlug) &&
+      ![resolved.project.id, resolved.project.slug].includes(body.projectIdOrSlug)) {
+    throw new HttpError(409, "MARKETPLACE_PLAN_STALE", "官方版本所属的项目与所选项目不符，请重新查看。");
+  }
   if (body.expectedSha512 !== undefined && (
     typeof body.expectedSha512 !== "string" || !/^[a-f0-9]{128}$/i.test(body.expectedSha512) ||
     body.versionId !== resolved.version.id || body.projectIdOrSlug !== resolved.project.id ||
@@ -200,9 +204,16 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
   )) {
     throw new HttpError(409, "MARKETPLACE_PLAN_STALE", "项目、版本或官方 SHA-512 已变化，请重新查看安装计划");
   }
+  const target = instanceForPreflight(instance);
+  if (kind === "plugin" && pluginLoaders.length) {
+    if (!resolved.loaders.some(loader => pluginLoaders.includes(loader))) {
+      throw new HttpError(409, "LOADER_MISMATCH", "该插件版本未声明支持当前服务端。");
+    }
+    target.loader = null; // The compatible Bukkit family was checked above.
+  }
   const pre = preflightComponent({
     kind,
-    instance: instanceForPreflight(instance),
+    instance: target,
     project: {
       id: resolved.project.id,
       slug: resolved.project.slug,
@@ -304,6 +315,7 @@ async function prepareLocalInstall(body, instance, instanceRoot, config, { allow
 async function installFromResolved({
   services, dependencies, instanceId, instanceRoot, kind, artifact, fileName, sha256,
   component, cacheRoot, downloadsRoot, signal, progress, extraWarnings, operationId, dataDir, beginCommit,
+  updateGuard,
 }) {
   // Unbounded download stays outside the instance mutation lock.
   progress({ phase: "downloading", done: 0, total: artifact.size || 0, bytes: 0 });
@@ -312,6 +324,8 @@ async function installFromResolved({
     cacheRoot,
     downloadsRoot,
     signal,
+    requestImpl: services.marketplaceModrinthOptions?.requestImpl,
+    resolver: services.marketplaceModrinthOptions?.resolver,
     onProgress: (bytes, total, attempt) => progress({
       phase: "downloading", done: bytes, total: total || artifact.size || 0, bytes, attempt,
     }),
@@ -321,14 +335,6 @@ async function installFromResolved({
   return withComponentLock(services, instanceId, {
     operationId, signal, expectedRoot: instanceRoot, dataDir,
   }, async () => {
-    const current = dependencyCheck({
-      dependencies,
-      installed: await listComponents(instanceRoot),
-      selfProjectId: component.project.id,
-    });
-    if (current.blockers.length) {
-      throw new HttpError(409, "COMPONENT_PREFLIGHT_FAILED", "下载完成后的依赖复核未通过", current);
-    }
     const actual = await hashFile(downloaded.cachePath);
     if (actual !== finalSha) {
       throw new HttpError(409, "COMPONENT_SOURCE_CHANGED", "下载源文件在发布前发生变化");
@@ -351,6 +357,13 @@ async function installFromResolved({
     if (artifactReceipt.hashes?.sha256 && artifactReceipt.hashes.sha256 !== finalSha) {
       throw new HttpError(409, "COMPONENT_SOURCE_CHANGED", "verified receipt sha256 mismatch");
     }
+    const installed = updateGuard
+      ? await (await import("./updates.mjs")).recheckUpgrade({ services, dataDir, instanceId, signal, guard: updateGuard })
+      : await listComponents(instanceRoot);
+    const current = dependencyCheck({ dependencies, installed, selfProjectId: component.project.id });
+    if (current.blockers.length) {
+      throw new HttpError(409, "COMPONENT_PREFLIGHT_FAILED", "下载完成后的依赖复核未通过", current);
+    }
     beginCommit?.();
     const record = await installComponent({
       instanceRoot,
@@ -360,6 +373,7 @@ async function installFromResolved({
       sha256: finalSha,
       size: downloaded.size,
       component: { ...component, descriptor: inspectedDescriptor, artifact: artifactReceipt },
+      ...(updateGuard ? { enable: updateGuard.enabled, expectedRevision: updateGuard.revision } : {}),
     });
     return { component: record, warnings: extraWarnings || [], restartRequired: false };
   });
@@ -400,10 +414,17 @@ async function handlePlan(req, res, session, services, config, instance) {
       throw e;
     }
   }
+  if (res.destroyed) return true;
+  const abort = new AbortController();
+  const disconnect = () => abort.abort();
+  res.once?.("close", disconnect);
   let prepared;
   try {
-    prepared = await prepareModrinthInstall(body, instance, instanceRoot, { allowBlocked: true });
+    prepared = await prepareModrinthInstall(body, instance, instanceRoot, {
+      allowBlocked: true, opts: { ...services.marketplaceModrinthOptions, signal: abort.signal },
+    });
   } catch (e) {
+    if (abort.signal.aborted) return true;
     if (e instanceof HttpError) {
       return send(res, 200, {
         plan: {
@@ -416,7 +437,8 @@ async function handlePlan(req, res, session, services, config, instance) {
       }), true;
     }
     throw e;
-  }
+  } finally { res.off?.("close", disconnect); }
+  if (res.destroyed) return true;
   const r = prepared.resolved;
   return send(res, 200, {
     plan: {
@@ -581,11 +603,35 @@ export async function withComponentLock(services, instanceId, {
   });
 }
 
-async function handleUpgrade(req, res, session, services, config, instance, instanceId, componentId) {
+// Keep only the target identity while a confirmed operation is in the bounded
+// source queue, paused or running. Do not retain the submitter's credentials.
+const pendingUpdates = new Set();
+
+async function handleUpgrade(req, res, session, services, config, instance, instanceId, componentId, authorizeUpdate) {
   requireScope(session, "operate");
   assertStopped(instance);
   const body = await readJson(req);
   const instanceRoot = instance.isolation?.rootDir;
+  const { checkedUpgrade, checkComponentUpdates } = await import("./updates.mjs");
+  if (checkedUpgrade(body)) {
+    requireScope(session, "read");
+    if (pendingUpdates.has(instanceId + "/" + componentId)) {
+      throw new HttpError(409, "COMPONENT_UPDATE_PENDING", "此组件已有升级任务，请先查看原任务的结果。");
+    }
+    if (res.destroyed) return;
+    const abort = new AbortController();
+    const disconnect = () => abort.abort();
+    res.once("close", disconnect);
+    try {
+      const result = await checkComponentUpdates({ services, dataDir: config.dataDir, instanceId,
+        componentIds: [componentId], signal: abort.signal, authorize: authorizeUpdate, expected: body });
+      if (res.destroyed) return;
+      assertStopped(services.instanceService.getOrThrow(instanceId));
+      authorizeUpdate();
+      return enqueueUpgrade(res, services, config, instanceRoot, instanceId, result.previous,
+        result.resolved, result.resolved.warnings, result.guard);
+    } finally { res.off("close", disconnect); }
+  }
   const installed = await listComponents(instanceRoot);
   const existing = installed[componentId];
   if (!existing) throw new HttpError(404, "COMPONENT_NOT_FOUND", "组件不存在");
@@ -677,27 +723,37 @@ async function handleUpgrade(req, res, session, services, config, instance, inst
     versionId: body.versionId ?? null,
     kind: existing.kind,
     loader: body.loader,
-  }, instance, instanceRoot);
+  }, instance, instanceRoot, { opts: services.marketplaceModrinthOptions });
+  return enqueueUpgrade(res, services, config, instanceRoot, instanceId, existing, prepared.resolved, prepared.warnings);
+}
+
+function enqueueUpgrade(res, services, config, instanceRoot, instanceId, existing, resolved, warnings, updateGuard) {
   const op = runOperation({
     services,
     kind: "components.upgrade",
     instanceId, remoteFile: true,
-    run: async ({ signal, progress, operationId }) => installFromResolved({
-      services, dependencies: prepared.resolved.version.dependencies, instanceId, instanceRoot, kind: existing.kind,
-      artifact: prepared.resolved.artifact,
-      fileName: prepared.resolved.artifact.fileName,
+    run: async ({ signal, progress, operationId, beginCommit }) => installFromResolved({
+      services, dependencies: resolved.version.dependencies, instanceId, instanceRoot, kind: existing.kind,
+      artifact: resolved.artifact,
+      fileName: resolved.artifact.fileName,
       component: {
         source: "modrinth",
-        project: prepared.resolved.project,
-        version: prepared.resolved.version.versionNumber,
-        license: prepared.resolved.project.license,
+        project: resolved.project,
+        version: resolved.version.versionNumber,
+        license: resolved.project.license,
       },
       cacheRoot: join(config.dataDir, "cache", "artifacts"),
       downloadsRoot: join(config.dataDir, "cache", "downloads"),
       signal, progress, operationId, dataDir: config.dataDir,
-      extraWarnings: prepared.warnings,
+      extraWarnings: warnings, beginCommit, updateGuard,
     }),
   });
+  if (updateGuard) {
+    const key = instanceId + "/" + updateGuard.componentId;
+    pendingUpdates.add(key);
+    const release = () => pendingUpdates.delete(key);
+    op.done.then(release, release);
+  }
   return send(res, 202, {
     operation: services.operations.view(op),
     kind: "components.upgrade",
@@ -756,7 +812,7 @@ async function handleAction(req, res, session, services, config, instance, insta
   });
 }
 
-export async function handle({ req, res, url, session, parts, services, config, requestId }) {
+export async function handle({ req, res, url, session, parts, services, config, requestId, authorizeUpdate }) {
   try {
     if (parts[2] !== "instances" || parts[4] !== "components") return false;
     const instanceId = parts[3];
@@ -819,21 +875,19 @@ export async function handle({ req, res, url, session, parts, services, config, 
       throw new HttpError(405, "METHOD_NOT_ALLOWED", "该接口不支持此请求方法");
     }
     if (req.method === "POST" && tail.length === 2) {
+      let componentId;
+      try { componentId = decodeURIComponent(tail[0]); }
+      catch { throw new HttpError(400, "COMPONENT_ID_INVALID", "组件 ID 无效"); }
       if (tail[1] === "upgrade") {
-        await handleUpgrade(req, res, session, services, config, instance, instanceId, tail[0]);
+        await handleUpgrade(req, res, session, services, config, instance, instanceId, componentId, authorizeUpdate);
       } else {
-        let componentId = tail[0];
-        if (tail[1] === "remove") {
-          try { componentId = decodeURIComponent(componentId); }
-          catch { throw new HttpError(400, "COMPONENT_ID_INVALID", "组件 ID 无效"); }
-        }
         await handleAction(req, res, session, services, config, instance, instanceId, componentId, tail[1]);
       }
       return true;
     }
     return false;
   } catch (e) {
-    if (e instanceof PluginSettingsError || (parts[6] === "settings" && e instanceof ApiError)) {
+    if (e instanceof PluginSettingsError || (["settings", "upgrade"].includes(parts[6]) && e instanceof ApiError)) {
       send(res, e.status, { error: { code: e.code, message: e.message, requestId } });
       return true;
     }

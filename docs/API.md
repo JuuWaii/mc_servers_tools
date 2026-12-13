@@ -204,8 +204,33 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
 | GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
 | POST | `/api/v1/instances/{id}/components/fabric-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Fabric 模组](#fabric-模组检查) |
+| POST | `/api/v1/instances/{id}/components/check-updates` | read + operate + 实例 ACL | 用户主动[检查已安装组件更新](#检查已安装组件更新)，允许实例运行中检查 |
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
 | GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
+
+#### 检查已安装组件更新
+
+仅当 `GET /api/v1/meta` 返回 `capabilities.componentUpdates === true` 时显示检查入口。用户点击后提交 `{"componentIds":["modrinth:Ab123CdE"]}`，一次 1 到 16 个不同的已装组件 ID。打开页面、列出组件和后台轮询均不会触发检查。检查不会创建安装任务、执行 JAR 或更改实例。
+
+先在本地核对受管插件或模组的安装记录、回退依据、文件大小和摘要。只对来源可核对的项目向 Modrinth 官方查询公开项目 ID、游戏版本和适用加载器。不会上传本地文件、文件名、路径、摘要、实例名或会话凭据。单个 JAR 按回退能力限制在 64 MiB 内。每个实例同时检查一批，后台最多两批，每批最多两项并行，限时 45 秒。超出并发限制返回 429，客户端断开会中止查询。
+
+HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status`。各项目可独立失败。
+
+| 状态 | 含义 |
+| --- | --- |
+| `available` | 发现发布时间更晚、内容不同且通过兼容性预检的正式版。仅此状态附带 `currentSha256` 和 `candidate`。 |
+| `current` | 已核实当前版本，未发现更新的适用正式版，或最新正式版与已装文件内容相同。 |
+| `unverified` | 文件、回退记录、项目关联、发布时间或兼容性等证据不足。 |
+| `unavailable` | 官方查询失败或项目暂不可用。 |
+| `unsupported` | 组件来源或当前核心不适用，例如本地 JAR 或自定义源。 |
+
+后台用已安装版本 ID 和实测摘要定位同一项目中的当前文件。按官方发布时间比较，版本名称不参与排序。仅考虑公开的 `release`，复核游戏版本、加载器、服务端适用性、实际选取的文件及依赖，Folia 需要明确的 Folia 支持。静态预检无法保证运行时兼容。
+
+`candidate` 含 `projectId`、`versionId`（各 8 位 Modrinth ID）、`version`（显示文本）、`publishedAt`（ISO 时间）、`size`（字节）及 `sha512`。摘要均为小写十六进制。逐项升级按以下顺序进行。
+
+1. 用 `POST /api/v1/instances/{id}/components/plan` 提交 `{source:"modrinth",projectIdOrSlug:projectId,kind,versionId}`，向用户展示安装计划。要求 `plan.installable` 且 `plan.project.id`、`plan.version.id`、`plan.file.sha512` 都与本次候选一致。
+2. 用户明确确认并停服后，向 `POST /api/v1/instances/{id}/components/{componentId}/upgrade` 提交 `{versionId,expectedSha512,expectedCurrentSha256,confirm:true}`。两个摘要分别取自候选 `sha512` 和本次检查的 `currentSha256`。任一确认字段出现就必须提交完整四项，缺项返回 400。旧客户端仅用 `versionId` 选择版本和本地升级的接口继续可用。
+3. 后台重新核对权限、本地文件和官方候选。依据变化返回 409，无法查询官方时返回 502。202 表示已受理，按返回的 `operation.id` 查询结果。同一组件已有确认升级在排队、暂停或执行时，再次提交返回 409 `COMPONENT_UPDATE_PENDING`，请查看原任务。下载沿用共享限速和校验，取得实例锁后复核停服状态、原文件、记录和依赖。发生冲突请重新检查。成功后保留原启用状态和逐项回退入口。全过程不会自动启停或补装依赖。
 
 #### Fabric 模组检查
 

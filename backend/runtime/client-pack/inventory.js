@@ -26,7 +26,7 @@ async function statOrAbsent(file) {
 
 // Keep handles short-lived, but recheck the directory and every consulted
 // file after the metadata requests. Never follow an index-supplied jar path.
-function fileChecks(signal) {
+export function fileChecks(signal) {
   const observed = new Map();
   const inspect = async (file, directory = false) => {
     signal.throwIfAborted();
