@@ -24,7 +24,8 @@ import type { ApiClient } from "../../api/client";
 import { useCallback, useEffect, useState } from "react";
 import { useInstanceMenu, type InstanceMenuAction } from "./instanceMenu";
 import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
-import { IconChevronRight, IconRefresh } from "../../components/icons";
+import { ServerIsland } from "../../components/WorldArt";
+import { IconArchive, IconCoffee, IconCube, IconRefresh, IconChevronRight, IconSliders, IconServers } from "../../components/icons";
 import { Tabs } from "../../components/tabs";
 import { Button } from "../../components/primitives";
 import { TAB_LABEL, canOpenTab } from "./instanceTabs";
@@ -188,6 +189,7 @@ export function InstancePage({
 
       <header className="instance-header">
         <div className="instance-header__main">
+          <ServerIsland id={instance.id} />
           <div className="instance-header__title-row">
             <h1 id="instance-title" className="page__title" title={instance.name}>
               {instance.name}
@@ -257,32 +259,32 @@ export function InstancePage({
           {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
           <div className="instance-settings">
             {!restoreBlocked && meta?.capabilities.core?.plan && <details className="instance-fold">
-              <summary id={SECTION_TARGETS.core}>核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
+              <summary id={SECTION_TARGETS.core}><IconCube />核心安装 <span>{coreLabel(instance)} · {instance.mcVersion}{check.data?.receipt ? " · 已准备" : ""}</span></summary>
               <CorePanel hasReceipt={!!check.data?.receipt} api={api} meta={meta} instance={instance} onNotify={onNotify} onTask={task => {
                 setTaskRevision(task.id + task.state);
                 if (task.state === "succeeded") refresh();
               }} />
             </details>}
             <details className="instance-fold">
-              <summary id={SECTION_TARGETS.java}>Java 绑定 <span>{instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
+              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
               <JavaBindingPanel meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
             </details>
             {meta?.capabilities.instanceMemory && <details className="instance-fold">
-              <summary id="instance-memory-fold">内存设置</summary>
+              <summary id="instance-memory-fold"><IconSliders />内存设置</summary>
               <InstanceMemoryPanel key={instance.id} api={api} instance={instance} />
             </details>}
             {!restoreBlocked && meta?.capabilities.migrations && <details className="instance-fold">
-              <summary id="instance-migration-fold">版本迁移与回退</summary>
+              <summary id="instance-migration-fold"><IconArchive />版本迁移与回退</summary>
               <MigrationPanel api={api} meta={meta} instance={instance}
                 onPublished={() => { refresh(); onNotify("核心迁移已发布"); }}
                 onRolledBack={() => { refresh(); onNotify("旧核心与存档已恢复"); }} />
             </details>}
             {!running && <details className="instance-fold">
-              <summary>运行指标</summary>
+              <summary><IconServers />运行指标</summary>
               <MetricsPanel key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />
             </details>}
             <details className="instance-fold">
-              <summary>实例信息与诊断</summary>
+              <summary><IconServers />实例信息与诊断</summary>
           <p className="instance-header__id">
             实例 ID：<code>{instance.id}</code>
             <Button variant="ghost" onClick={() => void copy(instance.id, "实例 ID")} title="复制实例 ID">

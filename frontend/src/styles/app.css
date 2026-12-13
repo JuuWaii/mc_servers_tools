@@ -560,20 +560,28 @@ ol {
 .fleet-empty__actions .btn { height: 38px; padding-inline: 18px; }
 .fleet { gap: 20px; padding-top: var(--space-1); }
 .fleet .page__header { align-items: center; }
+/* 状态与排序只改变视图，列表仍使用同一批实例。 */
+.fleet-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
 .fleet-filters {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 24px;
-  border-bottom: 1px solid var(--color-divider);
+  gap: 4px;
+  min-width: 0;
 }
 .fleet-filters button {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  border: 0;
-  padding: 0 2px 12px;
+  gap: 6px;
+  border: 1px solid transparent;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--color-text-secondary);
   font-weight: var(--weight-medium);
@@ -581,28 +589,57 @@ ol {
 }
 .fleet-filters span {
   font-size: var(--text-sm);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  padding: 0 6px;
+  min-width: 20px;
+  padding: 0 5px;
   border-radius: 6px;
-  color: var(--color-text-secondary);
-  background: var(--color-surface-subtle);
+  background: var(--color-surface-hover);
 }
 .fleet-filters button[aria-pressed="true"] {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+  box-shadow: var(--shadow-button);
   color: var(--color-accent);
-  box-shadow: inset 0 -2px var(--color-accent);
   font-weight: var(--weight-semibold);
 }
 .fleet-filters button:hover { color: var(--color-accent); }
 .fleet-filters [aria-pressed="true"] span {
-  color: var(--color-accent);
-  background: var(--color-accent-subtle);
+  color: var(--color-on-accent);
+  background: var(--color-accent);
 }
 .fleet-filters button[data-attention="true"] span {
   color: var(--color-danger);
   background: var(--color-danger-subtle);
 }
-
+.fleet-sort {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+.fleet-sort select { border: none; background: transparent; padding: 6px 2px; }
+.fleet-sort option { background: var(--color-surface); }
+.fleet-meter {
+  display: block;
+  margin-top: 4px;
+  height: 4px;
+  background: var(--color-surface-hover);
+  width: min(72px, 100%);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+.fleet-meter span { display: block; background: var(--color-success); height: 100%; }
+.fleet-name {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .fleet-list {
+  box-shadow: var(--shadow-panel);
   border: 1px solid var(--color-divider);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
@@ -610,7 +647,7 @@ ol {
 
 .fleet-head, .fleet-row {
   display: grid;
-  grid-template-columns: minmax(120px, 2.4fr) minmax(77px, .9fr) minmax(98px, 1.25fr) minmax(54px, .7fr) minmax(62px, .75fr) 56px;
+  grid-template-columns: minmax(120px, 2.4fr) minmax(77px, .9fr) minmax(98px, 1.25fr) minmax(54px, .7fr) minmax(65px, .78fr) 94px;
   gap: var(--space-3);
   align-items: center;
   padding: 0 18px;
@@ -631,6 +668,14 @@ ol {
   border-top: 1px solid var(--color-divider);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-base);
+}
+.fleet-row:is([data-state="crashed"], [data-state="unknown"])::before {
+  content: "";
+  position: absolute;
+  inset-block: 20%;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--color-danger);
 }
 .fleet-row:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .fleet-row:hover, .fleet-row:focus-within { background: var(--color-row-hover); }
@@ -655,9 +700,10 @@ ol {
 .fleet-row .pill { justify-self: start; }
 .fleet-core { overflow-wrap: anywhere; }
 .fleet-core span, .fleet-port, .fleet-players { color: var(--color-text-secondary); }
-.fleet-core span { font-size: var(--text-sm); }
-.fleet-actions { display: flex; align-items: center; gap: 8px; color: var(--color-text-muted); justify-content: end; }
-.fleet-actions button { position: relative; width: 32px; height: 32px; }
+.fleet-core span { display: block; font-size: var(--text-sm); }
+.fleet-core { font-weight: 500; }
+.fleet-actions { display: flex; align-items: center; gap: 4px; color: var(--color-text-muted); justify-content: end; }
+.fleet-actions button { position: relative; width: 32px; height: 32px; background: var(--color-surface-subtle); }
 .fleet-actions button:hover { color: var(--color-accent); background: var(--color-accent-subtle); }
 .fleet-mobile-label { display: none; }
 .fleet-no-match { padding: 50px 0; text-align: center; color: var(--color-text-secondary); }
@@ -673,7 +719,10 @@ ol {
   }
   .fleet-row:first-child { border: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
   .fleet-open { grid-area: name; gap: 8px; }
+  .fleet-row .pill { grid-area: state; }
   .fleet-core { grid-area: core; }
+  .fleet-core span { display: inline; }
+  .fleet-meter { display: none; }
   .fleet-port { grid-area: port; }
   .fleet-players { grid-area: players; }
   .fleet-actions { grid-area: actions; }
@@ -686,15 +735,28 @@ ol {
   .fleet .page__title { font-size: 22px; }
   .fleet .page__actions { gap: 4px; }
   .fleet .btn { padding-inline: 8px; font-size: var(--text-sm); }
-  .fleet-filters { gap: 10px 14px; }
-  .fleet-filters button { gap: 4px; font-size: 13px; }
-  .fleet-filters:has(button:nth-child(5)) { column-gap: 7px; }
+  .fleet-tools { position: relative; }
+  .fleet-filters { gap: 4px; }
+  .fleet-filters button { padding: 5px; font-size: 13px; gap: 3px; }
+  .fleet-filters span { min-width: 16px; padding-inline: 3px; }
+  .fleet-sort { margin-inline-start: auto; }
+  .fleet-filters:has(button:nth-child(5)) { justify-content: space-between; width: 100%; }
   .fleet-row { padding-inline: 10px; }
   .fleet-actions > svg { display: none; }
+  .fleet-actions button { width: 30px; height: 30px; }
   .server-island { width: 34px; }
   .fleet-players, .fleet-port { white-space: nowrap; }
 }
 
+@media (max-width: 390px) {
+  .fleet-row {
+    grid-template-areas: "name name state" "core port actions" "players players actions";
+    gap: 4px 6px;
+  }
+  .fleet-filters button { padding: 4px 3px; }
+}
+
+a:not(.btn) { color: var(--color-accent); text-underline-offset: 3px; }
 /* ---------------- 实例页 ---------------- */
 
 .breadcrumbs {

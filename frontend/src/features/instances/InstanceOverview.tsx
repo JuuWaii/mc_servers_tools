@@ -45,9 +45,10 @@ export function LaunchChecklist({ instance, check, meta, repairs }: {
   </section>;
   const ready = data.eligibility === "ready" && !!data.receipt && missing.length === 0;
   const operate = canOperate(meta);
-  return <section className="launch-checks" aria-label="开服准备">
+  return <section className="launch-checks" data-ready={ready} aria-label="开服准备">
     <div className="instance-line">
       <h2 className="section-title">{ready ? "启动条件已核对" : "开服准备"}</h2>
+      {missing.length > 0 && <span className="launch-checks__count">{missing.length} 项待处理</span>}
       <Button variant="ghost" onClick={() => void refresh()}>重新检查</Button>
     </div>
     {!operate ? <p className="section-hint">当前会话为只读，请联系有操作权限的管理员。</p>
