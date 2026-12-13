@@ -5,35 +5,24 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
-import { fixture, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
+import { observeRates, withActivePair, fixture, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
 
 test('real HTTP: a four-lane file shares one live cap fairly with a single stream, without restarting either', async t => {
   const f = await fixture(t, { size: data.length });
   await f.center.configure({ parallelism: 4, limitKiBps: 1024 });
   const four = f.task(f.center, 'runtime.library.install', null);
   const single = f.task(f.center, 'components.install', 'other');
-  const done = Promise.all([four.start(), single.start({ adaptive: false })]);
-  await waitFor(() => four.view().bytes > 0 && single.view().bytes > 0);
-  assert.equal(four.view().connections, 4);
-  assert.equal(single.view().connections, 1);
-  const measure = async (limitKiBps, duration) => {
-    const start = performance.now();
-    const base = [four.view().bytes, single.view().bytes];
-    await sleep(duration);
-    const elapsedMs = performance.now() - start;
-    const rates = [four, single].map((file, i) => Math.round((file.view().bytes - base[i]) * 1000 / 1024 / elapsedMs));
-    const total = rates[0] + rates[1];
-    t.diagnostic(JSON.stringify({ limitKiBps, elapsedMs: Math.round(elapsedMs), ratesKiBps: rates, totalKiBps: total }));
-    assert.ok(total > limitKiBps * 0.80 && total < limitKiBps * 1.10);
-    assert.ok(rates.every(rate => rate > total * 0.40 && rate < total * 0.60));
-  };
-  await measure(1024, 1500);
-  await f.center.configure({ limitKiBps: 4096 });
-  await measure(4096, 1500);
-  await f.center.configure({ limitKiBps: 512 });
-  await measure(512, 1200);
-  await f.center.configure({ limitKiBps: 0 });
-  const results = await done;
+  const files = [four, single];
+  const { sample, counts } = observeRates(t, f.center, files);
+  const results = await withActivePair(files, async () => {
+    await sample(1024);
+    await f.center.configure({ limitKiBps: 4096 });
+    await sample(4096);
+    await f.center.configure({ limitKiBps: 512 });
+    await sample(512);
+    await f.center.configure({ limitKiBps: 0 });
+  });
+  assert.deepEqual(counts(), [data.length, data.length]);
   assert.ok(results.every(r => r.attempts === 1 && r.hashes.sha256 === f.sha256));
   assert.equal(f.requests.length, 5);
   assert.equal(f.sent(), 2 * data.length);

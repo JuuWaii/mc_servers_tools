@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ProcessManager } from '../../../backend/runtime/process-manager.js';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
-import { fixture, waitFor, data, MiB } from '../transfer-fixture.mjs';
+import { observeRates, withActivePair, fixture, waitFor, data, MiB } from '../transfer-fixture.mjs';
 
 // Real OS child handles with no JVM or game files. Use the same watcher as
 // ProcessManager.start, and a private process lifetime controlled via stdin.
@@ -138,33 +138,22 @@ test('real loopback HTTP and managed child events switch five connections in fli
   await f.center.configure({ parallelism: 4, limitKiBps: 3072, gameLimitKiBps: 512 });
   const a = f.task(f.center, 'runtime.library.install', null);
   const b = f.task(f.center, 'components.install', 'other');
-  const done = Promise.all([a.start(), b.start({ adaptive: false })]);
-  await waitFor(() => a.view().bytes && b.view().bytes);
-  assert.equal(a.view().connections, 4);
-  assert.equal(b.view().connections, 1);
-  const sample = async cap => {
-    const bytes = () => [a.view().bytes, b.view().bytes];
-    const base = bytes();
-    const start = performance.now();
-    await sleep(1300);
-    const elapsed = performance.now() - start;
-    const files = bytes().map((n, i) => Math.round((n - base[i]) * 1000 / elapsed / 1024));
-    const total = files[0] + files[1];
-    t.diagnostic(JSON.stringify({ cap, files, totalKiBps: total, elapsedMs: Math.round(elapsed) }));
-    assert.ok(total > cap * 0.8 && total < cap * 1.1);
-    assert.ok(files.every(n => n > total * 0.4 && n < total * 0.6));
-  };
-  await sample(3072);
-  const stop = await launch(t, games, f.root);
-  await sample(512);
-  const crash = await launch(t, games, f.root);
-  await stop();
-  await f.center.configure({ gameLimitKiBps: 1024 });
-  await sample(1024);
-  await crash(1);
-  await sample(3072);
-  await f.center.configure({ limitKiBps: 0 });
-  for (const result of await done) assert.equal(result.hashes.sha256, f.sha256);
+  const files = [a, b];
+  const { sample, counts } = observeRates(t, f.center, files);
+  const results = await withActivePair(files, async () => {
+    await sample(3072);
+    const stop = await launch(t, games, f.root);
+    await sample(512);
+    const crash = await launch(t, games, f.root);
+    await stop();
+    await f.center.configure({ gameLimitKiBps: 1024 });
+    await sample(1024);
+    await crash(1);
+    await sample(3072);
+    await f.center.configure({ limitKiBps: 0 });
+  });
+  assert.deepEqual(counts(), [data.length, data.length]);
+  for (const result of results) assert.equal(result.hashes.sha256, f.sha256);
   assert.equal(f.requests.length, 5);
   assert.equal(f.sent(), 2 * data.length);
   assert.deepEqual(await f.leftovers(), []);
