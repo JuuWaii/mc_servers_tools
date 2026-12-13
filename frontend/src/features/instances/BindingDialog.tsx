@@ -6,6 +6,8 @@ import { useAsync } from "../../app/hooks";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, ErrorState, Spinner } from "../../components/primitives";
 import { IconCheck } from "../../components/icons";
+import { javaRebindMessage } from "../library/javaRebind";
+import { routeToHash } from "../../app/router";
 import { JavaProvisionPanel } from "./JavaProvisionPanel";
 
 export function BindingDialog({
@@ -43,7 +45,10 @@ export function BindingDialog({
 
   const binding = state.data;
   const current = binding?.javaBinding ?? null;
-  const runtimes = binding?.compatibleRuntimes ?? [];
+  const candidates = binding?.compatibleRuntimes ?? [];
+  const runtimes = candidates.filter(item => !javaRebindMessage(item));
+  const rebind = javaRebindMessage(current) ??
+    javaRebindMessage(candidates.find(item => item.id === current?.runtimeId));
   const selected = runtimes.find((item) => item.id === selectedId) ?? null;
   const changed = selected !== null && current?.runtimeId !== selected.id;
   const onProvisioned = useCallback(() => {
@@ -117,11 +122,13 @@ export function BindingDialog({
             </div>
           </div>
 
+          {rebind && <Banner tone="warning"><strong>下次启动前需重新绑定</strong><p>{rebind}</p></Banner>}
           <JavaProvisionPanel key={instanceId} api={api} instanceId={instanceId} onApplied={onProvisioned} disabled={saving} />
 
           {runtimes.length === 0 ? (
             <Banner tone="warning">
-              没有可用的 Java 运行时。可查找官方 Java，或到「资源库 → Java 运行时」登记本机 Java。
+              没有可绑定的 Java。请先查找适合服务器架构的官方 Java，或到
+              <a href={routeToHash({ kind: "library", section: "runtimes" })}>Java 运行时</a>管理已有的 JDK。
             </Banner>
           ) : (
             <fieldset className="fieldset">

@@ -371,3 +371,14 @@
   .instance-components .component-list td { border: 0; padding: var(--space-1); min-width: 0; }
   .instance-components .component-list td:last-child { grid-column: 1 / -1; }
 }
+
+.binding-summary, .runtime-option { overflow-wrap: anywhere; }
+.runtime-option:has(input:checked) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-subtle);
+}
+@media (max-width: 520px) {
+  .runtime-option { flex-wrap: wrap; }
+  .runtime-option__main { flex-basis: 70%; }
+  .runtime-option__meta { margin-inline-start: 28px; white-space: normal; }
+}

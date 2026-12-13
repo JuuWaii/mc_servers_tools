@@ -1,6 +1,7 @@
 // 单实例工作区：概览（真实数据）+ 页签能力门禁 + R10 Java 绑定 + R11 隔离与信任边界。
 import { coreLabel } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
+import { javaRebindMessage } from "../library/javaRebind";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
 import { useStartupCheck, type Repairs } from "./useStartupCheck";
@@ -266,7 +267,7 @@ export function InstancePage({
               }} />
             </details>}
             <details className="instance-fold">
-              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
+              <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{javaRebindMessage(instance.javaBinding) ? "需重新绑定" : instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
               <JavaBindingPanel meta={meta} instance={instance} onOpenDialog={() => setBindingOpen(true)} onNotify={onNotify} />
             </details>
             {meta?.capabilities.instanceMemory && <details className="instance-fold">
@@ -440,6 +441,9 @@ function JavaBindingPanel({
           运行中与下次启动不一致：运行中实例的 Java 版本固定，切换只影响下一次启动。
         </p>
       ) : null}
+      {javaRebindMessage(javaBinding) && <p className="binding-grid__note binding-grid__note--warning" role="status">
+        {javaRebindMessage(javaBinding)}
+      </p>}
       <div className="binding-grid__actions">
         <Button variant="secondary" onClick={onOpenDialog} disabled={!capability} disabledReason={"当前会话无法更改 Java 绑定"}>
           更改 Java 绑定

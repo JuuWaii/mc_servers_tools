@@ -11,6 +11,7 @@ import { Button } from "../../components/primitives";
 import { IconRefresh } from "../../components/icons";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
+import { javaRebindMessage } from "./javaRebind";
 import { JavaRuntimeSetup } from "./JavaRuntimeSetup";
 import { JavaLibraryDownload } from "./JavaLibraryDownload";
 import { CoreLibraryPanel } from "./CoreLibraryPanel";
@@ -509,7 +510,8 @@ function RuntimeTable({
     return (
       <EmptyState
         title="尚未登记 Java 运行时"
-        description="可登记本机 Java 或从本地归档安装托管运行时。"
+        description={state.data?.canDownload ? "先在上方下载与服务器 Mac 架构匹配的官方 Java，再到实例中绑定。"
+          : state.data?.canManage ? "可登记匹配本机架构的 JDK，或从本地归档安装。" : "请联系管理员准备匹配服务器架构的 Java。"}
       />
     );
   }
@@ -544,7 +546,12 @@ function RuntimeTable({
                 </details>
               </td>
               <td>
-                {runtime.needsRebind ? "需重新登记并绑定" : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
+                {javaRebindMessage(runtime) ? <div className="rebind-notice">
+                  <strong>需重新绑定</strong>
+                  <p>{javaRebindMessage(runtime)}</p>
+                  {state.data?.canDownload && <button className="linkish" type="button"
+                    onClick={() => document.getElementById("library-java-download")?.focus()}>选择官方 Java</button>}
+                </div> : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
                   runtime.state ? RUNTIME_STATES[runtime.state] : "未提供"}
                 {runtime.pinnedByUser || runtime.pinned ? <span className="cell-sub">已锁定</span> : null}
                 <span className="cell-sub">引用 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>

@@ -23,6 +23,8 @@ export interface CoreDetail {
 }
 
 export interface JavaBinding {
+  needsRebind?: boolean;
+  rebindReason?: string | null;
   runtimeId: string;
   absPath: string;
   vendor: string;
@@ -250,6 +252,7 @@ export interface RuntimeRecord {
   recoverable?: boolean;
   quarantinedAtMs?: number | null;
   needsRebind?: boolean;
+  rebindReason?: string | null;
 }
 
 export interface RuntimeListResponse {
