@@ -29,6 +29,8 @@ function waitForTurn(queue, signal) {
 class Task {
   #pack = null;
   #packFileActive = false;
+  #packMeter = null;
+  #packWritten = 0;
 
   constructor(center, op) {
     this.center = center;
@@ -48,9 +50,24 @@ class Task {
     this.waiters = new Set();
   }
 
+  resetTiming() {
+    this.meter.reset();
+    this.#packMeter?.reset();
+    this.#packWritten = 0;
+  }
+
   measure(bytes, total, attempt = 1) {
-    if (attempt !== this.attempt || bytes < this.bytes) this.meter.reset();
-    if (bytes > this.resumedBytes && bytes !== this.bytes) this.meter.write(bytes);
+    const rewind = attempt !== this.attempt || bytes < this.bytes;
+    if (rewind) this.resetTiming();
+    if (bytes > this.resumedBytes && bytes !== this.bytes) {
+      this.meter.write(bytes);
+      // The first callback of a retry announces its starting offset. Across
+      // files a reused checkpoint can likewise advance progress without IO.
+      if (this.#packFileActive && !rewind && !this.pause) {
+        this.#packWritten += bytes - Math.max(this.bytes, this.resumedBytes);
+        this.#packMeter.write(this.#packWritten);
+      }
+    }
     this.bytes = bytes;
     this.total = total ?? null;
     this.attempt = attempt;
@@ -70,6 +87,8 @@ class Task {
       }
       totalBytes += size;
     }
+    this.#packMeter = new TransferRate();
+    this.#packWritten = 0;
     this.#pack = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
   }
 
@@ -100,8 +119,12 @@ class Task {
     // on retry and remains populated after verification for legacy clients.
     const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(this.bytes)
       ? this.bytes : 0;
+    const packRate = this.#packFileActive && state === 'downloading' && !this.signal.aborted
+      ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
+      : null;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
       bytes: this.bytes, total: this.total, attempt: this.attempt, files, ...timing,
+      ...(packRate ? { packRate } : {}),
       ...(this.#pack ? { pack: { ...this.#pack, receivedBytes: this.#pack.verifiedBytes + current } } : {}),
       connections: state === 'downloading' ? this.connections : 0,
       resumedBytes: this.resumedBytes, fallback: this.fallback,
@@ -114,8 +137,10 @@ class Task {
     }
     this.pause = action === 'pause';
     this.batchSession = this.pause ? batchSession : null;
-    if (this.pause) this.round?.abort();
-    else {
+    if (this.pause) {
+      this.resetTiming();
+      this.round?.abort();
+    } else {
       if (this.status !== 'waiting') this.status = 'queued';
       for (const wake of this.waiters) wake();
       this.waiters.clear();
@@ -238,7 +263,7 @@ export class TransferCenter {
     const effective = this.limitReason === 'game' ? this.#gameLimitKiBps : this.#limitKiBps;
     if (effective === this.bandwidth.limitKiBps) return;
     this.bandwidth.setLimit(effective);
-    for (const task of this.#recent.values()) task.meter.reset();
+    for (const task of this.#recent.values()) task.resetTiming();
   }
 
   async configure(input, authorize) {

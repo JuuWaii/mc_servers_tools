@@ -25,6 +25,7 @@ export interface Transfer {
   total: number | null;
   queuePosition?: number;
   pack?: PackProgress;
+  packRate?: { speed: number; eta: number | null; meter: "starting" | "active" | "stalled" };
   files: { completed: number; total: number } | null;
   attempt: number;
   speed: number;

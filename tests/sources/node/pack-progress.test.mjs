@@ -85,6 +85,73 @@ async function setup(t, { missingSize = false, optional = true } = {}) {
 const pack = (completed, verifiedBytes, receivedBytes, totalBytes = 10) =>
   ({ completed, total: 2, verifiedBytes, receivedBytes, totalBytes });
 
+test('pack speed spans short files, excludes resumed offsets, and restarts on retry, pause or shared limit changes', async t => {
+  const { task, view, center } = await setup(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  task.beginPack([{ size: 500 }, { size: 10000 }, { size: 4500 }]);
+  await task.run(500, null, async () => {
+    task.measure(500, 500);
+    assert.equal(view().packRate.meter, 'starting');
+    return { size: 500 };
+  });
+  task.verifyPackFile(500);
+  assert.equal(view().packRate, undefined);
+  await task.run(10000, null, async () => {
+    now = 400;
+    task.resumedBytes = 9500;
+    task.measure(9500, 10000);
+    now = 1000;
+    task.measure(10000, 10000);
+    assert.equal(view().speed, 0);
+    assert.deepEqual(view().packRate, { speed: 500, eta: null, meter: 'active' });
+    return { size: 10000 };
+  });
+  task.verifyPackFile(10000);
+  await task.run(4500, null, async () => {
+    now = 2000;
+    task.measure(500, 4500);
+    assert.deepEqual(view().packRate, { speed: 500, eta: 8, meter: 'active' });
+    assert.equal(view().speed, 0);
+    now = 5600;
+    assert.deepEqual(view().packRate, { speed: 0, eta: null, meter: 'stalled' });
+    task.measure(800, 4500);
+    now += 600;
+    task.measure(1100, 4500);
+    assert.equal(view().packRate.speed, 500);
+    task.measure(1000, 4500, 2);
+    assert.equal(view().packRate.meter, 'starting');
+    now += 600;
+    task.measure(1850, 4500, 2);
+    now += 600;
+    task.measure(2450, 4500, 2);
+    assert.equal(view().packRate.speed, 1000);
+    await center.configure({ limitKiBps: 1024 }, () => true);
+    assert.equal(view().packRate.meter, 'starting');
+    task.control('pause');
+    assert.equal(view().packRate, undefined);
+    task.control('resume');
+    return { size: 4500 };
+  });
+  task.verifyPackFile(4500);
+  assert.equal(view().packRate, undefined);
+});
+
+test('unknown total size still measures pack throughput without inventing time remaining', async t => {
+  const { task, view } = await setup(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  task.beginPack([{ size: 300 }, { size: null }]);
+  await task.run(300, null, async () => {
+    for (const bytes of [100, 200, 300]) {
+      now += 1000;
+      task.measure(bytes, 300);
+    }
+    assert.deepEqual(view().packRate, { speed: 100, eta: null, meter: 'active' });
+    return { size: 300 };
+  });
+});
+
 test('selected downloads only: no archive bytes, duplicate final file, private metadata or extra progress events', async t => {
   const f = await setup(t);
   // A marketplace import uses the same operation for the outer archive.

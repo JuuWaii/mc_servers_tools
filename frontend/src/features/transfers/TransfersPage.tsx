@@ -81,6 +81,20 @@ function packProgress(item: Transfer) {
   return pack;
 }
 
+// The same writes drive both meters. Use just one per transfer in the total.
+// A server that only reports the current file keeps the original labels.
+function timing(item: Transfer, pack = packProgress(item)) {
+  const rate = pack && item.state === "downloading" && item.packRate;
+  if (!rate || !Number.isFinite(rate.speed) || rate.speed < 0 ||
+      !["starting", "active", "stalled"].includes(rate.meter)) {
+    return { whole: false, speed: item.speed, eta: item.eta, meter: item.meter };
+  }
+  const eta = rate.eta != null && Number.isSafeInteger(rate.eta) && rate.eta > 0 &&
+    pack.totalBytes != null && Number.isSafeInteger(pack.totalBytes) && pack.totalBytes > pack.receivedBytes &&
+    rate.meter === "active" && rate.speed > 0 ? rate.eta : null;
+  return { whole: true, speed: rate.meter === "active" ? rate.speed : 0, eta, meter: rate.meter };
+}
+
 function PackMeter({ pack, done }: { pack: PackProgress; done: boolean }) {
   const { receivedBytes, totalBytes, verifiedBytes } = pack;
   const total = totalBytes && Number.isSafeInteger(totalBytes) && totalBytes >= receivedBytes ? totalBytes : null;
@@ -109,6 +123,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
   const percent = total ? Math.min(100, Math.floor(item.bytes * 100 / total)) : null;
   const pack = packProgress(item);
   const files = pack ?? item.files;
+  const rate = timing(item, pack);
   const title = names[item.kind] ?? "下载文件";
   const fileMeter = !done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
     <progress aria-label={files ? "当前文件进度" : title + "文件进度"} value={Math.min(total, item.bytes)} max={total} />;
@@ -154,9 +169,9 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         {(total || item.bytes > 0) && <span>
           {files && (done ? "最近文件 " : "当前文件 ")}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
         </span>}
-        {active && item.meter === "stalled" && <span>等待来源继续传输</span>}
-        {active && item.speed > 0 && <span>{size(item.speed)}/s</span>}
-        {active && item.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(item.eta)}</span>}
+        {active && rate.meter === "stalled" && <span>等待来源继续传输</span>}
+        {active && rate.speed > 0 && <span>{rate.whole && "整包 "}{size(rate.speed)}/s</span>}
+        {active && rate.eta != null && <span>{rate.whole ? "整包" : (files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
         {active && item.resumedBytes > 0 && <span>复用 {size(item.resumedBytes)}</span>}
       </div>
       {pack && fileMeter}
@@ -275,9 +290,9 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
   const data = state.data;
   const active = data?.items.filter(item => !isFinished(item)) ?? [];
   const history = data?.items.filter(isFinished).sort((a, b) => b.updatedAtMs - a.updatedAtMs || byCreation(a, b)) ?? [];
-  const speed = active.reduce((sum, row) => sum + row.speed, 0);
+  const speed = active.reduce((sum, row) => sum + timing(row).speed, 0);
   const downloading = active.filter(item => item.state === "downloading").length;
-  const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || item.meter === "stalled");
+  const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || timing(item).meter === "stalled");
   const queued = active.filter(waiting).length;
   const paused = active.filter(item => item.state === "paused").length;
 
@@ -318,7 +333,7 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
         {data.canConfigure && data.gameLimitKiBps !== undefined && <p>只有当前后台启动并管理的服务器会触发开服限速。启动游戏进程时立即切换，停服保存期间仍然有效。后台重启后，失去管理的旧进程不计入。</p>}
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
-        {data.items.some(item => item.pack) && <p>整包接收量包含已校验的文件和当前文件已接收的部分，重试时可能回退。每行的速度和剩余时间仅针对当前文件。</p>}
+        {data.items.some(item => item.pack) && <p>整包进度包含已校验的文件和当前文件的已接收部分。重试时进度可能回退。剩余时间仅估算下载，不含安装。</p>}
         <p>最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>

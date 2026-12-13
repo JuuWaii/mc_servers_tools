@@ -452,6 +452,32 @@ it("sends one empty priority POST with an encoded ID and no automatic retry", as
 const MiB = 1024 ** 2;
 const pack = { completed: 3, total: 12, verifiedBytes: 8 * MiB, receivedBytes: 10 * MiB, totalBytes: 40 * MiB };
 
+it("shows a single pack-wide estimate across files without adding the file speed twice", async () => {
+  const packRate = { speed: MiB * 2, eta: 15, meter: "active" as const };
+  const job = transfer({ kind: "import.commit", pack, packRate });
+  show(client([job, transfer({ id: "next" })]));
+  const row = within((await screen.findAllByRole("article")).find(r => r.textContent?.includes("整包已接收"))!);
+  expect(row.getByText("整包 2.0 MiB/s")).toBeVisible();
+  expect(row.getByText("整包约剩 15 秒")).toBeVisible();
+  expect(row.queryByText(/当前文件约剩/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("3.0 MiB/s");
+});
+
+it("does not show stale file timing when a pack stalls or its total is unknown", async () => {
+  const packRate = { speed: MiB * 2, eta: 15, meter: "active" as const };
+  const job = transfer({ kind: "import.commit", pack: { ...pack, totalBytes: null }, packRate });
+  const api = client([job]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("整包 2.0 MiB/s")).toBeVisible();
+  expect(row.queryByText(/约剩/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([{ ...job, packRate: { ...packRate, meter: "stalled" } }]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(row.getByText("等待来源继续传输")).toBeVisible();
+  expect(row.queryByText(/约剩|MiB\/s/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("等待数据");
+});
+
 it("separates verified, received and current file progress and accepts lower received bytes after a retry", async () => {
   const job = transfer({ kind: "import.commit", files: { completed: 1, total: 2 }, pack, total: 4 * MiB });
   const api = client([job]);
