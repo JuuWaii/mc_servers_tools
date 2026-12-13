@@ -257,3 +257,249 @@ it("切换会话时终止等待中的删除请求，迟到响应不显示或刷�
   expect(next.getTransferPartials).toHaveBeenCalledOnce();
   expect(next.removeTransferPartial).not.toHaveBeenCalled();
 });
+
+const fingerprint = "snapshot-test-v1";
+const digest = "d".repeat(64);
+function resumableClient() {
+  const core = part({ resumeKind: "core" });
+  const java = part({ id: second, kind: "runtime.library.install", label: "Temurin 21.0.7+6", resumeKind: "java" });
+  const common = { bytes: core.bytes, total: core.total, expiresAtMs: core.expiresAtMs - 2000, fingerprint, algorithm: "sha256", digest };
+  const corePlan = { ...common, id, kind: "core", core: { source: "paper", gameVersion: "1.21.4", build: "232" } };
+  const javaPlan = { ...common, id: second, kind: "java", java: { major: 21, architecture: "arm64", version: "21.0.7+6" } };
+  const client = {
+    ...api(), planTransferPartial: vi.fn().mockImplementation(async key => ({ plan: key === id ? corePlan : javaPlan })),
+    resumeTransferPartial: vi.fn().mockResolvedValue({ operation: { id: "new-task", kind: "core.library.download", state: "running" } }),
+  };
+  client.getTransferPartials.mockResolvedValue(list(core, java));
+  return { client, core, java, corePlan, javaPlan };
+}
+
+it("核对与续传只发同源 POST，指纹只在确认时提交，拒绝非法标识、不重放", async () => {
+  const { corePlan } = resumableClient();
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ plan: corePlan }))
+    .mockRejectedValue(new TypeError("lost"));
+  const client = new ApiClient({ fetchImpl, tokenProvider: () => "synthetic", retries: 3 });
+  const { signal } = new AbortController();
+  for (const invalid of ["", "../", id + "/", second + "?query", id.toUpperCase()]) {
+    await expect(client.planTransferPartial(invalid)).rejects.toThrow();
+    await expect(client.resumeTransferPartial(invalid, fingerprint)).rejects.toThrow();
+  }
+  await expect(client.resumeTransferPartial(id, " ")).rejects.toThrow();
+  expect(await client.planTransferPartial(id, signal)).toEqual({ plan: corePlan });
+  await expect(client.resumeTransferPartial(id, fingerprint, signal)).rejects.toThrow();
+  await expect(client.planTransferPartial(second, signal)).rejects.toThrow();
+  expect(fetchImpl.mock.calls.map(([url, options]) => [url, options?.body])).toEqual([
+    ["/api/v1/transfers/partials/" + id + "/plan", "{}"],
+    ["/api/v1/transfers/partials/" + id + "/resume", JSON.stringify({ confirm: true, fingerprint })],
+    ["/api/v1/transfers/partials/" + second + "/plan", "{}"],
+  ]);
+  for (const [, options] of fetchImpl.mock.calls) expect(options).toMatchObject({
+    method: "POST", cache: "no-store", mode: "same-origin", redirect: "error", signal, headers: { Authorization: "Bearer synthetic" },
+  });
+});
+
+it("只在点击续传后核对 Java，展示架构和剩余量，取消归还焦点并保留原入口", async () => {
+  const { client, core, java } = resumableClient();
+  client.getTransferPartials.mockResolvedValue(list(core, java, part({ id: "c".repeat(64), kind: "import.commit" })));
+  const user = userEvent.setup();
+  render(page(client));
+  const area = await open();
+  const actions = await area.findAllByRole("button", { name: "继续下载…" });
+  expect(actions).toHaveLength(2);
+  expect(area.getAllByRole("button", { name: "删除断点" })).toHaveLength(3);
+  expect(area.getByRole("link", { name: "去 Java 库" })).toHaveAttribute("href", "#/library/runtimes");
+  expect(client.planTransferPartial).not.toHaveBeenCalled();
+  await user.click(actions[1]!);
+  expect(client.planTransferPartial).toHaveBeenCalledExactlyOnceWith(second, expect.any(AbortSignal));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("Java 21 · 21.0.7+6 · arm64");
+  expect(dialog).toHaveTextContent("Eclipse Adoptium");
+  expect(dialog).toHaveTextContent("还需约 6.0 MiB");
+  expect(dialog).toHaveTextContent("已写 2,097,152 字节");
+  expect(dialog).toHaveTextContent(/安装到全局 Java 库.*不会绑定实例/);
+  expect(dialog.querySelector("time")).toBeVisible();
+  expect(btn("取消")).toHaveFocus();
+  expect(screen.getByText(digest)).not.toBeVisible();
+  await user.click(screen.getByText(/查看校验摘要 · SHA-256/));
+  expect(screen.getByText(digest)).toBeVisible();
+  expect(document.body.innerHTML).not.toContain(fingerprint);
+  await user.keyboard("{Escape}");
+  expect(actions[1]).toHaveFocus();
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("只确认选中的核心与指纹，提交期间禁用重复操作，成功后重读队列和断点", async () => {
+  const { client, java } = resumableClient();
+  let finish!: () => void;
+  client.resumeTransferPartial.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ operation: { id: "accepted", kind: "core.library.download", state: "running" } });
+  }));
+  render(page(client));
+  const area = await open();
+  const trigger = (await area.findAllByRole("button", { name: "继续下载…" }))[0]!;
+  fireEvent.click(trigger);
+  fireEvent.click(trigger);
+  const confirm = await screen.findByRole("button", { name: "确认继续下载" });
+  expect(client.planTransferPartial).toHaveBeenCalledExactlyOnceWith(id, expect.any(AbortSignal));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Minecraft 1.21.4 · 构建 232.*Paper.*下载到全局核心库/);
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  expect(client.resumeTransferPartial).toHaveBeenCalledExactlyOnceWith(id, fingerprint, expect.any(AbortSignal));
+  expect(trigger).toBeDisabled();
+  expect(area.getAllByRole("button", { name: "删除断点" })[0]).toBeDisabled();
+  client.getTransferPartials.mockResolvedValue(list(java));
+  await act(async () => finish());
+  expect(await area.findByText(/已提交续传任务/)).toBeVisible();
+  expect(area.getAllByRole("article")).toHaveLength(1);
+  expect(client.getTransfers).toHaveBeenCalledTimes(2);
+  expect(client.getTransferPartials).toHaveBeenCalledTimes(2);
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("取消等待请求并换行重新核对，旧响应不能替换新的指纹", async () => {
+  const { client, corePlan, javaPlan } = resumableClient();
+  let finish!: () => void;
+  client.planTransferPartial.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ plan: corePlan });
+  })).mockResolvedValueOnce({ plan: { ...javaPlan, fingerprint: "another" } });
+  render(page(client));
+  const area = await open();
+  const actions = await area.findAllByRole("button", { name: "继续下载…" });
+  fireEvent.click(actions[0]!);
+  expect(screen.getByText(/正在联网核对/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "确认继续下载" })).toBeNull();
+  fireEvent.click(btn("取消"));
+  expect(client.planTransferPartial.mock.calls[0]?.[1].aborted).toBe(true);
+  fireEvent.click(actions[1]!);
+  await act(async () => finish());
+  expect(screen.getByRole("dialog")).toHaveTextContent("Java 21");
+  await act(async () => { fireEvent.click(btn("确认继续下载")); });
+  expect(client.resumeTransferPartial).toHaveBeenCalledExactlyOnceWith(second, "another", expect.any(AbortSignal));
+});
+
+it.each([{ id: second }, { kind: "java" }, { bytes: 42 }, { total: 1 }, { fingerprint: "" },
+  { java: { major: 11 } }, { core: { source: "/private/path", gameVersion: "1.21.4", build: "232" } },
+  { algorithm: "md5" }, { digest: "z".repeat(64) }])("拒绝与选中断点不符或不完整的计划 %o", async bad => {
+  const { client, corePlan } = resumableClient();
+  client.planTransferPartial.mockResolvedValueOnce({ plan: { ...corePlan, ...bad } });
+  render(page(client));
+  const area = await open();
+  fireEvent.click((await area.findAllByRole("button", { name: "继续下载…" }))[0]!);
+  expect(await area.findByRole("alert")).toHaveTextContent(/未能核对/);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.body.innerHTML).not.toContain("/private");
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+});
+
+it.each(["plan", "resume"] as const)("遇到 %s 冲突时刷新并保留跳回资源库的路径，不重试", async action => {
+  const { client } = resumableClient();
+  const conflict = new ApiError({ status: 409, code: "CONFLICT", message: "/private/path" });
+  (action === "plan" ? client.planTransferPartial : client.resumeTransferPartial).mockRejectedValueOnce(conflict);
+  render(page(client));
+  const area = await open();
+  const trigger = (await area.findAllByRole("button", { name: "继续下载…" }))[0]!;
+  client.getTransferPartials.mockResolvedValue(list());
+  fireEvent.click(trigger);
+  if (action === "resume") fireEvent.click(await screen.findByRole("button", { name: "确认继续下载" }));
+  const alert = await area.findByRole("alert");
+  expect(alert).toHaveTextContent(/重新核对最新列表/);
+  expect(within(alert).getByRole("link", { name: "去核心库" })).toHaveAttribute("href", "#/library/cores");
+  expect(document.body.innerHTML).not.toContain("/private");
+  expect(client.getTransferPartials).toHaveBeenCalledTimes(2);
+  expect(client.planTransferPartial).toHaveBeenCalledOnce();
+  expect(client.resumeTransferPartial).toHaveBeenCalledTimes(action === "plan" ? 0 : 1);
+});
+
+it("计划早于断点过期时，按服务器时间关闭确认，点击时再次检查", async () => {
+  vi.useFakeTimers();
+  const { client, core, corePlan } = resumableClient();
+  const sampledAtMs = Date.now() - 50000;
+  client.getTransferPartials.mockResolvedValue({ sampledAtMs, items: [core] });
+  client.planTransferPartial.mockResolvedValue({ plan: { ...corePlan, expiresAtMs: sampledAtMs + 1300 } });
+  render(page(client));
+  await advance();
+  fireEvent.click(btn("查看断点"));
+  fireEvent.click(btn("继续下载…"));
+  await advance();
+  expect(btn("确认继续下载")).toBeVisible();
+  await advance(1300);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(/已过期/);
+  fireEvent.click(btn("继续下载…"));
+  await advance();
+  vi.setSystemTime(Date.now() + 5000);
+  fireEvent.click(btn("确认继续下载"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await advance();
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("标签页隐藏、队列占用变化与权限收回都会废弃核对", async () => {
+  vi.useFakeTimers();
+  const { client, core } = resumableClient();
+  client.getTransferPartials.mockResolvedValue(list(core));
+  client.planTransferPartial.mockReturnValueOnce(new Promise(() => {}));
+  render(page(client));
+  await advance();
+  fireEvent.click(btn("查看断点"));
+  fireEvent.click(btn("继续下载…"));
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  expect(client.planTransferPartial.mock.calls[0]?.[1].aborted).toBe(true);
+  hidden.mockReturnValue(false);
+  fireEvent(document, new Event("visibilitychange"));
+  await advance();
+  expect(client.planTransferPartial).toHaveBeenCalledOnce();
+  fireEvent.click(btn("继续下载…"));
+  await advance();
+  expect(btn("确认继续下载")).toBeVisible();
+  client.getTransfers.mockResolvedValue(queue({ items: [active] }));
+  await advance(5000);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(btn("继续下载…"));
+  await advance();
+  client.getTransfers.mockResolvedValue(queue({ canConfigure: false }));
+  await advance(1000);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText("保留的断点")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(/断点管理权限/);
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("提交后切换会话，旧回执不能刷新另一会话或再次发起操作", async () => {
+  const { client } = resumableClient();
+  const next = api();
+  let finish!: () => void;
+  client.resumeTransferPartial.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ operation: { id: "late" } });
+  }));
+  const view = render(page(client));
+  const area = await open();
+  fireEvent.click((await area.findAllByRole("button", { name: "继续下载…" }))[0]!);
+  fireEvent.click(await screen.findByRole("button", { name: "确认继续下载" }));
+  view.rerender(page(next));
+  const fresh = await open();
+  expect(client.resumeTransferPartial.mock.calls[0]?.[2].aborted).toBe(true);
+  await act(async () => finish());
+  expect(fresh.queryByText(/已提交续传/)).toBeNull();
+  expect(fresh.queryByRole("button", { name: "继续下载…" })).toBeNull();
+  expect(next.getTransferPartials).toHaveBeenCalledOnce();
+  expect(next.getTransfers).toHaveBeenCalledOnce();
+});
+
+it.each([403, 503])("收到 %i 时显示权限或未知结果提示，核对队列而不自动重新下载", async status => {
+  const { client } = resumableClient();
+  client.resumeTransferPartial.mockRejectedValueOnce(new ApiError({ status, code: "FAILED", message: "/private/details" }));
+  render(page(client));
+  const area = await open();
+  fireEvent.click((await area.findAllByRole("button", { name: "继续下载…" }))[1]!);
+  fireEvent.click(await screen.findByRole("button", { name: "确认继续下载" }));
+  expect(await area.findByRole("alert")).toHaveTextContent(status === 403 ? /无权续传/ : /避免重复提交/);
+  expect(document.body.innerHTML).not.toContain("/private");
+  expect(client.resumeTransferPartial).toHaveBeenCalledOnce();
+  expect(client.planTransferPartial).toHaveBeenCalledOnce();
+  expect(client.getTransfers).toHaveBeenCalledTimes(2);
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});

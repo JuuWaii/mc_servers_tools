@@ -67,3 +67,21 @@
   .partial-actions { grid-row: 3; grid-column: 1; justify-content: space-between; }
   .partial-panel .btn { min-height: 38px; padding: 6px 10px; }
 }
+
+.resume-review { display: grid; gap: var(--space-3); overflow-wrap: anywhere; }
+.resume-review > div > strong { font-size: var(--text-base); }
+.resume-review p { margin: 0; }
+.resume-review strong + p, .resume-size p { color: var(--color-text-secondary); margin-top: 4px; }
+.resume-size { padding: 12px; border-radius: var(--radius-md); background: var(--color-surface-subtle); }
+.resume-size > div { display: flex; flex-wrap: wrap; gap: 4px 14px; justify-content: space-between; }
+.resume-size progress { width: 100%; height: 6px; accent-color: var(--color-accent); }
+.resume-review summary { cursor: pointer; color: var(--color-accent); padding-block: 4px; }
+.resume-review code { display: block; user-select: all; overflow-wrap: anywhere; white-space: normal; }
+@media (min-width: 1025px) {
+  .has-resume .partial-row { grid-template-columns: minmax(0, 1.4fr) minmax(150px, 1fr) 270px; }
+}
+@media (max-width: 760px) {
+  .partial-row.can-resume { grid-template-columns: minmax(0, 1fr); }
+  .can-resume .partial-actions { grid-row: 3; grid-column: 1; justify-content: start; }
+  .can-resume .partial-actions .btn--ghost { margin-inline-start: auto; }
+}

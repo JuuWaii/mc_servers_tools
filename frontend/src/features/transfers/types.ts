@@ -72,6 +72,7 @@ export interface TransferList {
 export interface PartialItem {
   id: string;
   kind: string | null;
+  resumeKind?: "java" | "core";
   label: string | null;
   bytes: number;
   total: number;
@@ -83,3 +84,16 @@ export interface PartialList {
   items: PartialItem[];
   sampledAtMs: number;
 }
+
+export type ResumePlan = {
+  id: string;
+  bytes: number;
+  total: number;
+  expiresAtMs: number;
+  fingerprint: string;
+  algorithm: "sha512" | "sha256" | "sha1";
+  digest: string;
+} & (
+  | { kind: "java"; java: { major: number; architecture: "arm64" | "x86_64"; version: string }; core?: never }
+  | { kind: "core"; core: { source: string; gameVersion: string; build: string }; java?: never }
+);

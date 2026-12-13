@@ -9,7 +9,7 @@ import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { bindClientPack } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
-import type { PackCache, Parallelism, PartialList, TransferList } from "../features/transfers/types";
+import type { PackCache, Parallelism, PartialList, ResumePlan, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
 import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
 import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
@@ -912,6 +912,22 @@ export class ApiClient {
   getTransferPartials(signal?: AbortSignal): Promise<PartialList> {
     return this.request("/transfers/partials", {
       method: "GET", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  async planTransferPartial(id: string, signal?: AbortSignal): Promise<{ plan: ResumePlan }> {
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
+    return this.request("/transfers/partials/" + id + "/plan", {
+      method: "POST", body: "{}", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  async resumeTransferPartial(id: string, fingerprint: string, signal?: AbortSignal): Promise<{ operation: OperationRecord }> {
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || typeof fingerprint !== "string" || !fingerprint.trim()) {
+      throw new Error("续传计划已失效，请重新核对。");
+    }
+    return this.request("/transfers/partials/" + id + "/resume", {
+      method: "POST", body: JSON.stringify({ confirm: true, fingerprint }), cache: "no-store", mode: "same-origin", redirect: "error", signal,
     });
   }
 

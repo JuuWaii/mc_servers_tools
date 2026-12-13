@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { routeToHash } from "../../app/router";
@@ -6,7 +6,8 @@ import { useVisibleRead } from "../../app/useVisibleRead";
 import { Dialog } from "../../components/dialog";
 import { IconArchive, IconRefresh } from "../../components/icons";
 import { Button, formatBytes } from "../../components/primitives";
-import type { PartialItem, PartialList } from "./types";
+import { matchesPartial, resumable, ResumePartialDialog } from "./ResumePartial";
+import type { PartialItem, PartialList, ResumePlan } from "./types";
 import "./partials.css";
 
 const date = new Intl.DateTimeFormat("zh-CN", {
@@ -68,10 +69,12 @@ function Times({ item }: { item: PartialItem }) {
   </div>;
 }
 
-function PartialRow({ item, onDelete, busy }: { item: PartialItem; onDelete: () => void; busy: boolean }) {
+function PartialRow({ item, onDelete, onResume, busy }: {
+  item: PartialItem; onDelete: () => void; onResume: () => void; busy: boolean;
+}) {
   const { title, detail, target } = nameOf(item);
   const heading = useId();
-  return <article className="partial-row" aria-labelledby={heading}>
+  return <article className={resumable(item) ? "partial-row can-resume" : "partial-row"} aria-labelledby={heading}>
     <div className="partial-info">
       <h3 id={heading}>{title}{detail && <> <small>{detail}</small></>}</h3>
       <Times item={item} />
@@ -81,6 +84,8 @@ function PartialRow({ item, onDelete, busy }: { item: PartialItem; onDelete: () 
       <progress value={item.bytes} max={item.total} aria-label="已写比例，尚未校验" />
     </div>
     <div className="partial-actions">
+      {resumable(item) && <button type="button" className="btn btn--primary" disabled={busy}
+        aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); onResume(); }}>继续下载…</button>}
       {target && <a className="btn btn--secondary" href={target.href}>{target.name}</a>}
       <button type="button" className="btn btn--ghost" disabled={busy}
         onClick={event => { event.currentTarget.focus(); onDelete(); }}>删除断点</button>
@@ -88,19 +93,31 @@ function PartialRow({ item, onDelete, busy }: { item: PartialItem; onDelete: () 
   </article>;
 }
 
-type Selection = { item: PartialItem; snapshot: PartialList };
-type Feedback = { error: boolean; message: string };
-type Props = { client: ApiClient; activeJobs: string };
+type Selection = { item: PartialItem; snapshot: PartialList; action: "delete" | "resume"; plan?: ResumePlan };
+type Feedback = { error: boolean; message: string; fallback?: { name: string; href: string } };
+function resumeFailure(item: PartialItem, error: unknown, submitted: boolean): Feedback {
+  const status = error instanceof ApiError ? error.status : null;
+  if (status === 401 || status === 403) return { error: true, message: "当前会话无权续传，请检查管理员身份。" };
+  const message = status === 409 || status === 404 || status === 400
+    ? "断点已变化、过期或正在使用，或来源已更新。请重新核对最新列表。"
+    : submitted ? "未能确认续传结果。请先查看下载队列，避免重复提交。"
+      : "未能核对相同的版本与进度。请刷新断点后重试，或从原入口重新选择。";
+  return { error: true, message, fallback: item.resumeKind === "java" ? destinations.get("runtime.library.install") : cores };
+}
+type Props = { client: ApiClient; activeJobs: string; reloadQueue: () => void };
 
 // The queue polls every second. Only a change in occupied jobs, not bytes,
 // speed or progress, should invalidate this separate snapshot.
-export const SavedPartials = memo(function SavedPartials({ client, activeJobs }: Props) {
+export const SavedPartials = memo(function SavedPartials({ client, activeJobs, reloadQueue }: Props) {
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   const [selection, setSelection] = useState<Selection>();
   const [feedback, setFeedback] = useState<Feedback>();
   const [removing, setRemoving] = useState(false);
   const deleting = useRef<AbortController | null>(null);
+  const planning = useRef<AbortController | null>(null);
+  const submitting = useRef<AbortController | null>(null);
+  const [resuming, setResuming] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const hadDialog = useRef(false);
   const details = useId();
@@ -113,9 +130,20 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs }:
   // Do not keep showing expired progress while awaiting its replacement.
   const data = loading && expiresIn !== undefined && elapsed >= expiresIn ? null : state.data;
   const selected = selection && selection.snapshot === data && !loading && open ? selection.item : null;
-  const review = selected && nameOf(selected);
+  const review = selected && selection?.action === "delete" && nameOf(selected);
+  const resume = selected && selection?.action === "resume" ? selection : undefined;
   const denied = state.error instanceof ApiError && [401, 403].includes(state.error.status);
+  const hasResume = data?.items.some(resumable);
   const written = data?.items.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
+
+  useLayoutEffect(() => {
+    if (selection?.action === "resume" && !resume) {
+      planning.current?.abort();
+      planning.current = null;
+      const expired = selection.plan && selection.plan.expiresAtMs <= selection.snapshot.sampledAtMs + elapsed;
+      setFeedback({ error: true, message: expired ? "续传核对已过期，请重新选择断点。" : "断点列表已更新，请重新选择并核对版本。" });
+    }
+  }, [selection, resume]);
 
   useEffect(() => {
     // Dialog restores focus on cancel. After a deletion, conflict or expiry
@@ -132,25 +160,106 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs }:
       if (!document.hidden) return;
       // Discard the list and confirmation on hide. useVisibleRead aborts
       // the old read and waits until visible before reading another one.
-      setSelection(undefined);
+      if (selection?.action === "resume") setFeedback({ error: true, message: "已退出续传核对，请重新选择断点。" });
+      closeReview();
       setRevision(value => value + 1);
     }
     document.addEventListener("visibilitychange", hide);
-    return () => {
-      document.removeEventListener("visibilitychange", hide);
-      deleting.current?.abort();
-    };
-  }, []);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, [selection]);
+
+  useLayoutEffect(() => () => {
+    planning.current?.abort();
+    submitting.current?.abort();
+    deleting.current?.abort();
+  }, [client]);
+
+  function closeReview() {
+    planning.current?.abort();
+    planning.current = null;
+    setSelection(undefined);
+  }
 
   function invalidate() {
-    setSelection(undefined);
+    closeReview();
     setRevision(value => value + 1);
   }
 
+  // Anchor the expiry to the server sample instead of trusting the device clock.
+  function serverNow() {
+    return (data?.sampledAtMs ?? 0) + Math.max(0, Date.now() - (state.loadedAtMs ?? Date.now()));
+  }
+
+  function expire() {
+    setFeedback({ error: true, message: "续传核对已过期，请重新选择断点。" });
+    invalidate();
+  }
+
+  useEffect(() => {
+    if (!resume?.plan) return;
+    const timer = window.setTimeout(expire, Math.max(0, resume.plan.expiresAtMs - serverNow()));
+    return () => window.clearTimeout(timer);
+  }, [resume]);
+
+  async function prepare(item: PartialItem) {
+    if (!data || !resumable(item) || loading || selection || document.hidden ||
+        deleting.current || submitting.current || planning.current) return;
+    if (item.expiresAtMs <= serverNow()) return expire();
+    const task = new AbortController();
+    planning.current = task;
+    setFeedback(undefined);
+    setSelection({ action: "resume", item, snapshot: data });
+    try {
+      const { plan } = await client.planTransferPartial(item.id, task.signal);
+      if (task.signal.aborted) return;
+      if (!matchesPartial(plan, item)) throw new Error();
+      const expiresAtMs = Math.min(item.expiresAtMs, plan.expiresAtMs);
+      if (expiresAtMs <= serverNow()) return expire();
+      setSelection({ action: "resume", item, snapshot: data, plan: { ...plan, expiresAtMs } });
+    } catch (error) {
+      if (task.signal.aborted) return;
+      setFeedback(resumeFailure(item, error, false));
+      invalidate();
+      if (error instanceof ApiError && [401, 403].includes(error.status)) reloadQueue();
+    } finally {
+      if (planning.current === task) planning.current = null;
+    }
+  }
+
+  async function submit() {
+    if (!resume?.plan || document.hidden || submitting.current || deleting.current || planning.current) return;
+    const { item, plan } = resume;
+    if (plan.expiresAtMs <= serverNow()) return expire();
+    const task = new AbortController();
+    submitting.current = task;
+    setResuming(true);
+    setSelection(undefined);
+    try {
+      const { operation } = await client.resumeTransferPartial(item.id, plan.fingerprint, task.signal);
+      if (task.signal.aborted) return;
+      if (!operation || typeof operation.id !== "string" || !operation.id) throw new Error();
+      setFeedback({ error: false, message: "已提交续传任务，请在下载队列中查看进度和结果。" });
+    } catch (error) {
+      if (!task.signal.aborted) setFeedback(resumeFailure(item, error, true));
+    } finally {
+      if (!task.signal.aborted) {
+        submitting.current = null;
+        setResuming(false);
+        invalidate();
+        reloadQueue();
+      }
+    }
+  }
+
+  function selectForRemoval(item: PartialItem) {
+    if (!data || selection || planning.current || submitting.current || deleting.current || document.hidden) return;
+    setFeedback(undefined);
+    setSelection({ item, snapshot: data, action: "delete" });
+  }
+
   async function remove() {
-    if (deleting.current || !selected || !data || document.hidden) return;
-    const now = data.sampledAtMs + Math.max(0, Date.now() - (state.loadedAtMs ?? Date.now()));
-    if (selected.expiresAtMs <= now) {
+    if (deleting.current || submitting.current || !review || !selected || !data || document.hidden) return;
+    if (selected.expiresAtMs <= serverNow()) {
       setFeedback({ error: true, message: "这份断点已到期，请核对最新列表。" });
       invalidate();
       return;
@@ -189,25 +298,29 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs }:
         {!data && <span>{state.status === "error" ? "读取失败" : "正在核对…"}</span>}
       </div>
       <div>
-        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing}
+        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing || resuming}
           onClick={() => { setFeedback(undefined); refresh(); }}><IconRefresh size={14} />刷新断点</button>}
         <button ref={toggle} type="button" className="btn btn--secondary" aria-expanded={open} aria-controls={details}
           onClick={() => setOpen(!open)}>{open ? "收起断点" : "查看断点"}</button>
       </div>
     </div>
-    <div id={details} className="partial-body" hidden={!open}>
-      {feedback && !denied && <p role={feedback.error ? "alert" : "status"}>{feedback.message}</p>}
+    <div id={details} className={hasResume ? "partial-body has-resume" : "partial-body"} hidden={!open}>
+      {resuming && <p role="status">正在提交续传请求，请稍候…</p>}
+      {feedback && !denied && <p role={feedback.error ? "alert" : "status"}>{feedback.message}
+        {feedback.fallback && <> <a href={feedback.fallback.href}>{feedback.fallback.name}</a></>}</p>}
       {state.status === "error" && <p role="alert">{denied
         ? "当前会话无权查看断点，请检查管理员身份。" : "无法读取断点。请检查后台连接或版本后刷新断点。"}</p>}
       {data && !!data.items.length && <>
-        <p>请回原入口重选相同文件并确认。若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>
+        <p>{hasResume ? "点击「继续下载…」将联网核对版本，确认后才下载。其他断点请回原入口重选相同文件。" : "请回原入口重选相同文件并确认。"}若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>
         <p>仅显示未被任务占用的断点。最后写入后最多保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
-        {data.items.map(item => <PartialRow key={item.id} item={item} busy={loading || removing}
-          onDelete={() => { setFeedback(undefined); setSelection({ item, snapshot: data }); }} />)}
+        {data.items.map(item => <PartialRow key={item.id} item={item} busy={loading || removing || resuming}
+          onResume={() => void prepare(item)}
+          onDelete={() => selectForRemoval(item)} />)}
       </>}
       {data && !data.items.length && <p>这里只显示未被任务占用的断点。暂停的下载可在「暂停的任务」中继续。</p>}
     </div>
-    <Dialog open={!!selected} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}
+    {resume && <ResumePartialDialog plan={resume.plan} onClose={closeReview} onConfirm={() => void submit()} />}
+    <Dialog open={!!review} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}
       description="只删除这份未完成的下载进度。以后下载该文件需从头开始，不影响已下载的文件或缓存。"
       footer={<>
         <Button data-cancel="true" disabled={removing} onClick={() => setSelection(undefined)}>取消</Button>

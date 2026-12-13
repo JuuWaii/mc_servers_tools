@@ -297,6 +297,12 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
       ? undefined : snapshot.data?.items.some(item => !isFinished(item)) ? 1000 : 5000,
   });
   const data = state.data;
+  const canManagePartials = data?.canManagePartials === true && data.canConfigure === true && data.resumable === true;
+  const [partialsClient, setPartialsClient] = useState<ApiClient>();
+  useEffect(() => {
+    if (canManagePartials) setPartialsClient(client);
+    else if (!data) setPartialsClient(undefined);
+  }, [client, canManagePartials, !!data]);
   const active = data?.items.filter(item => !isFinished(item)) ?? [];
   const history = data?.items.filter(isFinished).sort((a, b) => b.updatedAtMs - a.updatedAtMs || byCreation(a, b)) ?? [];
   const speed = active.reduce((sum, row) => sum + timing(row).speed, 0);
@@ -336,8 +342,9 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         {packReuse === true && data.canConfigure === true && <PackCacheSettings client={client} />}
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
-      {data.canManagePartials === true && data.canConfigure && data.resumable &&
-        <SavedPartials client={client} activeJobs={active.map(item => item.id).sort().join(",")} />}
+      {canManagePartials
+        ? <SavedPartials client={client} reloadQueue={reload} activeJobs={active.map(item => item.id).sort().join(",")} />
+        : data.resumable && partialsClient === client && <p role="alert">断点管理权限或服务已变化，请检查当前会话。已提交的任务请在下载队列中核对。</p>}
       <details className="transfer-help">
         <summary>并行下载与断点保留规则</summary>
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
@@ -345,7 +352,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         {data.items.some(item => item.pack) && <p>整包进度包含已校验的文件和当前文件的已接收部分。重试时进度可能回退。剩余时间仅估算下载，不含安装。</p>}
         <p>最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
-        <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
+        <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
       <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} />
       {history.length > 0 && <section aria-label="最近结束">
