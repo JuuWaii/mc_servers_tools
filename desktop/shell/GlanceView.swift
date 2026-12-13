@@ -62,9 +62,57 @@ struct GlanceSnapshot: Decodable, Equatable {
         }
     }
 
+    /// Counts and a recent aggregate rate from the already-authorized local
+    /// transfer center. No task identities, filenames or links enter the view.
+    struct Downloads: Decodable, Equatable {
+        let active: Int
+        let waiting: Int
+        let paused: Int
+        let processing: Int
+        let bytesPerSecond: Int?
+
+        var isValid: Bool {
+            [active, waiting, paused, processing].allSatisfy { (0 ... 999).contains($0) } &&
+                (bytesPerSecond.map { active > 0 && (0 ... 9_007_199_254_740_991).contains($0) } ?? true)
+        }
+        var hasWork: Bool { active + waiting + paused + processing > 0 }
+
+        var summary: String {
+            [(active, "下载中"), (waiting, "等待"), (paused, "暂停"), (processing, "处理中")]
+                .compactMap { count, label in count > 0 ? "\(label) \(count)" : nil }
+                .joined(separator: "  ·  ")
+        }
+
+        var rate: String {
+            guard active > 0 else { return "" }
+            guard let bytes = bytesPerSecond else { return "速度待测" }
+            if bytes < 1024 { return "\(bytes) B/s" }
+            var value = Double(bytes)
+            var unit = "B/s"
+            for next in ["KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"] where value >= 1024 {
+                value /= 1024
+                unit = next
+            }
+            return String(format: "%.1f ", locale: Locale(identifier: "en_US_POSIX"), value) + unit
+        }
+    }
+
     let sampledAtMs: Int64
     let total: Int
     let items: [Row]
+    let downloads: Downloads?
+
+    private enum CodingKeys: String, CodingKey { case sampledAtMs, total, items, downloads }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        sampledAtMs = try fields.decode(Int64.self, forKey: .sampledAtMs)
+        total = try fields.decode(Int.self, forKey: .total)
+        items = try fields.decode([Row].self, forKey: .items)
+        // A missing or unusable optional summary must not hide healthy servers.
+        let value = try? fields.decode(Downloads.self, forKey: .downloads)
+        downloads = value?.isValid == true ? value : nil
+    }
 
     static func decode(_ response: [String: Any], now: Date = Date()) -> Self? {
         guard response["ok"] as? Bool == true,
@@ -85,6 +133,18 @@ final class GlanceView: NSView {
     static let width: CGFloat = 544
     private let list = NSStackView()
     private let scope = NSTextField(labelWithString: "")
+    private let progress = GlanceView.label("", .monospacedDigitSystemFont(ofSize: 12, weight: .medium))
+    private let speed = GlanceView.label("", .monospacedDigitSystemFont(ofSize: 12, weight: .medium))
+    private lazy var transfers: NSStackView = {
+        let symbol = NSImageView()
+        symbol.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "下载任务")
+        symbol.contentTintColor = .controlAccentColor
+        let line = Self.line([symbol, progress, NSView(), speed])
+        line.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        speed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        line.toolTip = "下载中心的任务汇总。速度为所有正在下载任务的近期合计。"
+        return line
+    }()
     private let freshness = NSTextField(labelWithString: "")
     private let toggle = NSButton(checkboxWithTitle: "下次启动时打开轻量看板", target: nil, action: nil)
     private let button = NSButton(title: "打开控制台", target: nil, action: nil)
@@ -133,7 +193,7 @@ final class GlanceView: NSView {
         freshness.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         freshness.textColor = .secondaryLabelColor
         let footer = Self.line([toggle, NSView(), freshness])
-        let stack = NSStackView(views: [top, header, Self.rule(), list, Self.rule(), footer])
+        let stack = NSStackView(views: [top, header, Self.rule(), list, Self.rule(), transfers, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -147,6 +207,7 @@ final class GlanceView: NSView {
         for view in stack.arrangedSubviews {
             view.widthAnchor.constraint(equalToConstant: Self.width - 40).isActive = true
         }
+        transfers.isHidden = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -240,7 +301,20 @@ final class GlanceView: NSView {
         } else {
             freshness.stringValue = "连接失败 · 稍后重试"
         }
-        if let snap, let previous, snap.total == previous.total, snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) { return }
+        let summary = snap?.downloads
+        let hide = summary?.hasWork != true
+        let resized = transfers.isHidden != hide
+        if summary != previous?.downloads {
+            progress.stringValue = summary?.summary ?? ""
+            speed.stringValue = summary?.rate ?? ""
+            speed.setAccessibilityLabel(speed.stringValue.isEmpty ? "" : "合计速度 \(speed.stringValue)")
+        }
+        if resized { transfers.isHidden = hide }
+        if !resized, let snap, let previous, snap.total == previous.total,
+           snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) {
+            self.previous = snap
+            return
+        }
         if snap == nil && failed { return }
         previous = snap
         failed = snap == nil
@@ -257,7 +331,7 @@ final class GlanceView: NSView {
             list.addArrangedSubview(message("未连接到原后台，请打开控制台检查。"))
         }
         guard let window else { return }
-        let content = NSRect(x: 0, y: 0, width: Self.width, height: Self.height(snap?.items.count ?? 0))
+        let content = NSRect(x: 0, y: 0, width: Self.width, height: Self.height(snap?.items.count ?? 0) + (hide ? 0 : 30))
         var next = window.frameRect(forContentRect: content)
         next.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - next.height)
         if let screen = window.screen { next = window.constrainFrameRect(next, to: screen) }
