@@ -474,6 +474,139 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var reopenSmokeStarted = false
     private var instanceMenuContext: InstanceMenuContext?
 
+    // This mode deliberately closes the console session. Normal minimize,
+    // close and Dock reopen still preserve the active page and its drafts.
+    private var glanceView: GlanceView?
+    private var glanceRefresh: Timer?
+    private var glanceRequest: UUID?
+    private var consoleFrame: NSRect?
+    private var returningFromGlance = false
+    private var glanceSmokePending = false
+    private var observedGlance = false
+
+    private var supportsGlance: Bool {
+        guard let window, !windowClosed, !quitting, !finished, !stopInProgress,
+              !eulaInProgress, !directoryPickerInProgress, !archiveSaveInProgress,
+              window.attachedSheet == nil, window.isVisible, !window.isMiniaturized,
+              !window.styleMask.contains(.fullScreen), verifiedDaemon != nil,
+              attachedVersionLabel == nil else { return false }
+        return glanceView != nil || (recovery.phase == .ready && webView != nil && !token.isEmpty)
+    }
+
+    @objc func toggleGlance(_ sender: NSMenuItem) {
+        guard supportsGlance else { return }
+        if glanceView != nil {
+            openConsoleFromGlance()
+            return
+        }
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "切换到轻量看板？"
+        alert.informativeText = "将关闭控制台页面，未保存的编辑会丢失。服务器和后台任务继续运行。如需保留当前页面，请取消并最小化窗口。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "切换到看板")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn, let self else { return }
+            DispatchQueue.main.async {
+                guard self.supportsGlance, self.glanceView == nil else { return }
+                self.openGlance()
+            }
+        }
+    }
+
+    private func openGlance() {
+        guard let window, glanceView == nil else { return }
+        consoleFrame = window.frame
+        invalidatePageOperations()
+        retireWebView()
+        let panel = GlanceView()
+        panel.onConsole = { [weak self] in self?.openConsoleFromGlance() }
+        glanceView = panel
+        observedGlance = false
+        window.styleMask.remove(.resizable)
+        window.contentView = panel
+        window.title = "方屿 BlockIsle · 轻量看板"
+        window.setContentSize(panel.fittingSizeForWindow)
+        window.center()
+        emit(["stage": "glance-opened"])
+        refreshGlance()
+        scheduleGlance()
+    }
+
+    private func cancelGlanceRefresh() {
+        glanceRefresh?.invalidate()
+        glanceRefresh = nil
+        glanceRequest = nil
+    }
+
+    private func scheduleGlance() {
+        glanceRefresh?.invalidate()
+        glanceRefresh = nil
+        guard let window, glanceView != nil, !windowClosed, !window.isMiniaturized,
+              window.occlusionState.contains(.visible), !NSApp.isHidden else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshGlance() }
+        }
+        timer.tolerance = 1
+        glanceRefresh = timer
+    }
+
+    private func refreshGlance() {
+        guard glanceView != nil, !windowClosed, !quitting, !finished,
+              !stopInProgress, glanceRequest == nil, let owner = verifiedDaemon else { return }
+        let attempt = UUID()
+        glanceRequest = attempt
+        let session = token
+        DispatchQueue.global(qos: .utility).async {
+            let reply = self.sendDesktopRequest(["action": "desktop.glance", "sessionToken": session],
+                                                identity: owner, receiveSeconds: 3)
+            let snapshot = GlanceSnapshot.decode(reply)
+            DispatchQueue.main.async {
+                guard let panel = self.glanceView, self.glanceRequest == attempt else { return }
+                self.glanceRequest = nil
+                guard !self.windowClosed, !self.quitting, !self.finished, !self.stopInProgress else { return }
+                panel.display(snapshot, animate: false)
+                if snapshot != nil && !self.observedGlance {
+                    self.observedGlance = true
+                    emit(["stage": "glance-ready"])
+                }
+                if self.glanceSmokePending {
+                    self.glanceSmokePending = false
+                    guard snapshot != nil, self.webView == nil else { self.finish(code: 15); return }
+                    emit(["stage": "glance-confirmed", "appKitOnly": true])
+                    self.openConsoleFromGlance()
+                }
+            }
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard glanceView != nil else { return }
+        let wasPolling = glanceRefresh != nil
+        scheduleGlance()
+        if !wasPolling, glanceRefresh != nil { refreshGlance() }
+    }
+
+    private func openConsoleFromGlance() {
+        guard let window, glanceView != nil, !windowClosed, !stopInProgress, !quitting,
+              !window.isMiniaturized, window.isVisible else { return }
+        cancelGlanceRefresh()
+        glanceView?.onConsole = nil
+        glanceView = nil
+        window.title = "方屿 BlockIsle"
+        window.styleMask.insert(.resizable)
+        if let frame = consoleFrame { window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true) }
+        consoleFrame = nil
+        token = ""
+        // Reverify the exact daemon and re-read its session before attaching a
+        // fresh web view. This transition isn't a WebContent process crash.
+        recovery = ConsoleRecoveryPolicy()
+        recovery.contentLost()
+        returningFromGlance = true
+        beginRecovery()
+    }
+
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         emit(["stage": "shell-start", "dataDir": dataDir, "smoke": isSmoke])
         guard acquireSingleInstanceLock() else {
@@ -644,7 +777,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return start != identity.start
     }
 
-    private func sendDesktopRequest(_ payload: [String: Any], identity: DaemonIdentity?) -> [String: Any] {
+    private func sendDesktopRequest(_ payload: [String: Any], identity: DaemonIdentity?, receiveSeconds: Int = 65) -> [String: Any] {
         let unverified: [String: Any] = ["ok": false, "reason": "desktop-ownership-unverified"]
         let unavailable: [String: Any] = ["ok": false, "reason": "desktop-ipc-unavailable"]
         guard let identity, let current = readDaemonIdentity(), current["pid"] as? Int == Int(identity.pid),
@@ -667,7 +800,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         guard fd >= 0 else { return unavailable }
         defer { close(fd) }
         var enabled: Int32 = 1
-        var receiveTimeout = timeval(tv_sec: 65, tv_usec: 0)
+        var receiveTimeout = timeval(tv_sec: receiveSeconds, tv_usec: 0)
         var sendTimeout = timeval(tv_sec: 3, tv_usec: 0)
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0,
               setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout.size(ofValue: receiveTimeout))) == 0,
@@ -1527,6 +1660,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleGlance(_:)) {
+            menuItem.title = glanceView == nil ? "切换到轻量看板…" : "打开控制台"
+            return supportsGlance
+        }
         guard let key = menuItem.representedObject as? String, let action = InstanceMenuAction(rawValue: key) else { return false }
         return activeInstanceMenuContext?.actions.contains(action) == true
     }
@@ -1729,11 +1866,17 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
     func windowWillClose(_ notification: Notification) {
         windowClosed = true
+        cancelGlanceRefresh()
         suspendRecovery()
         invalidatePageOperations()
     }
 
-    func windowDidDeminiaturize(_ notification: Notification) { beginRecovery() }
+    func windowDidMiniaturize(_ notification: Notification) { cancelGlanceRefresh() }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if glanceView != nil { refreshGlance(); scheduleGlance() }
+        else { beginRecovery() }
+    }
 
     private func makeWebView() -> WKWebView {
         pageLifetime = ConsolePageLifetime()
@@ -1757,7 +1900,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func loadUI() {
-        let web = makeWebView()
+        let smokeGlance = isSmoke && env["MC001_SHELL_SMOKE_GLANCE"] == "1"
+        let startInGlance = attachedVersionLabel == nil && verifiedDaemon != nil &&
+            (smokeGlance || (!isSmoke && UserDefaults.standard.bool(forKey: GlanceView.preference)))
+        glanceSmokePending = smokeGlance
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1767,13 +1913,14 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.title = attachedVersionLabel.map { "方屿 BlockIsle · \($0)" } ?? "方屿 BlockIsle"
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = web
         window.center()
-        window.makeKeyAndOrderFront(nil)
         self.window = window
+        if startInGlance { openGlance() }
+        else { window.contentView = makeWebView() }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: !isSmoke)
-
-        _ = loadConsole(web)
+        if let webView { _ = loadConsole(webView) }
+        else { scheduleGlance() }
     }
 
     private func loadConsole(_ web: WKWebView) -> WKNavigation? {
@@ -1798,7 +1945,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         app.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        beginRecovery()
+        if glanceView != nil { refreshGlance(); scheduleGlance() }
+        else { beginRecovery() }
     }
 
     @MainActor
@@ -2142,6 +2290,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         if case .loading(let attempt) = recovery.phase {
             guard navigation === recoveryNavigation, recoveryCommitted else { return }
             recovery.completed(attempt)
+            if returningFromGlance {
+                returningFromGlance = false
+                recovery = ConsoleRecoveryPolicy()
+                emit(["stage": "glance-returned"])
+            }
             recoveryNavigation = nil
             recoveryCommitted = false
             emit(["stage": "webview-recovered"])
@@ -2150,7 +2303,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             recovered = false
         }
         emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
-        guard isSmoke, !recovered else { return }
+        guard isSmoke, !recovered || env["MC001_SHELL_SMOKE_GLANCE"] == "1" else { return }
         if let instance = env["MC001_SHELL_SMOKE_BACKUP_INSTANCE"], UUID(uuidString: instance) != nil,
            let backup = env["MC001_SHELL_SMOKE_BACKUP_ID"], UUID(uuidString: backup) != nil {
             Task { @MainActor in
@@ -2439,6 +2592,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(shell.makeInstanceMenu())
 
         let window = group("窗口")
+        let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
+        glance.target = shell
+        window.addItem(.separator())
         window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

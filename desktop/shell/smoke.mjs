@@ -82,6 +82,23 @@ if (!sa.some((s) => s.stage === "smoke-check" && s.eulaBridge === true)) fail("n
 log(JSON.stringify({ stage: "desktop-eula-bridge", registered: true }));
 safeRemove(dataA, "mc001-smoke-data-");
 
+// Start directly in a verified native dashboard and return through a new
+// health/owner check. This uses its own data directory and no saved preference.
+const dataGlance = fs.mkdtempSync(path.join(os.tmpdir(), "blockisle-glance-data-"));
+const glance = await run(bin, dataGlance, { MC001_SHELL_SMOKE_GLANCE: "1" });
+const ga = stages(glance.out);
+const names = ga.map(s => s.stage);
+const started = names.indexOf("glance-opened");
+const confirmed = names.indexOf("glance-confirmed");
+const loaded = names.indexOf("webview-load");
+const returned = names.indexOf("glance-returned");
+if (glance.code !== 0 || started < 0 || confirmed <= started || !ga[confirmed].appKitOnly ||
+    loaded <= confirmed || returned <= loaded || !ga.some(s => s.stage === "smoke-check" && s.eulaBridge === true)) {
+  fail("native glance and return to authenticated console failed: " + names.join(" "));
+}
+log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, returned: true }));
+safeRemove(dataGlance, "blockisle-glance-data-");
+
 // A2) Only modify our temporary copy. Even a valid environment override must
 // not allow a corrupt or symlinked bundled runtime to spawn a daemon.
 const bundled = path.join(copyApp, "Contents/Resources/runtime/node");

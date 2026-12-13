@@ -70,7 +70,7 @@ npm run build --prefix frontend
 mkdir -p "$build_dir"
 /usr/bin/xcrun swiftc -O -swift-version 5 -target "$arch-apple-macosx13.0" \
   -sdk "$(/usr/bin/xcrun --sdk macosx --show-sdk-path)" -framework AppKit -framework WebKit \
-  "$shell_dir/MC001Shell.swift" "$shell_dir/ReleaseUpdate.swift" "$shell_dir/UpdatePanel.swift" -o "$shell_bin"
+  "$shell_dir/MC001Shell.swift" "$shell_dir/ReleaseUpdate.swift" "$shell_dir/UpdatePanel.swift" "$shell_dir/GlanceView.swift" -o "$shell_bin"
 
 git ls-files -z -- backend | LC_ALL=C sort -z | xargs -0 shasum -a 256 > "$scratch/backend.sha256"
 MC001_BACKEND_CANONICAL="$(shasum -a 256 "$scratch/backend.sha256" | cut -d' ' -f1)"
