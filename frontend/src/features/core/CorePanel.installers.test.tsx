@@ -196,3 +196,30 @@ it("does not guess that an unexplained installer exit was caused by the network"
   expect(reason).not.toHaveTextContent(/网络|退出码/);
   expect(run).toBeDisabled();
 });
+
+it.each(["forge", "neoforge"] as const)("shows the current %s library separately from aggregate bytes and drops counts on verification", async source => {
+  const user = userEvent.setup();
+  const { installCore, getOperation } = setup(executablePlan(source));
+  const running = { id: "job", instanceId: "fixture-a", kind: installKind, state: "running" };
+  const counts = { done: 1048576, bytes: 1048576, total: 4194304, attempt: 2, libraryIndex: 7, libraryCount: 12 };
+  installCore.mockResolvedValueOnce({ operation: { ...running, progress: { phase: "downloading", ...counts } } });
+  getOperation.mockResolvedValueOnce({ operation: { ...running, progress: { phase: "checking-libraries", ...counts } } });
+  await user.click(planButton());
+  const run = await runButton();
+  await user.click(trust());
+  await user.click(run);
+  const bar = screen.getByRole("progressbar", { name: "启动依赖已处理字节" });
+  expect(bar).toHaveAttribute("max", "4194304");
+  expect(bar).toHaveAttribute("value", "1048576");
+  const status = screen.getByText(/正在准备启动依赖/);
+  expect(status).toHaveTextContent("第 7 / 12 项");
+  expect(status).toHaveTextContent("第 2 次尝试");
+  expect(status).toHaveTextContent("25% · 1.0 MiB / 4.0 MiB");
+  expect(status).not.toHaveTextContent("Mojang");
+  expect(screen.getByText(/可在本地复用/)).toBeVisible();
+  const checked = await screen.findByText(/正在校验依赖和启动文件/, {}, { timeout: 2000 });
+  expect(checked).not.toHaveTextContent(/%|MiB|次尝试|第 7/);
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  expect(installCore).toHaveBeenCalledOnce();
+  expect(run).toBeDisabled();
+});
