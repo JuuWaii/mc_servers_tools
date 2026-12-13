@@ -2384,6 +2384,7 @@ func authInjectionJS(token: String, port: Int) -> String {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
+    @MainActor private lazy var updates = UpdatePanel()
     func applicationDidFinishLaunching(_ notification: Notification) {
         shell.applicationDidFinishLaunching(notification)
         buildMenu()
@@ -2407,7 +2408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let app = group("方屿 BlockIsle")
         app.addItem(withTitle: "关于方屿 BlockIsle", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(withTitle: "查看最新版本…", action: #selector(showReleases), keyEquivalent: "").target = self
+        app.addItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏方屿", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = app.addItem(withTitle: "隐藏其他应用", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -2446,18 +2447,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func showGuide() { visitProject("#readme") }
     @objc private func showIssues() { visitProject("/issues") }
-    @objc private func showReleases() { visitProject("/releases/latest") }
+    @MainActor @objc private func checkForUpdates() { updates.show() }
 
     @objc private func stopServiceAndQuit() {
         shell.requestStopAndQuit()
     }
 }
 
-let application = NSApplication.shared
-application.setActivationPolicy(.regular)
-let delegate = AppDelegate()
-application.delegate = delegate
-application.run()
+@main
+enum BlockIsleDesktop {
+    @MainActor static func main() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.regular)
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
+    }
+}
 
 // Snapshot the directory selected in NSOpenPanel. Descriptor-relative opens keep
 // child lookups inside directory handles even if the source is renamed during a copy.
