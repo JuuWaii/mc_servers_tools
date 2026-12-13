@@ -57,6 +57,8 @@
 | 下载 Java、服务端和整合包 | 从右上角的[下载中心](docs/DOWNLOADS.md)看速度曲线、设置总限速、暂停或恢复队列。支持的文件可用 1、2 或 4 个连接下载，空闲连接会分担慢速尾段。 |
 | 找模组和插件 | 从资源市场浏览，或在「组件」按当前核心与游戏版本筛选。可用中文和原字段名对照编辑[插件设置](docs/PLUGIN_SETTINGS.md)。 |
 | 调整规则、管理玩家 | 在「服务器属性」编辑 `server.properties`，在「玩家与终端」看日志、管理在线玩家或按 Tab 补全命令。 |
+| 游戏中只想看一眼 | 在 Mac 的「窗口」菜单[切换到轻量看板](docs/USER_GUIDE.md#用轻量看板查看本机)，不用一直开着完整控制台。 |
+| 让朋友临时查看在线情况 | 在「设置 → 连接与认证」选定服务器，生成[一次性看板邀请](docs/USER_GUIDE.md#让朋友临时查看状态)。其他设备需已有受信访问路径。 |
 | 保护世界 | 在「存档」手动备份或安排计划，按份数和时间保留，导出、导入或停服恢复世界。 |
 | 发给玩家一套匹配的配置 | 在「玩家客户端」核对版本和模组，[导出客户端包](docs/CLIENT_PACK.md)。包内只有清单，不含游戏本体、世界、账号或服务器地址。 |
 
@@ -66,6 +68,25 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-dark.png">
   <img src="docs/images/download.png" alt="方屿下载中心展示 Java 下载速度、全局限速、四连接与断点进度">
+</picture>
+
+</details>
+
+<details>
+<summary>看看 Mac 轻量看板和手机访客页面</summary>
+
+Mac 上的原生小窗口，使用四台示例服务器展示不同的运行状态。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/glance-dark.png">
+  <img width="544" src="docs/images/glance.png" alt="原生轻量看板，以示例数据展示运行和启停中的四台服务器">
+</picture>
+
+访客在浏览器里看到的页面。下图连接了测试用的 Fabric 服务器。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/watch-dark.png">
+  <img width="310" src="docs/images/watch.png" alt="临时看板在 375 像素宽的浏览器中显示 Fabric 实例和 0 名在线玩家">
 </picture>
 
 </details>

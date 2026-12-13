@@ -7,12 +7,16 @@
 | 要修改的行为 | 从这里开始 | 验证入口 |
 | --- | --- | --- |
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
+| 原生轻量看板、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
+| 访客临时看板与邀请 | [入口和专用 Worker](frontend/src/features/watch)、[授权](backend/auth/watch.js)、[HTTP 约定](docs/WATCH_API.md) | [接口测试](backend/tests/watch-http.test.js)、[独立浏览器](tests/ui/watch.mjs) |
 | 页面、路由、请求与错误反馈 | [应用入口](frontend/src/app/App.tsx)、[功能页面](frontend/src/features)、[API 客户端](frontend/src/api) | 前端 Vitest 与生产构建 |
 | HTTP、授权、数据库、实例进程 | [HTTP 应用](backend/server/app.js)、[会话](backend/auth)、[数据库](backend/db)、[实例运行时](backend/runtime) | [后端测试](backend/tests)与 [HTTP API](docs/API.md) |
 | 下载、导入、已安装组件、世界备份 | [下载来源](backend/sources)、[导入](backend/imports)、[组件](backend/components)、[存档](backend/storage) | [来源测试](tests/sources)、[存储测试](tests/storage) |
 | 插件字段翻译、服务设置与缓存 | [翻译服务](backend/ai)、[插件设置说明](docs/PLUGIN_SETTINGS.md) | [AI 测试](tests/ai)及对应后端与前端用例 |
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
+
+访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板只走已校验的桌面套接字。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
 
 ## 主要修改路径
 
