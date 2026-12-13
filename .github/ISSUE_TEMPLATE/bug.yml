@@ -1,0 +1,39 @@
+name: 报告问题
+description: 说明哪里没有按预期工作，帮助我们重现问题
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里是公开讨论区。请隐去账号、玩家名、外网地址、本机路径、令牌和密钥。请勿附上整个数据目录、存档或完整日志。
+  - type: input
+    id: platform
+    attributes:
+      label: 运行环境
+      description: 方屿版本、macOS 版本和芯片类型。浏览器访问时请补充浏览器名称。
+      placeholder: 方屿 0.3.0，macOS 26，Apple M 系列
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: 游戏环境
+      description: 涉及服务器时请填写核心、游戏版本和 Java 主版本。
+      placeholder: Paper，1.21.4，Java 21
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开……
+        2. 选择……
+        3. 看到……
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 你看到了什么？原本希望发生什么？
+      description: 可附脱敏后的错误码或局部截图。遇到下载问题时请说明来源名称、连接数和大致进度，省略临时下载链接。
+    validations:
+      required: true

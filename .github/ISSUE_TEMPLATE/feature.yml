@@ -1,0 +1,17 @@
+name: 建议新功能
+description: 分享你的开服场景或希望简化的操作
+title: "[建议] "
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你想完成什么？
+      description: 描述现在的操作和遇到的不便。请隐去个人信息、服务器地址及凭据。
+      placeholder: 我在给朋友分发整合包时……
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 你希望方屿怎样帮忙？
+      description: 可以描述理想结果，也可以画一张简图。

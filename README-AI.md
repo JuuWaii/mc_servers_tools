@@ -1,4 +1,4 @@
-# MC-001 开发与 AI 协作指南
+# 方屿 BlockIsle 开发与 AI 协作指南
 
 此文档供在本仓库内定位代码、修改功能和验证改动的开发工具使用。用户操作步骤见[中文使用说明](README.md)。
 
@@ -13,6 +13,14 @@
 | 插件字段翻译、服务设置与缓存 | [翻译服务](backend/ai)、[插件设置说明](docs/PLUGIN_SETTINGS.md) | [AI 测试](tests/ai)及对应后端与前端用例 |
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
+
+## 方屿 0.3 的修改路径
+
+- 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
+- [客户端包](backend/runtime/client-pack) 使用只读检查、来源验证与条件下载。修改导出时同时覆盖服务端专用模组、加载器版本、变更冲突、权限撤销、浏览器下载与 AppKit 保存。详见[客户端说明](docs/CLIENT_PACK.md)。
+- 界面使用「方屿 BlockIsle」。保留 `MC001` 数据路径、环境变量、旧会话协议、旧版本识别和应用标识。图标源文件为 [draw-icon.swift](desktop/shell/draw-icon.swift)。测试名含历史版本号时先确认其用途。
+- [原生组件检查](desktop/shell/native-components.mjs) 遍历所有打包文件。更换依赖后请用 [安装包验证脚本](tests/release/verify-native-package.mjs) 检查两种架构。Apple 芯片上不要用 Intel 版 Node 或 Java 运行测试。跨架构静态检查无法代替目标机器上的执行测试。
+- 开发或发布用的测试资料应位于独立临时目录。浏览器联测可运行 `node tests/ui/blockisle-navigation.mjs /含有playwright-core的工程目录`，需要本机 Chrome 或配置 `MC001_TEST_CHROME`。脚本使用一次性后台和会话。
 
 ## 安装依赖与运行面板
 
@@ -32,9 +40,9 @@ echo "$test_data"
 MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 ```
 
-## 0.2.0 升级验证
+## 从 MC-001 升级
 
-先阅读[停服、离线备份与退回](README.md#从旧版升级或退回)。用独立临时目录运行测试，每套服务独占数据根和端口。不要移除仍在使用的数据库、锁、令牌或世界目录。Mac 的「退出界面」会保留后台，`GET /api/v1/meta` 反映当前后台版本。若版本不同，先在原控制台完整停服，再切换应用。
+先阅读[停服、离线备份与退回](docs/USER_GUIDE.md#从旧版升级或退回)。用独立临时目录运行测试，每套服务独占数据根和端口。不要移除仍在使用的数据库、锁、令牌或世界目录。Mac 的「退出界面」会保留后台，`GET /api/v1/meta` 反映当前后台版本。若版本不同，先在原控制台完整停服，再切换应用。
 
 macOS 壳新建托管后台时在 Node 入口脚本前传入 `--max-semi-space-size=4 --optimize-for-size`。V8 的单个新生代半空间上限为 4 MiB，并优先降低内存占用。进程总内存随负载变化，密集日志等场景可能消耗更多 CPU。接续已有后台及直接运行 CLI 时维持原设置。Minecraft 的 JVM 堆大小仍由实例内存设置控制。
 
@@ -56,7 +64,7 @@ sh tests/run-portable.sh
 
 ### 使用本地应用做串行验收
 
-需要已授权的隔离开服环境。在与应用同一提交的干净检出中准备测试工件，把 `APP` 指向该架构的 `MC-001.app` 绝对路径，保留相邻的 `.manifest.release.json`。每个架构单独执行，避免不同进程争用固定测试端口。
+需要已授权的隔离开服环境。在与应用同一提交的干净检出中准备测试工件，把 `APP` 指向该架构的 `BlockIsle.app` 或 `BlockIsle-Intel.app` 绝对路径，保留相邻的 `.manifest.release.json`。每个架构单独执行，避免不同进程争用固定测试端口。
 
 ```sh
 MC001_PACKAGE_APP="$APP" MC001_MANAGED_MIGRATION_TEST_APP="$APP" \
@@ -94,7 +102,7 @@ node tests/ui/global-library-downloads.mjs "$PLAYWRIGHT_PROJECT" "$(mktemp -d)"
 
 ## 打包与许可
 
-[GitHub Actions 工作流](.github/workflows/macos-installers.yml) 在推送到 main 或手动运行时调用[安装镜像脚本](desktop/shell/build_dmg.sh)。每个架构的产物包含 DMG 和 `SHA256SUMS`。
+[GitHub Actions 工作流](.github/workflows/macos-installers.yml) 在推送到 main 或手动运行时调用[安装镜像脚本](desktop/shell/build_dmg.sh)。每个架构的产物包含 DMG 和 `SHA256SUMS`。在干净、未产生旧打包输出的独立检出中，运行 `bash desktop/shell/build_dmg.sh` 可为本机架构构建安装镜像。文件位于 `desktop/shell/.build/installers/<架构>/`。发布前核对两份安装镜像内的 `BUILD_MANIFEST.json`、原生组件及最终下载的 SHA-256。
 
 如设置 `MC001_NODE_ARCHIVE_DIR`，请放入清单指定的原始 Node 归档。构建会复制后验证 SHA-256，缺失、链接或摘要不符均会失败。未指定目录时，镜像脚本从官方地址下载并进行相同校验。
 
@@ -107,7 +115,7 @@ MC001_RELEASE=1 MC001_CANONICAL_FILE="$canonical_file" bash desktop/shell/build_
 rm -f "$canonical_file"
 ```
 
-arm64 应用输出为 `desktop/shell/.build/MC-001.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE。浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
+arm64 应用输出为 `desktop/shell/.build/BlockIsle.app`。将 `MC001_PACKAGE_APP` 指向待验应用，可运行 `node --test tests/acceptance/round74-packaged-process-gate.test.mjs` 验证包内启动。应用随附 Node、运行依赖许可证和 NOTICE。浏览器端的许可汇编路径为 `/app/LICENSES.txt`。本项目源码尚未指定授权条款。
 
 ## 实例首启与运行状态
 

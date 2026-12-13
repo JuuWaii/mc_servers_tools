@@ -1,4 +1,4 @@
-# MC-001 HTTP API 参考（v1）
+# 方屿 BlockIsle HTTP API 参考（v1）
 
 - 版本前缀：`/api/v1`。破坏性变更升 `/api/v2`；响应头 `X-Api-Version: 1`。
 - 传输：HTTPS（远端，经 TLS/反代）或 `http://127.0.0.1:<高位端口>`（本机默认）。默认只绑定 loopback。批量停止从 macOS 应用菜单发起。旧 HTTP 端点 `POST /api/v1/admin/shutdown` 向已认证客户端返回 `403 DESKTOP_CONTROL_REQUIRED`。
@@ -303,12 +303,31 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 
 Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。桌面壳取得并核对文件身份后调用 Finder。HTTP 只返回相对位置，常规浏览器不提供 Finder 操作。
 
+### 玩家客户端包
+
+两个 GET 均需要 read、operate 和该实例的访问权，结果返回前会再次检查权限。实例 ID 为小写 UUID。详情见[支持范围及隐私说明](CLIENT_PACK.md)。
+
+| 路径 | 响应 |
+| --- | --- |
+| `/api/v1/instances/{id}/client-pack` | 读取生成计划。先判断 `ready`，不满足条件时展示 `code` 和 `message`。就绪时使用 `versionId` 关联稍后的下载。 |
+| `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
+
+### 下载中心
+
+| 方法 | 路径 | 要求及响应 |
+| --- | --- | --- |
+| GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`resumable`、`parallelism`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
+| PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文 `{"parallelism":2}`，可选 1、2、4。返回持久化的连接偏好。 |
+| POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
+
+`id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为字节每秒，`eta` 为秒，无可靠估计时为 `null`。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
+
 ### 跟踪下载和安装
 
 1. 全局库分别使用 `core.library.download` 和 `runtime.library.install`，`instanceId` 为 `null`。实例内官方 Java 使用 `runtime.provision`，普通核心使用 `core.install`。收到 202 后，请保存任务 ID，查询同一任务并核对类型及实例。全局库任务不通过公共事件流广播。
 2. 全局提交响应丢失时，重新 GET 对应的 `/sources/core-library` 或 `/runtimes/library`。其中的 `operationId` 表示当前全局活动任务，可能来自另一窗口。若没有活动任务，请按版本和校验值核对库中记录。已知 ID 时以原任务结果为准。避免自动重发安装请求。
 3. `progress.phase=download` 时查看 `bytes` 或 `done`，单位为字节。`total` 缺失或为零表示未知。可选 `attempt` 从 1 开始，表示连接次数。服务器忽略 Range 时可能重新从零接收。字节齐全后仍需完成校验和提交。仅 `succeeded` 表示成功，全局核心和 Java 的结果分别提供 `result.sha256` 和 `result.runtimeId`。
-4. 0.2.0 中这两类全局下载及对应的普通实例下载使用 60 秒正文空闲超时。官方 Java 每净增加至少 1 MiB 可重置连续停滞计数，连续三次无足够进展或累计 24 次尝试后停止重连。网络、超时、空间及校验失败分别检查 `JAVA_DOWNLOAD_NETWORK`、`JAVA_DOWNLOAD_TIMEOUT`、`JAVA_DISK_FULL` 和 `JAVA_ADOPTIUM_CHECKSUM_MISMATCH`。核心缓存校验失败使用 `CORE_LIBRARY_CHECKSUM_FAILED`。断点仅在同一次运行中的下载内复用。
+4. 网络、超时、空间及校验失败分别检查 `JAVA_DOWNLOAD_NETWORK`、`JAVA_DOWNLOAD_TIMEOUT`、`JAVA_DISK_FULL` 和 `JAVA_ADOPTIUM_CHECKSUM_MISMATCH`。核心缓存校验失败使用 `CORE_LIBRARY_CHECKSUM_FAILED`。对允许分段的文件，后台重启后从原入口重新授权匹配请求时可以复用已落盘区间。
 
 ### 操作/任务
 
