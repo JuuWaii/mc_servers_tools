@@ -11,6 +11,7 @@ import { ERRORS } from '../core/errors.js';
 import { requiredJavaMajor } from './java-service.js';
 import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { isPortAvailable } from './isolation.js';
+import { reserveTrialPort } from './migration-trial-port.js';
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
 import { summarizeManagedGenerationTree } from './generation-managed-baseline-envelope.js';
 
@@ -207,17 +208,17 @@ export class MigrationService {
     const binding = this.bindings.activeForInstance(instanceId);
     if (!binding) throw ERRORS.JAVA_BINDING_REQUIRED();
 
-    // Independent trial port (never the instance's real port, never a shared
-    // service port); the candidate gets its own server.properties.
-    let port = null;
-    for (let candidatePort = 40000; candidatePort < 40100; candidatePort++) {
-      if (await isPortAvailable(candidatePort)) {
-        port = candidatePort;
-        break;
-      }
-    }
-    if (port === null) throw ERRORS.CONFLICT('没有可用的独立试运行端口（40000-40099）');
     assertNativeJavaBinding(binding);
+    const lease = await reserveTrialPort();
+    try {
+      return await this.#runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease });
+    } finally {
+      await lease.release();
+    }
+  }
+
+  async #runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease }) {
+    const { port } = lease;
     const candidateProps = path.join(migration.candidateDir, 'server.properties');
     const propsFd=fs.openSync(candidateProps,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
     try{
@@ -232,6 +233,7 @@ export class MigrationService {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: false,
     });
+    lease.track(child);
     const pid = child.pid;
     const startText = readStartText(pid);
     const startedAt = Date.now();
