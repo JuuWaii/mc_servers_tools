@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmod, link, lstat, mkdtemp, readFile, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ERRORS } from '../../../backend/core/errors.js';
+import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
+import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
+import { checkpointDescription } from '../../../backend/sources/transfer-checkpoint.mjs';
+import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
+import { fixture, waitFor, MiB, url, data, digest } from '../transfer-fixture.mjs';
+
+const TTL = 24 * 3600_000;
+const total = 8 * MiB;
+const conflict = { code: 'CONFLICT', status: 409 };
+const allow = () => {};
+const key = () => randomBytes(32).toString('hex');
+const legacy = (size = total, next = 3) => ({ size, tag: '"privateETag"', parts: [{ start: 0, next, end: size }] });
+const paths = (center, name) => ({
+  part: join(center.store.root, name + '.part'), json: join(center.store.root, name + '.json'),
+});
+async function setup(t) {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-inactive-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const center = new TransferCenter(root);
+  await center.initialize();
+  return center;
+}
+async function pair(center, saved = legacy(), name = key(), body = 'abc') {
+  const { part, json } = paths(center, name);
+  await writeFile(part, body, { mode: 0o600 });
+  await writeFile(json, JSON.stringify(saved), { mode: 0o600 });
+  return { name, part, json };
+}
+const items = async center => (await center.listPartials()).items;
+
+test('legacy sparse ranges report only written islands, with stable opaque IDs and no effect on mtime or preferences', async t => {
+  const center = await setup(t);
+  await center.configure({ gameLimitKiBps: 768 });
+  const saved = legacy();
+  saved.parts = [{ start: 0, next: 3, end: MiB }, { start: MiB, next: MiB + 2, end: total }];
+  const entry = await pair(center, saved);
+  await truncate(entry.part, MiB + 2);
+  const before = await lstat(entry.json);
+  const { items: first, sampledAtMs } = await center.listPartials();
+  assert.equal(first.length, 1);
+  const [{ id }] = first;
+  const lastWriteMs = Math.floor(before.mtimeMs);
+  assert.match(id, /^[a-f0-9]{64}$/);
+  assert.notEqual(id, entry.name);
+  assert.ok(sampledAtMs >= lastWriteMs && sampledAtMs <= Date.now());
+  assert.deepEqual(first, [{ id, kind: null, label: null, bytes: 5, total, lastWriteMs, expiresAtMs: lastWriteMs + TTL }]);
+  assert.deepEqual(await items(center), first);
+  assert.equal((await lstat(entry.json)).mtimeMs, before.mtimeMs);
+  for (const bad of [null, '', id.toUpperCase(), '../' + id, id.slice(1), id + '.part', [id], 1]) {
+    await assert.rejects(center.removePartial(bad, allow), { status: 400, code: 'BAD_REQUEST' });
+  }
+  await assert.rejects(center.removePartial(entry.name, allow), conflict);
+  assert.deepEqual(await center.removePartial(id, allow), { removed: true });
+  await assert.rejects(center.removePartial(id, allow), conflict);
+  assert.deepEqual(await items(center), []);
+  assert.deepEqual(await readdir(center.store.root), ['preferences.json']);
+});
+
+test('a paused or queued file is not disposable; restart lists it but only a new matching operation resumes', async t => {
+  const f = await fixture(t, { size: data.length, delay: 2 });
+  const owner = 'private-instance';
+  const file = f.task(f.center, 'core.install', owner);
+  const first = assert.rejects(file.start({ displayName: 'Private Name.jar' }), { code: 'CANCELED' });
+  await waitFor(() => file.view().bytes >= 196608);
+  file.control('pause');
+  await waitFor(async () => (await f.leftovers()).length === 2);
+  assert.deepEqual(await items(f.center), []);
+  await f.center.store.sweep();
+  assert.equal((await f.leftovers()).length, 2);
+  f.center.closing = true;
+  file.op.controller.abort();
+  await first;
+  const written = file.view().bytes;
+  const [previous] = await items(f.center);
+  const joined = f.requests.length;
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  const [saved] = await items(next);
+  assert.notEqual(saved.id, previous.id);
+  await assert.rejects(next.removePartial(previous.id, allow), conflict);
+  assert.equal(saved.kind, 'core.install');
+  assert.equal(saved.label, null);
+  assert.equal(saved.bytes, written);
+  const name = rangeKey(url, file.options, ['core.install', owner]);
+  assert.doesNotMatch(await readFile(paths(next, name).json, 'utf8'), /Private|private|https|mojang|op-/);
+  assert.doesNotMatch(JSON.stringify(saved), /private|release1|https|Name|jar|op-/i);
+  assert.equal(f.requests.length, joined);
+  assert.deepEqual(next.list(), []);
+  const resumed = f.task(next, 'core.install', owner);
+  const signal = new AbortController().signal;
+  await next.acquire(signal);
+  await next.acquire(signal);
+  const done = resumed.start();
+  await waitFor(() => resumed.view().state === 'queued');
+  assert.deepEqual(await items(next), []);
+  await assert.rejects(next.removePartial(saved.id, allow), conflict);
+  assert.equal(f.requests.length, joined);
+  next.release();
+  next.release();
+  await waitFor(() => resumed.view().bytes > written);
+  assert.deepEqual(await items(next), []);
+  await assert.rejects(next.removePartial(saved.id, allow), conflict);
+  const result = await done;
+  assert.equal(result.resumedFrom, written);
+  assert.ok(f.requests.slice(joined).every(req => req.start > 0 && req.guard === '"release1"'));
+  assert.equal(digest(await readFile(resumed.dest)), f.sha256);
+  assert.deepEqual(await items(next), []);
+  assert.deepEqual(await f.leftovers(), []);
+  t.diagnostic(JSON.stringify({ written, resumed: result.resumedFrom, requestsBefore: joined, requestsAfter: f.requests.length }));
+});
+
+test('Temurin labels come only from a matching public release; no original URL, name or private identifier survives', async t => {
+  const f = await fixture(t, { delay: 2 });
+  const kind = 'runtime.provision';
+  const label = 'Temurin 21.0.13.1+2-LTS';
+  const asset = 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/private-name.tar.gz';
+  const file = f.task(f.center, kind, 'private-instance');
+  const transfer = assert.rejects(downloadWithRetries(asset, { ...file.options, displayName: label,
+    allowedHosts: ['github.com'] }), { code: 'CANCELED' });
+  await waitFor(() => file.view().bytes >= 65536);
+  f.center.closing = true;
+  file.op.controller.abort();
+  await transfer;
+  const metadata = await f.center.store.read((await f.leftovers()).find(name => name.endsWith('.json')));
+  assert.deepEqual(Object.keys(metadata).sort(), ['kind', 'label', 'parts', 'size', 'tag']);
+  assert.doesNotMatch(JSON.stringify(metadata), /private|github|https|op-/);
+  const [saved] = await items(f.center);
+  assert.equal(saved.kind, kind);
+  assert.equal(saved.label, label);
+  assert.doesNotMatch(JSON.stringify(saved), /release1|github|private|https/);
+  for (const other of [asset.replace('github.com', 'github.com.example'), url, asset.replace('21-binaries', '17-binaries'),
+    asset.replace('jdk-21', 'jdk-25'), asset + '?signature=value', asset.replace('private-name', '../../account')]) {
+    assert.deepEqual(checkpointDescription(kind, other, label), { kind });
+  }
+  assert.deepEqual(checkpointDescription('components.install', asset, label), { kind: 'components.install' });
+  assert.deepEqual(checkpointDescription('unknown', asset, label), {});
+  for (const privateName of ['username', label + ' secret', label + '/some/file', label + '\n', 'Temurin 21.0.13.1+22222222']) {
+    assert.deepEqual(checkpointDescription(kind, asset, privateName), { kind });
+  }
+});
+
+test('malformed, empty, complete, orphaned, oversized, linked, invalid-mode or expired files are never listed or cleaned by GET', async t => {
+  const center = await setup(t);
+  const base = legacy();
+  for (const saved of [null, 1, {}, legacy(total, 0), legacy(3), legacy(total, 4), legacy(total, 0.5),
+    legacy(Number.MAX_SAFE_INTEGER + 1), legacy(2 ** 31), { ...base, tag: 'W/"weak"' },
+    { ...base, parts: [null] }, { ...base, parts: [{ start: 1, next: 2, end: total }] },
+    { ...base, parts: [{ start: 0, next: 1, end: 2 }, { start: 1, next: 2, end: total }] },
+    { ...base, parts: [{ start: 0, next: 1, end: total - 1 }] }, { ...base, parts: Array(17).fill(base.parts[0]) },
+    { ...base, path: '/some/file' }]) await pair(center, saved);
+  const complete = await pair(center, legacy(total, total));
+  await truncate(complete.part, total);
+  const beyond = await pair(center);
+  await truncate(beyond.part, total + 1);
+  const big = await pair(center);
+  await writeFile(big.json, ' '.repeat(4097));
+  const readonly = await pair(center);
+  await chmod(readonly.part, 0o400);
+  const bad = await pair(center);
+  await writeFile(bad.json, '{');
+  const expired = await pair(center);
+  await utimes(expired.json, 1, 1);
+  await writeFile(paths(center, key()).part, 'unpaired');
+  await writeFile(paths(center, key()).json, JSON.stringify(base), { mode: 0o600 });
+  await writeFile(join(center.store.root, '.write-' + 'a'.repeat(36)), 'unpaired');
+  const target = join(center.store.root, 'user-file');
+  await writeFile(target, 'abc', { mode: 0o600 });
+  for (const field of ['json', 'part']) {
+    const unsafe = await pair(center);
+    await chmod(unsafe[field], 0o644);
+    for (const attach of [link, symlink]) {
+      const victim = await pair(center);
+      await rm(victim[field]);
+      await attach(target, victim[field]);
+    }
+  }
+  const files = await readdir(center.store.root);
+  assert.deepEqual(await items(center), []);
+  assert.deepEqual(await readdir(center.store.root), files);
+  assert.equal(await readFile(target, 'utf8'), 'abc');
+});
+
+test('updated leases and identical atomic republishes invalidate older IDs; a verifying task stays hidden', async t => {
+  const f = await fixture(t);
+  const file = f.task();
+  const task = transferFor(file.op.controller.signal);
+  const name = rangeKey(url, file.options, ['core.install', 'A']);
+  const original = legacy(f.size);
+  await pair(f.center, original, name);
+  const [old] = await items(f.center);
+  const slot = await f.center.store.reserve(name);
+  await slot.checkpoint(original);
+  slot.release();
+  const [updated] = await items(f.center);
+  assert.notEqual(old.id, updated.id);
+  await assert.rejects(f.center.removePartial(old.id, allow), conflict);
+  await task.run(f.size, name, async (_, active) => {
+    active.status = 'verifying';
+    slot.release(); // stale releases cannot drop someone else's reservation
+    await assert.rejects(slot.clear(), { code: 'PARTIAL_INVALID' });
+    await assert.rejects(slot.checkpoint(legacy()), { code: 'PARTIAL_INVALID' });
+    assert.deepEqual(await items(f.center), []);
+    await assert.rejects(f.center.removePartial(updated.id, allow), conflict);
+    return { size: f.size };
+  });
+  const [again] = await items(f.center);
+  await writeFile(paths(f.center, name).part, 'xyz');
+  await assert.rejects(f.center.removePartial(again.id, allow), conflict);
+  const [latest] = await items(f.center);
+  const removals = await Promise.allSettled([f.center.removePartial(latest.id, allow), f.center.removePartial(latest.id, allow)]);
+  assert.equal(removals.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(removals.find(r => r.status === 'rejected').reason.status, 409);
+  assert.equal(f.requests.length, 0);
+});
+
+test('a pending reservation wins at the final authorization boundary without dropping progress', async t => {
+  const center = await setup(t);
+  const { name, part } = await pair(center);
+  const [item] = await items(center);
+  let pending;
+  await assert.rejects(center.removePartial(item.id, () => { pending = center.store.reserve(name); }), conflict);
+  const owner = await pending;
+  assert.ok(owner);
+  assert.deepEqual(await items(center), []);
+  await center.store.sweep();
+  assert.equal(await readFile(part, 'utf8'), 'abc');
+  owner.release();
+  assert.equal((await items(center)).length, 1);
+});
+
+test('no writes after authorization failure, including loss between the two file removals, or expiry at commit', async t => {
+  const center = await setup(t);
+  const { part, json } = await pair(center);
+  const [item] = await items(center);
+  const revoked = { status: 403, code: 'FORBIDDEN' };
+  await assert.rejects(center.removePartial(item.id), revoked);
+  await assert.rejects(center.removePartial(item.id, () => { throw ERRORS.FORBIDDEN(); }), revoked);
+  await assert.rejects(center.removePartial(item.id, () => false), revoked);
+  await assert.rejects(center.removePartial(item.id, async () => { throw ERRORS.FORBIDDEN(); }), revoked);
+  const now = t.mock.method(Date, 'now', Date.now);
+  await assert.rejects(center.removePartial(item.id, () => { now.mock.mockImplementation(() => item.expiresAtMs); }), conflict);
+  now.mock.restore();
+  assert.equal(await readFile(part, 'utf8'), 'abc');
+  let calls = 0;
+  await assert.rejects(center.removePartial(item.id, () => {
+    if (++calls === 2) throw ERRORS.FORBIDDEN();
+  }), revoked);
+  assert.equal(calls, 2);
+  await assert.rejects(lstat(part), { code: 'ENOENT' });
+  assert.ok((await lstat(json)).isFile());
+  assert.deepEqual(await items(center), []);
+  await center.store.sweep();
+  assert.deepEqual(await readdir(center.store.root), []);
+});
+
+for (const swap of ['part', 'json', 'symlink', 'hardlink', 'directory']) {
+  test('final identity check rejects a switched ' + swap + ' and preserves the original and replacement', async t => {
+    const center = await setup(t);
+    const { part, json } = await pair(center);
+    const [item] = await items(center);
+    const other = join(center.store.root, '..', 'outside');
+    await writeFile(other, 'abc', { mode: 0o600 });
+    await assert.rejects(center.removePartial(item.id, () => {
+      if (swap === 'directory') {
+        renameSync(center.store.root, center.store.root + '.original');
+        mkdirSync(center.store.root, { mode: 0o700 });
+        writeFileSync(part, 'abc', { mode: 0o600 });
+        writeFileSync(json, JSON.stringify(legacy()), { mode: 0o600 });
+      } else {
+        const path = swap === 'json' ? json : part;
+        renameSync(path, path + '.original');
+        if (swap === 'symlink') symlinkSync(other, path);
+        else if (swap === 'hardlink') linkSync(other, path);
+        else writeFileSync(path, swap === 'json' ? JSON.stringify(legacy()) : 'abc', { mode: 0o600 });
+      }
+    }), conflict);
+    assert.equal(await readFile(other, 'utf8'), 'abc');
+    assert.equal(await readFile(part, 'utf8'), 'abc');
+    assert.equal(await readFile(json, 'utf8'), JSON.stringify(legacy()));
+    if (swap === 'directory') await assert.rejects(center.listPartials(), conflict);
+    else assert.ok((await lstat((swap === 'json' ? json : part) + '.original')).isFile());
+  });
+}
+
+test('inventory observes the same 32-entry and 1 GiB retention order without triggering a sweep', async t => {
+  for (const mode of ['count', 'bytes']) {
+    const center = await setup(t);
+    const n = mode === 'count' ? 33 : 2;
+    const size = mode === 'count' ? total : 800 * MiB;
+    const now = Date.now();
+    for (let i = 0; i < n; i++) {
+      const { part, json } = await pair(center, legacy(size));
+      if (mode === 'bytes') await truncate(part, 600 * MiB);
+      const at = new Date(now - 10000 - i * 2000);
+      for (const path of [part, json]) await utimes(path, at, at);
+    }
+    const expected = await items(center);
+    assert.equal(expected.length, n - 1);
+    assert.equal((await readdir(center.store.root)).length, 2 * n);
+    await center.store.sweep();
+    assert.deepEqual(await items(center), expected);
+    assert.equal((await readdir(center.store.root)).length, 2 * (n - 1));
+  }
+});
+
+test('read-only inventory never recreates a missing directory or follows a substituted one', async t => {
+  const center = await setup(t);
+  const { root } = center.store;
+  await pair(center);
+  const [saved] = await items(center);
+  const old = root + '.moved';
+  renameSync(root, old);
+  await assert.rejects(center.listPartials(), conflict);
+  await assert.rejects(center.removePartial(saved.id, allow), conflict);
+  await assert.rejects(lstat(root), { code: 'ENOENT' });
+  await symlink(old, root);
+  await assert.rejects(center.listPartials(), conflict);
+  await assert.rejects(center.removePartial(saved.id, allow), conflict);
+  assert.equal((await readdir(old)).length, 2);
+});
+
+test('untrusted checkpoint descriptions and filenames cannot become public labels or path selectors', async t => {
+  const center = await setup(t);
+  await pair(center, { ...legacy(), kind: 'runtime.provision', label: 'account-identifier' });
+  await pair(center, { ...legacy(), kind: 'core.install', label: 'Temurin 21.0.13+2-LTS' });
+  await pair(center, { ...legacy(), kind: 'private-kind', label: 'private-name' });
+  const entries = await items(center);
+  assert.equal(entries.length, 3);
+  assert.ok(entries.every(item => item.label === null));
+  assert.deepEqual(new Set(entries.map(item => item.kind)), new Set([null, 'runtime.provision', 'core.install']));
+  assert.doesNotMatch(JSON.stringify(entries), /private|identifier|Temurin|ETag/);
+});
+
+test('a competing sweep or a new payload before metadata removal fails closed', async t => {
+  const center = await setup(t);
+  const { part, json } = await pair(center);
+  const [item] = await items(center);
+  let sweeping;
+  await assert.rejects(center.removePartial(item.id, () => { sweeping = center.store.sweep(); }), conflict);
+  await sweeping;
+  assert.deepEqual(await items(center), [item]);
+  let calls = 0;
+  await assert.rejects(center.removePartial(item.id, () => {
+    if (++calls === 2) writeFileSync(part, 'new', { mode: 0o600, flag: 'wx' });
+  }), conflict);
+  assert.equal(await readFile(part, 'utf8'), 'new');
+  assert.equal(await readFile(json, 'utf8'), JSON.stringify(legacy()));
+  assert.notEqual((await items(center))[0].id, item.id);
+});
