@@ -77,7 +77,7 @@ class Task {
       eta: this.total > this.bytes && speed > 0 ? Math.ceil((this.total - this.bytes) / speed) : null,
       connections: state === 'downloading' ? this.connections : 0,
       resumedBytes: this.resumedBytes, fallback: this.fallback,
-      cancellable, pausable, resumable: Boolean(this.reservation) };
+      cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
   }
 
   control(action) {

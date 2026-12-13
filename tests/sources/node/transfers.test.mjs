@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, readdir, symlink, writeFile, stat, utimes } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { JavaProvisioner } from '../../../backend/runtime/java-provisioner.js';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
 import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
@@ -33,7 +34,7 @@ async function waitFor(condition) {
 // not URL validation, range handling, the transfer queue or file I/O.
 async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'blockisle-ranges-'));
-  const body = data.subarray(0, size);
+  const body = size > data.length ? Buffer.alloc(size, data) : data.subarray(0, size);
   const sha256 = digest(body);
   const requests = [];
   let active = 0;
@@ -47,7 +48,7 @@ async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0 }
     const partial = match && !behavior.full;
     const start = partial ? Number(match[1]) : 0;
     const end = partial && match[2] ? Number(match[2]) + 1 : size;
-    requests.push({ range, guard: req.headers['if-range'], start, end });
+    requests.push({ range, guard: req.headers['if-range'], start, end, active });
     if (behavior.status) {
       res.writeHead(behavior.status, { 'retry-after': behavior.after ?? '0' });
       res.end();
@@ -73,7 +74,7 @@ async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0 }
           res.once('drain', drain).once('close', close);
         })) return;
       }
-      if (delay || behavior.cut) await sleep(delay || 1);
+      if (delay || behavior.cut || behavior.delay) await sleep(behavior.delay ?? (delay || 1));
     }
     res.end();
   });
@@ -317,4 +318,53 @@ test('a small paused file restarts only that GET, updates file counts separately
   await running;
   assert.deepEqual(f.requests.map(r => r.start), [0, 0]);
   assert.equal(digest(await readFile(file.dest)), f.sha256);
+});
+
+test('a faster worker takes another bounded interval while the first one is still slow', async t => {
+  const f = await fixture(t, { size: 36 * MiB, policy: n => n === 0 ? { delay: 2 } : {} });
+  const result = await f.task().start();
+  assert.equal(result.hashes.sha256, f.sha256);
+  assert.equal(f.sent(), f.size);
+  assert.equal(f.peak(), 2);
+  assert.equal(f.requests.length, 3);
+  assert.ok(f.requests[2].active > 0);
+  assert.equal(f.requests[2].start, 24 * MiB);
+});
+
+test('Temurin archive staging uses ranges, revalidates the redirect on every request and never executes the fixture', async t => {
+  const f = await fixture(t);
+  const a = f.task(f.center, 'runtime.library.install', null);
+  const redirects = [];
+  const service = new JavaProvisioner({
+    platform: 'darwin', architecture: 'arm64', javaInstaller: { root: join(f.root, 'runtimes') },
+    transport: { resolver, requestImpl: (source, context) => {
+      if (source.startsWith('https://github.com/')) {
+        redirects.push(context.headers.range);
+        return { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/fake?ticket=fixture' } };
+      }
+      return a.options.requestImpl(source, context);
+    } },
+  });
+  const updates = [];
+  const archive = await service.downloadAsset({ url: 'https://github.com/adoptium/fixture', version: '25.0.2+10',
+    size: f.size, sha256: f.sha256, fileName: 'fixture.tar.gz' }, a.options.signal, p => updates.push(p));
+  assert.equal(redirects.length, 2);
+  assert.deepEqual(redirects, f.requests.map(r => r.range));
+  assert.equal((await stat(archive.archivePath)).mode & 0o777, 0o600);
+  assert.equal(digest(await readFile(archive.archivePath)), f.sha256);
+  assert.equal(updates.at(-1).bytes, f.size);
+  assert.doesNotMatch(JSON.stringify(f.center.list()), /ticket|github|https/);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('a redirect outside the source whitelist aborts before any connection or publication', async t => {
+  const f = await fixture(t);
+  const a = f.task();
+  let calls = 0;
+  await assert.rejects(a.start({ requestImpl: async () => {
+    calls++;
+    return { status: 302, headers: { location: 'https://invalid.example/forbidden?ticket=test' } };
+  } }), error => error.code === 'REDIRECT_BLOCKED' && !error.message.includes('ticket'));
+  assert.equal(calls, 1);
+  assert.deepEqual(await f.leftovers(), []);
 });

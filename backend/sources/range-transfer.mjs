@@ -4,6 +4,7 @@ import { lstat, mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
+import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 
 const MiB = 1024 ** 2;
@@ -20,16 +21,28 @@ export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, ow
 }
 
 function split(size, lanes) {
-  const count = Math.min(lanes, Math.floor(size / (4 * MiB)));
+  // Workers take the next interval when ready. A slow connection can hold
+  // one interval, not half a JDK. Small files and serial mode are never split.
+  const count = lanes === 1 ? 1 : Math.min(16, Math.floor(size / (4 * MiB)), Math.max(lanes, Math.ceil(size / (16 * MiB))));
   return Array.from({ length: count }, (_, i) => {
     const start = Math.floor(i * size / count);
     return { start, next: start, end: Math.floor((i + 1) * size / count) };
   });
 }
 
+function joinUnread(parts) {
+  const joined = [];
+  for (const part of parts) {
+    const last = joined.at(-1);
+    if (last && part.next === part.start) last.end = part.end;
+    else joined.push({ ...part });
+  }
+  return joined;
+}
+
 function validState(saved, length, size) {
   if (saved?.size !== size || length > size || !Array.isArray(saved.parts)
-      || !saved.parts.length || saved.parts.length > 4 || (saved.tag !== null && !strongTag(saved.tag))) return false;
+      || !saved.parts.length || saved.parts.length > 16 || (saved.tag !== null && !strongTag(saved.tag))) return false;
   let end = 0;
   for (const part of saved.parts) {
     if (part?.start !== end || !Number.isSafeInteger(part.next) || !Number.isSafeInteger(part.end)
@@ -72,7 +85,7 @@ async function consume(stream, file, part, signal, idleMs, report) {
 
 // Each worker has a disjoint interval and writes at explicit offsets. The file
 // length alone is never used as a resume cursor: it may contain sparse holes.
-export async function downloadRanges(url, options, task, Budget, transient) {
+export async function downloadRanges(url, options, task) {
   const { signal, size, hashes, dest, mode = 0o644, retryDelayMs = 250, idleTimeoutMs = 60_000, onProgress } = options;
   if (!dest || !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs <= 0 || idleTimeoutMs > 2147483647) {
     throw failure('BAD_ARGUMENT');
@@ -153,6 +166,7 @@ export async function downloadRanges(url, options, task, Budget, transient) {
   }
 
   async function round() {
+    if (lanes === 1) parts = joinUnread(parts);
     const pending = parts.filter(part => part.next < part.end);
     const cancel = new AbortController();
     const group = AbortSignal.any([signal, cancel.signal]);
@@ -194,7 +208,7 @@ export async function downloadRanges(url, options, task, Budget, transient) {
       parts = split(size, lanes);
     }
     task.resumedBytes = received(parts);
-    budget = new Budget(task.resumedBytes);
+    budget = new DownloadBudget(task.resumedBytes);
     for (;;) {
       throwIfSourceAborted(signal);
       task.status = 'downloading';
@@ -213,9 +227,10 @@ export async function downloadRanges(url, options, task, Budget, transient) {
           task.resumedBytes = 0;
           task.fallback = 'range';
           lanes = 1;
-        } else if (!transient(error)) throw error;
-        const wait = budget.nextDelay(received(parts), retryDelayMs);
-        if (wait === null || error.detail?.wait > 60_000) {
+        } else if (!isTransientDownload(error)) throw error;
+        const attempt = budget.attempt;
+        const wait = backoff(error, budget.nextDelay(received(parts), retryDelayMs), attempt, retryDelayMs);
+        if (wait === null) {
           preserve = true;
           throw error;
         }
@@ -227,7 +242,7 @@ export async function downloadRanges(url, options, task, Budget, transient) {
         task.status = 'retrying';
         task.attempt = budget.attempt;
         await checkpoint();
-        await delay(Math.max(wait, error.detail?.wait ?? 0), undefined, { signal });
+        await delay(wait, undefined, { signal });
       }
     }
     await writing;

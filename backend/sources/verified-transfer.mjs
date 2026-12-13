@@ -6,39 +6,8 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, downloadVerified, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
 
-const MAX_ATTEMPTS = 24;
-const MAX_STALLED_ATTEMPTS = 3;
-const MIN_ADVANCE = 1024 * 1024;
-
-// Only a new, reusable prefix earns another block of retries. A server that
-// ignores Range and repeatedly sends the same bytes cannot reset this budget.
-export class DownloadBudget {
-  attempt = 1;
-  #creditedBytes;
-  #stalled = 0;
-
-  constructor(prefixBytes = 0) { this.#creditedBytes = prefixBytes; }
-
-  nextDelay(prefixBytes, delayMs = 250) {
-    if (this.attempt >= MAX_ATTEMPTS) return null;
-    if (prefixBytes >= this.#creditedBytes + MIN_ADVANCE) {
-      this.#creditedBytes = prefixBytes;
-      this.#stalled = 0;
-    } else if (++this.#stalled >= MAX_STALLED_ATTEMPTS) {
-      return null;
-    }
-    this.attempt++;
-    return delayMs * Math.max(1, this.#stalled);
-  }
-}
-
-const TRANSIENT = new Set(['NETWORK_ERROR', 'DNS_FAILED', 'ECONNRESET', 'EPIPE', 'ENETUNREACH',
-  'EHOSTUNREACH', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN', 'ETIMEDOUT', 'TIMEOUT']);
-
-export function isTransientDownload(error) {
-  const status = error.detail?.status;
-  return TRANSIENT.has(error.code) || (error.code === 'HTTP_ERROR' && (status === 408 || status === 429 || (Number.isInteger(status) && status >= 500 && status < 600)));
-}
+import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
+export { DownloadBudget, isTransientDownload };
 
 // Retry just one GET. Ownership, locking, publication and cache writes stay with
 // the caller. Never resume from a path or byte count supplied by an exception.
@@ -67,7 +36,7 @@ export async function downloadWithRetries(url, options) {
         }
       };
       const request = { ...options, signal, onProgress };
-      if (active.reservation) return downloadRanges(url, request, active, DownloadBudget, isTransientDownload);
+      if (active.reservation) return downloadRanges(url, request, active);
       return singleStream(url, request, active);
     });
   } catch (error) {
@@ -117,15 +86,16 @@ async function singleStream(url, {
         if (part && (!part.isFile() || part.nlink !== 1)) throw error;
         resumeFrom = pinned && !reset && part?.size > 0 && part.size < Math.min(size ?? maxBytes, maxBytes)
           ? { path: partialPath, bytes: part.size } : null;
-        const wait = budget ? budget.nextDelay(resumeFrom?.bytes ?? 0, retryDelayMs) : retryDelayMs;
-        if (wait === null || error.detail?.wait > 60_000) throw error;
+        const wait = backoff(error, budget ? budget.nextDelay(resumeFrom?.bytes ?? 0, retryDelayMs) : retryDelayMs,
+          attempt, retryDelayMs);
+        if (wait === null) throw error;
         if (!resumeFrom && part) await rm(partialPath, { force: true });
         if (task) {
           task.status = 'retrying';
           task.attempt = attempt + 1;
           if ([429, 503].includes(error.detail?.status)) task.fallback = 'limit';
         }
-        await delay(Math.max(wait, error.detail?.wait ?? 0), undefined, { signal });
+        await delay(wait, undefined, { signal });
       }
     }
   } catch (error) {
