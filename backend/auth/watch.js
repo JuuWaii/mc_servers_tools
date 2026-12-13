@@ -60,8 +60,10 @@ export class WatchService {
   #instances;
   #processes;
   #now;
+  #onIssue;
 
-  constructor({ instances, processManager, now = Date.now }) {
+  constructor({ instances, processManager, now = Date.now, onIssue }) {
+    this.#onIssue = onIssue;
     this.#instances = instances;
     this.#processes = processManager;
     this.#now = now;
@@ -113,6 +115,7 @@ export class WatchService {
     const code = randomBytes(8).toString('hex').toUpperCase();
     const expiresAtMs = now + 5 * MINUTE;
     this.#entries.set(id, { id, targets, state: 'pending', createdAtMs: now, expiresAtMs, durationMinutes, hash: digest(code) });
+    this.#onIssue?.();
     return { id, code, expiresAtMs, durationMinutes };
   }
 
@@ -150,6 +153,20 @@ export class WatchService {
     return { token, expiresAtMs: grant.expiresAtMs };
   }
 
+  // The local timer sees only target identities, never the invitation, viewer
+  // or the submitted credential. Hidden or abandoned boards stop consuming samples.
+  samplingPlan() {
+    const now = this.#now();
+    this.#prune(now);
+    const targets = [];
+    for (const grant of this.#entries.values()) {
+      if (grant.state !== 'active' || grant.lastReadAtMs == null ||
+          grant.lastReadAtMs > now || now - grant.lastReadAtMs >= 35_000) continue;
+      targets.push(...grant.targets.map(({ id, createdAtMs }) => ({ id, createdAtMs })));
+    }
+    return { hasGrants: this.#entries.size > 0, targets };
+  }
+
   status(header) {
     const sampledAtMs = this.#now();
     const token = /^Bearer ([0-9a-f]{64})$/.exec(header)?.[1];
@@ -161,6 +178,7 @@ export class WatchService {
     spend(grant.reads, sampledAtMs, 60);
     const rows = this.#rows(grant);
     if (!rows) throw invalid();
+    grant.lastReadAtMs = sampledAtMs;
     const items = rows.map(row => projectWatchItem(row, this.#processes.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
     return { sampledAtMs, expiresAtMs: grant.expiresAtMs, items };
   }

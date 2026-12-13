@@ -45,7 +45,7 @@ function Server({ item }: { item: WatchItem }) {
     <dl>
       <div><dt>在线玩家</dt><dd>{item.playersOnline ?? "—"}{item.playersMax !== null && <small> / {item.playersMax}</small>}</dd></div>
       <div><dt>本次运行</dt><dd>{uptime(item.uptimeSeconds)}</dd></div>
-      <div><dt>TPS</dt><dd>{item.tps === null ? "—" : item.tps.toFixed(1)}</dd></div>
+      {item.tps !== null && <div><dt>TPS</dt><dd>{item.tps.toFixed(1)}</dd></div>}
     </dl>
   </li>;
 }

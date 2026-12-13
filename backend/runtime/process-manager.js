@@ -482,12 +482,26 @@ export class ProcessManager {
     return result;
   }
 
+  // Called by the daemon timer, never by the guest request handler. Reuse
+  // the owner-checked status query and the normal metrics cache. The separate
+  // board copy spans the sampling interval and contains counts only.
+  async sampleBoardPlayers(instanceId) {
+    const rec = this.children.get(instanceId);
+    if (!rec || rec.stopping || rec.child.exitCode !== null || rec.child.signalCode !== null) return;
+    await this.#playerMetrics(instanceId, rec);
+    if (this.children.get(instanceId) !== rec || rec.stopping ||
+        rec.child.exitCode !== null || rec.child.signalCode !== null) return;
+    const sample = rec.playerSample;
+    rec.boardSample = sample?.counts?.online == null ? null
+      : { startedAtMs: sample.startedAtMs, counts: { online: sample.counts.online, max: sample.counts.max } };
+  }
+
   // Guest reads must never trigger a status query, ps, disk check or command.
   watchSnapshot(instanceId, now) {
     const rec = this.children.get(instanceId);
     if (!rec || rec.child.exitCode !== null || rec.child.signalCode !== null) return null;
     let latest = null;
-    for (const [sample, maxAge] of [[rec.playerSample, PLAYER_SAMPLE_INTERVAL_MS], [rec.rosterSample, ROSTER_SAMPLE_INTERVAL_MS]]) {
+    for (const [sample, maxAge] of [[rec.playerSample, PLAYER_SAMPLE_INTERVAL_MS], [rec.rosterSample, ROSTER_SAMPLE_INTERVAL_MS], [rec.boardSample, 24_000]]) {
       if (!rec.stopping && sample?.counts?.online != null && sample.startedAtMs >= rec.startedAtMs &&
           now >= sample.startedAtMs && now - sample.startedAtMs < maxAge &&
           (!latest || latest.startedAtMs < sample.startedAtMs)) latest = sample;

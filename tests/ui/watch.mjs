@@ -91,7 +91,8 @@ try {
   await guest.getByRole("heading", { name: "晚风镇" }).waitFor();
   assert.equal(await guest.getByText("私人服").count(), 0);
   assert.equal(await guest.locator(".watch-server").count(), 2);
-  assert.equal(await guest.locator(".watch-server dd").filter({ hasText: "—" }).count(), 6);
+  assert.equal(await guest.locator(".watch-server dd").filter({ hasText: "—" }).count(), 4);
+  assert.equal(await guest.getByText("TPS", { exact: true }).count(), 0);
   assert.equal(statuses, 1);
   assert.ok(guest.url() === watch);
   assert.ok(await guest.evaluate(() => !localStorage.length && !sessionStorage.length));

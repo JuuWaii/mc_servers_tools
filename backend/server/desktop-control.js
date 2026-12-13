@@ -9,7 +9,7 @@ const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
 
 // The enclosing socket has already checked its private key. Check the live
 // static identity separately; a paired client can choose its own clientName.
-function desktopGlance(input, { tokenStore, isClosing, instances, processManager }) {
+function desktopGlance(input, { tokenStore, isClosing, instances, processManager, sampling }) {
   if (Object.keys(input).length !== 3 || typeof input.sessionToken !== 'string' ||
       !input.sessionToken || input.sessionToken.trim() !== input.sessionToken) {
     return { ok: false, reason: 'invalid-request' };
@@ -23,6 +23,7 @@ function desktopGlance(input, { tokenStore, isClosing, instances, processManager
   }
   const sampledAtMs = Date.now();
   const { total, rows } = instances.desktopGlance();
+  sampling?.noteGlance(rows);
   const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
   return { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
 }

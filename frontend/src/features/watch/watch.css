@@ -56,7 +56,7 @@
 .watch-state:is([data-state=starting],[data-state=stopping]) { color: var(--color-accent); background: var(--color-accent-subtle); }
 .watch-state[data-state=unknown], .watch .watch-warning { color: var(--color-warning); background: var(--color-warning-subtle); }
 .watch-warning { padding: 12px; border-radius: var(--radius-md); margin-block: 12px; }
-.watch-server dl { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 8px; border-top: 1px solid var(--color-divider); padding-top: 12px; margin-top: 14px; }
+.watch-server dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); grid-auto-flow: column; grid-auto-columns: auto; gap: 8px; border-top: 1px solid var(--color-divider); padding-top: 12px; margin-top: 14px; }
 .watch-server dd { font-size: 17px; font-weight: 600; margin-top: 3px; }
 .watch-server small { font-weight: normal; }
 .watch-note { margin-top: 16px; }

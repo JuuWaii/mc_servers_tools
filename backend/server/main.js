@@ -36,6 +36,7 @@ import { InstanceMaintenance } from '../runtime/maintenance.js';
 import { activeOwnedTasks } from '../runtime/owned-task-processes.js';
 import { generateToken, readTokenFile, writeTokenFile } from '../auth/token.js';
 import { WatchService } from '../auth/watch.js';
+import { WatchSampling } from '../runtime/watch-sampling.js';
 import { SessionStore } from '../auth/sessions.js';
 import { createPanelCredentialService } from '../auth/panel-credentials.js';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
@@ -264,6 +265,7 @@ async function main() {
   async function shutdownAll(reason) {
     if (closing) return { ok: false, reason: 'shutdown-in-progress' };
     closing = true;
+    sampling.stop();
     scheduler.stop();
     const report = { ok: false, daemonPid: process.pid, servers: [], tasks: [], taskProcesses: [], unverified: [] };
     const actor = reason === 'desktop' ? 'local-desktop' : 'local-signal';
@@ -345,13 +347,16 @@ async function main() {
         operations.resumeAfterShutdown();
         scheduler.start();
         closing = false;
+        sampling.wake();
       }
     }
   }
 
   const downloadManagement = createDownloadManagement({ dataDir: config.dataDir, db, instances, runtimes, coreReceipts, audit, operations });
   const services = { instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks, coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationService, managedMigrations, configService, translator, panelCredentials, scheduler, instanceMaintenance, downloadManagement, isClosing: () => closing };
-  services.watch = new WatchService({ instances, processManager });
+  const sampling = new WatchSampling({ instances, processManager, closing: () => closing,
+    demand: () => services.watch.samplingPlan() });
+  services.watch = new WatchService({ instances, processManager, onIssue: () => sampling.wake() });
   runtimeServices = services;
   const restoreRecoveryLocks = new InstanceLocks({ db, staleGraceMs: 0 });
   await (await storageProvider()).restores.recover((instanceId, recover) => restoreRecoveryLocks.withLock(instanceId, {
@@ -406,7 +411,7 @@ async function main() {
       await reapDesktopImportStages(config.dataDir).catch(() => {});
       await openDesktopControl({
         dataDir: config.dataDir, nonce: config.shellNonce, shutdown: shutdownAll, exit: () => process.exit(0),
-        glance: { tokenStore, instances, processManager, isClosing: () => closing },
+        glance: { tokenStore, instances, processManager, sampling, isClosing: () => closing },
         directoryRequest: async ({ stageId, sessionToken }, signal) => {
           const { inspectDesktopImportDirectory } = await import('../imports/routes.mjs');
           return inspectDesktopImportDirectory({

@@ -118,6 +118,26 @@ test('one concurrent redemption, precise deadlines, narrow projection, no sessio
   assert.deepEqual(await grants(), []);
 });
 
+test('board-specific counts reuse an existing owner-checked sample and never outlive its process', async t => {
+  const f = await fixture(t);
+  const at = Date.now();
+  const rec = { startedAtMs: at - 10_000, stopping: false, child: { exitCode: null, signalCode: null },
+    playerSample: { startedAtMs: at, promise: Promise.resolve({ online: 0, max: 20, players: ['private'] }) } };
+  f.processManager.children.set(f.a.id, rec);
+  await f.processManager.sampleBoardPlayers(f.a.id);
+  assert.deepEqual(rec.boardSample, { startedAtMs: at, counts: { online: 0, max: 20 } });
+  const sample = delta => f.processManager.watchSnapshot(f.a.id, at + delta);
+  assert.equal(sample(-10).online, undefined);
+  assert.equal(sample(23_999).online, 0);
+  assert.equal(sample(24_000).online, undefined);
+  rec.stopping = true;
+  assert.equal(sample(200).online, undefined);
+  rec.stopping = false;
+  rec.child.exitCode = 0;
+  assert.equal(sample(200), null);
+  f.processManager.children.delete(f.a.id);
+});
+
 test('read-only current state follows changes and expires player counts without issuing probes or commands', async t => {
   const f = await fixture(t);
   const { token } = (await f.redeem((await f.issue()).code)).body;
