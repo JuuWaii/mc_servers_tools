@@ -60,6 +60,27 @@ function finalizeDb(s, i) {
   s.db.prepare("UPDATE instance SET core='paper', mc_version='1.21.5', core_version='1.21.5' WHERE id=?").run(s.instance.id);
 }
 
+test('rollback is checked without a journal and an unproven completion stays blocked on concurrent reads', async () => {
+  const dir = temp(); const i = ids(); const { db } = setupDb(dir, i);
+  const root = path.join(dir, 'journal');
+  const evaluate = () => evaluateGenerationStartupGate({ db, instanceId: i.instanceId, journalRoot: root });
+  try {
+    db.prepare(`INSERT INTO instance_generation_postpublish_rollback
+      (migration_id, instance_id, operation_id, nonce, state, proof_json, started_at_ms)
+      VALUES (?, ?, ?, ?, 'moving', '{}', 1)`).run(i.migrationId, i.instanceId, U(70), i.nonce);
+    assert.equal((await evaluate()).reason, 'POSTPUBLISH_ROLLBACK_PENDING');
+    await journal(root, i);
+    db.prepare("UPDATE instance_generation_postpublish_rollback SET state='complete', completed_at_ms=2").run();
+    for (const result of await Promise.all([evaluate(), evaluate()])) {
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.reason, 'POSTPUBLISH_ROLLBACK_UNPROVEN');
+    }
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Round91 switched+receipt_committed without durable generation evidence remains blocked', async () => {
   const dir=temp();const i=ids(90);const s=setupDb(dir,i);const root=path.join(dir,'journal');
   try {

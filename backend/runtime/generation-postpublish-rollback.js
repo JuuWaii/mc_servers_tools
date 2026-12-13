@@ -13,6 +13,9 @@ import { readGenerationBindingRecord } from './generation-binding-record-store.j
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
 import { summarizeManagedGenerationTree } from './generation-managed-baseline-envelope.js';
 import { openGenerationDirectoryMover } from './generation-native-move.js';
+import { readPostpublishRollback } from './new-instance-generation-db-evidence.js';
+
+export { readPostpublishRollback };
 
 const SHA = /^[a-f0-9]{64}$/;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -53,10 +56,6 @@ function parseProof(row) {
         !Number.isSafeInteger(root.mode)) return null;
   }
   return proof;
-}
-
-export function readPostpublishRollback(db, instanceId) {
-  return db.prepare('SELECT * FROM instance_generation_postpublish_rollback WHERE instance_id=?').get(instanceId);
 }
 
 function currentFacts(db, instanceId, migrationId) {

@@ -2,10 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ERRORS } from '../core/errors.js';
-import { readFirstLaunchConfigEvidence } from './first-launch-config-evidence-store.js';
-import { observeFirstLaunchConfig } from './first-launch-config-cold-observation.js';
-import { verifyManagedForwardTerminalDb } from './generation-forward-terminal-db.js';
-import { reserveFirstGenerationLaunch } from './start-attempt-ledger.js';
 import { classifyMigrationIntegrity } from './migration-integrity.js';
 import { recordCleanStop } from './generation-clean-stop.js';
 import { isPortAvailable } from './isolation.js';
@@ -30,6 +26,15 @@ function transaction(db, write) {
 }
 
 export async function reserveGenerationLaunch({ db, dataDir, instanceId, gate, verified, binding, locks, lockToken, port, recheck }) {
+  // Ordinary process reconciliation uses this module too. Load the migration
+  // proof chain only on a managed launch, before any eligibility/claim checks.
+  const [{ readFirstLaunchConfigEvidence }, { observeFirstLaunchConfig },
+    { verifyManagedForwardTerminalDb }, { reserveFirstGenerationLaunch }] = await Promise.all([
+    import('./first-launch-config-evidence-store.js'),
+    import('./first-launch-config-cold-observation.js'),
+    import('./generation-forward-terminal-db.js'),
+    import('./start-attempt-ledger.js'),
+  ]);
   const { migrationId, nonce } = gate;
   const eligible = () => {
     const integrity = classifyMigrationIntegrity(db, instanceId);

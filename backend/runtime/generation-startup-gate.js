@@ -5,9 +5,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { readGenerationIntent, readGenerationPhases } from './new-instance-generation-journal.js';
-import { projectGenerationDbState } from './new-instance-generation-db-evidence.js';
-import { readPostpublishRollback, verifyCompletedPostpublishRollback } from './generation-postpublish-rollback.js';
+import { projectGenerationDbState, readPostpublishRollback } from './new-instance-generation-db-evidence.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function fail(code, message) { const e = new Error(message); e.code = code; throw e; }
@@ -113,8 +111,12 @@ export async function evaluateGenerationStartupGate({ db, instanceId, journalRoo
   if (discovered.evidence.some((n) => n !== discovered.initial[0])) return result('block', 'EVIDENCE_INTENT_MISMATCH', { instanceId, nonce: discovered.initial[0] });
 
   const nonce = discovered.initial[0];
-  let initial; let phases;
+  let initial; let phases; let rollbackVerifier;
   try {
+    // Always check the DB and discover pending intents. Load the proof readers
+    // only for an actual journal, before observing its contents.
+    const { readGenerationIntent, readGenerationPhases } = await import('./new-instance-generation-journal.js');
+    if (rollback) rollbackVerifier = await import('./generation-postpublish-rollback.js');
     initial = await readGenerationIntent({ journalParent: journalRoot, instanceId, nonce });
     phases = await readGenerationPhases({ journalParent: journalRoot, instanceId, nonce });
   } catch (e) {
@@ -128,7 +130,7 @@ export async function evaluateGenerationStartupGate({ db, instanceId, journalRoo
   if (candidates.length > 1) return result('block', 'AMBIGUOUS_DB_MIGRATION', { instanceId, nonce, phase: phases.latestPhase });
   if (rollback) {
     const migrationId = candidates[0];
-    const verified = verifyCompletedPostpublishRollback({
+    const verified = rollbackVerifier.verifyCompletedPostpublishRollback({
       db, dataDir: path.dirname(journalRoot), row: rollback, phases, instanceId, migrationId,
     });
     return result(verified ? 'allow' : 'block',
