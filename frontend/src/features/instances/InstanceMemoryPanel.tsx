@@ -41,7 +41,7 @@ function capacityOf(memory: InstanceMemory) {
   return c;
 }
 
-function Budget({ memory, capacity }: { memory: InstanceMemory; capacity: Capacity | null }) {
+function Budget({ memory, capacity, editing }: { memory: InstanceMemory; capacity: Capacity | null; editing: boolean }) {
   const { budget, running, setting, blocked, next, recommendation } = memory;
   const manual = setting.mode === "manual";
   const short = blocked === "insufficient-memory";
@@ -51,6 +51,7 @@ function Budget({ memory, capacity }: { memory: InstanceMemory; capacity: Capaci
     : next ? "当前预算预计够用" : "暂时无法估算启动内存";
   return <>
     <div className="memory-summary" data-short={short}>
+      {editing && <span className="memory-saved-caption">按已保存设置估算</span>}
       <h3>{title}</h3>
       <p>当前预算 {budget.budgetMiB} MiB{used != null && ` · ${!manual && !recommendation ? "自动模式最低需要" : "预计需要"} ${used} MiB`}</p>
       {used != null && <div className="memory-bar" aria-hidden="true">
@@ -60,7 +61,7 @@ function Budget({ memory, capacity }: { memory: InstanceMemory; capacity: Capaci
         <p>已保存的最大堆低于核心自动最低堆 {capacity.minimumHeapMiB} MiB，可能影响稳定运行。</p>}
       {blocked === "java-binding" ? <p>请在「Java 绑定」中选择运行时，再刷新采样。</p>
         : !recommendation ? <p>暂无自动建议。请关闭不需要的应用，或在合适时正常停止闲置实例，再刷新采样。</p>
-        : short && <p>{memory.editable ? "可将自动建议填入手动草稿并核对，或释放内存后刷新采样。" : "请释放内存后刷新采样，或请管理员检查堆设置。"}</p>}
+        : short && !editing && <p>{memory.editable ? "可将自动建议填入手动草稿并核对，或释放内存后刷新采样。" : "请释放内存后刷新采样，或请管理员检查堆设置。"}</p>}
     </div>
     <dl className="memory-lines">
       <div><dt>已保存 · {manual ? "手动" : "自动"}</dt><dd>下次启动 · {manual ? heapText(setting) : next ? heapText(next) : "待计算"}</dd></div>
@@ -89,13 +90,14 @@ function Budget({ memory, capacity }: { memory: InstanceMemory; capacity: Capaci
   </>;
 }
 
-function DraftEstimate({ max, memory, capacity }: { max: number; memory: InstanceMemory; capacity: Capacity | null }) {
+function DraftEstimate({ max, memory, capacity, automatic = false }: { max: number; memory: InstanceMemory; capacity: Capacity | null; automatic?: boolean }) {
   if (!capacity) return <p>{memory.blocked === "java-binding" ? "绑定 Java 后才能估算草稿所需内存。" : "当前管理器未提供草稿预算估算。"}</p>;
   const total = needed(max, capacity);
   const gap = total - memory.budget.budgetMiB;
   return <>
-    <p>手动草稿预计需要 {total} MiB（含非堆预留 {total - max} MiB）
+    <p>{automatic ? memory.recommendation ? "自动草稿预计需要" : "自动草稿最低需要" : "手动草稿预计需要"} {total} MiB（含非堆预留 {total - max} MiB）
       <strong data-short={gap > 0}>{gap > 0 ? `超出预算 ${gap} MiB` : "在当前预算内"}</strong>
+      {gap < 0 && <span> · 预计余量 {-gap} MiB</span>}
     </p>
     {max < capacity.minimumHeapMiB && <p data-short="true">最大堆低于该核心的自动最低堆 {capacity.minimumHeapMiB} MiB，可能影响稳定运行。建议先释放内存并重新采样。</p>}
   </>;
@@ -210,7 +212,7 @@ function MemorySettings({ api, instance }: Props) {
     </>}
     {!memory && loading && open && <Spinner label="正在读取内存设置" />}
     {memory && current && <>
-      <Budget memory={memory} capacity={capacity} />
+      <Budget memory={memory} capacity={capacity} editing={!!draft} />
       {memory.editable && !revoked ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <div className="memory-edit">
           <label className="field">
@@ -236,11 +238,15 @@ function MemorySettings({ api, instance }: Props) {
             setMessage("已填入自动建议，保存后才会应用。");
           }}>填入自动建议</Button>}
         </div>
-        <div className="memory-preview" role="status">
+        <div className="memory-preview" data-preview={!!draft} role="status">
           {current.mode === "manual" && (!valid
             ? <p data-short="true">请输入 {memory.limits.minMiB} 至 {memory.limits.maxMiB} MiB 的整数，初始堆不能大于最大堆。</p>
             : draft && <DraftEstimate memory={memory} capacity={capacity} max={max} />)}
-          {current.mode === "auto" && <p>启动时根据可用预算、核心和 Java 自动选择堆大小。</p>}
+          {current.mode === "auto" && <>
+            {draft && capacity && <DraftEstimate memory={memory} capacity={capacity} automatic
+              max={memory.recommendation?.maxMiB ?? capacity.minimumHeapMiB} />}
+            <p>启动时根据可用预算、核心和 Java 自动选择堆大小。</p>
+          </>}
         </div>
         <div className="memory-actions">
           <p>{draft ? "草稿未保存。保存不会更改当前进程，启动时会重新检查预算。" : "设置在下次启动或正常重启时生效。"}</p>

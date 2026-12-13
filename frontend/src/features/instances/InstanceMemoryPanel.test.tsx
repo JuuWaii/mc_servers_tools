@@ -60,6 +60,20 @@ it("shows the exact automatic minimum deficit and no fill action when no recomme
   expect(put).not.toHaveBeenCalled();
 });
 
+it("separates the saved shortfall from the automatic draft and previews available headroom", async () => {
+  const { user, put, ready } = setup();
+  const mode = await ready();
+  await user.selectOptions(mode, "auto");
+  expect(screen.getByText("按已保存设置估算")).toBeVisible();
+  expect(screen.getByText(/预计还差 2020 MiB/)).toBeVisible();
+  expect(screen.getByText(/自动草稿预计需要 2240 MiB/)).toBeVisible();
+  expect(screen.getByText(/预计余量 860 MiB/)).toBeVisible();
+  await user.click(button("取消修改"));
+  expect(screen.queryByText("按已保存设置估算")).toBeNull();
+  expect(screen.queryByText(/预计余量/)).toBeNull();
+  expect(put).not.toHaveBeenCalled();
+});
+
 it("previews the exact one-MiB boundary, keeps the saved estimate separate, cancels, then explicitly saves", async () => {
   const { user, ready, put } = setup();
   await ready();

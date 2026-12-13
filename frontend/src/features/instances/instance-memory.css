@@ -24,6 +24,7 @@
   background: var(--color-surface-subtle);
 }
 .memory-summary[data-short=true] { background: var(--color-warning-subtle); }
+.memory-saved-caption { font-size: var(--text-sm); color: var(--color-text-secondary); }
 .memory-summary h3 { font-size: var(--text-lg); }
 .memory-panel .memory-summary[data-short=true] h3, .memory-panel [data-short=true]:is(p, strong) {
   color: var(--color-warning);
@@ -58,8 +59,13 @@
 .memory-edit .field:first-child { flex: 0 1 108px; }
 .memory-edit .field__input { width: 100%; min-width: 0; }
 .memory-preview:not(:empty), .memory-actions { margin-top: 10px; }
+.memory-preview[data-preview=true] {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+}
 .memory-preview p + p { margin-top: 4px; }
-.memory-preview strong { display: inline-block; color: var(--color-accent); margin-inline-end: 4px; }
+.memory-preview strong { display: inline-block; color: var(--color-accent); margin-inline-start: 4px; }
 .memory-panel .memory-feedback { color: var(--color-accent); }
 .memory-actions p { margin-inline-end: auto; }
 @container (max-width: 560px) {
