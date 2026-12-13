@@ -228,6 +228,21 @@ function normalizeStateOrNull(raw) {
   return normalized;
 }
 
+// An upgrade without the previous history hash cannot be rolled back. Where
+// a snapshot exists, apply the same receipt comparison as rollback itself.
+const receiptFields = ["source", "project", "license", "artifact", "version"];
+export function hasUpgradeBaseline(entry) {
+  const last = Array.isArray(entry.history) && entry.history.at(-1);
+  if (!last || last.sha256 !== entry.sha256) return false;
+  const live = normalizeComponentState(entry);
+  if (!live.path || !live.sha256 || live.size === null) return false;
+  if (!last.state) return true;
+  const saved = normalizeStateOrNull(last.state);
+  return Boolean(saved && saved.sha256 === live.sha256 && saved.size === live.size &&
+    (!saved.descriptor || !descriptorsConflict(saved.descriptor, live.descriptor)) &&
+    receiptFields.every(key => JSON.stringify(saved[key]) === JSON.stringify(live[key])));
+}
+
 async function cleanBackupReference(root, raw) {
   const rawText = String(raw ?? "");
   if (!rawText) throw new ComponentError("COMPONENT_ROLLBACK_AMBIGUOUS", "missing backup reference");
@@ -521,6 +536,7 @@ export async function installComponent({
   size = undefined,
   component = {},
   enable = true,
+  expectedRevision,
   copyFileImpl = copyFile,
   writeIndexImpl = writeIndex,
 }) {
@@ -539,9 +555,14 @@ export async function installComponent({
   const dest = join(dir, enable ? file : `${file}.disabled`);
   if (!inside(root, dest)) throw new ComponentError("COMPONENT_PATH_ESCAPES", dest);
 
-  const index = await readIndex(root);
+  const checked = expectedRevision !== undefined;
+  const snapshot = checked ? await readVerifiedComponent(join(root, INDEX), 8 * 1024 ** 2) : null;
+  const index = checked ? JSON.parse(snapshot.buffer.toString("utf8")) : await readIndex(root);
   const id = recordId(component);
   const prev = index.components[id];
+  const changed = () => new ComponentError("COMPONENT_STATE_DRIFT", "组件已变化，请重新检查更新。");
+  if (checked && (!prev?.path || prev.id !== id || prev.kind !== kind ||
+      prev.enabled !== enable || removalRevision(prev) !== expectedRevision)) throw changed();
   // A new install (or re-install with a different filename) must not clobber
   // another managed component through plain/.disabled/case/Unicode aliases.
   await assertSafeDir(root, dir);
@@ -587,17 +608,30 @@ export async function installComponent({
     if (prev?.path) {
       oldPath = join(root, prev.path);
       try {
-        await stat(oldPath);
+        if (checked) {
+          const old = await lstat(oldPath);
+          if (!old.isFile() || old.nlink !== 1 || old.size !== prev.size ||
+              (oldPath !== dest && normalizedPath(oldPath) === normalizedPath(dest))) throw changed();
+        } else await stat(oldPath);
         await mkdir(backupDir, { recursive: true, mode: 0o700 });
         backupPath = join(backupDir, basename(oldPath));
         await copyFileImpl(oldPath, backupPath);
         await fsyncFile(backupPath);
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
+        if (checked) throw changed();
         oldPath = null;
       }
     }
 
+    if (checked) {
+      // Both the rollback copy and the still-installed bytes must be the
+      // reviewed file. Never turn a disappeared component into a fresh install.
+      await verifyRemovalFile(backupPath, prev);
+      await verifyRemovalFile(oldPath, prev);
+      const current = await readVerifiedComponent(join(root, INDEX), 8 * 1024 ** 2);
+      if (current.sha256 !== snapshot.sha256 || (dest !== oldPath && await lstatOrNull(dest))) throw changed();
+    }
     await rename(tmp, dest);
     published = true;
     if (oldPath && oldPath !== dest) await rm(oldPath, { force: true });
@@ -642,7 +676,18 @@ export async function installComponent({
       // never delete the backup on a rollback failure.
       try {
         if (backupPath) {
-          await copyFileImpl(backupPath, oldPath);
+          if (checked) {
+            // A managed download can have read-only permissions. Restore via
+            // verified replacement, including when the filename is unchanged.
+            try {
+              await copyFileImpl(backupPath, tmp);
+              await verifyRemovalFile(tmp, prev);
+              await fsyncFile(tmp);
+              await rename(tmp, oldPath);
+            } finally {
+              await rm(tmp, { force: true }).catch(() => {});
+            }
+          } else await copyFileImpl(backupPath, oldPath);
           await fsyncDir(dir);
         } else if (!prev) {
           await rm(dest, { force: true });
@@ -798,7 +843,7 @@ export async function rollbackComponent({
       }
       // Deployment fields (path/file/enabled) are independent of artifact version;
       // only artifact metadata/old receipt must match previous history.
-      for (const key of ["source", "project", "license", "artifact", "version"]) {
+      for (const key of receiptFields) {
         if (JSON.stringify(previousState[key]) !== JSON.stringify(prior[key])) {
           throw new ComponentError("COMPONENT_ROLLBACK_AMBIGUOUS", `prior ${key} does not match previous history`);
         }

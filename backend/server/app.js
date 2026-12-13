@@ -322,6 +322,34 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       if (handled) return undefined;
     }
     if (parts[2] === 'instances' && parts[4] === 'components') {
+      const authorizeUpdate = () => {
+        const current = authenticate(req);
+        if (current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
+        requireScope(current, 'read');
+        requireScope(current, 'operate');
+        requireInstanceAccess(current, parts[3]);
+      };
+      if (parts.length === 6 && parts[5] === 'check-updates') {
+        if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+        authorizeUpdate();
+        const instanceId = parts[3];
+        const body = await readJson(req, Math.min(config.limits.maxBodyBytes ?? 8192, 8192));
+        if (req.url !== '/api/v1/instances/' + instanceId + '/components/check-updates' ||
+            Object.keys(body).length !== 1 || !Object.hasOwn(body, 'componentIds')) {
+          throw ERRORS.BAD_REQUEST('只接受已安装的组件 ID 列表。');
+        }
+        const { checkComponentUpdates } = await import('../components/updates.mjs');
+        if (res.destroyed) return;
+        const abort = new AbortController();
+        const disconnect = () => abort.abort();
+        res.once('close', disconnect);
+        try {
+          const updates = await checkComponentUpdates({ services, dataDir: config.dataDir, instanceId,
+            componentIds: body.componentIds, signal: abort.signal, authorize: authorizeUpdate });
+          if (!res.destroyed) return sendJson(res, 200, updates, requestId);
+          return;
+        } finally { res.off('close', disconnect); }
+      }
       if (parts.length === 6 && parts[5] === 'fabric-audit') {
         if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
         const instanceId = parts[3];
@@ -349,6 +377,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
         }
       }
       const handled = await dispatchModule('components', {
+        authorizeUpdate,
         req,
         res,
         url,
@@ -1431,6 +1460,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       files: true,
       backups: config.backupsEnabled,
       fabricAudit: true,
+      componentUpdates: true,
       components: { list: true, install: true, lifecycle: true, upgrade: true, remove: true,
         settings: Boolean(services.configService?.readEditableSnapshot) },
       marketplace: true,

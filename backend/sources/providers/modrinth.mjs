@@ -69,7 +69,7 @@ export async function getVersions(idOrSlug, { loaders, gameVersions, opts = {} }
   return json;
 }
 
-function chooseFile(version, { side = "server", fileExtension } = {}) {
+function chooseFile(version, { side = "server", fileExtension, requireUnique = false } = {}) {
   const files = Array.isArray(version.files) ? version.files : [];
   const usable = files.filter((f) => {
     if (fileExtension && !f.filename?.toLowerCase().endsWith(fileExtension)) return false;
@@ -78,6 +78,7 @@ function chooseFile(version, { side = "server", fileExtension } = {}) {
     if (side === "client" && env.client === "unsupported") return false;
     return true;
   });
+  if (requireUnique && usable.length > 1 && usable.filter(f => f.primary === true).length !== 1) return null;
   return usable.find((f) => f.primary) || usable[0] || null;
 }
 
@@ -142,7 +143,16 @@ export async function resolveComponent({
     err.code = "VERSION_NOT_FOUND";
     throw err;
   }
-  const file = chooseFile(version, { side, fileExtension });
+  return describeComponent(project, version, { side, fileExtension, gameVersion });
+}
+
+// Plans, update checks and downloads must select the very same file,
+// including primary versus secondary files on multi-platform releases.
+export function describeComponent(project, version, { side = "server", fileExtension, gameVersion, requireUnique } = {}) {
+  if (version.project_id != null && version.project_id !== project.id) {
+    throw Object.assign(new Error("Modrinth 版本与项目不符"), { code: "VERSION_NOT_FOUND" });
+  }
+  const file = chooseFile(version, { side, fileExtension, requireUnique });
   if (!file) {
     const err = new Error(`no ${side} file in Modrinth version ${version.id}`);
     err.code = "ARTIFACT_MISSING";
