@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
 import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
+import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 
 const MiB = 1024 ** 2;
@@ -57,7 +58,8 @@ function validState(saved, length, size) {
   return end === size && received(saved.parts) > 0 && received(saved.parts) < size;
 }
 
-async function consume(stream, file, part, signal, idleMs, report) {
+async function consume(stream, file, part, signal, idleMs, report, lease) {
+  const wireEnd = part.end;
   let stalled = false;
   const interrupt = () => stream.destroy?.();
   const timer = setTimeout(() => { stalled = true; interrupt(); }, idleMs);
@@ -66,20 +68,31 @@ async function consume(stream, file, part, signal, idleMs, report) {
     throwIfSourceAborted(signal);
     for await (const chunk of stream) {
       throwIfSourceAborted(signal);
+      if (lease.retired) return;
       if (!chunk.length) continue;
       timer.refresh();
-      if (part.next + chunk.length > part.end) throw failure('SIZE_MISMATCH');
-      let offset = 0;
-      while (offset < chunk.length) {
-        const { bytesWritten } = await file.write(chunk, offset, chunk.length - offset, part.next);
-        if (!bytesWritten) throw failure('PARTIAL_INVALID');
-        part.next += bytesWritten;
-        offset += bytesWritten;
-      }
+      // Validate the original HTTP interval, but never write past an ownership
+      // boundary shortened after the response headers were accepted.
+      if (part.next + chunk.length > wireEnd) throw failure('SIZE_MISMATCH');
+      const length = Math.min(chunk.length, part.end - part.next);
+      lease.writing = true;
+      try {
+        let offset = 0;
+        while (offset < length) {
+          const { bytesWritten } = await file.write(chunk, offset, length - offset, part.next);
+          if (!bytesWritten) throw failure('PARTIAL_INVALID');
+          part.next += bytesWritten;
+          offset += bytesWritten;
+        }
+      } finally { lease.writing = false; }
       report();
+      if (part.end !== wireEnd && part.next === part.end) return;
     }
     throwIfSourceAborted(signal);
     if (part.next !== part.end) throw failure('ERR_STREAM_PREMATURE_CLOSE');
+  } catch (error) {
+    throwIfSourceAborted(signal);
+    if (!lease.retired || !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(error.code)) throw error;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', interrupt);
@@ -102,13 +115,14 @@ export async function downloadRanges(url, options, task) {
   let tag = null;
   let receipt;
   let lanes = task.center.parallelism;
+  let handoffs = MAX_HANDOFFS;
   let lastCheckpoint = Date.now();
   let writing;
   let checkpointError;
   let published = false;
   let preserve = false;
   const checkpoint = async () => {
-    const value = { size, tag, parts: parts.map(({ start, next, end }) => ({ start, next, end })) };
+    const value = { size, tag, parts: checkpointParts(parts) };
     await file.datasync();
     await slot.checkpoint(value);
   };
@@ -122,7 +136,7 @@ export async function downloadRanges(url, options, task) {
     if (checkpointError) throw checkpointError;
   };
 
-  async function fetchPart(part, group, first, launchOthers) {
+  async function fetchPart(part, group, first, launchOthers, owners) {
     const headers = { ...options.headers };
     const range = part.next > 0 || part.end !== size;
     if (range) {
@@ -164,7 +178,11 @@ export async function downloadRanges(url, options, task) {
         receipt = { finalUrl: response.finalUrl, chain: response.chain };
         if (lanes > 1) launchOthers();
       }
-      await consume(stream, file, part, group, idleTimeoutMs, report);
+      const lease = { part, stream };
+      if (status === 206 && lanes > 1) owners.add(lease);
+      try {
+        await consume(stream, file, part, group, idleTimeoutMs, report, lease);
+      } finally { owners.delete(lease); }
     } finally {
       stream.destroy?.();
     }
@@ -177,16 +195,18 @@ export async function downloadRanges(url, options, task) {
     const group = AbortSignal.any([signal, cancel.signal]);
     let cause;
     const workers = [];
+    const owners = new Set();
+    const launchOthers = () => {
+      while (task.connections < lanes && pending.length && !group.aborted) workers.push(worker(false));
+    };
     task.connections = 0;
     const worker = async first => {
       task.connections++;
       try {
         while (pending.length && !group.aborted) {
           const part = pending.shift();
-          await fetchPart(part, group, first, () => {
-            while (task.connections < lanes && pending.length) workers.push(worker(false));
-          });
-          if (!parts.includes(part)) pending.length = 0;
+          await fetchPart(part, group, first, launchOthers, owners);
+          if (first && lanes === 1 && !parts.includes(part)) pending.length = 0;
           first = false;
         }
       } catch (error) {
@@ -194,9 +214,35 @@ export async function downloadRanges(url, options, task) {
         cancel.abort();
       } finally { task.connections--; }
     };
-    // Validate support, representation and size before increasing concurrency.
-    await worker(true);
-    await Promise.all(workers);
+    // Sample only after the normal queue drains. Keep donors running while
+    // helpers start and never lend from a response whose headers are pending.
+    const balance = () => {
+      if (group.aborted || !handoffs || lanes === 1) return;
+      if (pending.length || task.connections >= lanes) {
+        for (const owner of owners) owner.sample = null;
+        return;
+      }
+      const now = performance.now();
+      const candidates = [...owners].filter(o => !o.retired && o.part.next < o.part.end);
+      for (const owner of candidates) {
+        const slots = Math.min(lanes - task.connections, handoffs, candidates.length > 1 ? 1 : lanes);
+        const helpers = lendTail(parts, owner, slots, now);
+        if (!helpers.length) continue;
+        handoffs -= helpers.length;
+        pending.push(...helpers);
+        launchOthers();
+      }
+    };
+    const timer = lanes > 1 && handoffs ? setInterval(() => {
+      try { balance(); }
+      catch (error) { cause ??= error; cancel.abort(); }
+    }, 250) : null;
+    try {
+      // The first response validates Range support before opening siblings.
+      // A live iterator also drains workers appended by late handoffs.
+      await worker(true);
+      for (const work of workers) await work;
+    } finally { clearInterval(timer); }
     if (cause) throw cause;
     throwIfSourceAborted(signal);
   }
@@ -206,7 +252,7 @@ export async function downloadRanges(url, options, task) {
     if (!safePart(original)) throw failure('PARTIAL_INVALID');
     const saved = await slot.load();
     if (validState(saved, original.size, size)) {
-      parts = saved.parts;
+      parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
     } else {
       await file.truncate(0);
