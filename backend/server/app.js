@@ -8,7 +8,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERRORS, ApiError, errorBody } from '../core/errors.js';
-import { createClientPacks } from '../runtime/client-pack/service.js';
 import { startClone, lookupClone } from '../runtime/instance-clone.js';
 import { uuidv4 } from '../core/ids.js';
 import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
@@ -18,7 +17,6 @@ import { buildStartupEligibility } from '../runtime/startup-eligibility.js';
 import { buildMigrationPublicationStatus } from '../runtime/migration-publication-status.js';
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
-import { createCoreVersionCatalog } from '../sources/core-versions.mjs';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
@@ -51,8 +49,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   const hasAiRoutes = fs.existsSync(fileURLToPath(new URL('../ai/routes.mjs', import.meta.url)));
   const hasStatic = fs.existsSync(staticIndex);
   const authFailures = new Map();
-  const coreVersions = createCoreVersionCatalog();
-  const prepareClientPack = createClientPacks({ services, dataDir: config.dataDir });
+  let coreVersions;
+  let prepareClientPack;
   const sse = { global: 0, perSession: new Map(), streams: new Map() };
   const panelRoutes = createPanelCredentialRoutes({
     config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
@@ -209,6 +207,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
 
     if (req.method === 'GET' && url.pathname === '/api/v1/core-versions') {
       requireScope(session, 'read');
+      const { createCoreVersionCatalog } = await import('../sources/core-versions.mjs');
+      coreVersions ??= createCoreVersionCatalog();
       return sendJson(res, 200, await coreVersions(url.searchParams.get('source')), requestId);
     }
 
@@ -416,6 +416,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       const abort = new AbortController();
       const disconnect = () => abort.abort();
       res.once('close', disconnect);
+      const { createClientPacks } = await import('../runtime/client-pack/service.js');
+      prepareClientPack ??= createClientPacks({ services, dataDir: config.dataDir });
       const { preview, archive } = await prepareClientPack(instanceId, abort.signal);
       res.off('close', disconnect);
       if (res.destroyed) return;

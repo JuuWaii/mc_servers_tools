@@ -3,15 +3,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ERRORS } from '../core/errors.js';
 import { isUuid } from '../core/ids.js';
-import { resolveComponent } from '../sources/index.mjs';
-import { downloadArtifact } from '../sources/download.mjs';
 import { verifyActiveConsent } from './eula-consent.js';
 import { openGenerationDirectoryMover } from './generation-native-move.js';
-import { MigrationCandidatePrepare } from './migration-candidate-prepare.js';
 import { MigrationRuntimeBinding } from './migration-runtime-binding.js';
 import { abandonUnstartedManagedCandidate, isManagedCandidate } from './managed-candidate-abandon.js';
 import { readPostpublishRollback, rollbackPublishedGeneration } from './generation-postpublish-rollback.js';
-import { publishPreparedManagedGeneration } from './managed-generation-publisher.js';
 
 const CLOSED_VERSIONS = new Set(['1.21.4', '1.21.5']);
 const BUILD = /^\d{1,9}$/;
@@ -80,7 +76,9 @@ function safeFailure(error, staged) {
 
 export function createManagedMigrationOperations({
   db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, dataDir, migrationService,
-  resolve = resolveComponent, download = downloadArtifact, nativeExecutable,
+  resolve = async input => (await import('../sources/index.mjs')).resolveComponent(input),
+  download = async input => (await import('../sources/download.mjs')).downloadArtifact(input),
+  nativeExecutable,
 }) {
   dataDir = fs.realpathSync(dataDir);
   const scope = { db, instances, dataDir };
@@ -194,6 +192,12 @@ export function createManagedMigrationOperations({
       operations.start(op, async ({ signal, progress, beginCommit }) => {
         let staged = null;
         try {
+          // Link optional publication machinery before creating a candidate or
+          // entering the commit barrier. Startup recovery stays independent.
+          const [{ MigrationCandidatePrepare }, { publishPreparedManagedGeneration }] = await Promise.all([
+            import('./migration-candidate-prepare.js'), import('./managed-generation-publisher.js'),
+          ]);
+          signal.throwIfAborted();
           prepareCache();
           progress({ phase: 'resolve', done: 0, total: 0, bytes: 0 });
           const core = await acquireArtifact('purpur', target, signal, progress);

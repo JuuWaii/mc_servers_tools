@@ -15,7 +15,7 @@ import { openDesktopControl } from './desktop-control.js';
 import { acquireDaemonLease } from './daemon-lease.js';
 import { TransferCenter } from '../sources/transfer-center.mjs';
 import { createDownloadManagement } from '../sources/download-management.mjs';
-import { inspectDesktopImportDirectory, reapDesktopImportStages } from '../imports/routes.mjs';
+import { reapDesktopImportStages } from '../imports/desktop-stages.mjs';
 import { createDesktopEulaConsent } from '../runtime/desktop-eula-consent.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { JavaService } from '../runtime/java-service.js';
@@ -404,10 +404,13 @@ async function main() {
       await reapDesktopImportStages(config.dataDir).catch(() => {});
       await openDesktopControl({
         dataDir: config.dataDir, nonce: config.shellNonce, shutdown: shutdownAll, exit: () => process.exit(0),
-        directoryRequest: ({ stageId, sessionToken }, signal) => inspectDesktopImportDirectory({
-          dataDir: config.dataDir, stageId, signal,
-          session: typeof sessionToken === 'string' ? tokenStore.verify(`Bearer ${sessionToken}`) : null,
-        }),
+        directoryRequest: async ({ stageId, sessionToken }, signal) => {
+          const { inspectDesktopImportDirectory } = await import('../imports/routes.mjs');
+          return inspectDesktopImportDirectory({
+            dataDir: config.dataDir, stageId, signal,
+            session: typeof sessionToken === 'string' ? tokenStore.verify(`Bearer ${sessionToken}`) : null,
+          });
+        },
         revealDownload: ({ resource, sessionToken }) => {
           if (closing) throw new Error('DAEMON_CLOSING');
           const session = typeof sessionToken === 'string' ? tokenStore.verify(`Bearer ${sessionToken}`) : null;

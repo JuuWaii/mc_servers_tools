@@ -1,6 +1,9 @@
-import { parseTOML } from 'toml-eslint-parser';
-import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } from 'yaml';
+import { createRequire } from 'node:module';
 import { ERRORS } from '../core/errors.js';
+
+// Java properties also use the mask/key constants. Resolve each parser only
+// on the first edit of its format, without making configuration reads async.
+const require = createRequire(import.meta.url);
 
 export const SENSITIVE_CONFIG_KEY = /(pass(word)?|secret|token|api[-_]?key|private[-_]?key|credential)/i;
 export const CONFIG_MASK = '***REDACTED***';
@@ -21,6 +24,7 @@ function validateDepth(segments) {
 }
 
 function yamlLayout(source, fields, groups) {
+  const { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, visit } = require('yaml');
   const counter = new LineCounter();
   const doc = parseDocument(source, { keepSourceTokens: true, lineCounter: counter, prettyErrors: false, strict: true, uniqueKeys: true });
   const diagnostic = doc.errors[0] ?? doc.warnings[0];
@@ -67,6 +71,7 @@ function yamlLayout(source, fields, groups) {
 }
 
 function tomlLayout(source, fields, groups) {
+  const { parseTOML } = require('toml-eslint-parser');
   let ast;
   try {
     ast = parseTOML(source);

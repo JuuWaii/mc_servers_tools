@@ -7,10 +7,12 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
-import tar from 'tar-stream';
+import { createRequire } from 'node:module';
 import { ERRORS } from '../core/errors.js';
 import { uuidv7 } from '../core/ids.js';
 import { probeJava } from './java.js';
+
+const require = createRequire(import.meta.url);
 
 const DEFAULTS = {
   maxEntries: 20000,
@@ -82,7 +84,7 @@ function sanitizeMode(mode) {
  * collisions, and enforce entry/byte/ratio caps. Nothing is written here.
  */
 async function preflight(source, limits, signal) {
-  const extract = tar.extract();
+  const extract = require('tar-stream').extract();
   const sourceStream = fs.createReadStream(source);
   const gunzip = zlib.createGunzip();
   let failure = null;
@@ -136,7 +138,7 @@ async function preflight(source, limits, signal) {
 
 /** Extract pass: writes only validated file/directory entries with wx, no symlinks. */
 async function extractSafe(source, destRoot, limits, signal) {
-  const extract = tar.extract();
+  const extract = require('tar-stream').extract();
   const sourceStream = fs.createReadStream(source);
   const gunzip = zlib.createGunzip();
   let failure = null;

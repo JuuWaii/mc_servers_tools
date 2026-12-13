@@ -3,12 +3,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { ApiError, ERRORS } from "../core/errors.js";
 import { isUuid } from "../core/ids.js";
-import { COMPONENT_DIRS, removalRevision } from "../components/install.mjs";
-import { readPendingRemoval } from "../components/crash-journal.mjs";
-import { importedModInventory } from "../components/imported-inventory.mjs";
 import { isValidInboxName } from "../imports/inbox.mjs";
 import { validCoreReceiptPath } from "../runtime/managed-loader-spec.js";
-import { readCoreLibraryEntry } from "./core-library.mjs";
 import { instanceDownloadRecords, readDownloadMetadata } from "./download-records.mjs";
 
 const SHA = /^[a-f0-9]{64}$/;
@@ -111,6 +107,7 @@ export function createDownloadManagement({ dataDir, db, instances, runtimes, cor
         ...(present ? { file } : {}) };
     }
     if (kind === "core-cache") {
+      const { readCoreLibraryEntry } = await import("./core-library.mjs");
       const record = await readCoreLibraryEntry(cacheRoot, id);
       if (!record) throw missing();
       const object = cached(record.sha256, record.size);
@@ -136,6 +133,7 @@ export function createDownloadManagement({ dataDir, db, instances, runtimes, cor
         location: installer ? "实例安装器记录" : "实例导入记录", ...object };
     }
     if (kind === "imported-mod") {
+      const { importedModInventory } = await import("../components/imported-inventory.mjs");
       const inventory = await importedModInventory(root);
       const entry = inventory.entries.find(row => row.path === `mods/${id}`);
       if (!entry) throw missing();
@@ -143,6 +141,8 @@ export function createDownloadManagement({ dataDir, db, instances, runtimes, cor
       return { key: `imported-mod:${instanceId}:${id}:${entry.sha256}`, instanceId, name: path.basename(file),
         owner: "整合包导入的实例文件", location: entry.path, ...(checkedFile(file, { size: entry.size }) ? { file } : {}) };
     }
+    const { COMPONENT_DIRS, removalRevision } = await import("../components/install.mjs");
+    const { readPendingRemoval } = await import("../components/crash-journal.mjs");
     const { data: index } = await readDownloadMetadata(root, ".mc-components", "index.json");
     const removal = await readPendingRemoval({ dataDir: base, instanceId }).catch(() => {
       throw blocked("组件移除记录无法确认。请先恢复此实例的组件状态。");
