@@ -10,7 +10,8 @@ import { connect } from 'node:tls';
 import test from 'node:test';
 
 import { managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
-import { LoaderConnections } from '../../../backend/sources/loader-connections.mjs';
+import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
+import { LoaderConnections, PackConnections } from '../../../backend/sources/loader-connections.mjs';
 import { prepareLoaderLibraries } from '../../../backend/sources/loader-libraries.mjs';
 import { pinnedHttpsRequest } from '../../../backend/sources/http.mjs';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
@@ -30,7 +31,7 @@ async function fixture(t, handler) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'loader-https-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-    '-subj', '/CN=' + host, '-addext', 'subjectAltName=DNS:' + host + ',DNS:libraries.minecraft.net',
+    '-subj', '/CN=' + host, '-addext', 'subjectAltName=DNS:' + host + ',DNS:libraries.minecraft.net,DNS:cdn.modrinth.com',
     '-keyout', 'test.key', '-out', 'test.crt'], { cwd: root, stdio: 'pipe' });
   const cert = await readFile(join(root, 'test.crt'));
   const requests = [], sockets = [];
@@ -209,5 +210,94 @@ test('a reused socket keeps the new header timeout, idle connections expire, and
     managerRoot: root, job, work, spec: managedLoaderSpec('neoforge', '26.3'), resolver: resolve,
   }, [pin('incorrect', Buffer.from('right'))]), { code: 'HASH_MISMATCH' });
   assert.equal(sockets.length, 3);
+  assert.ok(sockets.every(socket => socket.destroyed));
+});
+
+const packHost = 'cdn.modrinth.com';
+function mod(name, data = Buffer.from(name)) {
+  return {
+    size: data.length,
+    sha512: createHash('sha512').update(data).digest('hex'),
+    downloads: ['https://' + packHost + '/data/ABC/versions/2/' + name + '.jar'],
+  };
+}
+
+test('small public pack files share only the TLS connection of this exact import', async t => {
+  const { root, sockets, requests } = await fixture(t, (req, res) => {
+    res.end(req.url.endsWith('/first.jar') ? 'first' : 'second');
+  });
+  const a = mod('first'), b = mod('second');
+  const firstPack = new PackConnections([a, b]);
+  const secondPack = new PackConnections([b]);
+  t.after(() => { firstPack.close(); secondPack.close(); });
+  let lookups = 0;
+  const fetchFile = (pool, entry, name, address = ip) => downloadWithRetries(entry.downloads[0], {
+    dest: join(root, name), allowedHosts: [packHost], size: entry.size,
+    hashes: { sha512: entry.sha512 }, requestImpl: pool.requestFor(entry),
+    resolver: async () => { lookups++; return [{ address, family: 4 }]; },
+  });
+  await fetchFile(firstPack, a, 'one');
+  const resolved = lookups;
+  await fetchFile(firstPack, b, 'two');
+  assert.ok(lookups > resolved);
+  assert.equal(sockets.length, 1);
+  assert.equal(requests[0].socket, requests[1].socket);
+  assert.equal(await readFile(join(root, 'two'), 'utf8'), 'second');
+  await fetchFile(secondPack, b, 'three');
+  assert.equal(sockets.length, 2);
+  assert.notEqual(requests[1].socket, requests[2].socket);
+  secondPack.close();
+  assert.ok(sockets[1].destroyed);
+  assert.ok(!sockets[0].destroyed);
+  await fetchFile(firstPack, a, 'four', '93.184.216.35');
+  assert.equal(sockets.length, 3);
+  assert.ok(sockets[0].destroyed);
+  await assert.rejects(fetchFile(firstPack, mod('another'), 'unlisted'), { code: 'URL_NOT_ALLOWED' });
+  firstPack.close();
+  assert.ok(sockets.every(socket => socket.destroyed));
+  await assert.rejects(fetchFile(firstPack, b, 'late'), { code: 'URL_NOT_ALLOWED' });
+  assert.equal(requests.length, 4);
+});
+
+test('pack connection scope excludes unpinned, private, large and non-CDN files', async () => {
+  const entry = mod('example');
+  const url = entry.downloads[0];
+  const excluded = [
+    { ...entry, sha512: null }, { ...entry, sha512: 'x'.repeat(128) },
+    ...[0, NaN, 8 * 1024 ** 2, 0.5].map(size => ({ ...entry, size })),
+    ...[url + '?signature=fixture', url + '#fragment', url.replace('https:', 'http:'),
+      url.replace(packHost, 'user@' + packHost), url.replace(packHost, host),
+      url.replace('/data/', '/private/'), url.replace('/data/', '/data/../private/'),
+    ].map(value => ({ ...entry, downloads: [value] })),
+  ];
+  const pool = new PackConnections([entry, ...excluded]);
+  for (const file of excluded) assert.equal(pool.requestFor(file), undefined);
+  const request = pool.requestFor(entry);
+  for (const headers of [{ cookie: 'test' }, { authorization: 'private' }]) {
+    await assert.rejects(request(url, { allowedHosts: [packHost], headers, resolver: resolve }),
+      { code: 'URL_NOT_ALLOWED' });
+  }
+  pool.close();
+});
+
+test('pack import verifies each body, including the next response on an already trusted socket', async t => {
+  const { root, sockets } = await fixture(t, (_, res) => res.end('first'));
+  const files = [mod('first'), mod('wrong')];
+  const pool = new PackConnections(files);
+  async function save(file, name) {
+    return downloadWithRetries(file.downloads[0], {
+      dest: join(root, name), hashes: { sha512: file.sha512 }, size: file.size,
+      resolver: resolve, allowedHosts: [packHost], requestImpl: pool.requestFor(file),
+    });
+  }
+  try {
+    await save(files[0], 'valid');
+    await assert.rejects(save(files[1], 'bad'), { code: 'HASH_MISMATCH' });
+    assert.equal(await readFile(join(root, 'valid'), 'utf8'), 'first');
+    await assert.rejects(readFile(join(root, 'bad')), { code: 'ENOENT' });
+    assert.equal(sockets.length, 1);
+  } finally {
+    pool.close();
+  }
   assert.ok(sockets.every(socket => socket.destroyed));
 });

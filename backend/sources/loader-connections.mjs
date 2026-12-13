@@ -1,7 +1,8 @@
 import { Agent } from 'node:https';
 import { checkServerIdentity } from 'node:tls';
 import { USER_AGENT } from './catalog.mjs';
-import { isPublicAddress, SourcePolicyError } from './http.mjs';
+import { isPublicAddress, pinnedHttpsRequest, SourcePolicyError } from './http.mjs';
+import { MIN_RANGE_BYTES } from './transfer-checkpoint.mjs';
 
 const repositories = new Set(['maven.minecraftforge.net', 'maven.neoforged.net', 'libraries.minecraft.net']);
 
@@ -24,17 +25,19 @@ function reusable(socket, host, address) {
 // A short-lived scope for a single serial dependency plan. Each Agent belongs
 // to one HTTPS origin and one DNS pin. Never use Node's global Agent or its
 // TLS session cache, and never queue requests behind a previous DNS decision.
-export class LoaderConnections {
+class PlanConnections {
   #urls;
+  #hosts;
   #peers = new Map();
 
-  constructor(entries) {
-    this.#urls = new Set(entries.map(entry => entry.url).filter(Boolean));
+  constructor(urls, hosts) {
+    this.#urls = new Set(urls.filter(Boolean));
+    this.#hosts = hosts;
   }
 
   agentFor(url, address, method, headers, body, userAgent) {
     const host = url.hostname;
-    if (!this.#urls.has(url.href) || !repositories.has(host) || url.protocol !== 'https:' || url.port ||
+    if (!this.#urls.has(url.href) || !this.#hosts.has(host) || url.protocol !== 'https:' || url.port ||
         url.username || url.password || url.search || url.hash || !isPublicAddress(address) ||
         method !== 'GET' || body !== undefined || userAgent !== USER_AGENT ||
         Object.keys(headers).some(key => key !== 'range' || !/^bytes=\d+-\d*$/.test(headers[key]))) {
@@ -61,5 +64,39 @@ export class LoaderConnections {
     this.#urls.clear();
     for (const { agent } of this.#peers.values()) agent.destroy();
     this.#peers.clear();
+  }
+}
+
+export class LoaderConnections extends PlanConnections {
+  constructor(entries) {
+    super(entries.map(entry => entry.url), repositories);
+  }
+}
+
+// Restrict reuse to public, individually pinned small files. Requests with a
+// query, another origin or a range worker retain the regular isolated transport.
+const cdn = new Set(['cdn.modrinth.com']);
+function smallFileUrl(file) {
+  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size >= MIN_RANGE_BYTES ||
+      typeof file.sha512 !== 'string' || !/^[a-f0-9]{128}$/i.test(file.sha512)) return null;
+  const raw = file.downloads?.[0];
+  if (typeof raw !== 'string' || !raw.startsWith('https://cdn.modrinth.com/data/') ||
+      raw.includes('?') || raw.includes('#') || !URL.canParse(raw)) return null;
+  const parsed = new URL(raw);
+  return parsed.href === raw && cdn.has(parsed.hostname) ? raw : null;
+}
+
+export class PackConnections extends PlanConnections {
+  constructor(files) {
+    super(files.map(smallFileUrl), cdn);
+  }
+
+  requestFor(file) {
+    const direct = smallFileUrl(file);
+    if (!direct) return undefined;
+    // A redirect is still validated by safeGet and pinnedHttpsRequest. It
+    // cannot borrow a connection, even if it leads to a different planned JAR.
+    return (url, request) => pinnedHttpsRequest(url,
+      url === direct ? { ...request, connectionPool: this } : request);
   }
 }
