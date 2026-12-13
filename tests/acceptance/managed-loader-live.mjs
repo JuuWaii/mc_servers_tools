@@ -230,6 +230,7 @@ async function acceptance(source) {
       if (['failed', 'cancelled'].includes(op.state)) throw Error(JSON.stringify(op.error));
       return op.state === 'succeeded' ? op : null;
     }, 1_200_000); // ten minutes for the installer, separate allowance for the managed GETs
+    libraryStats.installMs = Math.round(performance.now() - started);
     assert.equal(terminal.kind, 'core.installer.install');
     const manifestFile = path.join(root, MANAGED_LOADER_MANIFEST);
     const manifest = JSON.parse(fs.readFileSync(manifestFile));
@@ -257,7 +258,6 @@ async function acceptance(source) {
       assert.equal(sha256(destination), item.sha256);
       if (!item.bundled && sameFile(staged.get(item.path), stats(destination))) libraryStats.unchangedExternal++;
     }
-    libraryStats.installMs = Math.round(performance.now() - started);
     if (process.env.MC001_LOADER_REPEAT === '1') {
       // A second, never-started instance uses the same verified input cache.
       // Verify the real published output; a fast operation alone is not proof.

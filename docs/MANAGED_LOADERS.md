@@ -50,6 +50,17 @@ Forge 的 Guava 和 failureaccess 从已核验的 Mojang 服务端 `META-INF/lib
 node --test tests/sources/node/managed-loader-install.test.mjs backend/tests/managed-loader-launch.test.js tests/sources/node/core-library.test.mjs tests/sources/node/verified-transfer.test.mjs tests/sources/node/transfers.test.mjs tests/sources/node/loader-connections.test.mjs tests/sources/node/http.test.mjs
 ```
 
+### 真实安装与再次使用
+
+在 Apple 芯片 Mac 上对提交 `d1e14f0` 做一次联网对照。针对每种核心，在全新的数据目录安装一次，再新建第二台同版本服务器，使用同一资源库。两台服务器的依赖各有独立工作副本。
+
+| 服务器 | 首次安装 | 第二台安装 | 两次安装前后保持原样的外部依赖缓存 |
+| --- | ---: | ---: | ---: |
+| Forge 66.1.8 | 约 54 秒 | 约 11 秒 | 47 / 47 |
+| NeoForge 26.3.0.109 | 约 34 秒 | 约 9 秒 | 30 / 30 |
+
+时间从提交安装任务起算，包括预取和安装器执行，不含准备 Java、创建实例或游戏启动。两次安装均核对了服务端和所有依赖的摘要，并检查第二台的文件与第一台相互独立。首次安装的实例还完成了启动、手动保存、重启和停服。外部仓库和系统缓存会影响时间，这组观测不能保证其他网络下的提速幅度。
+
 ### 在 Mac 上复测
 
 [实包脚本与环境准备](../README-AI.md#使用本地应用做串行验收)说明如何使用全新数据目录和已预先下载原版文件的目录。后者也会通过正常核心库接口下载并验证官方文件。
