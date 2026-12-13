@@ -8,6 +8,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
+import { loaderLibraries } from '../../../backend/sources/loader-library-pins.mjs';
+import { prepareLoaderLibraries } from '../../../backend/sources/loader-libraries.mjs';
 import { InstallerDiagnostics } from '../../../backend/sources/installer-diagnostics.mjs';
 import { executeManagedInstaller, installManagedLoader, publicInstallerError, preferredLoaderBuild, registeredLoaderJava } from '../../../backend/sources/managed-loader.mjs';
 import { artifactPath, removeCached } from '../../../backend/sources/cache.mjs';
@@ -71,6 +73,7 @@ async function fixture(t, source, server = serverBytes) {
   const cacheRoot = join(dataDir, 'cache', 'artifacts');
   const blob = artifactPath(cacheRoot, sha(server));
   const options = {
+    prepareLibraries: async () => [],
     services, dataDir, instanceId, root, spec, artifact, operationId: 'operation-one',
     reviewedJava: registeredLoaderJava(services, instanceId, spec.javaMajor),
     beginCommit: () => calls.push('commit'),
@@ -523,3 +526,232 @@ for (const [scenario, script, code, hint] of [
     });
   });
 }
+
+const planFor = (source, rows) => loaderLibraries(managedLoaderSpec(source, '26.3'), rows);
+const pin = (id, bytes) => ['maven', 'dev.synthetic:' + id + ':1', bytes.length, sha1(bytes), sha(bytes)];
+const syntheticLibraries = (rows, requestImpl) => args => prepareLoaderLibraries({
+  ...args, spec: managedLoaderSpec(args.spec.source, '26.3'), resolver, requestImpl,
+}, rows);
+const response = body => ({ status: 200, headers: { 'content-length': String(body.length) }, stream: Readable.from([body]) });
+const dependency = (options, bytes) => join(options.dataDir, 'cache', 'loader-libraries', sha(bytes), 'blob');
+
+test('reviewed installer plans pin only unique server inputs and prioritize the exact NeoForge universal', () => {
+  for (const [source, count, bytes, signature] of [
+    ['forge', 49, 5395491, 'd24d193c89eed63bff231a7b8cce4a33e881f726c6671b0611b9e6d197b31c0e'],
+    ['neoforge', 30, 13390439, 'fae68e83c203c38e5106feed89b8d39c6d21c359d51b7bfcb0cd43a448b3b121'],
+  ]) {
+    const spec = managedLoaderSpec(source, '26.3');
+    const entries = planFor(source);
+    assert.equal(entries.length, count);
+    assert.equal(sha(JSON.stringify(entries)), signature);
+    assert.equal(entries.filter(e => !e.bundled).reduce((n, e) => n + e.size, 0), bytes);
+    assert.ok(entries.every(e => !e.path.includes('-client.jar') && !e.path.includes('-shim.jar')));
+    assert.equal(entries.filter(e => e.bundled).length, source === 'forge' ? 2 : 0);
+    for (const bad of [{ installerSha256: '0'.repeat(64) }, { build: 'latest' }, { gameVersion: '26.2' }]) {
+      assert.throws(() => loaderLibraries({ ...spec, ...bad }), { code: 'HASH_MISMATCH' });
+    }
+  }
+  const universal = planFor('neoforge')[0];
+  assert.equal(universal.url, 'https://maven.neoforged.net/releases/net/neoforged/neoforge/26.3.0.109/neoforge-26.3.0.109-universal.jar');
+  assert.equal(universal.size, 7181613);
+  assert.equal(universal.sha1, 'aa48a2a5215dac3bf26b2f7808d0f301ebc1323a');
+  assert.equal(universal.sha256, 'f686cc384737aa29df9441fe79d18eb2df31ac2381f022221ee2d7b4f8aab7e3');
+  const valid = pin('input', serverBytes);
+  for (const invalid of [
+    [valid, valid], [['https://invalid.test/', ...valid.slice(1)]],
+    ...['g:../other:1', 'g:leaf:1?token', 'g:leaf:ver%2f', 'g:leaf:1:client:more'].map(name =>
+      [['minecraft', name, ...valid.slice(2)]]),
+  ]) assert.throws(() => planFor('forge', invalid), { code: 'HASH_MISMATCH' });
+});
+
+test('wrong length for the actual universal pin rejects the response and a truncated cache before Java', async t => {
+  const { options, calls, destEmpty } = await fixture(t, 'neoforge');
+  const spec = managedLoaderSpec('neoforge', '26.3');
+  const entry = loaderLibraries(spec)[0];
+  let requests = 0;
+  options.prepareLibraries = args => prepareLoaderLibraries({ ...args, spec, resolver, requestImpl: async url => {
+    assert.equal(url, entry.url);
+    requests++;
+    return response(Buffer.from('short'));
+  } });
+  const blob = join(options.dataDir, 'cache', 'loader-libraries', entry.sha256, 'blob');
+  for (const cached of [false, true]) {
+    if (cached) {
+      await mkdir(dirname(blob));
+      await writeFile(blob, 'short', { mode: 0o400 });
+    }
+    await assert.rejects(installManagedLoader(options), error =>
+      error.code === 'INSTALLER_INTEGRITY_FAILED' && /长度/.test(error.message));
+    await destEmpty();
+    assert.equal(requests, 1);
+    assert.ok(!calls.includes('probe'));
+  }
+  assert.equal(await readFile(blob, 'utf8'), 'short');
+});
+
+test('a later failure retains verified libraries across confirmation and never replays the installer', async t => {
+  const { options, target, calls, receipts, destEmpty } = await fixture(t, 'neoforge');
+  const a = Buffer.from('first library'), b = Buffer.from('second library');
+  const rows = [pin('a', a), pin('b', b)];
+  const [first, second] = planFor('neoforge', rows);
+  const requests = [];
+  options.prepareLibraries = syntheticLibraries(rows, async url => {
+    requests.push(url);
+    if (url === first.url) return response(a);
+    if (requests.length === 2) return { status: 429, headers: { 'retry-after': '180' }, stream: Readable.from([]) };
+    return response(b);
+  });
+  await assert.rejects(installManagedLoader(options), { code: 'INSTALLER_DEPENDENCY_DOWNLOAD_FAILED' });
+  await destEmpty();
+  assert.deepEqual(await readFile(dependency(options, a)), a);
+  assert.equal(calls.includes('execute'), false);
+  await assert.rejects(installManagedLoader({ ...options, runInstaller: async args => {
+    await options.runInstaller(args);
+    throw new Error('simulated installer interruption');
+  } }), /interruption/);
+  await destEmpty();
+  assert.equal(calls.filter(c => c === 'execute').length, 1);
+  const progress = [];
+  await installManagedLoader({ ...options, progress: p => progress.push(p) });
+  assert.deepEqual(requests, [first.url, second.url, second.url]);
+  assert.equal(receipts.length, 1);
+  for (const [entry, bytes] of [[first, a], [second, b]]) {
+    const dest = join(target, entry.path);
+    assert.deepEqual(await readFile(dest), bytes);
+    assert.notEqual((await lstat(dest)).ino, (await lstat(dependency(options, bytes))).ino);
+  }
+  const last = progress.filter(p => p.libraryIndex).at(-1);
+  assert.deepEqual([last.phase, last.libraryIndex, last.libraryCount, last.done, last.total],
+    ['downloading', 2, 2, a.length + b.length, a.length + b.length]);
+  assert.equal(progress.find(p => p.phase === 'installing').libraryCount, 0);
+});
+
+test('same-origin redirects, changed bytes, unsafe cache nodes and modified work copies cannot reach publication', async t => {
+  const { options, calls, destEmpty, receipts } = await fixture(t, 'forge');
+  const bytes = Buffer.from('untouched');
+  const bad = Buffer.from('tampering');
+  const rows = [pin('runtime', bytes)];
+  const entry = planFor('forge', rows)[0];
+  const blob = dependency(options, bytes);
+  let attempts = 0;
+  options.prepareLibraries = syntheticLibraries(rows, async () => {
+    attempts++;
+    return { status: 302, headers: { location: '/elsewhere?private=1' }, stream: Readable.from([]) };
+  });
+  const refused = async () => {
+    await assert.rejects(installManagedLoader(options), error =>
+      error.code === 'INSTALLER_INTEGRITY_FAILED' && !/private|elsewhere|https/.test(error.message));
+    await destEmpty();
+  };
+  await refused();
+  assert.equal(attempts, 1);
+  options.prepareLibraries = syntheticLibraries(rows, async () => response(bad));
+  await refused();
+  await mkdir(dirname(blob));
+  options.prepareLibraries = syntheticLibraries(rows, () => assert.fail('unexpected GET'));
+  await symlink(options.root, blob);
+  await refused();
+  await rm(blob);
+  await writeFile(blob, bad, { mode: 0o400 });
+  await refused();
+  await rm(blob);
+  await writeFile(blob, bytes, { mode: 0o400 });
+  const replace = async work => {
+    const path = join(work, entry.path);
+    await rm(path);
+    await writeFile(path, bad);
+  };
+  const prepare = options.prepareLibraries;
+  options.prepareLibraries = async args => {
+    const prepared = await prepare(args);
+    await replace(args.work);
+    return prepared;
+  };
+  await refused();
+  assert.ok(!calls.includes('probe'));
+  options.prepareLibraries = prepare;
+  const run = options.runInstaller;
+  options.runInstaller = async args => { await run(args); await replace(args.work); };
+  await refused();
+  assert.equal(receipts.length, 0);
+  assert.deepEqual(await readFile(blob), bytes);
+});
+
+test('dependency transfer honors pause, resumes a cut prefix under the original task and stays single-stream', async t => {
+  const size = 7181613;
+  const network = await transferFixture(t, { size, delay: 2, policy: n => n === 1 ? { cut: MiB } : {} });
+  const task = network.task(network.center, 'core.installer.install', instanceId);
+  const { options } = await fixture(t, 'neoforge');
+  const bytes = data.subarray(0, size);
+  const rows = [pin('universal', bytes)];
+  const running = installManagedLoader({ ...options, signal: task.options.signal,
+    prepareLibraries: syntheticLibraries(rows, network.requestImpl), progress: p => { task.op.progress = p; } });
+  await waitFor(() => network.requests.length && task.view().bytes > 0);
+  assert.equal(task.view().label, '[1 of 1] universal-1.jar');
+  task.control('pause');
+  await waitFor(() => task.view().state === 'paused');
+  task.control('resume');
+  await running;
+  assert.ok(network.requests.some(r => r.start > 0 && r.start <= MiB));
+  assert.equal(network.peak(), 1);
+  assert.deepEqual(await readFile(dependency(options, bytes)), bytes);
+});
+
+test('cancelling a later dependency preserves only the verified prefix of the plan', async t => {
+  const network = await transferFixture(t, { size: MiB, policy: () => ({ stall: true }) });
+  const task = network.task(network.center, 'core.installer.install', instanceId);
+  const { options, destEmpty, calls } = await fixture(t, 'forge');
+  const first = Buffer.from('done');
+  const second = data.subarray(0, network.size);
+  const rows = [pin('first', first), pin('second', second)];
+  const preparation = syntheticLibraries(rows, (url, args) => url.includes('first-1.jar')
+    ? response(first) : network.requestImpl(url, args));
+  const running = assert.rejects(installManagedLoader({ ...options, signal: task.options.signal,
+    prepareLibraries: preparation }), error => publicInstallerError(error).code === 'CANCELLED');
+  await waitFor(() => network.requests.length);
+  task.op.controller.abort();
+  await running;
+  assert.deepEqual(await readFile(dependency(options, first)), first);
+  await assert.rejects(lstat(dependency(options, second)), { code: 'ENOENT' });
+  await destEmpty();
+  assert.ok(!calls.includes('execute'));
+});
+
+test('concurrent cold installs verify the same cache winner but receive separate work files', async t => {
+  const { options } = await fixture(t, 'forge');
+  const bytes = Buffer.from('shared, verified');
+  const rows = [pin('shared', bytes)];
+  const [entry] = planFor('forge', rows);
+  let fetched = 0;
+  const prepare = syntheticLibraries(rows, async () => {
+    fetched++;
+    await waitFor(() => fetched >= 2);
+    return response(bytes);
+  });
+  const install = async () => {
+    const job = await mkdtemp(join(options.dataDir, 'job-'));
+    const work = join(job, 'work');
+    await mkdir(work);
+    await prepare({ managerRoot: options.dataDir, spec: options.spec, work, job });
+    const dest = join(work, entry.path);
+    assert.deepEqual(await readFile(dest), bytes);
+    return (await lstat(dest)).ino;
+  };
+  const inodes = await Promise.all([install(), install()]);
+  inodes.push(await install(), (await lstat(dependency(options, bytes))).ino);
+  assert.equal(new Set(inodes).size, 4);
+  assert.equal(fetched, 2);
+});
+
+test('a library parent redirected during the transfer never receives a file', async t => {
+  const { options, destEmpty, calls } = await fixture(t, 'neoforge');
+  const rows = [pin('shared', serverBytes)];
+  options.prepareLibraries = args => syntheticLibraries(rows, async () => {
+    await symlink(options.root, join(args.work, 'libraries', 'dev'));
+    return response(serverBytes);
+  })(args);
+  await assert.rejects(installManagedLoader(options), { code: 'INSTALLER_INTEGRITY_FAILED' });
+  assert.deepEqual(await readdir(options.root), []);
+  assert.ok(!calls.includes('execute'));
+  await destEmpty();
+});
