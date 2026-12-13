@@ -104,4 +104,69 @@ async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0, 
     leftovers: async () => (await readdir(center.store.root)).filter(name => name !== 'preferences.json') };
 }
 
+// A rate change applies to new grants. A grant already being written to
+// disk belongs to the old policy even if the progress event arrives later.
+// Observe both boundaries without replacing the clock, HTTP, limiter or disk.
+export function observeRates(t, center, files) {
+  const limiter = center.bandwidth;
+  const take = limiter.take.bind(limiter);
+  const granted = new Map(files.map(file => [file.op, 0]));
+  limiter.take = (task, bytes, signal) => {
+    const record = count => {
+      granted.set(task.op, granted.get(task.op) + count);
+      return count;
+    };
+    const n = take(task, bytes, signal);
+    return typeof n === 'number' ? record(n) : n.then(record);
+  };
+  const counts = () => files.map(file => granted.get(file.op));
+  const writes = () => files.map(file => file.view().bytes);
+  const sum = values => values.reduce((a, b) => a + b, 0);
+
+  async function sample(cap) {
+    assert.equal(limiter.limitKiBps, cap);
+    const switched = performance.now();
+    const before = counts();
+    const outstanding = sum(before) - sum(writes());
+    assert.ok(outstanding >= 0);
+    // Drain only bytes already authorized. The grant check below includes
+    // this interval, so even the first grants after a switch are measured.
+    await waitFor(() => writes().every((n, i) => n >= before[i]));
+    const base = writes();
+    const start = performance.now();
+    await sleep(3000);
+    const end = performance.now();
+    const rates = writes().map((n, i) => (n - base[i]) * 1000 / (end - start) / 1024);
+    const total = sum(rates);
+    const allocated = (sum(counts()) - sum(before)) / 1024;
+    const grantRate = allocated * 1000 / (end - switched);
+    t.diagnostic(JSON.stringify({ cap, outstanding, files: rates.map(Math.round),
+      totalKiBps: Math.round(total), grantedKiBps: Math.round(grantRate), elapsedMs: Math.round(end - start) }));
+    assert.equal(limiter.limitKiBps, cap);
+    // At most one grant from the 50 ms scheduling window (75 ms with jitter)
+    // can straddle the left endpoint; there is no accumulated idle allowance.
+    assert.ok(allocated <= cap * (end - switched + 75) / 1000 + 1);
+    assert.ok(total > cap * 0.8 && total < cap * 1.1);
+    assert.ok(rates.every(n => n > total * 0.4 && n < total * 0.6));
+  }
+  return { sample, counts };
+}
+
+// Always settle both streams before fixture cleanup, including assertion failures.
+export async function withActivePair(files, run) {
+  const pending = [files[0].start(), files[1].start({ adaptive: false })];
+  const settled = Promise.allSettled(pending);
+  try {
+    await waitFor(() => files.every(file => file.view().bytes > 0));
+    assert.equal(files[0].view().connections, 4);
+    assert.equal(files[1].view().connections, 1);
+    await run();
+    return await Promise.all(pending);
+  } catch (error) {
+    for (const file of files) file.op.controller.abort();
+    await settled;
+    throw error;
+  }
+}
+
 export { fixture, waitFor, MiB, data, url, resolver, digest };
