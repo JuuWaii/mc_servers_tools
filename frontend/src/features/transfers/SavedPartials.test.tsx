@@ -116,7 +116,7 @@ it("只删除选中版本，默认取消，Esc 归还焦点，等待时不可重
   client.removeTransferPartial.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ removed: true }); }));
   render(page(client));
   const area = await open();
-  const trigger = area.getAllByText("删除断点")[1]!;
+  const trigger = (await area.findAllByRole("button", { name: "删除断点" }))[1]!;
   await user.click(trigger);
   expect(btn("取消")).toHaveFocus();
   expect(screen.getByRole("dialog")).toHaveTextContent("Forge 47.0.0");
@@ -140,11 +140,17 @@ it("只删除选中版本，默认取消，Esc 归还焦点，等待时不可重
 
 it.each([400, 404, 409, 503])("删除响应 %i 不重放旧 ID，重读并要求重新确认", async status => {
   const client = api();
-  client.getTransferPartials.mockResolvedValueOnce(list(part())).mockResolvedValue(list(part({ id: second, label: "Paper 1.21.5" })));
+  let finish!: (items: PartialList) => void;
+  client.getTransferPartials.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue(list(part({ id: second, label: "Paper 1.21.5" })));
   client.removeTransferPartial.mockRejectedValue(new ApiError({ status, code: "ERROR", message: "/private/internal" }));
   render(page(client));
   const area = await open();
-  fireEvent.click(area.getByText("删除断点"));
+  // The panel can open before the first read returns. No stale row can be
+  // removed while the latest list is pending.
+  expect(area.queryByText("删除断点")).toBeNull();
+  await act(async () => finish(list(part())));
+  fireEvent.click(await area.findByRole("button", { name: "删除断点" }));
   fireEvent.click(btn("确认删除"));
   expect(await area.findByRole("alert")).toHaveTextContent(status === 503 ? /未能确认/ : /断点已变化.*核对最新列表/);
   await area.findByText("Paper 1.21.5");
@@ -185,7 +191,8 @@ it("旧会话的延迟读取、权限变化与手动刷新失败不能恢复先�
   const view = render(page(first));
   await open();
   view.rerender(page(next));
-  await open();
+  const fresh = await open();
+  await fresh.findByRole("button", { name: "删除断点" });
   await act(async () => finish(list(part({ label: "旧会话" }))));
   expect(first.getTransferPartials.mock.calls[0]?.[0].aborted).toBe(true);
   expect(screen.queryByText("旧会话")).toBeNull();
@@ -239,8 +246,8 @@ it("切换会话时终止等待中的删除请求，迟到响应不显示或刷�
   let finish!: () => void;
   first.removeTransferPartial.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ removed: true }); }));
   const view = render(page(first));
-  await open();
-  fireEvent.click(btn("删除断点"));
+  const area = await open();
+  fireEvent.click(await area.findByRole("button", { name: "删除断点" }));
   fireEvent.click(btn("确认删除"));
   view.rerender(page(next));
   await open();
