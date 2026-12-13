@@ -1,0 +1,48 @@
+.fabric-audit {
+  min-width: 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-divider);
+  background: var(--color-surface);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.fabric-audit__bar, .fabric-audit__actions, .fabric-audit__ids, .fabric-audit h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.fabric-audit__bar { justify-content: space-between; }
+.fabric-audit h3, .fabric-audit h4 { margin: 0; font-size: inherit; font-weight: 600; gap: 6px; }
+.fabric-audit h3 svg { color: var(--color-accent); }
+.fabric-audit p, .fabric-audit__ids { color: var(--color-text-secondary); margin: 0; }
+.fabric-audit .fabric-audit__warning, .fabric-audit [role=alert], .fabric-audit li > strong { color: var(--color-warning); }
+.fabric-audit li > strong:is([data-kind=client-only], [data-kind=uncertain]) { color: var(--color-text-secondary); }
+.fabric-audit > :not(:first-child), .fabric-audit__result > .fabric-audit__bar {
+  border-top: 1px solid var(--color-divider);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.fabric-audit__result { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+.fabric-audit ul { margin: 0; padding: 0; list-style: none; }
+.fabric-audit li {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr);
+  gap: 2px 8px;
+  padding-block: 10px;
+}
+.fabric-audit li + li { border-top: 1px solid var(--color-divider); }
+.fabric-audit__ids { gap: 0 18px; }
+.fabric-audit__ids span { min-width: 0; }
+.fabric-audit code { white-space: pre-wrap; color: var(--color-text-primary); user-select: all; }
+.fabric-audit textarea { display: block; width: 100%; height: auto; padding-block: 6px; margin-top: 4px; resize: vertical; }
+.fabric-audit__result > .fabric-audit__actions { justify-content: center; }
+@container (max-width: 540px) {
+  .fabric-audit { padding: 10px; }
+  .fabric-audit li { grid-template-columns: minmax(0, 1fr); }
+  .fabric-audit .btn { min-height: 36px; }
+  .fabric-audit__bar > .fabric-audit__actions { width: 100%; }
+  .fabric-audit__bar > .fabric-audit__actions > :first-child { flex-grow: 1; }
+}
