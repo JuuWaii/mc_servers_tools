@@ -846,6 +846,14 @@ export class ApiClient {
     return this.request("/transfers/preferences", { method: "PUT", body: JSON.stringify({ parallelism }) });
   }
 
+  setTransferLimit(limitKiBps: number): Promise<{ limitKiBps: number; parallelism: Parallelism }> {
+    return this.request("/transfers/preferences", { method: "PUT", body: JSON.stringify({ limitKiBps }) });
+  }
+
+  controlTransferQueue(action: "pause" | "resume"): Promise<{ changed: number }> {
+    return this.request(action === "pause" ? "/transfers/pause-all" : "/transfers/resume-all", { method: "POST" });
+  }
+
   controlTransfer(id: string, action: "pause" | "resume"): Promise<{ ok: true }> {
     return this.request(`/transfers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
   }

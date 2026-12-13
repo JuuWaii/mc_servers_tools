@@ -24,12 +24,16 @@ export interface Transfer {
   fallback: "range" | "limit" | "network" | null;
   cancellable: boolean;
   pausable: boolean;
+  batchPaused?: boolean;
   resumable: boolean;
 }
 
 export interface TransferList {
   items: Transfer[];
   canConfigure: boolean;
+  // Absent when connected to an older backend.
+  limitKiBps?: number;
+  canControlQueue?: boolean;
   resumable: boolean;
   parallelism: Parallelism;
 }

@@ -318,9 +318,14 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
-| GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`resumable`、`parallelism`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
-| PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文 `{"parallelism":2}`，可选 1、2、4。返回持久化的连接偏好。 |
+| GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
+| PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。未传的设置保留。返回两项已保存的值。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
+| POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
+
+`limitKiBps` 为整数，0 表示不限速，1 至 1048576 表示所有受管文件共享的 KiB/s 上限。设置成功后对正在传输的文件也生效。`parallelism` 可选 1、2、4，影响后续文件。空对象、未知字段、非整数和越界值返回 400。同时有其他设置正在保存时返回 409。旧后台未提供限速和队列字段时不显示这些控制。
+
+`canControlQueue` 表示会话可使用队列操作。批量暂停只处理请求到达时可见且可暂停的任务，不阻止后续提交。批量恢复只处理本会话此前批量暂停且现在仍可操作的任务（`batchPaused` 和 `pausable` 均为真）。单独暂停、其他会话暂停、不可取消的写入阶段和已结束的任务均跳过。有权操作的用户仍可逐项继续。
 
 `id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为字节每秒，`eta` 为秒，无可靠估计时为 `null`。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
 

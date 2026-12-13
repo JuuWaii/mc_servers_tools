@@ -3,7 +3,8 @@ import { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
-import type { Parallelism, Transfer, TransferState } from "./types";
+import { QueueControls, TransferSettings } from "./TransferControls";
+import type { Transfer, TransferState } from "./types";
 import "./transfers.css";
 
 const names: Record<string, string> = {
@@ -40,6 +41,7 @@ function remaining(seconds: number) {
 }
 
 function status(item: Transfer) {
+  if (item.state === "paused" && item.batchPaused) return "随队列暂停";
   if (item.state === "processing" && item.phase === "installing" && item.kind === "core.installer.install") return "安装器正在准备依赖";
   if (item.state === "processing" && item.phase && Object.hasOwn(phases, item.phase)) return phases[item.phase];
   if (item.state === "downloading" && item.kind === "core.installer.install") {
@@ -59,6 +61,7 @@ function advice(item: Transfer) {
     if (/TIMEOUT|NETWORK|HTTP_ERROR|DOWNLOAD_FAILED/.test(code)) return "请检查网络和下载来源，稍后从原入口重试。";
     return "请回到原入口查看失败原因，确认后再试。";
   }
+  if (item.state === "paused" && !item.bytes) return "继续后将重新排队。";
   if (item.state === "paused") return item.resumable
     ? "已保留当前进度。来源不支持续传时会重新下载这个文件。"
     : "继续时将重新下载当前文件。";
@@ -146,8 +149,6 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
     interval: snapshot => snapshot.error instanceof ApiError && [401, 403, 404].includes(snapshot.error.status)
       ? undefined : snapshot.data?.items.some(item => !isFinished(item)) ? 1000 : 5000,
   });
-  const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
   const data = state.data;
   const active = data?.items.filter(item => !isFinished(item)) ?? [];
   const history = data?.items.filter(isFinished) ?? [];
@@ -155,15 +156,6 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
   const downloading = active.filter(item => item.state === "downloading").length;
   const queued = active.filter(item => item.state === "queued" || item.state === "waiting").length;
   const paused = active.filter(item => item.state === "paused").length;
-
-  async function choose(value: Parallelism) {
-    if (saving || !data?.canConfigure || data.parallelism === value) return;
-    setSaving(true);
-    setFailed(false);
-    try { await client.setTransferParallelism(value); }
-    catch { setFailed(true); }
-    finally { setSaving(false); reload(); }
-  }
 
   const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
   return <section className="page transfers" aria-labelledby="transfers-title">
@@ -181,22 +173,21 @@ export function TransfersPage({ api }: { api?: ApiClient } = {}) {
     {data && <>
       <div className="transfer-toolbar">
         <div className="transfer-summary">
-          <strong>{speed > 0 ? size(speed) + "/s" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
+          <strong aria-label="可见任务合计速度">{speed > 0 ? size(speed) + "/s" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
           <span>下载 {downloading}</span><span>排队 {queued}</span><span>暂停 {paused}</span>
         </div>
-        {data.resumable && (data.canConfigure ? <label>每个大文件
-          <select value={data.parallelism} disabled={saving} onChange={event => void choose(Number(event.currentTarget.value) as Parallelism)}>
-            <option value="1">单连接 · 保守</option>
-            <option value="2">双连接 · 均衡</option>
-            <option value="4">四连接 · 加速</option>
-          </select>
-        </label> : <span>每个大文件最多 {data.parallelism} 个连接</span>)}
+        <QueueControls data={data} client={client} reload={reload} />
+        <TransferSettings data={data} client={client} reload={reload} />
+        {data.limitKiBps !== undefined && <p className="transfer-scope">
+          总限速即时作用于所有受管文件和分段，速度只汇总可见任务。连接数从下个文件生效。
+        </p>}
       </div>
-      {failed && <p role="alert">未能确认设置，请刷新后核对连接数。</p>}
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
       <details className="transfer-help">
         <summary>并行下载与断点保留规则</summary>
-        <p>全局设置对后续文件生效，最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
+        {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
+        {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
+        <p>最多同时下载两个文件。大小、校验值明确且达到 8 MiB 的受支持文件可并行下载。遇到限流或不支持分段的来源会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后请从原入口重新确认，符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
       {active.length > 0 ? <section aria-label="当前任务">

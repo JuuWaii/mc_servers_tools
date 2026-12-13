@@ -16,6 +16,7 @@ function response(items: Transfer[], extra: Partial<TransferList> = {}): Transfe
 }
 function client(items: Transfer[]) {
   return {
+    setTransferLimit: vi.fn().mockResolvedValue({}), controlTransferQueue: vi.fn().mockResolvedValue({ changed: 1 }),
     getTransfers: vi.fn().mockResolvedValue(response(items)), controlTransfer: vi.fn().mockResolvedValue({ ok: true }),
     cancelOperation: vi.fn().mockResolvedValue({}), setTransferParallelism: vi.fn().mockResolvedValue({}),
   };
@@ -145,4 +146,98 @@ it("uses authenticated same-origin reads, escapes IDs and never retries a lost w
   expect(fetchImpl.mock.calls[1]?.[0]).toBe("/api/v1/transfers/a%2Fb/pause");
   await expect(api.setTransferParallelism(1)).rejects.toBeInstanceOf(NetworkError);
   expect(fetchImpl).toHaveBeenCalledTimes(3);
+});
+
+it("supports live presets and precise custom units without resubmitting or resuming a task", async () => {
+  const api = client([]);
+  const saved = (limitKiBps: number) => api.getTransfers.mockResolvedValue(response([], { limitKiBps }));
+  saved(0);
+  show(api);
+  const select = await screen.findByRole("combobox", { name: "全局总限速" });
+  expect(select).toHaveValue("0");
+  saved(2048);
+  await act(async () => fireEvent.change(select, { target: { value: "2048" } }));
+  expect(api.setTransferLimit).toHaveBeenCalledExactlyOnceWith(2048);
+  expect(select).toHaveValue("2048");
+  fireEvent.change(select, { target: { value: "custom" } });
+  const input = screen.getByRole("textbox", { name: "自定义总限速" });
+  expect(input).toHaveFocus();
+  for (const value of ["0", "-1", "1025", "1e4", "0.0001", "Infinity"]) {
+    fireEvent.change(input, { target: { value } });
+    expect(button("应用限速")).toBeDisabled();
+    expect(input).toHaveAttribute("aria-invalid", "true");
+  }
+  fireEvent.change(input, { target: { value: "1.5" } });
+  saved(1536);
+  await act(async () => fireEvent.click(button("应用限速")));
+  expect(api.setTransferLimit).toHaveBeenLastCalledWith(1536);
+  expect(select).toHaveValue("1536");
+  fireEvent.change(select, { target: { value: "custom" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "限速单位" }), { target: { value: "KiB/s" } });
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "23" } });
+  saved(23);
+  await act(async () => fireEvent.click(button("应用限速")));
+  expect(api.setTransferLimit).toHaveBeenLastCalledWith(23);
+  expect(select).toHaveValue("23");
+  saved(0);
+  await act(async () => fireEvent.change(select, { target: { value: "0" } }));
+  expect(api.setTransferLimit).toHaveBeenLastCalledWith(0);
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(api.controlTransferQueue).not.toHaveBeenCalled();
+});
+
+it("only offers bulk resume for this session's batch and reconciles a lost response with one read", async () => {
+  const api = client([]);
+  const manual = transfer({ id: "single", state: "paused" });
+  const active = transfer({ id: "active" });
+  const locked = transfer({ id: "locked", pausable: false, cancellable: false });
+  const options = { canControlQueue: true, canConfigure: false, limitKiBps: 256 };
+  api.getTransfers.mockResolvedValue(response([manual, active, locked], options));
+  show(api);
+  const pause = await screen.findByRole("button", { name: "全部暂停（1）" });
+  expect(button("恢复队列（0）")).toBeDisabled();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(screen.getByText(/全局总限速 · 256 KiB/)).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([manual, { ...active, state: "paused", batchPaused: true }, locked], options));
+  api.controlTransferQueue.mockRejectedValueOnce(new NetworkError("lost"));
+  await act(async () => fireEvent.click(pause));
+  expect(api.controlTransferQueue).toHaveBeenCalledExactlyOnceWith("pause");
+  expect(screen.getByText("随队列暂停")).toBeVisible();
+  expect(button("全部暂停（0）")).toBeDisabled();
+  api.getTransfers.mockResolvedValue(response([manual, active, locked], options));
+  await act(async () => fireEvent.click(button("恢复队列（1）")));
+  expect(api.controlTransferQueue).toHaveBeenLastCalledWith("resume");
+  expect(api.controlTransferQueue).toHaveBeenCalledTimes(2);
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(screen.getByText("已暂停")).toBeVisible();
+  expect(screen.getByText("已恢复 1 项")).toBeVisible();
+});
+
+it("removes queue controls and private rows when the session is revoked and hides new actions on older backends", async () => {
+  const api = client([transfer()]);
+  show(api);
+  await screen.findByRole("article");
+  expect(screen.queryByLabelText("全局总限速")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /全部暂停/ })).not.toBeInTheDocument();
+  api.getTransfers.mockResolvedValue(response([transfer()], { limitKiBps: 1024, canControlQueue: true }));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(button("全部暂停（1）")).toBeEnabled();
+  api.getTransfers.mockRejectedValue(new ApiError({ status: 401, code: "UNAUTHORIZED", message: "revoked" }));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.queryByRole("article")).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /全部暂停/ })).not.toBeInTheDocument();
+});
+
+it("does not retry lost queue writes or preference updates", async () => {
+  const fetchImpl = vi.fn().mockRejectedValue(new TypeError("offline"));
+  const api = new ApiClient({ fetchImpl, tokenProvider: () => "synthetic", retries: 2 });
+  await expect(api.setTransferLimit(8192)).rejects.toBeInstanceOf(NetworkError);
+  await expect(api.controlTransferQueue("pause")).rejects.toBeInstanceOf(NetworkError);
+  await expect(api.controlTransferQueue("resume")).rejects.toBeInstanceOf(NetworkError);
+  expect(fetchImpl.mock.calls.map(([url, init]) => [url, init.method, init.body])).toEqual([
+    ["/api/v1/transfers/preferences", "PUT", '{"limitKiBps":8192}'],
+    ["/api/v1/transfers/pause-all", "POST", undefined],
+    ["/api/v1/transfers/resume-all", "POST", undefined],
+  ]);
 });

@@ -6,6 +6,9 @@
 .transfer-toolbar,
 .transfer-summary,
 .transfer-toolbar label,
+.transfer-options,
+.transfer-custom,
+.transfer-queue,
 .transfer-line,
 .transfer-actions {
   display: flex;
@@ -30,7 +33,15 @@
   font-size: var(--text-lg);
   color: var(--color-text-primary);
 }
-.transfer-toolbar select {
+.transfer-options, .transfer-custom, .transfer-scope {
+  flex-basis: 100%;
+}
+.transfer-toolbar p { margin: 0; }
+.transfer-queue [role="status"]:empty { display: none; }
+.transfer-options { padding-top: var(--space-2); border-top: 1px solid var(--color-divider); }
+.transfer-toolbar input { width: 8.5em; }
+.transfer-toolbar input[aria-invalid="true"] { border-color: var(--color-danger); }
+.transfer-toolbar select, .transfer-toolbar input {
   color: var(--color-text-primary);
   background: var(--color-surface);
   border: 1px solid var(--color-border-strong);
@@ -91,4 +102,7 @@
   .transfer-actions span { text-align: start; }
   .transfer-actions .btn { min-height: 36px; }
   .transfer-toolbar { padding: var(--space-3); }
+  .transfer-options label { width: 100%; justify-content: space-between; }
+  .transfer-custom > span { flex-basis: 100%; }
+  .transfer-queue .btn, .transfer-toolbar input, .transfer-toolbar select { min-height: 36px; }
 }
