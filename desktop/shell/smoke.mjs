@@ -242,8 +242,10 @@ safeRemove(dataE, "mc001-corrupt-identity-");
 // D) Normal app must stay alive >45s, webview must have finished, and a second
 // normal launch must re-attach to the same daemon without spawning a duplicate.
 const dataD = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-normal-window-"));
+// Test the full console regardless of a persisted preference in this macOS user account.
+const fullConsole = ["-BlockIsleOpenGlance", "NO"];
 const normalEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME, MC001_DATA_DIR: dataD };
-const normal = spawn(bin, [], { cwd: os.tmpdir(), env: normalEnv, stdio: ["ignore", "pipe", "pipe"] });
+const normal = spawn(bin, fullConsole, { cwd: os.tmpdir(), env: normalEnv, stdio: ["ignore", "pipe", "pipe"] });
 let normalOut = ""; let normalErr = "";
 normal.stdout.on("data", (c) => { normalOut += c; }); normal.stderr.on("data", (c) => { normalErr += c; });
 let normalDaemon = null; let normalToken = null; let secondNormal = null;
@@ -273,7 +275,7 @@ try {
   // Stop only the shell; daemon must remain alive. Then second normal launch must attach.
   if (!(await stopChild(normal))) fail("normal shell did not exit after SIGTERM/SIGKILL");
   try { process.kill(normalDaemon.pid, 0); } catch { fail("daemon exited when shell was stopped; attach impossible"); }
-  secondNormal = spawn(bin, [], { cwd: os.tmpdir(), env: normalEnv, stdio: ["ignore", "pipe", "pipe"] });
+  secondNormal = spawn(bin, fullConsole, { cwd: os.tmpdir(), env: normalEnv, stdio: ["ignore", "pipe", "pipe"] });
   let secondNormalOut = ""; let secondNormalErr = "";
   secondNormal.stdout.on("data", (c) => { secondNormalOut += c; }); secondNormal.stderr.on("data", (c) => { secondNormalErr += c; });
   const attachOk = await waitForOutput(() => secondNormalOut, (text) => text.includes('"stage":"attach"') && text.includes('"ok":true'), 30000);
