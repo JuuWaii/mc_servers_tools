@@ -1,0 +1,53 @@
+.pack-receive {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: clamp(12px, 4vh, 48px) 14px;
+  background: radial-gradient(ellipse at top, var(--color-accent-subtle), var(--color-bg) 72%);
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+.receive-card {
+  width: min(100%, 472px);
+  min-width: 0;
+  --inset: clamp(18px, 5vw, 30px);
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+  overflow: hidden;
+}
+.receive-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--color-surface-subtle);
+  padding: 8px var(--inset);
+}
+.receive-brand { display: flex; align-items: center; gap: 6px; font-weight: 650; font-size: 17px; }
+.receive-brand span { font-size: 15px; color: var(--color-accent); }
+.receive-brand img { width: 34px; height: 34px; }
+.receive-card .world-art { width: min(36%, 136px); margin: 0; }
+.receive-card section, .receive-card form { display: grid; gap: 12px; min-width: 0; }
+.receive-card section { padding: 22px var(--inset); }
+.receive-card h1 { font-size: 24px; line-height: 1.24; }
+.receive-card h2 { font-size: 15px; }
+.receive-card section h2 { display: flex; align-items: center; gap: 6px; color: var(--color-success); }
+.receive-card p, .receive-card li, .receive-card label span { color: var(--color-text-secondary); }
+.receive-card form { margin-top: 6px; }
+.receive-card label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; align-items: center; font-weight: 600; }
+.receive-card label span { font-size: 13px; font-weight: 400; }
+.receive-card .field__input, .receive-card .btn { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
+.receive-card .btn { justify-content: center; }
+.receive-card #receive-help { display: flex; gap: 6px; font-size: 13px; }
+.receive-card #receive-help svg { flex: none; margin-top: 2px; }
+.receive-card [role="alert"] { color: var(--color-warning); background: var(--color-warning-subtle); border-radius: var(--radius-sm); padding: 10px 12px; }
+.receive-name { font: 13px var(--font-mono); }
+.receive-card footer { margin-inline: var(--inset); padding-block: 16px 22px; border-top: 1px solid var(--color-divider); }
+.receive-card ol { list-style: decimal; padding-left: 20px; font-size: 13px; }
+.receive-card li { margin-top: 8px; padding-left: 2px; }
+.receive-card li::marker { color: var(--color-accent); font-weight: 600; }
+@media (max-width: 360px) {
+  .receive-brand span { display: none; }
+  .receive-card .field__input::placeholder { font-size: 14px; }
+}

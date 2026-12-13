@@ -1,0 +1,248 @@
+import { createHash, webcrypto } from "node:crypto";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ReceivePage } from "./ReceivePage";
+import { redeem } from "./receive";
+import { normalizeCode, fetchPack } from "./transport";
+
+const code = "BP1-0123-4567-89AB-CDEF-0123-4567";
+const version = "b1".repeat(32);
+const name = "BlockIsle-client-" + version.slice(0, 12) + ".mrpack";
+const data = new Uint8Array(64);
+data.set([80, 75, 3, 4]);
+const digest = createHash("sha256").update(data).digest("hex");
+const headers = {
+  "content-type": "application/zip", "content-disposition": 'attachment; filename="' + name + '"',
+  "content-length": String(data.length), "cache-control": "no-store", etag: '"' + version + '"',
+  "x-blockisle-sha256": digest,
+};
+const response = () => new Response(data, { headers });
+const send = vi.fn<typeof fetch>();
+const create = vi.fn(() => "blob:temporary");
+const revoke = vi.fn();
+const terminate = vi.fn();
+class GuestWorker {
+  onmessage?: (event: { data: Awaited<ReturnType<typeof fetchPack>> }) => void;
+  postMessage(code: string) {
+    void fetchPack(code).then(data => this.onmessage?.({ data }));
+  }
+  terminate = terminate;
+}
+function pendingResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  history.replaceState(null, "", "/app/#get-pack");
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("crypto", webcrypto);
+  vi.stubGlobal("fetch", send.mockReset());
+  terminate.mockClear();
+  vi.stubGlobal("Worker", GuestWorker);
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = create.mockClear();
+    static revokeObjectURL = revoke.mockClear();
+  });
+});
+
+afterEach(() => {
+  history.replaceState(null, "", "/");
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const input = () => screen.getByLabelText(/一次性领取码/);
+function submit(text = code) {
+  fireEvent.change(input(), { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "领取并下载" }));
+}
+
+it("仅接受有 BP1 前缀的完整领取码，不提取链接、登录令牌或文字中的码", async () => {
+  expect(normalizeCode(" bp1 0123-4567 89ab cdef-0123 4567 ")).toBe(code);
+  expect(normalizeCode(code.replaceAll("-", ""))).toBe(code);
+  for (const value of ["a".repeat(64), "https://example.test/" + code, code + "\n", code + " ".repeat(32),
+    "Bearer " + code, code + "0", code.slice(1), "BＰ1" + code.slice(3)]) {
+    expect(normalizeCode(value)).toBeNull();
+  }
+  render(<ReceivePage />);
+  submit("a".repeat(64));
+  expect(await screen.findByRole("alert")).toHaveTextContent("BP1");
+  expect(input()).toHaveValue("");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("手动键盘提交一次，不读凭据，不重定向；保存失败可再次保存且离开立即回收", async () => {
+  const user = userEvent.setup();
+  const read = vi.spyOn(Storage.prototype, "getItem");
+  const write = vi.spyOn(Storage.prototype, "setItem");
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementationOnce(() => { throw new Error(code); })
+    .mockImplementation(() => {});
+  const request = pendingResponse();
+  send.mockReturnValueOnce(request.promise);
+  const page = render(<ReceivePage />);
+  expect(send).not.toHaveBeenCalled();
+  await user.tab();
+  expect(input()).toHaveFocus();
+  await user.type(input(), code.toLowerCase() + "{Enter}");
+  expect(input()).toHaveValue("");
+  fireEvent.submit(input().closest("form")!);
+  expect(send).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledWith(location.origin + "/api/v1/pack-shares/redeem", {
+    method: "POST", mode: "same-origin", cache: "no-store", credentials: "omit", redirect: "error",
+    referrerPolicy: "no-referrer", headers: { "Content-Type": "application/json", Accept: "application/zip" },
+    body: JSON.stringify({ code }),
+  });
+  request.resolve(response());
+  expect(await screen.findByRole("alert")).toHaveTextContent("再次保存");
+  expect(screen.getByText(/文件已通过/)).toHaveFocus();
+  expect(document.body.textContent).not.toContain(code);
+  expect(location.href).not.toContain(code);
+  await user.click(screen.getByRole("button", { name: "再次保存" }));
+  expect(click).toHaveBeenCalledTimes(2);
+  expect(click.mock.instances[1]).toHaveProperty("download", name);
+  expect(create).toHaveBeenCalledOnce();
+  expect(terminate).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  page.unmount();
+  expect(revoke).toHaveBeenCalledWith("blob:temporary");
+});
+
+it.each(["embedded", "apple-webview", "insecure", "no-crypto", "no-download", "no-worker"])("不具备接收能力时不兑换 %s", async mode => {
+  if (mode === "embedded") vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage: vi.fn() } } });
+  if (mode === "apple-webview") vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh AppleWebKit/605.1.15");
+  if (mode === "insecure") vi.stubGlobal("isSecureContext", false);
+  if (mode === "no-crypto") vi.stubGlobal("crypto", {});
+  if (mode === "no-worker") vi.stubGlobal("Worker", undefined);
+  if (mode === "no-download") vi.stubGlobal("URL", class extends URL { static createObjectURL = undefined as never; });
+  render(<ReceivePage />);
+  expect(screen.getByRole("alert")).toBeVisible();
+  expect(screen.queryByLabelText(/领取码/)).toBeNull();
+  await redeem(code, new AbortController().signal);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("不从地址读取码，跟随系统深浅色，离开时还原原有主题和标题", () => {
+  history.replaceState(null, "", "/app/?code=" + code + "#get-pack?code=" + code);
+  const title = document.title;
+  const root = document.documentElement;
+  const previous = root.dataset.theme;
+  const dark = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+  vi.stubGlobal("matchMedia", () => dark);
+  const view = render(<ReceivePage />);
+  expect(location.href).toBe(location.origin + "/app/#get-pack");
+  expect(input()).toHaveValue("");
+  expect(send).not.toHaveBeenCalled();
+  expect(root.dataset.theme).toBe("dark");
+  dark.matches = false;
+  dark.addEventListener.mock.calls[0]![1]();
+  expect(root.dataset.theme).toBe("light");
+  view.unmount();
+  expect(root.dataset.theme).toBe(previous);
+  expect(document.title).toBe(title);
+});
+
+it.each([404, 429, 500, 302, 206])("错误只展示固定说明，拒绝回显服务端内容 %s", async status => {
+  send.mockResolvedValueOnce(new Response(code, { status }));
+  render(<ReceivePage />);
+  submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(status === 404 ? "无效" : status === 429 ? "频繁" : "可能已使用");
+  expect(document.body.textContent).not.toContain(code);
+  expect(input()).toHaveValue("");
+  expect(create).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it("拒绝缺失、越界、错误或相互不符的响应头，以及截断、超长和伪造的文件", async () => {
+  for (const patch of [
+    { "content-type": "text/html" }, { "content-encoding": "gzip" }, { "cache-control": "public" },
+    { "content-length": "0" }, { "content-length": "4194305" }, { "content-length": "64.0" },
+    { "content-length": "63" }, { "content-length": "65" }, { etag: version }, { etag: '"' + "c".repeat(64) + '"' },
+    { "x-blockisle-sha256": "f".repeat(64) }, { "x-blockisle-sha256": digest.toUpperCase() },
+    { "content-disposition": 'attachment; filename="../evil.mrpack"' },
+  ]) {
+    const h = new Headers(headers);
+    for (const [key, value] of Object.entries(patch)) h.set(key, value);
+    send.mockResolvedValueOnce(new Response(data, { headers: h }));
+    expect(await redeem(code, new AbortController().signal)).toHaveProperty("error");
+  }
+  for (const key of Object.keys(headers)) {
+    const h = new Headers(headers);
+    h.delete(key);
+    send.mockResolvedValueOnce(new Response(data, { headers: h }));
+    expect(await redeem(code, new AbortController().signal)).toHaveProperty("error");
+  }
+  const nonZip = new Uint8Array(data.length);
+  send.mockResolvedValueOnce(new Response(nonZip, { headers: { ...headers,
+    "x-blockisle-sha256": createHash("sha256").update(nonZip).digest("hex") } }));
+  expect(await redeem(code, new AbortController().signal)).toHaveProperty("error");
+  expect(create).not.toHaveBeenCalled();
+});
+
+it("超过声明长度立即取消流，不缓冲整个响应", async () => {
+  const cancel = vi.fn();
+  const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(65)); }, cancel });
+  send.mockResolvedValueOnce(new Response(body, { headers }));
+  expect(await redeem(code, new AbortController().signal)).toHaveProperty("error");
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("允许恰好 4 MiB 的分块响应，网络异常或意外重定向时不重放", async () => {
+  const payload = new Uint8Array(4 * 1024 * 1024);
+  payload.set(data);
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(payload.subarray(0, 17));
+      controller.enqueue(payload.subarray(17));
+      controller.close();
+    },
+  });
+  send.mockResolvedValueOnce(new Response(stream, { headers: { ...headers,
+    "content-length": String(payload.length), "x-blockisle-sha256": createHash("sha256").update(payload).digest("hex") } }));
+  const result = await redeem(code, new AbortController().signal);
+  expect(result).toHaveProperty("file.blob.size", payload.length);
+  send.mockRejectedValueOnce(new Error(code));
+  const redirect = response();
+  Object.defineProperty(redirect, "redirected", { value: true });
+  send.mockResolvedValueOnce(redirect);
+  for (let i = 0; i < 2; i++) {
+    const failure = await redeem(code, new AbortController().signal);
+    expect(failure).toHaveProperty("error", expect.stringContaining("可能已使用"));
+    expect(JSON.stringify(failure)).not.toContain(code);
+  }
+  expect(send).toHaveBeenCalledTimes(3);
+});
+
+it.each(["pagehide", "cancel", "timeout", "unmount"])("中途离开或取消时忽略迟到文件 %s", async mode => {
+  const request = pendingResponse();
+  send.mockReturnValueOnce(request.promise);
+  const page = render(<ReceivePage />);
+  if (mode === "timeout") vi.useFakeTimers();
+  submit();
+  if (mode === "pagehide") fireEvent(window, new Event("pagehide"));
+  if (mode === "cancel") fireEvent.click(screen.getByRole("button", { name: "取消领取" }));
+  if (mode === "timeout") act(() => vi.advanceTimersByTime(45001));
+  if (mode === "unmount") page.unmount();
+  expect(terminate).toHaveBeenCalledOnce();
+  await act(async () => request.resolve(response()));
+  expect(create).not.toHaveBeenCalled();
+  if (mode !== "unmount") expect(screen.getByRole("alert")).toHaveTextContent("可能已使用");
+});
+
+it.each(["pagehide", "clear"])("清除下载副本和对象地址 %s", async mode => {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  send.mockResolvedValueOnce(response());
+  render(<ReceivePage />);
+  submit();
+  await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  if (mode === "clear") fireEvent.click(screen.getByRole("button", { name: "清除本页副本" }));
+  else fireEvent(window, new Event("pagehide"));
+  expect(revoke).toHaveBeenCalledWith("blob:temporary");
+  expect(input()).toHaveValue("");
+  expect(screen.queryByText(name)).toBeNull();
+});
