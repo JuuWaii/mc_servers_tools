@@ -55,6 +55,61 @@ const lookup = (...items) => async (kind, ids) => items
   .map(item => kind === 'versions' ? item.version : item.project).filter(record => ids.includes(record.id));
 const match = (...items) => matchFiles(items.map(item => item.candidate), game, 'forge', undefined, lookup(...items));
 
+test('client checks overlap independent feeds and keep the same manifest without reusing old results', async () => {
+  const item = mod(1);
+  const deferred = Promise.withResolvers();
+  const calls = [];
+  const slow = async (kind, ids, signal) => {
+    calls.push(kind);
+    assert.equal(signal.aborted, false);
+    await deferred.promise;
+    return lookup(item)(kind, ids);
+  };
+  const pending = matchFiles([item.candidate], game, 'forge', undefined, slow);
+  try {
+    assert.deepEqual(calls.sort(), ['projects', 'versions']);
+  } finally {
+    deferred.resolve();
+  }
+  const result = await pending;
+  assert.deepEqual(result, await match(item));
+  item.version.status = 'unlisted';
+  await assert.rejects(matchFiles([item.candidate], game, 'forge', undefined, slow), /METADATA/);
+  assert.equal(calls.length, 4);
+});
+
+test('failed metadata check cancels and drains its sibling before returning', async () => {
+  const item = mod(1);
+  let cleaned = false;
+  const provider = async (kind, ids, signal) => {
+    if (kind === 'projects') throw new Error('provider unavailable');
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise(resolve => setImmediate(resolve));
+    cleaned = true;
+    throw signal.reason;
+  };
+  await assert.rejects(matchFiles([item.candidate], game, 'forge', undefined, provider), /NETWORK/);
+  assert.equal(cleaned, true);
+});
+
+test('disconnect prevents new lookups and cancels both in-flight client feeds', async () => {
+  const item = mod(1);
+  const controller = new AbortController();
+  let count = 0;
+  const provider = async (kind, ids, signal) => {
+    count++;
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return lookup(item)(kind, ids);
+  };
+  const check = () => matchFiles([item.candidate], game, 'forge', controller.signal, provider);
+  const pending = check();
+  controller.abort();
+  await assert.rejects(pending, /NETWORK/);
+  assert.equal(count, 2);
+  await assert.rejects(check(), /NETWORK/);
+  assert.equal(count, 2);
+});
+
 test('plain servers produce a deterministic single-index package with no plugin, paths or private data', async t => {
   const ctx = await setup(t, 'paper');
   await mkdir(path.join(ctx.root, 'plugins'));
@@ -164,7 +219,7 @@ test('installed component matches public file and changes during lookup invalida
   assert.doesNotMatch(archive.toString(), /SYNTHETIC|private|PRIVATE/);
   const changed = path.join(ctx.root, 'mods/private.jar');
   ctx.lookup = async (...args) => {
-    await writeFile(changed, 'modified');
+    if (args[0] === 'versions') await writeFile(changed, 'modified');
     return lookup(item)(...args);
   };
   await assert.rejects(buildClientPack(ctx), /CHANGED/);

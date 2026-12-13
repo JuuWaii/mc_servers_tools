@@ -73,17 +73,27 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
   const versions = new Set(candidates.map(c => c.version));
   const projects = new Set(candidates.map(c => c.project));
   check(projects.size === candidates.length && versions.size === candidates.length, 'DUPLICATE');
+  // Both sets already come from the local inventory. Keep batching within
+  // each feed, and fetch at most one batch of each type concurrently. A
+  // failed or cancelled check drains both streams before releasing its slot.
+  const stopped = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
   const load = async (kind, ids) => {
-    try {
-      const rows = await lookup(kind, [...ids], signal);
-      return new Map(rows.map(row => [row.id, row]));
-    } catch (error) {
-      if (error instanceof PackIssue) throw error;
-      throw new PackIssue('NETWORK');
-    }
+    combined.throwIfAborted();
+    const rows = await lookup(kind, [...ids], combined);
+    combined.throwIfAborted();
+    return new Map(rows.map(row => [row.id, row]));
   };
-  const byVersion = await load('versions', versions);
-  const byProject = await load('projects', projects);
+  const feeds = [load('versions', versions), load('projects', projects)];
+  let byVersion, byProject;
+  try {
+    [byVersion, byProject] = await Promise.all(feeds);
+  } catch (error) {
+    stopped.abort();
+    await Promise.allSettled(feeds);
+    if (error instanceof PackIssue) throw error;
+    throw new PackIssue('NETWORK');
+  }
   const included = new Map();
   const exclusions = [];
   for (const candidate of candidates) {
