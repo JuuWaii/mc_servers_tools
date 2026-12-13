@@ -757,7 +757,7 @@ export class ProcessManager {
     return { binding, verified, eulaPath };
   }
 
-  async restart(instanceId, input = {}, { actor = 'local-shell', requestId = null } = {}) {
+  async restart(instanceId, input = {}, { actor = 'local-shell', requestId = null, countdown } = {}) {
     if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
     return this.locks.withLock(instanceId, {
       purpose: 'start', waitMs: 0, operationId: `restart:${instanceId}`,
@@ -769,7 +769,7 @@ export class ProcessManager {
       this.verifyIdentity(instanceId);
       this.assertHotControl(instanceId);
       // Check the next launch before sending a stop to the current game.
-      const { binding } = await this._resolveLaunchInputs(instance, input);
+      const { binding, verified } = await this._resolveLaunchInputs(instance, input);
       const integrity = checkStartMigration(this.db, instanceId);
       const generation = await evaluateGenerationStartupGate({ db: this.db, instanceId, journalRoot: this.generationJournalRoot });
       if (!integrity.startAllowed || generation.status !== 'allow') {
@@ -780,15 +780,17 @@ export class ProcessManager {
       if (this.children.get(instanceId) !== running || this.instances.get(instanceId)?.state !== 'running') {
         throw ERRORS.INSTANCE_NOT_RUNNING();
       }
+      if (countdown) pinSameReceipt(this.coreReceipts, instance, verified);
       const replacement = this.memory.reserve(instance, binding);
       try {
-        const stop = await this._stopLocked(instanceId, { gracefulOnly: true, timeoutMs: 60000 }, { actor, requestId });
+        const stop = await this._stopLocked(instanceId, { gracefulOnly: true, timeoutMs: 60000 }, { actor, requestId, countdown, ownerToken });
         if (!stop.stopped || !stop.graceful || stop.save !== 'confirmed') {
           throw ERRORS.CONFLICT('未能确认保存和正常退出，重启未继续', {
             code: 'RESTART_STOP_UNCONFIRMED', state: stop.state, stopped: stop.stopped, save: stop.save,
           });
         }
-        const result = await this._startLocked(instanceId, input, { actor, requestId, ownerToken });
+        countdown?.beforeStart(ownerToken);
+        const result = await this._startLocked(instanceId, input, { actor, requestId, ownerToken, countdown });
         return { ...result, previousPid: stop.pid, save: stop.save };
       } finally {
         this.memory.release(instanceId, replacement);
@@ -796,7 +798,7 @@ export class ProcessManager {
     });
   }
 
-  async _startLocked(instanceId, input = {}, { actor = 'local-shell', requestId = null, ownerToken } = {}) {
+  async _startLocked(instanceId, input = {}, { actor = 'local-shell', requestId = null, ownerToken, countdown } = {}) {
     recoverGenerationLaunch({ db: this.db, instanceId, locks: this.locks, lockToken: ownerToken });
     const instance = this.instances.get(instanceId);
     if (!instance) throw ERRORS.INSTANCE_NOT_FOUND();
@@ -893,7 +895,9 @@ export class ProcessManager {
       effective = readEffectiveLaunchConfig(instance);
       assertNativeJavaBinding(currentBinding);
       heap = this.memory.reserve(instance, currentBinding, { creditCurrentRss: false });
+      countdown?.beforeStart(ownerToken);
     } catch (error) {
+      if (heap) this.memory.release(instanceId, heap);
       if (runId) cancelGenerationSpawn(this.db, instanceId, runId);
       else releaseInstanceLock(this.db, instanceId, { pid: process.pid });
       throw error;
@@ -1070,9 +1074,9 @@ export class ProcessManager {
     if (!this.locks) throw ERRORS.LOCK_UNAVAILABLE();
     // Hold the mutation lock for the request itself. The process lifetime
     // record and stopping state remain authoritative after each waiter leaves.
-    const run = () => {
+    const run = ({ ownerToken } = {}) => {
       if (this.children.get(instanceId) !== rec) throw ERRORS.INSTANCE_NOT_RUNNING();
-      return this._requestStopLocked(instanceId, { gracefulOnly }, context);
+      return this._requestStopLocked(instanceId, { gracefulOnly }, { ...context, ownerToken });
     };
     let attempt;
     if (lockOwnerToken) {
@@ -1080,7 +1084,7 @@ export class ProcessManager {
       attempt = run();
     } else {
       attempt = await this.locks.withLock(instanceId, {
-        purpose: 'stop', waitMs: 2000, operationId: `stop:${instanceId}`,
+        purpose: 'stop', waitMs: context.countdown ? 0 : 2000, operationId: `stop:${instanceId}`,
       }, run);
     }
     return attempt.wait(ms);
@@ -1092,9 +1096,10 @@ export class ProcessManager {
     return this._requestStopLocked(instanceId, { gracefulOnly }, context).wait(ms);
   }
 
-  _requestStopLocked(instanceId, { gracefulOnly }, { actor = 'local-shell', requestId = null } = {}) {
+  _requestStopLocked(instanceId, { gracefulOnly }, { actor = 'local-shell', requestId = null, countdown, ownerToken } = {}) {
     const rec = this.requireChildren(instanceId);
     this.assertHotControl(instanceId);
+    if (countdown && rec.stopAttempt) throw ERRORS.INSTANCE_NOT_RUNNING();
     if (rec.stopAttempt && (rec.child.exitCode !== null || rec.child.signalCode !== null)) return rec.stopAttempt;
     this.verifyIdentity(instanceId);
     if (gracefulOnly && (!rec.procStartText || readProcStartText(rec.child.pid) !== rec.procStartText)) {
@@ -1108,6 +1113,7 @@ export class ProcessManager {
     if (rec.saveFormat === FOLIA_SHUTDOWN) attempt.saveProof = new FoliaShutdownConfirmation(pending);
     else if (rec.saveFormat && rec.saveReady) attempt.saveProof = new SaveConfirmation(rec.saveFormat, pending);
     const generationStop = rec.runId ? { requestedAtMs: Date.now(), delivered: false } : null;
+    countdown?.beforeStop(ownerToken);
     this.instances.setState(instanceId, 'stopping', 'stop-requested', Date.now());
     rec.stopAttempt = attempt;
     rec.stopping = true;
@@ -1192,9 +1198,9 @@ export class ProcessManager {
       && !rec.stopping && !rec.hotBackupRecoveryRequired && rec.child.stdin?.writable);
   }
 
-  writeConsole(instanceId, command, { actor = 'local-shell', requestId = null, expectedRec = null, hotOwner = null } = {}) {
+  writeConsole(instanceId, command, { actor = 'local-shell', requestId = null, expectedRec = null, hotOwner = null, onWritten } = {}) {
     if (typeof command !== 'string' || !command.trim() || command.length > 2000) throw ERRORS.BAD_REQUEST('command 不合法');
-    this.#consoleInput(instanceId, { expectedRec, hotOwner }).write(`${command.replace(/[\r\n]+/g, ' ')}\n`);
+    this.#consoleInput(instanceId, { expectedRec, hotOwner }).write(`${command.replace(/[\r\n]+/g, ' ')}\n`, onWritten);
     this.audit.append({ instanceId, actor, action: 'instance.console', detail: { command }, requestId });
     return { accepted: true };
   }

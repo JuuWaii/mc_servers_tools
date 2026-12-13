@@ -33,6 +33,7 @@ import { InstanceLocks } from '../runtime/instance-locks.js';
 import { CoreReceiptStore } from '../runtime/core-receipts.js';
 import { SchedulerService } from '../runtime/scheduler.js';
 import { InstanceMaintenance } from '../runtime/maintenance.js';
+import { MaintenanceCountdown } from '../runtime/maintenance-countdown.js';
 import { activeOwnedTasks } from '../runtime/owned-task-processes.js';
 import { generateToken, readTokenFile, writeTokenFile } from '../auth/token.js';
 import { WatchService } from '../auth/watch.js';
@@ -267,6 +268,7 @@ async function main() {
   async function shutdownAll(reason) {
     if (closing) return { ok: false, reason: 'shutdown-in-progress' };
     closing = true;
+    services.maintenanceCountdown.shutdown();
     sampling.stop();
     scheduler.stop();
     const report = { ok: false, daemonPid: process.pid, servers: [], tasks: [], taskProcesses: [], unverified: [] };
@@ -282,7 +284,7 @@ async function main() {
       const drainUntil = Date.now() + 35000;
       for (;;) {
         for (const task of activeOwnedTasks()) taskProcesses.add(task);
-        if (!tasks.some(op => !op.settled) && !scheduler.active && !scheduler.ticking && !panelRequests
+        if (!tasks.some(op => !op.settled) && !scheduler.active && !scheduler.ticking && !services.maintenanceCountdown.active && !panelRequests
             && !app.activeRequests() && ![...taskProcesses].some(task => !task.exited)) break;
         if (Date.now() >= drainUntil) {
           report.reason = 'tasks-still-running';
@@ -359,6 +361,9 @@ async function main() {
   const sampling = new WatchSampling({ instances, processManager, closing: () => closing,
     demand: () => services.watch.samplingPlan() });
   services.watch = new WatchService({ instances, processManager, onIssue: () => sampling.wake() });
+  services.maintenanceCountdown = new MaintenanceCountdown({
+    processManager, tokenStore, maintenance: instanceMaintenance, bus, isClosing: services.isClosing,
+  });
   runtimeServices = services;
   const restoreRecoveryLocks = new InstanceLocks({ db, staleGraceMs: 0 });
   await (await storageProvider()).restores.recover((instanceId, recover) => restoreRecoveryLocks.withLock(instanceId, {
