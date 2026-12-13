@@ -6,7 +6,7 @@ import { useVisibleRead } from "../../app/useVisibleRead";
 import { anticipate } from "../../app/pages";
 import { navigate } from "../../app/router";
 import { Button, ErrorState, StatusPill, Spinner } from "../../components/primitives";
-import { IconChevronRight, IconImport, IconPlus, IconRefresh, IconTerminal, IconTasks, IconSliders } from "../../components/icons";
+import { IconCoffee, IconCube, IconShield, IconPlay, IconChevronRight, IconImport, IconPlus, IconRefresh, IconTerminal, IconTasks, IconSliders } from "../../components/icons";
 import { ServerIsland, WorldArt } from "../../components/WorldArt";
 
 const filters = [
@@ -81,7 +81,13 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
       <WorldArt />
       <h1 id="page-title" className="page__title">{canCreate ? "创建你的第一台服务器" : "还没有可查看的实例"}</h1>
       {canCreate ? <>
-        <p>新建后选择核心和 Java，或导入已有的整合包。</p>
+        <p>选好游戏版本和核心。创建后，方屿会检查还缺什么。</p>
+        {meta.capabilities.startupEligibility && <ol className="fleet-start" aria-label="首次开服流程">
+          <li><IconCoffee />配置 Java</li>
+          <li><IconCube />安装核心</li>
+          <li><IconShield />在 Mac 确认协议</li>
+          <li><IconPlay />启动并加入</li>
+        </ol>}
         <div className="fleet-empty__actions">
           <Button variant="primary" onClick={onCreate}><IconPlus /> 新建实例</Button>
           <Button onClick={openImport}><IconImport /> 导入整合包</Button>

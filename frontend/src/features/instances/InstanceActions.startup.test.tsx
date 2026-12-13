@@ -225,3 +225,26 @@ describe("正常停服", () => {
     expect(screen.getByText(/停服结果未确认/)).toBeInTheDocument();
   });
 });
+
+it("the overview shortcut rechecks before review, and a changed EULA blocks confirmation", async () => {
+  const api = makeApi(async () => {
+    const current = eligibility();
+    current.eligibility = "blocked";
+    current.checks.find(c => c.code === "EULA_CONSENT_PRESENT")!.ok = false;
+    return current;
+  });
+  api.getStartupEligibility.mockResolvedValueOnce(eligibility());
+  const reviewStart = { current: null as (() => void) | null };
+  render(<>
+    <InstanceActions api={api} instance={instance} meta={baseMeta} reviewStart={reviewStart}
+      onChanged={vi.fn()} onNotify={vi.fn()} onOpenBinding={vi.fn()} />
+    <button onClick={() => reviewStart.current?.()}>核对并启动…</button>
+  </>);
+  await waitFor(() => expect(api.getStartupEligibility).toHaveBeenCalledOnce());
+  await userEvent.click(screen.getByRole("button", { name: "核对并启动…" }));
+  expect(await screen.findByRole("link", { name: "Minecraft 官方协议" })).toBeVisible();
+  expect(api.getStartupEligibility).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("确认启动")).toBeDisabled();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(api.performAction).not.toHaveBeenCalled();
+});

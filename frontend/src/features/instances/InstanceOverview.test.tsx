@@ -98,3 +98,51 @@ describe("instance overview", () => {
     expect(repairFor("EFFECTIVE_SERVER_PORT")).toBe("properties");
   });
 });
+
+it("groups loader and Java failures and leads with the unsafe component state", () => {
+  const data = { ...check.data!, checks: [
+    { code: "EULA_CONSENT_PRESENT", ok: false }, { code: "JAVA_LOADER_COMPATIBLE", ok: false },
+    { code: "JAVA_BINDING_READY", ok: false }, { code: "COMPONENT_JOURNAL_CLEAR", ok: false },
+  ] };
+  render(<LaunchChecklist instance={instance} meta={meta} repairs={{ java: vi.fn(), components: vi.fn() }}
+    check={{ ...check, data }} />);
+  expect(screen.getByText("3 项待处理")).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "配置 Java" })).toHaveLength(1);
+  expect(screen.getByRole("listitem", { current: "step" })).toHaveTextContent("查看组件");
+  expect(screen.queryByText(/Java 已绑定/)).toBeNull();
+});
+
+it("never exposes a desktop consent prompt on a remote or read-only session", () => {
+  const postMessage = vi.fn();
+  vi.stubGlobal("webkit", { messageHandlers: { confirmInstanceEula: { postMessage } } });
+  try {
+    const view = (rights: Partial<Meta>) => <LaunchChecklist instance={instance} meta={{ ...meta, ...rights }}
+      repairs={{ java: vi.fn() }} check={check} />;
+    const { rerender } = render(view({ localSession: false }));
+    expect(screen.queryByText("确认 Minecraft EULA")).toBeNull();
+    rerender(view({ canOperateInstances: false }));
+    expect(screen.queryByText("确认 Minecraft EULA")).toBeNull();
+    expect(screen.queryByText("配置 Java")).toBeNull();
+    rerender(view({ localSession: true }));
+    expect(screen.getByText("确认 Minecraft EULA")).toBeVisible();
+    expect(postMessage).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("only opens a review for the current ready receipt and never for a stale or blocked check", async () => {
+  const review = vi.fn();
+  const ready = { ...check.data!, eligibility: "ready" as const, checks: [],
+    receipt: { id: "r", fingerprint: "f" } as NonNullable<StartupEligibility["receipt"]> };
+  const view = (data: StartupEligibility, rights: Meta = meta) => <LaunchChecklist instance={instance} meta={rights}
+    repairs={{}} check={{ ...check, data }} onReview={review} />;
+  const { rerender } = render(view({ ...ready, instanceId: "other" }));
+  expect(screen.queryByText("核对并启动…")).toBeNull();
+  rerender(view({ ...ready, checks: [{ code: "EULA_CONSENT_PRESENT", ok: false }] }));
+  expect(screen.queryByText("核对并启动…")).toBeNull();
+  rerender(view(ready, { ...meta, canOperateInstances: false }));
+  expect(screen.queryByText("核对并启动…")).toBeNull();
+  rerender(view(ready));
+  screen.getByRole("button", { name: "核对并启动…" }).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(review).toHaveBeenCalledOnce();
+});

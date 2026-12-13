@@ -300,7 +300,7 @@ function AppShell({
   const loaded = instancesState.status === "success";
   const recent = useRecentInstances(route, instanceItems);
   const emptyHome = route.kind === "instances" && instancesState.data?.items.length === 0;
-  const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false;
+  const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false && meta.canOperateInstances !== false;
   const navigation = <ConsoleNavigation route={route} meta={meta} recent={recent} close={() => setMenuOpen(false)} />;
 
   return (
@@ -432,7 +432,7 @@ function AppShell({
           setCreateOpen(false);
           notify(`已创建「${instance.name}」`);
           instancesReload();
-          navigate({ kind: "instance", id: instance.id, tab: "overview" });
+          navigate({ kind: "instance", id: instance.id, tab: "overview", focus: { kind: "prepare" } });
         }}
       />
       {toast ? <Toast message={toast.message} tone={toast.tone} onClose={() => setToast(null)} /> : null}

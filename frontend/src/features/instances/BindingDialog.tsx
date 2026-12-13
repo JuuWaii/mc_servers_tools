@@ -30,6 +30,7 @@ export function BindingDialog({
     [open, instanceId],
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [provisioned, setProvisioned] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [preflight, setPreflight] = useState<PreflightResponse | null>(null);
@@ -37,6 +38,7 @@ export function BindingDialog({
 
   useEffect(() => {
     if (!open) {
+      setProvisioned(false);
       setSelectedId(null);
       setError(null);
       setPreflight(null);
@@ -55,6 +57,7 @@ export function BindingDialog({
   const selected = runtimes.find((item) => item.id === selectedId) ?? null;
   const changed = selected !== null && current?.runtimeId !== selected.id;
   const onProvisioned = useCallback(() => {
+    setProvisioned(true);
     setSelectedId(null);
     setPreflight(null);
     reload();
@@ -91,9 +94,9 @@ export function BindingDialog({
     <Dialog
       open={open}
       title="更改 Java 绑定"
-      description="绑定按实例固定；运行中实例的 Java 版本不会变化，切换只影响下一次启动。不会修改系统 Java 或其它实例。"
+      description="更改只对这个实例的下次启动生效，不影响系统 Java 或其他实例。"
       onClose={onClose}
-      footer={
+      footer={provisioned && !changed ? <Button variant="primary" onClick={onClose}>完成</Button> :
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>
             取消
@@ -129,10 +132,10 @@ export function BindingDialog({
           <JavaProvisionPanel key={instanceId} api={api} instanceId={instanceId} onApplied={onProvisioned} disabled={saving} />
 
           {runtimes.length === 0 ? (
-            <Banner tone="warning">
-              没有可绑定的 Java。请先查找适合服务器架构的官方 Java，或到
+            <p className="section-hint">
+              暂无可选的 Java。可在上方查找官方版本，或到
               <a href={routeToHash({ kind: "library", section: "runtimes" })}>Java 运行时</a>管理已有的 JDK。
-            </Banner>
+            </p>
           ) : (
             <fieldset className="fieldset">
               <legend className="fieldset__legend">选择运行时（仅兼容项）</legend>

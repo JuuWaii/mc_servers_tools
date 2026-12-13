@@ -19,7 +19,7 @@ import { InstanceTasksPanel } from "./InstanceTasksPanel";
 import type { AsyncState } from "../../app/hooks";
 import { TAB_IDS, type InstanceFocus, type TabId } from "../../app/router";
 import type { ApiClient } from "../../api/client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useInstanceMenu, type InstanceMenuAction } from "./instanceMenu";
 import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
 import { ServerIsland } from "../../components/WorldArt";
@@ -46,6 +46,7 @@ const TAB_DISABLED_REASON: Record<TabId, string> = {
 };
 
 const SECTION_TARGETS = {
+  prepare: "instance-prepare-title",
   core: "instance-core-title",
   java: "instance-java-title",
   client: "instance-client-title",
@@ -58,8 +59,8 @@ function reveal(id: string) {
   if (!node) return;
   const container = node.closest("details");
   if (container) container.open = true;
-  node.focus();
-  node.scrollIntoView?.({ block: "nearest" });
+  node.focus({ preventScroll: true });
+  node.scrollIntoView?.({ block: id === SECTION_TARGETS.core ? "start" : "nearest" });
 }
 
 export function InstancePage({
@@ -90,6 +91,9 @@ export function InstancePage({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [taskForLog, setTaskForLog] = useState<string>();
   const instance = state.data;
+  const reviewStart = useRef<() => void>(null);
+  const preparation = useRef<HTMLDivElement>(null);
+  const focusPreparation = () => preparation.current?.focus({ preventScroll: true });
   const check = useStartupCheck(api, instance, meta);
   const [taskRevision, setTaskRevision] = useState("");
   const section = focus?.kind;
@@ -130,6 +134,17 @@ export function InstancePage({
   const nativeMenu = useInstanceMenu(instance?.id, instance?.name, menuActions, performMenuAction);
 
   const [bindingOpen, setBindingOpen] = useState(false);
+  const resumePreparation = useRef(false);
+  useEffect(() => {
+    if (bindingOpen || !resumePreparation.current) return;
+    resumePreparation.current = false;
+    // The dialog usually restores its opener. A successful binding removes
+    // that button, so keep keyboard navigation on the next unresolved step.
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === document.body) reveal(SECTION_TARGETS.prepare);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [bindingOpen]);
   const tabItems = TAB_IDS.map((candidate) => ({
     id: candidate,
     label: TAB_LABEL[candidate],
@@ -172,7 +187,7 @@ export function InstancePage({
   };
   const repairs: Repairs = {
     java: operate && meta?.capabilities.javaBinding ? () => setBindingOpen(true) : undefined,
-    core: operate && meta?.capabilities.core?.plan && meta.capabilities.core.install !== false
+    core: operate && meta?.canPrepareCore !== false && meta?.capabilities.core?.plan && meta.capabilities.core.install !== false
       ? () => openSection("overview", "core") : undefined,
     properties: capabilityOf("properties") ? () => onTabChange("properties") : undefined,
     components: capabilityOf("components") ? () => onTabChange("components") : undefined,
@@ -213,6 +228,7 @@ export function InstancePage({
           </p>
         </div>
         <InstanceActions
+          reviewStart={reviewStart}
           check={check}
           repairs={repairs}
           onOpenCore={repairs.core}
@@ -247,7 +263,13 @@ export function InstancePage({
               ? "上次强制结束，未确认世界保存" : "进程已退出，未确认世界保存"}</strong>
             {repairs.logs && <Button onClick={repairs.logs}>查看停服日志</Button>}
           </div>}
-          {launchable && meta && <LaunchChecklist check={check} instance={instance} meta={meta} repairs={repairs} />}
+          {launchable && meta?.capabilities.startupEligibility && <div id={SECTION_TARGETS.prepare} ref={preparation} tabIndex={-1}>
+            {/* A fresh eligibility read replaces the buttons. Keep the focus
+                target alive so Escape and Tab return to the current step. */}
+            <LaunchChecklist instance={instance} meta={meta} repairs={repairs}
+              check={{ ...check, refresh: () => { focusPreparation(); return check.refresh(); } }}
+              onReview={() => { focusPreparation(); reviewStart.current?.(); }} />
+          </div>}
           {running && meta && <ConnectionLine key={`port-${instance.id}-${instance.isolation.pid}-${instance.port}`} api={api} logs={repairs.logs} instance={instance} meta={meta}
             copy={text => void copy(text, "本机连接地址")} />}
           {!running && !launchable && <div className="instance-line" role="status">
@@ -273,6 +295,8 @@ export function InstancePage({
                 setTaskRevision(task.id + task.state);
                 if (task.state === "succeeded") refresh();
               }} />
+              {launchable && meta.capabilities.startupEligibility &&
+                <Button onClick={() => openSection("overview", "prepare")}>返回开服准备</Button>}
             </details>}
             <details className="instance-fold">
               <summary id={SECTION_TARGETS.java}><IconCoffee />Java 绑定 <span>{rebind ? "需重新绑定" : instance.javaBinding?.version ?? "尚未绑定"}</span></summary>
@@ -404,7 +428,12 @@ export function InstancePage({
         onDeleted={result => onDeleted(result.purged ? "实例与数据已永久删除。" : "实例已删除，数据保留在归档回收目录。")} />
       <BindingDialog warning={rebind && instance.javaBinding ? { id: instance.javaBinding.runtimeId, message: rebind } : undefined}
         open={bindingOpen} api={api} instanceId={instance.id} onClose={() => setBindingOpen(false)}
-        onSaved={message => { onNotify(message); setTaskRevision(String(Date.now())); refresh(); }} />
+        onSaved={message => {
+          resumePreparation.current = launchable && tab === "overview";
+          onNotify(message);
+          setTaskRevision(String(Date.now()));
+          refresh();
+        }} />
     </section>
   );
 }

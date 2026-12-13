@@ -2,7 +2,7 @@ import { javaRebindMessage } from "../library/javaRebind";
 // task43 本地启动面板：只读 startup eligibility + 当前 DB receipt 显式确认；
 // fail-closed：无 startupEligibility 能力时不回退到 EULA 布尔，也不允许本面板启动。
 // EULA 同意通过桌面原生确认提交，启动仍由原有门禁独立核验。
-import { useState, type ReactNode } from "react";
+import { useImperativeHandle, useState, type ReactNode, type Ref } from "react";
 import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, JavaBinding, Meta, StartupEligibility } from "../../api/types";
@@ -83,6 +83,7 @@ export function InstanceActions({
   onOpenDelete,
   check,
   repairs,
+  reviewStart,
   children,
 }: {
   api: ApiClient;
@@ -95,6 +96,7 @@ export function InstanceActions({
   onOpenDelete?: () => void;
   check?: StartupCheck;
   repairs?: Repairs;
+  reviewStart?: Ref<() => void>;
   children?: ReactNode;
 }) {
   const [dialog, setDialog] = useState<"start" | "stop" | "restart" | null>(null);
@@ -214,13 +216,22 @@ export function InstanceActions({
     && blockedChecks.length === 0 && Boolean(eligibility.receipt) && receiptConfirmed && !busy
     && !eligibilityLoading && !eligibilityError && !componentError;
 
+  const allowStartReview = canOpenStart && startEnabled && startupCapability && !restoreBlocked && !generationBlock && !busy;
+  // Both entry points open the same review. Only start() can submit, after
+  // explicit trust and a fresh matching receipt.
+  useImperativeHandle(reviewStart, () => () => {
+    if (allowStartReview && dialog === null && !eligibilityLoading && !eligibilityError &&
+        eligibility?.instanceId === instance.id && eligibility.eligibility === "ready" &&
+        eligibility.receipt && !blockedChecks.length) openLaunch("start");
+  });
+
   return (
     <>
       <div className="instance-header__actions">
         {children}
-        <Button variant="primary"
+        <Button variant={canOpenStart && blockedChecks.length ? "secondary" : "primary"}
           onClick={() => { if (canStop) setDialog("stop"); else openLaunch("start"); }}
-          disabled={busy || stopping || (canStop ? !stopEnabled : !canOpenStart || !startEnabled || !startupCapability || restoreBlocked || Boolean(generationBlock))}
+          disabled={busy || stopping || (canStop ? !stopEnabled : !allowStartReview)}
           disabledReason={
             !operate ? "当前会话没有操作权限" : stopping ? "等待实例进程退出" : canStop ? (!stopEnabled ? "后端无法停止实例" : undefined)
               : !canOpenStart ? "当前实例状态无法启动"

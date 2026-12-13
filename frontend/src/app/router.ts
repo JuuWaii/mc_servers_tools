@@ -4,7 +4,7 @@ import type { CustomSourceKind } from "../api/custom-sources";
 export const TAB_IDS = ["overview", "console", "components", "config", "properties", "archive", "tasks"] as const;
 export type TabId = (typeof TAB_IDS)[number];
 export type InstanceFocus =
-  | { kind: "core" | "java" | "client" | "players" | "logs" }
+  | { kind: "prepare" | "core" | "java" | "client" | "players" | "logs" }
   | { kind: "task"; id: string }
   | { kind: "log"; seq: number };
 
@@ -23,7 +23,7 @@ export type Route =
 const OPERATION_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 function parseInstanceFocus(tab: TabId, section?: string, position?: string): InstanceFocus | undefined {
-  if (tab === "overview" && (section === "core" || section === "java" || section === "client")) return { kind: section };
+  if (tab === "overview" && (section === "prepare" || section === "core" || section === "java" || section === "client")) return { kind: section };
   if (tab === "console" && section === "players") return { kind: "players" };
   if (tab === "console" && section === "logs") {
     const seq = Number(position);
@@ -34,7 +34,7 @@ function parseInstanceFocus(tab: TabId, section?: string, position?: string): In
 
 function focusPath(tab: TabId, focus?: InstanceFocus): string {
   if (!focus) return "";
-  if (tab === "overview" && (focus.kind === "core" || focus.kind === "java" || focus.kind === "client")) return `/${focus.kind}`;
+  if (tab === "overview" && (focus.kind === "prepare" || focus.kind === "core" || focus.kind === "java" || focus.kind === "client")) return `/${focus.kind}`;
   if (tab === "console") {
     if (focus.kind === "log") return `/logs/${focus.seq}`;
     if (focus.kind === "players" || focus.kind === "logs") return `/${focus.kind}`;
