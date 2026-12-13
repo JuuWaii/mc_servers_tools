@@ -10,6 +10,15 @@ function pairOk(token = "scoped-session-token") {
 }
 
 describe("R6 配对码 UI（Vitest，fixture/mock）", () => {
+  it("只在未登录页提供无参数的来宾入口，切换管理员令牌时隐藏", () => {
+    const props = { error: null, onSubmit: vi.fn(), pairSession: pairOk() };
+    const gate = render(<TokenGate {...props} />);
+    expect(screen.getByRole("link", { name: "领取客户端包" })).toHaveAttribute("href", "/app/#get-pack");
+    expect(screen.getByRole("link", { name: "打开临时看板" })).toHaveAttribute("href", "/app/#watch");
+    gate.rerender(<TokenGate {...props} onCancel={vi.fn()} />);
+    expect(screen.queryByRole("navigation", { name: "免登录入口" })).toBeNull();
+  });
+
   it("允许同源 HTTPS / 字面 loopback HTTP，拒绝其它 HTTP/userinfo", () => {
     expect(pairingAllowed({ protocol: "https:", hostname: "mc.example" }).ok).toBe(true);
     expect(pairingAllowed({ protocol: "http:", hostname: "127.0.0.1" }).ok).toBe(true);

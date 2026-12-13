@@ -203,7 +203,12 @@ export function TokenGate({
             </p>
           </>
         )}
-        {!onCancel && <p className="token-gate__note">收到看板邀请码？ <a href="/app/#watch">打开临时看板</a></p>}
+        {!onCancel && <nav className="token-gate__note" aria-label="免登录入口"
+          style={{ flexWrap: "wrap", gap: "4px 14px", borderTop: "1px solid var(--color-divider)", paddingTop: 8 }}>
+          <span>免登录</span>
+          <a href="/app/#get-pack" style={{ color: "var(--color-accent)", paddingBlock: 5 }}>领取客户端包</a>
+          <a href="/app/#watch" style={{ color: "var(--color-accent)", paddingBlock: 5 }}>打开临时看板</a>
+        </nav>}
       </div>
     </div>
   );

@@ -6,14 +6,20 @@ import "./styles/app.css";
 
 const Console = deferredPanel(() => import("./app/App").then(m => m.App));
 const Watch = deferredPanel(() => import("./features/watch/WatchPage").then(m => m.WatchPage));
+const Receive = deferredPanel(() => import("./features/pack-receive/ReceivePage").then(m => m.ReceivePage));
 function subscribe(listener: () => void) {
   window.addEventListener("hashchange", listener);
   return () => window.removeEventListener("hashchange", listener);
 }
 
+function entryPage() {
+  if (location.hash.startsWith("#get-pack")) return Receive;
+  return location.hash === "#watch" ? Watch : Console;
+}
+
 function Entry() {
-  const guest = useSyncExternalStore(subscribe, () => location.hash === "#watch");
-  return guest ? <Watch /> : <Console />;
+  const Page = useSyncExternalStore(subscribe, entryPage);
+  return <Page />;
 }
 
 const container = document.getElementById("root");
