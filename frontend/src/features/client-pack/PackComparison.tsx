@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useLayoutEffect, useId, useRef, useState } from "react";
 import type { ClientPlan } from "../../api/client-pack";
 import { IconImport } from "../../components/icons";
 import { formatBytes } from "../../components/primitives";
@@ -174,7 +174,13 @@ export function PackComparison({ plan, disabled }: { plan: ClientPlan; disabled:
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const [notice, setNotice] = useState("");
-  useEffect(() => () => active.current?.abort(), []);
+  // Invalidate the old file read in the same commit as removal. A passive
+  // cleanup can run after the parent has already shown a version conflict.
+  useLayoutEffect(() => () => {
+    const task = active.current;
+    active.current = null;
+    task?.abort();
+  }, []);
 
   function clear() {
     active.current?.abort();

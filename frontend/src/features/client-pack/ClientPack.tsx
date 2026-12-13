@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { checkClientPack, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
 import type { InstanceDetail } from "../../api/types";
 import { formatBytes } from "../../components/primitives";
@@ -101,7 +101,11 @@ function ClientTools({ instance }: Props) {
   const active = useRef<Task | null>(null);
   const checkButton = useRef<HTMLButtonElement>(null);
   const downloadButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => () => active.current?.controller.abort(), []);
+  useLayoutEffect(() => () => {
+    const task = active.current;
+    active.current = null;
+    task?.controller.abort();
+  }, []);
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
   function cancel() {
