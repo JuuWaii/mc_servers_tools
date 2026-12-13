@@ -18,6 +18,7 @@ import { mkdir, open, readdir, rename, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { downloadWithRetries } from "../sources/verified-transfer.mjs";
+import { PackConnections } from "../sources/loader-connections.mjs";
 import { managedServerProperties } from "../runtime/managed-server-properties.js";
 import {
   assertDiskSpace,
@@ -208,39 +209,45 @@ export async function importMrpack({
       if (f.action === "optional") return includeOptional.has(f.path);
       return false;
     });
-    for (let i = 0; i < files.length; i++) {
-      if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
-      const file = files[i];
-      const dest = join(staging, file.path);
-      if (!isPathInside(staging, dest) || dest === staging) {
-        throw new ImportError("ARCHIVE_UNSAFE_PATH", `path escapes staging: ${file.path}`);
+    const pool = downloadImpl ? null : new PackConnections(files);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
+        const file = files[i];
+        const dest = join(staging, file.path);
+        if (!isPathInside(staging, dest) || dest === staging) {
+          throw new ImportError("ARCHIVE_UNSAFE_PATH", `path escapes staging: ${file.path}`);
+        }
+        await mkdir(dirname(dest), { recursive: true });
+        const fileTotalBytes = file.size ?? undefined;
+        let last = 0;
+        let lastAttempt = 1;
+        let reportedAt = Date.now();
+        const report = (bytes, attempt) => {
+          last = bytes;
+          lastAttempt = attempt;
+          reportedAt = Date.now();
+          onProgress?.({ phase: "download", done: i, total: files.length, bytes, fileTotalBytes, attempt });
+        };
+        report(0, 1);
+        await downloadWithRetries(pickUrl(file), {
+          dest, downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
+          requestImpl: pool?.requestFor(file),
+          allowedHosts: MODRINTH_HOSTS,
+          hashes: { sha1: file.sha1, sha512: file.sha512 },
+          size: fileTotalBytes, signal,
+          onProgress: (bytes, _total, attempt) => {
+            if (!last || attempt !== lastAttempt || bytes < last || bytes - last >= 1024 * 1024 ||
+                Date.now() - reportedAt >= 2000 || bytes === fileTotalBytes) report(bytes, attempt);
+          },
+        });
+        const actual = await hashActual(dest);
+        installedFiles.push({ path: file.path, ...actual });
+        onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
+          fileTotalBytes: undefined, attempt: undefined });
       }
-      await mkdir(dirname(dest), { recursive: true });
-      const fileTotalBytes = file.size ?? undefined;
-      let last = 0;
-      let lastAttempt = 1;
-      let reportedAt = Date.now();
-      const report = (bytes, attempt) => {
-        last = bytes;
-        lastAttempt = attempt;
-        reportedAt = Date.now();
-        onProgress?.({ phase: "download", done: i, total: files.length, bytes, fileTotalBytes, attempt });
-      };
-      report(0, 1);
-      await downloadWithRetries(pickUrl(file), {
-        dest, downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
-        allowedHosts: MODRINTH_HOSTS,
-        hashes: { sha1: file.sha1, sha512: file.sha512 },
-        size: fileTotalBytes, signal,
-        onProgress: (bytes, _total, attempt) => {
-          if (!last || attempt !== lastAttempt || bytes < last || bytes - last >= 1024 * 1024 ||
-              Date.now() - reportedAt >= 2000 || bytes === fileTotalBytes) report(bytes, attempt);
-        },
-      });
-      const actual = await hashActual(dest);
-      installedFiles.push({ path: file.path, ...actual });
-      onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
-        fileTotalBytes: undefined, attempt: undefined });
+    } finally {
+      pool?.close();
     }
 
     // Overrides: base first, then server-overrides (later wins). client-overrides is ignored.
