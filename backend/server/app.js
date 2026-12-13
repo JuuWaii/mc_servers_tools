@@ -17,6 +17,7 @@ import { buildStartupEligibility } from '../runtime/startup-eligibility.js';
 import { buildMigrationPublicationStatus } from '../runtime/migration-publication-status.js';
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
+import { numberWaitingTransfers, prioritizeTransfer } from '../sources/operations.mjs';
 import { assertWatchTransport, canManageWatch, handleWatch } from '../auth/watch-routes.js';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
@@ -829,6 +830,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     const admin = tokenStore.hasScope(session, 'admin');
     const operate = tokenStore.hasScope(session, 'operate');
     const canConfigure = admin && operate && session.instanceIds === null;
+    const canPrioritize = canConfigure && !center.closing && typeof center.waitingTransfers === 'function';
     // File I/O may outlive a paired session. Keep this synchronous so storage
     // can check the original caller immediately before each mutation.
     const sessionId = session.sessionId;
@@ -904,14 +906,35 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       return { ...task, instanceName: instance?.name ?? null,
         cancellable: control && task.cancellable, pausable: control && task.pausable };
     }
+    const visibleItems = () => center.list(sessionId).map(visible).filter(Boolean);
     if (parts.length === 3 && req.method === 'GET') {
-      const items = center.list(session.sessionId).map(visible).filter(Boolean);
+      const items = visibleItems();
+      if (canPrioritize) numberWaitingTransfers(center, items);
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
+        ...(canPrioritize ? { canPrioritize: true } : {}),
         ...center.preferences(canConfigure), ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
+    }
+    if (parts.length === 5 && parts[4] === 'prioritize' && req.method === 'POST') {
+      if (!canConfigure) throw ERRORS.FORBIDDEN();
+      const id = parts[3];
+      if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0 ||
+          req.url !== '/api/v1/transfers/' + id + '/prioritize') {
+        throw ERRORS.BAD_REQUEST('置顶请求不能带正文或其他参数');
+      }
+      // Rebuild visibility on every request. No await between the last
+      // session check and rotation of the current source queue.
+      const items = visibleItems();
+      authorize();
+      if (!items.some(item => item.id === id)) throw ERRORS.OPERATION_NOT_FOUND();
+      if (!canPrioritize || services.operations?.transfers !== center || center.closing || services.isClosing?.() ||
+          !prioritizeTransfer(center, items, id)) {
+        throw ERRORS.CONFLICT('任务已在队首或当前无法置顶，请刷新下载队列。');
+      }
+      return sendJson(res, 200, { ok: true }, requestId);
     }
     if (parts.length === 4 && ['pause-all', 'resume-all'].includes(parts[3]) && req.method === 'POST') {
       requireScope(session, 'operate');
-      const items = center.list(session.sessionId).map(visible).filter(Boolean);
+      const items = visibleItems();
       const action = parts[3] === 'pause-all' ? 'pause' : 'resume';
       const changed = center.controlQueue(items, action, session.sessionId);
       return sendJson(res, 200, { changed }, requestId);

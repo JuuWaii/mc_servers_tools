@@ -64,6 +64,36 @@ export function capacity() {
   return { active, queued: queue.length, pending, maxActive: MAX_ACTIVE, maxQueue: MAX_QUEUE };
 }
 
+// Intersect the live worker queue with this caller's eligible transfers.
+// Only relative positions in that intersection may leave this module.
+function visibleSlots(center, items) {
+  const eligible = center.waitingTransfers(items);
+  const slots = [];
+  for (const [index, entry] of queue.entries()) {
+    const item = eligible.get(entry.signal);
+    if (item && !entry.signal.aborted) slots.push({ index, item });
+  }
+  return slots;
+}
+
+export function numberWaitingTransfers(center, items) {
+  visibleSlots(center, items).forEach(({ item }, i) => { item.queuePosition = i + 1; });
+}
+
+export function prioritizeTransfer(center, items, id) {
+  const slots = visibleSlots(center, items);
+  const position = slots.findIndex(slot => slot.item.id === id);
+  if (position <= 0) return false;
+  // Move whole entries, including abort listeners, without handing out a
+  // worker or shifting hidden, paused or non-transfer work by even one slot.
+  const selected = queue[slots[position].index];
+  for (let i = position; i > 0; i--) {
+    queue[slots[i].index] = queue[slots[i - 1].index];
+  }
+  queue[slots[0].index] = selected;
+  return true;
+}
+
 /**
  * Create + start an operation. Returns immediately.
  * @param {object} opts {services, kind, instanceId, run({signal,progress})}
@@ -118,6 +148,9 @@ export function runOperation({ services, kind, instanceId = null, run, writeComp
           throw error;
         }
       }
+      // A slot may have been granted just before cancellation, after its
+      // queue listener was detached but before the continuation ran.
+      if (signal?.aborted) throw new OperationQueueError("CANCELLED", "操作已取消");
       if (task) task.status = 'preparing';
       return await withMetadataCleanup(signal, () => run({
         signal, progress, operationId: op.id, beginCommit, commitWarning,

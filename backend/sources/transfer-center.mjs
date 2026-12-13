@@ -275,6 +275,20 @@ export class TransferCenter {
     return task.view();
   }
 
+  // Link the caller's freshly ACL-filtered rows to this center's live
+  // operations by signal. A file waiting for a connection (#waiting,
+  // "queued") is not waiting for a source worker ("waiting").
+  waitingTransfers(items) {
+    const eligible = new Map();
+    for (const item of items) {
+      if (item.state !== 'waiting' || !item.pausable) continue;
+      const task = this.#recent.get(item.id);
+      if (task?.status !== 'waiting' || task.pause || !task.view().pausable) continue;
+      eligible.set(task.signal, item);
+    }
+    return eligible;
+  }
+
   // The caller passes an ACL-filtered snapshot, never client-provided IDs.
   // No await between that snapshot and the last transition.
   controlQueue(items, action, sessionId) {
