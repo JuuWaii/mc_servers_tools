@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import { Button } from "../../components/primitives";
 import type { Parallelism, TransferList } from "./types";
@@ -17,16 +17,34 @@ function customRate(text: string, unit: string) {
 
 type Props = { data: TransferList; client: ApiClient; reload: () => void };
 
+const reasons = {
+  disabled: "开服限速已关闭",
+  idle: "当前后台没有正在运行的服务器",
+  game: "本机开服中，已启用开服限速",
+  normal: "本机开服中，普通限速更低或相同",
+};
+
+type Policy = "normal" | "game";
+
 export function TransferSettings({ data, client, reload }: Props) {
-  const [custom, setCustom] = useState<string | null>(null);
-  const [unit, setUnit] = useState("MiB/s");
+  const [custom, setCustom] = useState<{ policy: Policy; text: string; unit: string } | null>(null);
   const [error, setError] = useState(false);
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
+  const restoreFocus = useRef<HTMLSelectElement | null>(null);
   const limit = data.limitKiBps;
+  const gameLimit = data.canConfigure ? data.gameLimitKiBps : undefined;
   const editable = data.resumable && data.canConfigure;
-  const value = customRate(custom ?? "", unit);
-  const invalid = !!custom && !value;
+  const value = custom && customRate(custom.text, custom.unit);
+  const invalid = !!custom?.text && !value;
+  const current = custom?.policy === "game" ? gameLimit : limit;
+
+  useEffect(() => {
+    if (!custom && !saving && restoreFocus.current) {
+      restoreFocus.current.focus();
+      restoreFocus.current = null;
+    }
+  }, [custom, saving]);
 
   async function save(change: () => Promise<unknown>, closeEditor = false) {
     if (pending.current || !editable) return;
@@ -44,24 +62,41 @@ export function TransferSettings({ data, client, reload }: Props) {
     }
   }
 
-  function selectLimit(option: string) {
-    if (option === "custom") {
-      setCustom("");
-      setError(false);
-    } else if (Number(option) === limit) setCustom(null);
-    else void save(() => client.setTransferLimit(Number(option)), true);
+  function saveLimit(policy: Policy, next: number) {
+    if (policy === "game" && gameLimit === undefined) return;
+    void save(() => policy === "game" ? client.setGameTransferLimit(next) : client.setTransferLimit(next), true);
+  }
+
+  function limitControl(policy: Policy, saved: number) {
+    const game = policy === "game";
+    const title = game ? "开服限速" : gameLimit === undefined ? "全局总限速" : "普通限速";
+    const format = (n: number) => game && n === 0 ? "关闭" : rate(n);
+    if (!editable) return <span>{title} · {format(saved)}{!data.canConfigure && "（常规设置）"}</span>;
+    return <label>{title}
+      <select value={custom?.policy === policy ? "custom" : String(saved)} disabled={saving}
+        onChange={event => {
+          const select = event.currentTarget;
+          if (select.value === "custom") {
+            restoreFocus.current = select;
+            setCustom({ policy, text: "", unit: "MiB/s" });
+            setError(false);
+          } else if (Number(select.value) === saved) setCustom(null);
+          else {
+            restoreFocus.current = select;
+            saveLimit(policy, Number(select.value));
+          }
+        }}>
+        {!presets.includes(saved) && <option value={saved}>{format(saved)}</option>}
+        {presets.map(n => <option key={n} value={n}>{format(n)}</option>)}
+        <option value="custom">自定义…</option>
+      </select>
+    </label>;
   }
 
   return <>
     <div className="transfer-options">
-      {limit !== undefined && (editable ? <label>全局总限速
-        <select value={custom === null ? String(limit) : "custom"} disabled={saving}
-          onChange={event => selectLimit(event.currentTarget.value)}>
-          {!presets.includes(limit) && <option value={limit}>{rate(limit)}</option>}
-          {presets.map(preset => <option key={preset} value={preset}>{rate(preset)}</option>)}
-          <option value="custom">自定义…</option>
-        </select>
-      </label> : <span>全局总限速 · {rate(limit)}</span>)}
+      {limit !== undefined && limitControl("normal", limit)}
+      {gameLimit !== undefined && limitControl("game", gameLimit)}
       {data.resumable && (editable ? <label>每个大文件
         <select value={data.parallelism} disabled={saving} onChange={event => {
           const lanes = Number(event.currentTarget.value) as Parallelism;
@@ -73,15 +108,27 @@ export function TransferSettings({ data, client, reload }: Props) {
         </select>
       </label> : <span>每个大文件最多 {data.parallelism} 个连接</span>)}
     </div>
-    {limit !== undefined && editable && custom !== null && <form className="transfer-custom" onSubmit={event => {
+    {gameLimit !== undefined && data.effectiveLimitKiBps !== undefined && data.limitReason &&
+      <div className="transfer-effective" role="status">
+        <strong>当前总上限 · {rate(data.effectiveLimitKiBps)}</strong>
+        <span>{reasons[data.limitReason]}</span>
+      </div>}
+    {current !== undefined && editable && custom && <form key={custom.policy} className="transfer-custom" onSubmit={event => {
       event.preventDefault();
-      if (value) void save(() => client.setTransferLimit(value), true);
+      if (value) saveLimit(custom.policy, value);
+    }} onKeyDown={event => {
+      if (event.key === "Escape" && !saving && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        setCustom(null);
+      }
     }}>
-      <span>当前 · {rate(limit)}</span>
-      <input autoFocus aria-label="自定义总限速" inputMode="decimal" value={custom} maxLength={18}
+      <span>{custom.policy === "game" ? "开服限速" : "普通限速"} · {custom.policy === "game" && !current ? "关闭" : rate(current)}</span>
+      <input autoFocus aria-label={custom.policy === "game" ? "自定义开服限速" : "自定义总限速"}
+        inputMode="decimal" value={custom.text} maxLength={18}
         aria-invalid={invalid} aria-describedby="transfer-limit-hint" disabled={saving}
-        onChange={event => setCustom(event.currentTarget.value)} />
-      <select aria-label="限速单位" value={unit} disabled={saving} onChange={event => setUnit(event.currentTarget.value)}>
+        onChange={event => setCustom({ ...custom, text: event.currentTarget.value })} />
+      <select aria-label="限速单位" value={custom.unit} disabled={saving}
+        onChange={event => setCustom({ ...custom, unit: event.currentTarget.value })}>
         <option>MiB/s</option><option>KiB/s</option>
       </select>
       <Button type="submit" variant="primary" disabled={saving || !value}>应用限速</Button>
@@ -90,7 +137,7 @@ export function TransferSettings({ data, client, reload }: Props) {
         请输入 1 KiB/s 至 1024 MiB/s，换算后须为整数 KiB/s。
       </span>
     </form>}
-    {error && <p role="alert">未能确认设置，正在重新读取当前值。</p>}
+    {error && <p role="alert">未能确认设置，请核对当前上限后再试。</p>}
   </>;
 }
 

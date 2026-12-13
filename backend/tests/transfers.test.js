@@ -17,6 +17,8 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   const sessions = {
     owner: { scopes: ['read', 'operate', 'admin'], instanceIds: null },
     reader: { scopes: ['read'], instanceIds: ['A'] },
+    viewer: { scopes: ['read', 'admin'], instanceIds: null },
+    globalOperator: { scopes: ['read', 'operate'], instanceIds: null },
     operator: { scopes: ['read', 'operate'], instanceIds: ['A'] },
     limited: { scopes: ['read', 'operate', 'admin'], instanceIds: ['B'] },
   };
@@ -102,6 +104,33 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   assert.deepEqual((await request('owner', '/preferences', { limitKiBps: 777 })).body, { parallelism: 4, limitKiBps: 777 });
   assert.equal((await request('reader')).body.limitKiBps, 777);
 
+  // The legacy rate remains the normal preference. Never reveal game
+  // activity, even indirectly via an effective cap, to scoped/non-admin users.
+  const initial = (await request('owner')).body;
+  assert.equal(initial.gameLimitKiBps, 0);
+  assert.equal(initial.effectiveLimitKiBps, 777);
+  assert.equal(initial.limitReason, 'disabled');
+  for (const key of ['gameActive', 'limitReason', 'effectiveLimitKiBps']) {
+    assert.equal((await request('owner', '/preferences', { [key]: 1 })).status, 400);
+  }
+  assert.equal((await request('owner', '/preferences', { gameLimitKiBps: '12' })).status, 400);
+  const cap = { gameLimitKiBps: 256 };
+  const saved = await request('owner', '/preferences', cap);
+  assert.deepEqual(saved.body, { parallelism: 4, limitKiBps: 777, ...cap, effectiveLimitKiBps: 777, limitReason: 'idle' });
+  center.setGameActive(true);
+  const live = (await request('owner')).body;
+  assert.equal(live.effectiveLimitKiBps, 256);
+  assert.equal(live.limitReason, 'game');
+  for (const role of ['reader', 'operator', 'limited', 'viewer', 'globalOperator']) {
+    assert.equal((await request(role, '/preferences', cap)).status, 403);
+    const { items, ...publicView } = (await request(role)).body;
+    assert.deepEqual(publicView, { canConfigure: false, canControlQueue: sessions[role].scopes.includes('operate'),
+      resumable: true, parallelism: 4, limitKiBps: 777 });
+  }
+  assert.deepEqual((await request('owner', '/preferences', { parallelism: 2 })).body, { parallelism: 2, limitKiBps: 777 });
+  assert.equal((await request('owner')).body.gameLimitKiBps, 256);
+  assert.equal(center.bandwidth.limitKiBps, 256);
+
   // Committing A and admin-only Java are ineligible. The scoped operator
   // owns the private attempt, which is still invisible to the global owner.
   assert.equal((await request('operator', '/pause-all')).body.changed, 1);
@@ -123,14 +152,28 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   assert.equal((await request('limited', '/resume-all')).status, 401);
   assert.equal((await request('owner', '/second/resume')).status, 200);
 
-  // Revoke during asynchronous persistence, before the atomic rename.
+  // The rate was committed, but the caller lost global access before
+  // receiving a response. Do not include the live cap in that response.
   const original = center.store.write.bind(center.store);
+  const owner = sessions.owner;
+  center.store.write = async (...args) => {
+    await original(...args);
+    sessions.owner = { ...owner, instanceIds: ['A'] };
+  };
+  const expired = await request('owner', '/preferences', { gameLimitKiBps: 128 });
+  assert.equal(expired.status, 403);
+  assert.doesNotMatch(JSON.stringify(expired.body), /effectiveLimitKiBps|gameLimitKiBps|limitReason/);
+  assert.equal(center.bandwidth.limitKiBps, 128);
+  sessions.owner = owner;
+
+  // Revoke during asynchronous persistence, before the atomic rename.
   center.store.write = (name, value, authorize) => original(name, value, () => {
     delete sessions.owner;
     authorize();
   });
-  assert.equal((await request('owner', '/preferences', { limitKiBps: 0 })).status, 401);
+  assert.equal((await request('owner', '/preferences', { limitKiBps: 0, gameLimitKiBps: 1 })).status, 401);
   assert.equal(center.limitKiBps, 777);
-  assert.equal((await center.store.read('preferences.json')).limitKiBps, 777);
+  assert.equal(center.bandwidth.limitKiBps, 128);
+  assert.deepEqual(await center.store.read('preferences.json'), { parallelism: 2, limitKiBps: 777, gameLimitKiBps: 128 });
   assert.deepEqual(admin.items.map(i => i.id), ['global', 'java', 'second', 'first']);
 });

@@ -17,6 +17,7 @@ function response(items: Transfer[], extra: Partial<TransferList> = {}): Transfe
 }
 function client(items: Transfer[]) {
   return {
+    setGameTransferLimit: vi.fn().mockResolvedValue({}),
     setTransferLimit: vi.fn().mockResolvedValue({}), controlTransferQueue: vi.fn().mockResolvedValue({ changed: 1 }),
     getTransfers: vi.fn().mockResolvedValue(response(items)), controlTransfer: vi.fn().mockResolvedValue({ ok: true }),
     cancelOperation: vi.fn().mockResolvedValue({}), setTransferParallelism: vi.fn().mockResolvedValue({}),
@@ -272,11 +273,80 @@ it("does not retry lost queue writes or preference updates", async () => {
   const fetchImpl = vi.fn().mockRejectedValue(new TypeError("offline"));
   const api = new ApiClient({ fetchImpl, tokenProvider: () => "synthetic", retries: 2 });
   await expect(api.setTransferLimit(8192)).rejects.toBeInstanceOf(NetworkError);
+  await expect(api.setGameTransferLimit(128)).rejects.toBeInstanceOf(NetworkError);
   await expect(api.controlTransferQueue("pause")).rejects.toBeInstanceOf(NetworkError);
   await expect(api.controlTransferQueue("resume")).rejects.toBeInstanceOf(NetworkError);
   expect(fetchImpl.mock.calls.map(([url, init]) => [url, init.method, init.body])).toEqual([
     ["/api/v1/transfers/preferences", "PUT", '{"limitKiBps":8192}'],
+    ["/api/v1/transfers/preferences", "PUT", '{"gameLimitKiBps":128}'],
     ["/api/v1/transfers/pause-all", "POST", undefined],
     ["/api/v1/transfers/resume-all", "POST", undefined],
   ]);
+});
+
+it("shows the backend's effective cap and reason while keeping both configured values and the draft distinct", async () => {
+  const api = client([]);
+  const normal = { limitKiBps: 1024, gameLimitKiBps: 0, effectiveLimitKiBps: 1024, limitReason: "disabled" } as const;
+  api.getTransfers.mockResolvedValue(response([], normal));
+  show(api);
+  const game = await screen.findByRole("combobox", { name: "开服限速" });
+  const regular = screen.getByRole("combobox", { name: "普通限速" });
+  expect(game).toHaveValue("0");
+  expect(screen.getByText("开服限速已关闭")).toBeVisible();
+  const idle = { ...normal, gameLimitKiBps: 512, limitReason: "idle" } as const;
+  api.getTransfers.mockResolvedValue(response([], idle));
+  await act(async () => fireEvent.change(game, { target: { value: "512" } }));
+  expect(api.setGameTransferLimit).toHaveBeenCalledExactlyOnceWith(512);
+  expect(screen.getByText("当前总上限 · 1 MiB/s")).toBeVisible();
+  expect(screen.getByText(/当前后台没有正在运行的服务器/)).toBeVisible();
+  fireEvent.change(game, { target: { value: "custom" } });
+  const input = screen.getByRole("textbox", { name: "自定义开服限速" });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "1.5" } });
+  api.getTransfers.mockResolvedValue(response([], { ...idle, effectiveLimitKiBps: 512, limitReason: "game" }));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(input).toHaveValue("1.5");
+  expect(screen.getByText("当前总上限 · 512 KiB/s")).toBeVisible();
+  expect(screen.getByText(/本机开服中，已启用开服限速/)).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([], { ...idle, gameLimitKiBps: 1536, limitReason: "normal" }));
+  await act(async () => fireEvent.click(button("应用限速")));
+  expect(api.setGameTransferLimit).toHaveBeenLastCalledWith(1536);
+  expect(regular).toHaveValue("1024");
+  expect(game).toHaveValue("1536");
+  expect(game).toHaveFocus();
+  expect(screen.getByText(/普通限速更低或相同/)).toBeVisible();
+  expect(screen.getByText("当前总上限 · 1 MiB/s")).toBeVisible();
+  fireEvent.change(game, { target: { value: "custom" } });
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+  expect(game).toHaveFocus();
+  api.getTransfers.mockResolvedValue(response([], normal));
+  await act(async () => fireEvent.change(game, { target: { value: "0" } }));
+  expect(api.setGameTransferLimit).toHaveBeenLastCalledWith(0);
+  expect(api.setGameTransferLimit).toHaveBeenCalledTimes(3);
+  expect(api.setTransferLimit).not.toHaveBeenCalled();
+  expect(api.controlTransferQueue).not.toHaveBeenCalled();
+});
+
+it("refreshes after a lost update without overwriting game activity or leaking it across role changes", async () => {
+  const api = client([]);
+  const settings = { limitKiBps: 0, gameLimitKiBps: 512, effectiveLimitKiBps: 0, limitReason: "idle" } as const;
+  api.getTransfers.mockResolvedValue(response([], settings));
+  show(api);
+  const game = await screen.findByRole("combobox", { name: "开服限速" });
+  api.setGameTransferLimit.mockRejectedValueOnce(new NetworkError("offline"));
+  const live = { ...settings, effectiveLimitKiBps: 512, limitReason: "game" } as const;
+  api.getTransfers.mockResolvedValue(response([], live));
+  await act(async () => fireEvent.change(game, { target: { value: "2048" } }));
+  expect(api.setGameTransferLimit).toHaveBeenCalledExactlyOnceWith(2048);
+  expect(screen.getByText(/未能确认设置/)).toBeVisible();
+  expect(game).toHaveValue("512");
+  expect(screen.getByText("当前总上限 · 512 KiB/s")).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([], { ...live, canConfigure: false }));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.queryByText(/开服|当前总上限/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  api.getTransfers.mockResolvedValue(response([], { limitKiBps: 256 }));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.getByRole("combobox", { name: "全局总限速" })).toHaveValue("256");
+  expect(screen.queryByLabelText("开服限速")).not.toBeInTheDocument();
 });

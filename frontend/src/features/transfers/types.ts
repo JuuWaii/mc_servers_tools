@@ -34,6 +34,10 @@ export interface TransferList {
   canConfigure: boolean;
   // Absent when connected to an older backend.
   limitKiBps?: number;
+  // Only global administrators receive the game policy and its live effect.
+  gameLimitKiBps?: number;
+  effectiveLimitKiBps?: number;
+  limitReason?: "disabled" | "idle" | "normal" | "game";
   canControlQueue?: boolean;
   resumable: boolean;
   parallelism: Parallelism;

@@ -43,7 +43,7 @@ const worker = `
   console.log('waiting');
 `;
 
-async function fixture(t, { message = ack, exit = 0, reply = '', game = { core: 'vanilla', mcVersion: '1.20.4' } } = {}) {
+async function fixture(t, { message = ack, exit = 0, reply = '', onGameActivity, game = { core: 'vanilla', mcVersion: '1.20.4' } } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-stop-fixture-'));
   const db = openDatabase(path.join(dataDir, 'data', 'fixture.sqlite'), migrations);
   const bus = new EventBus({ bufferSize: 100 });
@@ -51,7 +51,7 @@ async function fixture(t, { message = ack, exit = 0, reply = '', game = { core: 
   const audit = new AuditRepository(db);
   const bindings = new JavaBindingRepository(db);
   const locks = new InstanceLocks({ db });
-  const manager = new ProcessManager({ db, instances, audit, bindings, bus, dataDir, locks,
+  const manager = new ProcessManager({ db, instances, audit, bindings, bus, dataDir, locks, onGameActivity,
     memory: { reserve() { return {}; }, release() {} } });
   const instanceService = new InstanceService({ dataDir, instances, bindings, audit, bus,
     saveRestriction: instance => manager.saveRestriction(instance) });
@@ -59,6 +59,7 @@ async function fixture(t, { message = ack, exit = 0, reply = '', game = { core: 
   const child = spawn(process.execPath, ['-e', worker, message, String(exit), reply], {
     cwd: dataDir, env: { HOME: dataDir }, stdio: 'pipe',
   });
+  manager.watchGameProcess(child);
   const closed = once(child, 'close');
   await once(child.stdout, 'data');
   const procStartText = execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
@@ -105,7 +106,8 @@ async function fixture(t, { message = ack, exit = 0, reply = '', game = { core: 
 }
 
 test('independent stop deadlines send one command, never signal and preserve a late save and close', async t => {
-  const { request, child, rec, manager, id } = await fixture(t);
+  const activity = [];
+  const { request, child, rec, manager, id } = await fixture(t, { onGameActivity: active => activity.push(active) });
   const kill = t.mock.method(child, 'kill');
   const write = t.mock.method(child.stdin, 'write');
   const longer = request({ action: 'stop', graceful: true, timeoutMs: 3000 });
@@ -113,8 +115,10 @@ test('independent stop deadlines send one command, never signal and preserve a l
   assert.equal(short.status, 202);
   assert.deepEqual(short.result, { state: 'stopping', pid: child.pid, stopped: false, graceful: false, save: 'unconfirmed' });
   assert.equal((await request()).instance.state, 'stopping');
+  assert.deepEqual(activity, [true]);
   assert.throws(() => manager.writeConsole(id, 'list'), /正在停服/);
   const final = await longer;
+  assert.deepEqual(activity, [true, false]);
   assert.equal(final.status, 200);
   assert.deepEqual(final.result, { state: 'stopped', stopped: true, graceful: true, save: 'confirmed', pid: child.pid });
   assert.equal(write.mock.callCount(), 1);

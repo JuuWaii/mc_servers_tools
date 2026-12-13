@@ -811,7 +811,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       };
       authorize();
       await center.configure(input, authorize);
-      return sendJson(res, 200, { parallelism: center.parallelism, limitKiBps: center.limitKiBps }, requestId);
+      // A live limit may reveal activity beyond the caller's new scope if
+      // access changed while the atomic rename was completing.
+      const includeGame = Object.hasOwn(input, 'gameLimitKiBps');
+      if (includeGame) authorize();
+      return sendJson(res, 200, center.preferences(includeGame), requestId);
     }
     function visible(task) {
       if (task.instanceId === null) {
@@ -831,7 +835,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (parts.length === 3 && req.method === 'GET') {
       const items = center.list(session.sessionId).map(visible).filter(Boolean);
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
-        parallelism: center.parallelism, limitKiBps: center.limitKiBps }, requestId);
+        ...center.preferences(canConfigure) }, requestId);
     }
     if (parts.length === 4 && ['pause-all', 'resume-all'].includes(parts[3]) && req.method === 'POST') {
       requireScope(session, 'operate');
