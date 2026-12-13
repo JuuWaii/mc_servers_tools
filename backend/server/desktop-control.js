@@ -7,13 +7,51 @@ import { projectWatchItem } from '../auth/watch.js';
 const LIMIT = 1024;
 const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
 
+// Aggregate the in-memory view only. A partial sum would understate the
+// actual rate when any transfer is still gathering its first samples.
+function downloadSummary(tasks) {
+  let active = 0, waiting = 0, paused = 0, processing = 0;
+  let rate = 0;
+  for (const task of tasks) {
+    switch (task.state) {
+      case 'downloading': {
+        active++;
+        if (rate === null) break;
+        const { meter, speed } = task.packRate ?? task;
+        if ((meter !== 'active' && !(meter === 'stalled' && speed === 0)) ||
+            !Number.isSafeInteger(speed) || speed < 0 || !Number.isSafeInteger(rate + speed)) {
+          rate = null;
+        } else {
+          rate += speed;
+        }
+        break;
+      }
+      case 'waiting':
+      case 'queued':
+        waiting++;
+        break;
+      case 'paused':
+        paused++;
+        break;
+      case 'preparing':
+      case 'retrying':
+      case 'verifying':
+      case 'processing':
+        processing++;
+        break;
+    }
+  }
+  return { active, waiting, paused, processing, bytesPerSecond: active ? rate : null };
+}
+
 // The enclosing socket has already checked its private key. Check the live
 // static identity separately; a paired client can choose its own clientName.
-function desktopGlance(input, { tokenStore, isClosing, instances, processManager, sampling }) {
+function desktopGlance(input, glance) {
   if (Object.keys(input).length !== 3 || typeof input.sessionToken !== 'string' ||
       !input.sessionToken || input.sessionToken.trim() !== input.sessionToken) {
     return { ok: false, reason: 'invalid-request' };
   }
+  const { tokenStore, isClosing, instances, processManager, sampling } = glance;
   if (isClosing()) return { ok: false, reason: 'DAEMON_CLOSING' };
   const header = 'Bearer ' + input.sessionToken;
   const session = tokenStore.staticStore?.verify(header) && tokenStore.verify(header);
@@ -25,7 +63,12 @@ function desktopGlance(input, { tokenStore, isClosing, instances, processManager
   const { total, rows } = instances.desktopGlance();
   sampling?.noteGlance(rows);
   const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
-  return { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
+  const result = { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
+  try {
+    const tasks = glance.transfers?.list();
+    if (Array.isArray(tasks)) result.downloads = downloadSummary(tasks);
+  } catch { /* A missing snapshot must not hide the server status. */ }
+  return result;
 }
 
 // This channel has no HTTP equivalent. The endpoint and credential are made
