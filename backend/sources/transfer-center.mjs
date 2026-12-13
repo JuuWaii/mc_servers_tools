@@ -27,6 +27,9 @@ function waitForTurn(queue, signal) {
 }
 
 class Task {
+  #pack = null;
+  #packFileActive = false;
+
   constructor(center, op) {
     this.center = center;
     this.op = op;
@@ -53,6 +56,32 @@ class Task {
     this.attempt = attempt;
   }
 
+  // Only selected index downloads count. The same operation may already have
+  // fetched the outer archive. Retain only counters, never the import plan.
+  beginPack(files) {
+    if (this.op.kind !== 'import.commit' || files.length < 2) return;
+    let totalBytes = 0;
+    for (const { size } of files) {
+      if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(totalBytes + size)) {
+        totalBytes = null;
+        break;
+      }
+      totalBytes += size;
+    }
+    this.#pack = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
+  }
+
+  verifyPackFile(size) {
+    if (!this.#packFileActive) return;
+    this.#packFileActive = false;
+    this.#pack.completed++;
+    this.#pack.verifiedBytes += size;
+  }
+
+  endPack() {
+    this.#packFileActive = false;
+  }
+
   view() {
     const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
     const finished = terminal.has(this.op.state);
@@ -65,8 +94,13 @@ class Task {
       ? { completed: progress.done, total: progress.total } : null;
     const phase = /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
+    // bytes is an absolute file offset including resumed data. It can shrink
+    // on retry and remains populated after verification for legacy clients.
+    const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(this.bytes)
+      ? this.bytes : 0;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.label ?? null,
       bytes: this.bytes, total: this.total, attempt: this.attempt, files, ...timing,
+      ...(this.#pack ? { pack: { ...this.#pack, receivedBytes: this.#pack.verifiedBytes + current } } : {}),
       connections: state === 'downloading' ? this.connections : 0,
       resumedBytes: this.resumedBytes, fallback: this.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
@@ -99,6 +133,7 @@ class Task {
     this.hasFile = true;
     this.total = size ?? null;
     this.bytes = this.resumedBytes = 0;
+    this.#packFileActive = this.#pack !== null && this.#pack.completed < this.#pack.total;
     this.fallback = null;
     this.attempt = 1;
     const { signal, center } = this;
