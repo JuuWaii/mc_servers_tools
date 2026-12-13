@@ -14,12 +14,13 @@
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
 
-## 方屿 0.3 的修改路径
+## 主要修改路径
 
 - 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
 - [客户端包](backend/runtime/client-pack) 使用只读检查、来源验证与条件下载。修改导出时同时覆盖服务端专用模组、加载器版本、变更冲突、权限撤销、浏览器下载与 AppKit 保存。详见[客户端说明](docs/CLIENT_PACK.md)。
 - 界面使用「方屿 BlockIsle」。保留 `MC001` 数据路径、环境变量、旧会话协议、旧版本识别和应用标识。图标源文件为 [draw-icon.swift](desktop/shell/draw-icon.swift)。测试名含历史版本号时先确认其用途。
 - [原生组件检查](desktop/shell/native-components.mjs) 遍历所有打包文件。更换依赖后请用 [安装包验证脚本](tests/release/verify-native-package.mjs) 检查两种架构。Apple 芯片上不要用 Intel 版 Node 或 Java 运行测试。跨架构静态检查无法代替目标机器上的执行测试。
+- 桌面端手动更新使用 [ReleaseUpdate.swift](desktop/shell/ReleaseUpdate.swift) 与 [UpdatePanel.swift](desktop/shell/UpdatePanel.swift)。仅查询固定仓库的最新正式版。保留架构、下载链接、版本、大小和摘要校验。用 `node --test tests/release/update.test.mjs` 验证，联网探测独立运行。
 - 开发或发布用的测试资料应位于独立临时目录。浏览器联测可运行 `node tests/ui/blockisle-navigation.mjs /含有playwright-core的工程目录`，需要本机 Chrome 或配置 `MC001_TEST_CHROME`。脚本使用一次性后台和会话。
 
 ## 安装依赖与运行面板
