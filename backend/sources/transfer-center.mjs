@@ -108,6 +108,8 @@ class Task {
           this.worker?.park();
           await waitForTurn(this.waiters, signal);
           await this.worker?.rejoin();
+          // A second pause may have arrived while we were reacquiring a slot.
+          if (this.pause) continue;
         }
         this.status = 'queued';
         this.round = new AbortController();
@@ -184,6 +186,7 @@ export class TransferCenter {
 
   finish(op) {
     if (!this.#recent.has(op.id)) return;
+    tasks.delete(op.controller.signal);
     let count = 0;
     for (const [id, task] of [...this.#recent].reverse()) {
       if (terminal.has(task.op.state) && ++count > 50) this.#recent.delete(id);

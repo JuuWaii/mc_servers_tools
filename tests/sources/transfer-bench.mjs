@@ -16,7 +16,8 @@ import { TransferCenter, transferFor } from '../../backend/sources/transfer-cent
 const base = '76cc5237c44c8509d421c13bec9ca70664e939ce';
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const MiB = 1024 ** 2;
-const size = 96 * MiB + 137;
+const large = process.argv.includes('--large');
+const size = (large ? 192 : 96) * MiB + 137;
 const block = 65536;
 const round = value => Math.round(value * 100) / 100;
 const git = (...args) => execFileSync('git', args, { cwd: repo });
@@ -139,6 +140,9 @@ async function benchmark(root) {
     let sent = 0;
     let requests = 0;
     let cuts = 0;
+    const quarters = [];
+    let segmentAt;
+    let segmentBytes = 0;
     const active = new Set();
     const server = createServer(async (req, res) => {
       const match = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
@@ -159,7 +163,14 @@ async function benchmark(root) {
         }
         const chunk = piece(cursor, end);
         cursor += chunk.length;
+        segmentAt ??= performance.now();
         sent += chunk.length;
+        if (mode === 'normal' && sent >= Math.ceil(size * (quarters.length + 1) / 4)) {
+          const now = performance.now();
+          quarters.push(round((sent - segmentBytes) / MiB * 1000 / (now - segmentAt)));
+          segmentAt = now;
+          segmentBytes = sent;
+        }
         // Bounded producer, including if the receiving process has just died.
         if (!res.write(chunk)) {
           while (res.writableNeedDrain && !res.destroyed) await sleep(1);
@@ -176,7 +187,7 @@ async function benchmark(root) {
     let checkpoint;
     let result;
     try {
-      child = fork(fileURLToPath(import.meta.url), ['--receiver'], {
+      child = fork(fileURLToPath(import.meta.url), ['--receiver', ...(large ? ['--large'] : [])], {
         execArgv: ['--max-semi-space-size=4', '--optimize-for-size'], env: {},
       });
       const exit = once(child, 'exit');
@@ -207,7 +218,8 @@ async function benchmark(root) {
         if (mode === 'normal') assert.equal(sent, size);
         if (mode === 'cut') assert.equal(cuts, 3);
       }
-      console.log(JSON.stringify({ mode, lanes: lanes || '0.2.0', requests, sent, cuts, checkpoint, ...result }));
+      console.log(JSON.stringify({ mode, lanes: lanes || '0.2.0', requests, sent, cuts, checkpoint,
+        ...(mode === 'normal' && { quarterMiBs: quarters }), ...result }));
       return checkpoint ?? result.reused;
     } finally {
       clearTimeout(timer);
@@ -216,6 +228,10 @@ async function benchmark(root) {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
     }
+  }
+  if (large) {
+    for (const lanes of [0, 2, 4]) await trial(lanes, 'normal');
+    return;
   }
   for (const lanes of [0, 1, 2, 4]) await trial(lanes, 'normal');
   for (const lanes of [0, 2]) await trial(lanes, 'cut');

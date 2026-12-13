@@ -23,7 +23,11 @@ export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, ow
 function split(size, lanes) {
   // Workers take the next interval when ready. A slow connection can hold
   // one interval, not half a JDK. Small files and serial mode are never split.
-  const count = lanes === 1 ? 1 : Math.min(16, Math.floor(size / (4 * MiB)), Math.max(lanes, Math.ceil(size / (16 * MiB))));
+  // Give the last wave a full set of workers too. For example, splitting
+  // 96 MiB + 1 into seven pieces otherwise halves the two-lane tail rate.
+  const width = Math.min(lanes, Math.floor(size / (4 * MiB)));
+  const waves = Math.ceil(size / (width * 16 * MiB));
+  const count = lanes === 1 ? 1 : Math.min(16, waves * width);
   return Array.from({ length: count }, (_, i) => {
     const start = Math.floor(i * size / count);
     return { start, next: start, end: Math.floor((i + 1) * size / count) };
@@ -91,6 +95,7 @@ export async function downloadRanges(url, options, task) {
     throw failure('BAD_ARGUMENT');
   }
   const slot = task.reservation;
+  await slot.validate();
   const file = await open(slot.path, C.O_RDWR | C.O_CREAT | C.O_NOFOLLOW | C.O_NONBLOCK, 0o600);
   let budget;
   let parts;

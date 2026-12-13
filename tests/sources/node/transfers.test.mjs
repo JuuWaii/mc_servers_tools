@@ -7,6 +7,10 @@ import { mkdtemp, readFile, rm, readdir, symlink, writeFile, stat, utimes } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { openDatabase } from '../../../backend/db/database.js';
+import { EventBus } from '../../../backend/server/events.js';
+import { OperationService } from '../../../backend/runtime/operations.js';
 import { JavaProvisioner } from '../../../backend/runtime/java-provisioner.js';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
@@ -103,7 +107,7 @@ async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0 }
     return { op, options, dest, start: overrides => downloadWithRetries(url, { ...options, ...overrides }),
       view: () => service.list().find(row => row.id === id), control: action => service.control(id, action) };
   }
-  return { center, root, requests, task, size, sha256, peak: () => peak, sent: () => sent,
+  return { center, root, requests, task, requestImpl, size, sha256, peak: () => peak, sent: () => sent,
     leftovers: async () => (await readdir(center.store.root)).filter(name => name !== 'preferences.json') };
 }
 
@@ -326,9 +330,10 @@ test('a faster worker takes another bounded interval while the first one is stil
   assert.equal(result.hashes.sha256, f.sha256);
   assert.equal(f.sent(), f.size);
   assert.equal(f.peak(), 2);
-  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests.length, 4);
   assert.ok(f.requests[2].active > 0);
-  assert.equal(f.requests[2].start, 24 * MiB);
+  assert.equal(f.requests[2].start, 18 * MiB);
+  assert.equal(f.requests[3].end, f.size);
 });
 
 test('Temurin archive staging uses ranges, revalidates the redirect on every request and never executes the fixture', async t => {
@@ -366,5 +371,52 @@ test('a redirect outside the source whitelist aborts before any connection or pu
     return { status: 302, headers: { location: 'https://invalid.example/forbidden?ticket=test' } };
   } }), error => error.code === 'REDIRECT_BLOCKED' && !error.message.includes('ticket'));
   assert.equal(calls, 1);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('real operation shutdown preserves a paused download; reauthorization publishes once and the commit cannot be interrupted', async t => {
+  const f = await fixture(t, { delay: 3 });
+  const db = openDatabase(join(f.root, 'data', 'test.sqlite'), fileURLToPath(new URL('../../../backend/db/migrations/', import.meta.url)));
+  t.after(() => db.close());
+  const bus = new EventBus({ bufferSize: 100 });
+  let published = 0;
+  const start = (operations, center) => runOperation({
+    services: { operations }, kind: 'core.library.download',
+    run: async ({ signal, operationId, progress, beginCommit }) => {
+      const result = await downloadWithRetries(url, {
+        signal, adaptive: true, allowedHosts: ['piston-data.mojang.com'], resolver, requestImpl: f.requestImpl,
+        hashes: { sha256: f.sha256 }, size: f.size, dest: join(f.root, operationId),
+        onProgress: (bytes, total) => progress({ phase: 'download', done: bytes, bytes, total }),
+      });
+      assert.ok(result.resumedFrom > 0);
+      beginCommit();
+      assert.equal(center.list()[0].cancellable, false);
+      assert.throws(() => operations.cancel(operationId), { code: 'OPERATION_COMMITTING' });
+      assert.throws(() => center.control(operationId, 'pause'), { code: 'CONFLICT' });
+      published++;
+      return { sha256: result.hashes.sha256 };
+    },
+  });
+  const service = new OperationService({ db, bus, transfers: f.center });
+  const old = start(service, f.center);
+  await waitFor(() => f.center.list()[0]?.bytes > 65536);
+  f.center.control(old.id, 'pause');
+  await waitFor(() => capacity().active === 0);
+  service.beginShutdown();
+  await old.done;
+  assert.equal(old.state, 'cancelled');
+  assert.equal(published, 0);
+  assert.equal((await f.leftovers()).length, 2);
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  const restarted = new OperationService({ db, bus, transfers: next });
+  assert.equal(next.list().length, 0);
+  assert.equal(restarted.get(old.id).state, 'cancelled');
+  const fresh = start(restarted, next);
+  await fresh.done;
+  assert.equal(fresh.state, 'succeeded', JSON.stringify(fresh.error));
+  assert.equal(published, 1);
+  assert.equal(next.list()[0].state, 'succeeded');
+  assert.equal(digest(await readFile(join(f.root, fresh.id))), f.sha256);
   assert.deepEqual(await f.leftovers(), []);
 });
