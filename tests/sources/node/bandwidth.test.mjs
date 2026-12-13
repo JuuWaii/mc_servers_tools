@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
@@ -149,26 +150,64 @@ test('preferences are partial, durable, strictly numeric and safe to load from 0
   assert.equal(corrupted.limitKiBps, 0);
 });
 
+// A sender can be ahead or behind the receiver because of TCP buffering.
+// Measure actual grants and how often at least one lane is waiting for the
+// limiter, independently of the source/write path. No per-chunk history.
+function observeBudget(limiter) {
+  const take = limiter.take.bind(limiter);
+  let bytes = 0, grants = 0, pending = 0, waitingSince = 0, waited = 0;
+  const record = n => {
+    bytes += n;
+    grants++;
+    return n;
+  };
+  limiter.take = (...args) => {
+    const n = take(...args);
+    if (typeof n === 'number') return record(n);
+    if (!pending++) waitingSince = performance.now();
+    const done = () => {
+      if (!--pending) waited += performance.now() - waitingSince;
+    };
+    return n.then(count => { done(); return record(count); }, error => { done(); throw error; });
+  };
+  return () => ({ bytes, grants, waited: waited + (pending ? performance.now() - waitingSince : 0) });
+}
+
 test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', async t => {
   const f = await fixture(t, { size: 32 * MiB });
   await f.center.configure({ limitKiBps: 8192, parallelism: 4 });
   const a = f.task();
   const b = f.task(f.center, 'runtime.provision', 'B');
+  const budget = observeBudget(f.center.bandwidth);
   const both = Promise.all([a.start(), b.start()]);
   const stats = () => [performance.now(), a.view().bytes, b.view().bytes, f.sent()];
   await waitFor(() => a.view().bytes > 4 * MiB && b.view().bytes > 4 * MiB);
+  const delay = monitorEventLoopDelay({ resolution: 10 });
+  const cpu = process.cpuUsage();
+  const loop = performance.eventLoopUtilization();
+  const before = budget();
+  delay.enable();
   const [start, xx, yy, zz] = stats();
   await sleep(4900);
   const [stop, x, y, z] = stats();
+  delay.disable();
+  const after = budget();
+  const usage = process.cpuUsage(cpu);
   const rate = diff => Number((diff * 1000 / (stop - start) / MiB).toFixed(3));
   const total = rate(x + y - xx - yy);
   // TCP buffers can move the sender's window in either direction. Inspect
   // that count separately from bytes consumed by the actual downloader.
   t.diagnostic(JSON.stringify({ elapsedMs: Math.round(stop - start), capMiBps: 8, peak: f.peak(),
-    serverMiBps: rate(z - zz), rates: [rate(x - xx), rate(y - yy)], totalMiBps: total }));
+    serverMiBps: rate(z - zz), rates: [rate(x - xx), rate(y - yy)], totalMiBps: total,
+    grantedMiBps: rate(after.bytes - before.bytes), grants: after.grants - before.grants,
+    waitingForBudgetMs: Math.round(after.waited - before.waited),
+    cpuPct: Math.round((usage.user + usage.system) / (stop - start) / 10),
+    busyPct: Math.round(performance.eventLoopUtilization(loop).utilization * 100),
+    loopP99Ms: Math.round(delay.percentile(99) / 1e6), loopMaxMs: Math.round(delay.max / 1e6) }));
   await f.center.configure({ limitKiBps: 0 });
   for (const result of await both) assert.equal(result.hashes.sha256, f.sha256);
   assert.ok(total > 6.4 && total < 8.5);
+  assert.ok([x - xx, y - yy].every(bytes => rate(bytes) > total * 0.4 && rate(bytes) < total * 0.6));
   assert.equal(f.requests.length, 8);
   assert.equal(f.sent(), 2 * f.size);
   assert.deepEqual(await f.leftovers(), []);
