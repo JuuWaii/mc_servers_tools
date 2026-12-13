@@ -115,7 +115,10 @@ try {
   await fixture.confirm(instance.id, daemon, token);
   const eligible = await req(uri+'/startup-eligibility');
   assert.equal(eligible.eligibility,'ready');
+  // The official launcher may fetch the entire Mojang server plus its
+  // libraries on first boot. Keep the readiness checks, allow a cold cache.
   phase = 'first start';
+  const firstStart = Date.now();
   const started = await req(uri+'/actions','POST',{action:'start',trustJar:true,coreReceiptId:eligible.receipt.id});
   pid = started.result.pid;
   await wait(() => {
@@ -123,7 +126,8 @@ try {
       const log = fs.readFileSync(path.join(instanceRoot,'logs','latest.log'),'utf8');
       return /Done \([^)]+\)! For help/.test(log) && log.includes('Loading Minecraft 1.21.4 with Fabric Loader 0.16.10') && log.includes('Loaded configuration file for Lithium');
     } catch { return false; }
-  },120000);
+  },900_000);
+  report.firstStartMs = Date.now() - firstStart;
   const listeners = execFileSync('/usr/sbin/lsof',['-nP','-a','-p',String(pid),'-iTCP','-sTCP:LISTEN','-Fn'],{encoding:'utf8'});
   assert.deepEqual(listeners.split('\n').filter(line=>line.startsWith('n')),[`n127.0.0.1:${game}`]);
   const players = await wait(async () => {
@@ -148,12 +152,26 @@ try {
   process.exitCode = 1;
 } finally {
   if (pid && !stopped) {
-    try { await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:60000}); }
-    catch { report.stopFailed = true; }
+    try {
+      const reply = await req(uri+'/actions','POST',{action:'stop',graceful:true,timeoutMs:60000});
+      if (!reply.result?.stopped) report.stopFailed = true;
+    } catch { report.stopFailed = true; }
   }
   if (daemon?.exitCode === null && daemon?.signalCode === null) {
-    daemon.kill('SIGTERM');
-    await once(daemon,'exit');
+    // A slow game may still be saving after the daemon's first graceful
+    // shutdown window. Ask our own daemon again instead of waiting forever.
+    const exited = once(daemon,'exit').then(() => true);
+    for (let i = 0; i < 6 && daemon.exitCode == null && daemon.signalCode == null; ++i) {
+      daemon.kill('SIGTERM');
+      if (await Promise.race([exited, pause(65_000, false, { ref: false })])) break;
+    }
+    if (daemon.exitCode == null && daemon.signalCode == null) {
+      report.stopFailed = true;
+      report.daemonExitUnconfirmed = daemon.pid;
+      process.exitCode = 1;
+      // Preserve the test data. Do not terminate a JVM during a world save.
+      daemon.unref();
+    }
   }
   if (!report.stopFailed) {
     try {
