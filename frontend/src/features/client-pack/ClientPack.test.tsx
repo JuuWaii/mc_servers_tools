@@ -53,6 +53,7 @@ describe("玩家客户端", () => {
     fireEvent.click(screen.getByText("查看清单"));
     expect(await screen.findByText("必需")).toBeTruthy();
     expect(screen.getByText("可选")).toBeTruthy();
+    expect(screen.getByText(/模组下载量约/)).toHaveTextContent("1.0 KiB");
     fireEvent.click(screen.getByText("复制指引和清单"));
     await screen.findByRole("status");
     const text = writeText.mock.calls[0]?.[0];
@@ -181,4 +182,90 @@ describe("玩家客户端", () => {
     }
     expect(click).not.toHaveBeenCalled();
   });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+it("慢速核验可中止，旧请求迟到不打开原生窗口或解锁新请求", async () => {
+  const first = deferred<Response>(), second = deferred<Response>();
+  const postMessage = vi.fn(async () => ({ state: "saved" }));
+  vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
+  const requests = vi.fn((_url: string, _init?: RequestInit) => second.promise).mockReturnValueOnce(first.promise);
+  await mount(requests);
+  const download = screen.getByText("下载客户端包");
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(download);
+    expect(screen.getByText(/正在核对客户端清单/)).toBeVisible();
+    act(() => vi.advanceTimersByTime(8000));
+    expect(screen.getByText(/尚未保存文件/)).toBeVisible();
+    fireEvent.click(screen.getByText("中止核对"));
+    expect(requests.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(screen.getByRole("status")).toHaveTextContent("已中止");
+    fireEvent.click(download);
+    await act(async () => { first.resolve(json(plan)); });
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(download).toBeDisabled();
+    fireEvent.click(download);
+    expect(requests).toHaveBeenCalledTimes(2);
+    await act(async () => { second.resolve(json(plan)); });
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ instanceId: id, versionId: plan.versionId });
+    expect(screen.getByText("客户端包已保存。")).toBeVisible();
+  } finally { vi.useRealTimers(); }
+});
+
+it("核对失败可由用户重试，原生保存只允许在系统窗口取消", async () => {
+  const prompt = deferred<{ state: string }>();
+  const postMessage = vi.fn(() => prompt.promise);
+  vi.stubGlobal("webkit", { messageHandlers: { saveClientPack: { postMessage } } });
+  const requests = vi.fn(async () => json(plan)).mockRejectedValueOnce(new TypeError("private"));
+  await mount(requests);
+  fireEvent.click(screen.getByText("下载客户端包"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("检查网络");
+  expect(postMessage).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("重试下载"));
+  expect(await screen.findByText(/系统保存窗口/)).toBeVisible();
+  expect(screen.queryByText(/中止下载|中止核对/)).toBeNull();
+  expect(screen.getByText("下载客户端包")).toBeDisabled();
+  await act(async () => { prompt.resolve({ state: "cancelled" }); });
+  expect(screen.getByRole("status")).toHaveTextContent("已取消保存");
+  expect(requests).toHaveBeenCalledTimes(2);
+  expect(postMessage).toHaveBeenCalledOnce();
+});
+
+it("浏览器中止接收或校验后，即使原请求成功也绝不创建文件", async () => {
+  const { click, createObjectURL } = browser();
+  const body = deferred<Response>(), hash = deferred<ArrayBuffer>();
+  vi.stubGlobal("crypto", { subtle: { digest: () => hash.promise } });
+  const request = vi.fn(async () => pack()).mockReturnValueOnce(body.promise);
+  await mount(request, { ...instance, core: { ...instance.core, type: "paper" } });
+  fireEvent.click(screen.getByText("下载客户端包"));
+  expect(screen.getByText(/正在获取客户端包/)).toBeVisible();
+  fireEvent.click(screen.getByText("中止下载"));
+  await act(async () => { body.resolve(pack()); });
+  fireEvent.click(screen.getByText("下载客户端包"));
+  await screen.findByText(/正在校验文件完整性/);
+  fireEvent.click(screen.getByText("中止下载"));
+  await act(async () => { hash.resolve(new Uint8Array(Buffer.from(checksum, "hex")).buffer); });
+  expect(screen.getByRole("status")).toHaveTextContent("未保存文件");
+  expect(click).not.toHaveBeenCalled();
+  expect(createObjectURL).not.toHaveBeenCalled();
+});
+
+it("原版客户端可直接复制安装步骤，不附带服主名称、服务器地址或会话", async () => {
+  const writeText = vi.fn(async (_text: string) => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const request = vi.fn(async () => json(plan));
+  await mount(request, { ...instance, port: 45555, core: { ...instance.core, type: "paper" } });
+  fireEvent.click(screen.getByText("朋友如何安装并加入游戏？"));
+  fireEvent.click(screen.getByText("复制安装指引"));
+  await screen.findByText("已复制安装指引。");
+  expect(writeText.mock.calls[0]?.[0]).toMatch(/Prism Launcher.*导入.*mrpack/);
+  expect(writeText.mock.calls[0]?.[0]).toContain("多人游戏");
+  expect(writeText.mock.calls[0]?.[0]).not.toMatch(/45555|PRIVATE|temporary-session|cccccccc/);
+  expect(request).not.toHaveBeenCalled();
 });

@@ -55,3 +55,28 @@
   font-size: var(--text-sm);
 }
 .client-pack__excluded p { color: var(--color-warning); }
+.client-pack__row > div, .client-pack__feedback > div, .client-pack__plan > * { min-width: 0; max-width: 100%; }
+.client-pack__feedback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+}
+.client-pack__feedback > div { flex: 1 1 17rem; }
+.client-pack__feedback strong { font-size: var(--text-sm); }
+.client-pack__feedback [aria-live] strong { color: var(--pack-sea); }
+.client-pack__feedback p { margin-top: 3px; }
+.client-pack__guide { font-size: var(--text-sm); }
+.client-pack__guide summary { color: var(--pack-sea); font-weight: 550; cursor: pointer; padding: 3px 0; }
+.client-pack__guide ol { list-style: decimal; padding-inline-start: 20px; margin-block: 6px; line-height: 1.7; }
+.client-pack__guide li + li { margin-top: 4px; }
+.client-pack__plan { grid-template-columns: minmax(0, 1fr); }
+@container (max-width: 400px) {
+  .client-pack { padding: 12px; }
+  .client-pack__buttons { gap: 8px; }
+  .client-pack button { padding: 8px 10px; }
+}
