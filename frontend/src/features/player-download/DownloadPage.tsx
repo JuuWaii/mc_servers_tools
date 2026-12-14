@@ -1,0 +1,145 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import { ConsoleMark, WorldArt } from "../../components/WorldArt";
+import { IconCheck, IconShield } from "../../components/icons";
+import { droppedPack, useFileDrop } from "../client-pack/fileDrop";
+import { CheckError, readPlayerManifest, type ExpectedMod, type PlayerManifest } from "../client-pack/verify";
+import { DownloadError } from "./engine";
+import { startBatch, type Run, type Session } from "./session";
+import { describe } from "./selection";
+import { ChooseMods } from "./ChooseMods";
+import { BatchView } from "./BatchView";
+import "./player-download.css";
+
+export function DownloadPage() {
+  const [manifest, setManifest] = useState<PlayerManifest>();
+  const [job, setJob] = useState<Run>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const picker = useRef<HTMLInputElement>(null);
+  const reader = useRef<AbortController | null>(null);
+  const batch = useRef<Session | null>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const secure = typeof globalThis.crypto?.subtle?.digest === "function";
+
+  function clear() {
+    reader.current?.abort();
+    reader.current = null;
+    batch.current?.dispose();
+    batch.current = null;
+    setError("");
+    setBusy(false);
+    setJob(undefined);
+    setManifest(undefined);
+    setRevision(current => current + 1);
+  }
+
+  useLayoutEffect(() => {
+    // Navigation must not leave a pending read, a grant to make more GETs,
+    // or a copy of a selected file in a restored browser page.
+    const block = (event: DragEvent) => event.preventDefault();
+    window.addEventListener("pagehide", clear);
+    window.addEventListener("dragover", block);
+    window.addEventListener("drop", block);
+    return () => {
+      reader.current?.abort();
+      batch.current?.dispose();
+      window.removeEventListener("pagehide", clear);
+      window.removeEventListener("dragover", block);
+      window.removeEventListener("drop", block);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (revision || job) title.current?.focus();
+  }, [revision, job]);
+
+  async function choose(file: File | null) {
+    if (reader.current || !secure || batch.current) return;
+    if (!file) { setError("请一次选择一份方屿客户端包或玩家套件。"); return; }
+    const current = new AbortController();
+    reader.current = current;
+    setBusy(true);
+    setError("");
+    try {
+      const data = await readPlayerManifest(file, current.signal);
+      if (reader.current === current) {
+        setManifest(data);
+        setRevision(v => v + 1);
+      }
+    } catch (e) {
+      if (!current.signal.aborted) setError(e instanceof CheckError ? e.message : "无法读取文件，请重新选择。");
+    } finally {
+      if (reader.current === current) { reader.current = null; setBusy(false); }
+    }
+  }
+
+  // Each batch starts from a real click. React rerenders, Strict Mode and
+  // selection changes cannot start downloads. The next batch is opt-in.
+  function start(groups: ExpectedMod[][], index = 0) {
+    if (reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
+    try {
+      const next = startBatch(groups[index]!);
+      batch.current?.dispose();
+      batch.current = next;
+      setError("");
+      setJob({ batch: next, index, groups });
+    } catch (e) {
+      setError(e instanceof DownloadError ? e.message : "无法读取选中的模组。");
+    }
+  }
+
+  const drop = useFileDrop(secure && !busy && !job, source => void choose(droppedPack(source)));
+  const select = () => picker.current?.click();
+  return <main className="pd" aria-labelledby="pd-title">
+    <div className="pd-frame">
+      <header className="pd-top">
+        <span><ConsoleMark />方屿 BlockIsle</span>
+        <span><IconShield size={16} /> 玩家工具 · 无需登录</span>
+      </header>
+      <div className="pd-sheet">
+        <div className="pd-intro">
+          <div>
+            <h1 id="pd-title" ref={title} tabIndex={-1}>{job ? "下载与校验" : "下载玩家模组"}</h1>
+            <p>{manifest ? describe(manifest) : "用服主发来的客户端包，下载适合这台服务器的模组。"}</p>
+          </div>
+          {manifest ? <div className="pd-actions">
+            <small className="pd-code"><IconCheck size={16} /> {manifest.versionId.slice(0, 12)}</small>
+            {!job && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
+          </div> : <WorldArt />}
+        </div>
+        {!secure && <p role="alert">当前浏览器无法校验文件。请使用受信任的 HTTPS 地址、本机地址或在新版浏览器打开下载的工具。</p>}
+        {error && <p role="alert">{error}{manifest && !job && " 原先的清单已保留。"}</p>}
+        <input ref={picker} type="file" hidden disabled={!secure || !!job || busy} aria-label="选择方屿清单" accept=".mrpack,.zip"
+          onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void choose(file);
+          }} />
+        {!manifest ? <section className="pd-drop" {...drop}>
+          <h2>拖入客户端包或玩家套件</h2>
+          <p>方屿导出的 .mrpack 或 ZIP，无需解压。</p>
+          <button type="button" className="pd-primary" disabled={!secure || busy} onClick={select}>
+            {busy ? "正在读取…" : "选择 .mrpack 或 ZIP"}
+          </button>
+          <small>清单只在本机读取。你选择要下载的模组后才会联网。</small>
+        </section> : !manifest.mods.length ? <section className="pd-drop">
+          <h2>这个客户端包没有玩家模组</h2>
+          <p>请在启动器里核对游戏和加载器版本。插件通常只需要装在服务端。</p>
+          <button type="button" onClick={select} disabled={busy}>换一个包</button>
+        </section> : <>
+          <div hidden={!!job}><ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={select} start={start} /></div>
+          {job && <BatchView key={job.index} run={job} version={manifest.versionId} onBack={() => {
+            job.batch.dispose();
+            batch.current = null;
+            setError("");
+            setJob(undefined);
+          }} onNext={() => start(job.groups, job.index + 1)} />}
+        </>}
+      </div>
+      <footer>
+        <p>文件由 Modrinth 提供。仅下载你信任且有权使用的模组，供自己游玩。</p>
+        <p>本工具不会运行 JAR、修改游戏目录或下载 Minecraft 本体。</p>
+      </footer>
+    </div>
+  </main>;
+}

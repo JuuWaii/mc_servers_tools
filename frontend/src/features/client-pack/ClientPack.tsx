@@ -199,6 +199,7 @@ function ClientTools({ instance, shareApi, kit }: Props) {
     </div>
     <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。{" "}
       <a href="/app/#check-pack" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">在浏览器核对模组或保存离线版</a>
+      {!plain && <> · <a href="/app/BlockIsle-Mods.html" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">下载缺少的模组</a></>}
     </p>
     {kit && <div className="client-pack__kit">
       <IconArchive size={20} />

@@ -1786,6 +1786,9 @@ function serveStatic(req, res, url, staticDir) {
       res.setHeader('content-encoding', 'gzip');
     }
   }
+  // The player tool runs in an opaque origin. Its bundled meta CSP
+  // pins the script and style hashes and excludes all other sources.
+  const playerTool = key === 'BlockIsle-Mods.html';
   const stat = fs.statSync(file);
   res.writeHead(200, {
     'content-type': MIME[ext] ?? 'application/octet-stream',
@@ -1793,10 +1796,13 @@ function serveStatic(req, res, url, staticDir) {
     ...(key === 'BlockIsle-Check.html' && { 'content-disposition': 'attachment; filename="BlockIsle-Check.html"' }),
     'content-length': stat.size,
     'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-    'content-security-policy': "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    'content-security-policy': playerTool
+      ? "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'; " +
+        "connect-src https://cdn.modrinth.com/data/; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'"
+      : "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
     ...securityHeaderValues(),
     // Preserve Origin on same-origin browser POSTs while suppressing cross-origin referrers.
-    ...(ext === '.html' && { 'referrer-policy': 'same-origin' }),
+    ...(ext === '.html' && { 'referrer-policy': playerTool ? 'no-referrer' : 'same-origin' }),
   });
   if (req.method === 'HEAD') return res.end();
   const stream = fs.createReadStream(file);

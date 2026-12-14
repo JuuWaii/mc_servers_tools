@@ -161,6 +161,9 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
           <div>
             <h1 id="pc-title">核对玩家模组</h1>
             <p>进服前，核对客户端包和已安装的模组。</p>
+            {!offline && <p><a className="pc-link" href="./BlockIsle-Mods.html" target="_blank" rel="noopener noreferrer">
+              下载缺少的模组 ↗
+            </a></p>}
           </div>
           <WorldArt />
         </div>

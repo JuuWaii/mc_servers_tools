@@ -38,18 +38,21 @@ function fixture(t) {
   return dir;
 }
 
-function build(dir) {
-  return spawnSync(process.execPath, [builder], {
+function build(dir, ...args) {
+  return spawnSync(process.execPath, [builder, ...args], {
     cwd: dir, encoding: "utf8", timeout: 30000,
     env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH, VITE_SENTINEL: "private-build-value" },
   });
 }
 
-function verify(document) {
+function verify(document, client = false) {
   const policy = document.querySelector('meta[http-equiv="Content-Security-Policy"]').content.split("; ");
-  for (const directive of ["default-src", "connect-src", "form-action", "base-uri", "worker-src", "object-src", "frame-src"]) {
+  for (const directive of ["default-src", "form-action", "base-uri", "worker-src", "object-src", "frame-src"]) {
     assert.ok(policy.includes(directive + " 'none'"), directive);
   }
+  assert.deepEqual(policy.filter(item => item.startsWith("connect-src ")),
+    [client ? "connect-src https://cdn.modrinth.com/data/" : "connect-src 'none'"]);
+  assert.equal(document.querySelector('meta[name="referrer"]').content, "no-referrer");
   assert.ok(policy.includes("img-src data:"));
   for (const tag of ["script", "style"]) {
     assert.equal(document.querySelectorAll(tag).length, 1);
@@ -105,6 +108,39 @@ test("offline build refuses network code, console dependencies and unresolved CS
     assert.match(result.stderr, /离线核对页/);
     assert.equal(fs.existsSync(join(dir, "dist", filename)), false);
   }
+});
+
+test("player downloads use a distinct reproducible document, one CDN, no console state or credentials", t => {
+  const copies = [];
+  for (const dir of [fixture(t), fixture(t)]) {
+    fs.cpSync(join(frontend, "src"), join(dir, "src"), { recursive: true });
+    const checker = join(dir, "dist", filename);
+    fs.writeFileSync(checker, "already checked");
+    const result = build(dir, "--mods");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(read(checker), "already checked");
+    assert.equal(read(join(dir, "dist/LICENSES.txt")), "online only");
+    const contents = read(join(dir, "dist/BlockIsle-Mods.html"));
+    copies.push(contents);
+    assert.doesNotMatch(contents, /private-build-value|\.\/blockisle\.png|\/api\/v1\/|localStorage|sessionStorage|document\.cookie|indexedDB/);
+    const dom = new JSDOM(contents, { url: "file:///BlockIsle-Mods.html" });
+    try { verify(dom.window.document, true); } finally { dom.window.close(); }
+  }
+  assert.ok(copies[0] === copies[1], "the standalone release file must be byte reproducible");
+});
+
+test("the CDN client cannot import the authenticated API or console", t => {
+  const dir = fixture(t);
+  fs.mkdirSync(join(dir, "src/api"));
+  fs.writeFileSync(join(dir, "src/api/client.ts"), "globalThis.consoleLoaded = true;");
+  fs.writeFileSync(join(dir, "src/player-download.tsx"), [
+    'import "./api/client";', 'import "./offline-player";',
+    'globalThis.sample = "https://cdn.modrinth.com/data/";',
+  ].join("\n"));
+  const result = build(dir, "--mods");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /不可引入控制台/);
+  assert.equal(fs.existsSync(join(dir, "dist/BlockIsle-Mods.html")), false);
 });
 
 const artifact = join(frontend, "dist", filename);

@@ -152,7 +152,8 @@ export function ReceivePage() {
           <li>打开 Prism Launcher 等兼容启动器，选择「添加实例」→「导入」，选中下载的 <code>.mrpack</code> 文件。</li>
           <li>让启动器下载所需文件，用自己的游戏账号启动新实例。向服主单独获取服务器地址。</li>
         </ol>
-        <p>进服遇到模组问题？<a href="/app/#check-pack" target="_blank" rel="noopener noreferrer">在本机核对模组</a></p>
+        <p>进服遇到模组问题？<a href="/app/#check-pack" target="_blank" rel="noopener noreferrer">在本机核对模组</a>
+          {" · "}<a href="/app/BlockIsle-Mods.html" target="_blank" rel="noopener noreferrer">下载缺少的模组</a></p>
       </footer>
     </div>
   </main>;
