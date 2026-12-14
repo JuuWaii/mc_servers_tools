@@ -26,7 +26,7 @@ export interface PackDiff {
 }
 
 const MAX_ARCHIVE = 4 * 1024 * 1024;
-const MAX_MODS = 512;
+export const MAX_MODS = 512;
 const INDEX = "modrinth.index.json";
 const FORMAT = "仅支持方屿原样导出的单清单 .mrpack。请检查旧包是否完整，或直接导出新版客户端包。";
 const CURRENT = "当前客户端方案不完整，请重新核对后再比较。";
@@ -42,22 +42,30 @@ function check(ok: unknown, message = FORMAT): asserts ok {
   if (!ok) throw new ComparisonError(message);
 }
 
-function active(signal: AbortSignal) {
-  if (signal.aborted) throw new DOMException("已取消比较。", "AbortError");
+export function active(signal: AbortSignal) {
+  if (signal.aborted) throw new DOMException("已取消。", "AbortError");
 }
 
 // Reject immediately even while the browser is reading or computing a digest.
 // Never surface browser I/O errors containing a filename or the abort reason.
 function pending<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const stop = () => reject(new DOMException("已取消比较。", "AbortError"));
+    const stop = () => reject(new DOMException("已取消。", "AbortError"));
     if (signal.aborted) stop();
     else signal.addEventListener("abort", stop, { once: true });
     task.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
   });
 }
 
-function readPack(file: File, signal: AbortSignal): Promise<ArrayBuffer> {
+export async function digestHex(algorithm: "SHA-256" | "SHA-512", data: BufferSource, signal: AbortSignal) {
+  active(signal);
+  const hash = await pending(crypto.subtle.digest(algorithm, data), signal);
+  active(signal);
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function readLocalFile(file: File, signal: AbortSignal): Promise<ArrayBuffer> {
+  active(signal);
   if (typeof file.arrayBuffer === "function") return pending(file.arrayBuffer(), signal);
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -195,7 +203,7 @@ function previousPlan(index: unknown) {
     const filename = decodeURIComponent(match[3]!);
     check(/^[\p{L}\p{N}_+ .()\[\]-]{1,200}\.jar$/iu.test(filename) &&
       !filename.startsWith(".") && !filename.includes("..") && row.path === "mods/" + project + "-" + version + ".jar");
-    add(project, version, project, row.hashes.sha512, row.fileSize, row.env.client);
+    add(project, version, filename, row.hashes.sha512, row.fileSize, row.env.client);
   }
   return { before, mods, versionId: index.versionId, content: JSON.stringify({ dependencies: index.dependencies, files: index.files }) };
 }
@@ -216,7 +224,7 @@ function currentPlan(plan: ClientPlan) {
   return { after, mods, versionId: plan.versionId };
 }
 
-function diff(previous: ReturnType<typeof previousPlan>, current: ReturnType<typeof currentPlan>): PackDiff {
+function diff(previous: Awaited<ReturnType<typeof readCheckedArchive>>, current: ReturnType<typeof currentPlan>): PackDiff {
   const { before } = previous, { after } = current;
   const changes: PackChange[] = [];
   let unchanged = 0, downloadBytes = 0;
@@ -248,25 +256,37 @@ function diff(previous: ReturnType<typeof previousPlan>, current: ReturnType<typ
   };
 }
 
-// CRC and versionId establish internal consistency only. The old archive is
-// never an authority for a title, a download location or an installation.
-export async function comparePlayerPack(previous: File, current: ClientPlan, signal: AbortSignal): Promise<PackDiff> {
+// Share only validated metadata with the local checker. The original JSON,
+// download URLs and local filenames stay out of both public result types.
+export async function readCheckedArchive(previous: File, signal: AbortSignal) {
   try {
     active(signal);
     const size = previous.size;
     check(Number.isSafeInteger(size) && size > 0, FORMAT);
     check(size <= MAX_ARCHIVE, "旧包不能超过 4 MiB。请使用方屿原样导出的客户端包。");
     check(globalThis.crypto?.subtle, "浏览器无法校验旧包，请使用本机、HTTPS 或桌面应用。");
-    const next = currentPlan(current);
-    const buffer = await readPack(previous, signal);
+    const buffer = await readLocalFile(previous, signal);
     active(signal);
     check(buffer.byteLength === size);
-    const old = previousPlan(parseIndex(indexBytes(buffer)));
-    const bytes = new TextEncoder().encode(old.content);
-    const hash = await pending(crypto.subtle.digest("SHA-256", bytes), signal);
+    const { before, mods, versionId, content } = previousPlan(parseIndex(indexBytes(buffer)));
+    const hash = await digestHex("SHA-256", new TextEncoder().encode(content), signal);
+    check(hash === versionId, INTEGRITY);
+    return { before, mods, versionId };
+  } catch (error) {
     active(signal);
-    const versionId = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
-    check(versionId === old.versionId, INTEGRITY);
+    if (error instanceof ComparisonError) throw error;
+    throw new ComparisonError(FORMAT);
+  }
+}
+
+// CRC and versionId establish internal consistency only. The old archive is
+// never an authority for a title, a download location or an installation.
+export async function comparePlayerPack(previous: File, current: ClientPlan, signal: AbortSignal): Promise<PackDiff> {
+  try {
+    active(signal);
+    const next = currentPlan(current);
+    const old = await readCheckedArchive(previous, signal);
+    active(signal);
     return diff(old, next);
   } catch (error) {
     active(signal);
