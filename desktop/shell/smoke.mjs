@@ -100,6 +100,20 @@ if (glance.code !== 0 || started < 0 || confirmed <= started || !ga[confirmed].a
 log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, statusMenuCleared: true, returned: true }));
 safeRemove(dataGlance, "blockisle-glance-data-");
 
+const menuData = fs.mkdtempSync(path.join(os.tmpdir(), "blockisle-no-window-"));
+const menuResult = await run(bin, menuData, { MC001_SHELL_SMOKE_START_IN_MENU: "1" });
+const menuEvents = stages(menuResult.out);
+const index = label => menuEvents.findIndex(row => row.stage === label);
+if (menuResult.code !== 0 || index("menu-only-ready") < 0 || !menuEvents[index("menu-only-ready")].windowless ||
+    index("menu-only-read") <= index("menu-only-ready") || index("webview-load") <= index("menu-only-read") ||
+    index("menu-only-returned") <= index("webview-load") || index("glance-opened") >= 0 ||
+    menuEvents.filter(e => e.stage === "daemon-spawn" && e.ok).length !== 1 ||
+    !menuEvents.some(e => e.stage === "smoke-check" && e.eulaBridge === true)) {
+  fail("menu-only startup failed: " + menuEvents.map(row => row.stage).join(" "));
+}
+log(JSON.stringify({ stage: "desktop-menu-start", windowless: true, authenticated: true }));
+safeRemove(menuData, "blockisle-no-window-");
+
 // A2) Only modify our temporary copy. Even a valid environment override must
 // not allow a corrupt or symlinked bundled runtime to spawn a daemon.
 const bundled = path.join(copyApp, "Contents/Resources/runtime/node");
@@ -244,7 +258,7 @@ safeRemove(dataE, "mc001-corrupt-identity-");
 // normal launch must re-attach to the same daemon without spawning a duplicate.
 const dataD = fs.mkdtempSync(path.join(os.tmpdir(), "mc001-normal-window-"));
 // Test the full console regardless of a persisted preference in this macOS user account.
-const fullConsole = ["-BlockIsleOpenGlance", "NO"];
+const fullConsole = ["-BlockIsleOpenGlance", "NO", "-BlockIsleOpenMenuOnly", "NO", "-BlockIsleShowStatusItem", "NO"];
 const normalEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME, MC001_DATA_DIR: dataD };
 const normal = spawn(bin, fullConsole, { cwd: os.tmpdir(), env: normalEnv, stdio: ["ignore", "pipe", "pipe"] });
 let normalOut = ""; let normalErr = "";

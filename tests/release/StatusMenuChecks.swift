@@ -2,6 +2,45 @@ import AppKit
 
 @main struct StatusMenuChecks {
     @MainActor static func main() {
+        // A fresh process must observe the choice, without arguments
+        // overriding it or touching the user's real preference domain.
+        if CommandLine.arguments.count == 3 {
+            let key = UUID(uuidString: CommandLine.arguments[1])!
+            let prefs = UserDefaults(suiteName: "island-check-" + key.uuidString)!
+            precondition(LaunchView.current(in: prefs).rawValue == Int(CommandLine.arguments[2]))
+            return
+        }
+        let key = UUID().uuidString
+        let suite = "island-check-" + key
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        func restart(_ expected: LaunchView) {
+            precondition(prefs.synchronize())
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            check.arguments = [key, String(expected.rawValue)]
+            try! check.run()
+            check.waitUntilExit()
+            precondition(check.terminationReason == .exit && check.terminationStatus == 0)
+        }
+        precondition(LaunchView.current(in: prefs) == .console)
+        prefs.set(true, forKey: "BlockIsleOpenGlance")
+        precondition(LaunchView.current(in: prefs) == .glance)
+        restart(.glance)
+        LaunchView.menu.select(in: prefs)
+        restart(.menu)
+        let reopened = UserDefaults(suiteName: suite)!
+        precondition(LaunchView.current(in: reopened) == .menu && reopened.bool(forKey: LaunchView.menuVisible))
+        precondition(!reopened.bool(forKey: "BlockIsleOpenGlance"))
+        LaunchView.setMenuVisible(false, in: prefs)
+        restart(.console)
+        precondition(LaunchView.current(in: reopened) == .console)
+        LaunchView.setMenuVisible(true, in: prefs)
+        precondition(LaunchView.current(in: reopened) == .console)
+        LaunchView.glance.select(in: prefs)
+        precondition(LaunchView.current(in: reopened) == .glance && reopened.bool(forKey: LaunchView.menuVisible))
+        LaunchView.console.select(in: prefs)
+        precondition(LaunchView.current(in: reopened) == .console && reopened.bool(forKey: LaunchView.menuVisible))
         _ = NSApplication.shared
         let status = IslandStatusMenu()
         let menu = status.testMenu

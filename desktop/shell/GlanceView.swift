@@ -3,6 +3,40 @@ import Foundation
 import AppKit
 #endif
 
+/// Keep the two older preferences readable. A missing or hidden menu
+/// always falls back to a window so there is a visible way into the app.
+enum LaunchView: Int, CaseIterable {
+    case console, glance, menu
+
+    static let menuVisible = "BlockIsleShowStatusItem"
+    private static let menuOnly = "BlockIsleOpenMenuOnly"
+    private static let openGlance = "BlockIsleOpenGlance"
+
+    var title: String {
+        switch self {
+        case .console: return "控制台"
+        case .glance: return "轻量看板"
+        case .menu: return "仅菜单栏，不打开窗口"
+        }
+    }
+
+    static func current(in preferences: UserDefaults = .standard) -> Self {
+        if preferences.bool(forKey: menuOnly) && preferences.bool(forKey: menuVisible) { return .menu }
+        return preferences.bool(forKey: openGlance) ? .glance : .console
+    }
+
+    func select(in preferences: UserDefaults = .standard) {
+        if self == .menu { preferences.set(true, forKey: Self.menuVisible) }
+        preferences.set(self == .menu, forKey: Self.menuOnly)
+        preferences.set(self == .glance, forKey: Self.openGlance)
+    }
+
+    static func setMenuVisible(_ visible: Bool, in preferences: UserDefaults = .standard) {
+        if !visible { preferences.set(false, forKey: menuOnly) }
+        preferences.set(visible, forKey: menuVisible)
+    }
+}
+
 /// The desktop socket answers with an already-authorized, bounded projection.
 /// No paths, ids, credentials or per-player records are retained in this model.
 struct GlanceSnapshot: Decodable, Equatable {
@@ -175,7 +209,6 @@ struct GlanceSnapshot: Decodable, Equatable {
 /// The two interactive rows stay in place while the reply is in flight.
 @MainActor
 final class IslandStatusMenu: NSObject, NSMenuDelegate {
-    static let preference = "BlockIsleShowStatusItem"
     private let menu = NSMenu()
     #if STATUS_MENU_TEST
     var testMenu: NSMenu { menu }
@@ -306,7 +339,6 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
 /// AppKit only. Hosting this view never constructs a WKWebView or installs a web bridge.
 @MainActor
 final class GlanceView: NSView {
-    static let preference = "BlockIsleOpenGlance"
     static let width: CGFloat = 544
     private let list = NSStackView()
     private let scope = NSTextField(labelWithString: "")
@@ -330,6 +362,7 @@ final class GlanceView: NSView {
     private var failed = false
     var fittingSizeForWindow: NSSize { NSSize(width: Self.width, height: Self.height(0)) }
     var onConsole: (() -> Void)?
+    var onLaunchChoice: ((LaunchView) -> Void)?
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height(0)))
@@ -362,7 +395,7 @@ final class GlanceView: NSView {
         list.alignment = .leading
         list.spacing = 0
         list.addArrangedSubview(message("正在连接本机后台…"))
-        toggle.state = UserDefaults.standard.bool(forKey: Self.preference) ? .on : .off
+        reflectLaunchChoice()
         toggle.target = self
         toggle.action = #selector(applyPreference)
         toggle.font = .systemFont(ofSize: 12)
@@ -519,8 +552,12 @@ final class GlanceView: NSView {
 
     @objc private func openConsole() { onConsole?() }
 
+    func reflectLaunchChoice() {
+        toggle.state = LaunchView.current() == .glance ? .on : .off
+    }
+
     @objc private func applyPreference() {
-        UserDefaults.standard.set(toggle.state == .on, forKey: Self.preference)
+        onLaunchChoice?(toggle.state == .on ? .glance : .console)
     }
 }
 #endif

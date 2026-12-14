@@ -488,7 +488,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var glanceRefresh: Timer?
     private var glanceRequest: UUID?
     private var consoleFrame: NSRect?
-    private var returningFromGlance = false
+    private var awaitingFirstWindow = false
+    private var openingFrom: LaunchView?
     private var glanceSmokePending = false
     private var observedGlance = false
 
@@ -529,6 +530,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         retireWebView()
         let panel = GlanceView()
         panel.onConsole = { [weak self] in self?.openConsoleFromGlance() }
+        panel.onLaunchChoice = { [weak self] in self?.selectLaunchView($0) }
         glanceView = panel
         observedGlance = false
         window.styleMask.remove(.resizable)
@@ -571,9 +573,26 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }()
 
     private func setStatusMenu(_ enabled: Bool) {
-        guard !isSmoke else { return }
-        if enabled { statusMenu.install() } else { statusMenu.uninstall() }
-        UserDefaults.standard.set(enabled, forKey: IslandStatusMenu.preference)
+        guard !isSmoke, !finished, !quitting, !stopInProgress else { return }
+        LaunchView.setMenuVisible(enabled)
+        if enabled {
+            statusMenu.install()
+        } else {
+            statusMenu.uninstall()
+            // Removing the only entry point must leave an accessible window.
+            if awaitingFirstWindow { restoreMainWindow(NSApp) }
+        }
+    }
+
+    private func selectLaunchView(_ choice: LaunchView) {
+        guard !isSmoke, !finished, !quitting, !stopInProgress else { return }
+        choice.select()
+        if choice == .menu { statusMenu.install() }
+        glanceView?.reflectLaunchChoice()
+    }
+
+    @objc func chooseLaunchView(_ sender: NSMenuItem) {
+        if let choice = LaunchView(rawValue: sender.tag) { selectLaunchView(choice) }
     }
 
     @objc func toggleStatusMenu(_ sender: NSMenuItem) {
@@ -641,15 +660,18 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.styleMask.insert(.resizable)
         if let frame = consoleFrame { window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true) }
         consoleFrame = nil
+        openVerifiedConsole(from: .glance)
+    }
+
+    private func openVerifiedConsole(from origin: LaunchView) {
         token = ""
         // Reverify the exact daemon and re-read its session before attaching a
         // fresh web view. This transition isn't a WebContent process crash.
         recovery = ConsoleRecoveryPolicy()
         recovery.contentLost()
-        returningFromGlance = true
+        openingFrom = origin
         beginRecovery()
     }
-
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         emit(["stage": "shell-start", "dataDir": dataDir, "smoke": isSmoke])
@@ -1705,9 +1727,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(chooseLaunchView(_:)) {
+            menuItem.state = LaunchView.current().rawValue == menuItem.tag ? .on : .off
+            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingFirstWindow)
+        }
         if menuItem.action == #selector(toggleStatusMenu(_:)) {
             menuItem.state = statusMenu.installed ? .on : .off
-            return !isSmoke && !quitting && !finished && !stopInProgress && window != nil
+            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingFirstWindow)
         }
         if menuItem.action == #selector(toggleGlance(_:)) {
             menuItem.title = glanceView == nil ? "切换到轻量看板…" : "打开控制台"
@@ -1808,13 +1834,19 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private func showRecoveryPanel() {
         guard let window else { return }
         let failed = recovery.phase == .failed
-        let title = NSTextField(labelWithString: failed ? "控制台未能恢复" : "正在恢复控制台")
+        let opening = openingFrom != nil
+        let headline = opening ? (failed ? "无法连接原后台" : "正在打开控制台") : (failed ? "控制台未能恢复" : "正在恢复控制台")
+        let title = NSTextField(labelWithString: headline)
         title.font = .boldSystemFont(ofSize: 20)
         var detail = """
             未保存的表单可能丢失。请核对已提交操作的结果，再决定是否重做。
             恢复只重新打开本机控制台。游戏服务和后台按原状态运行。
             """
-        if failed { detail += "\n可以重试，或从应用菜单退出界面。" }
+        if opening { detail = "正在核对原后台的身份和会话。打开控制台不会重启游戏服务。" }
+        if failed {
+            if opening { detail = "无法确认原后台的身份或会话，已停止加载控制台。" }
+            detail += "\n可以重试，或从应用菜单退出界面。"
+        }
         let hint = NSTextField(wrappingLabelWithString: detail)
         let stack = NSStackView(views: [title, hint])
         stack.orientation = .vertical
@@ -1949,10 +1981,31 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func loadUI() {
+        let testMenu = isSmoke && env["MC001_SHELL_SMOKE_START_IN_MENU"] == "1"
         let smokeGlance = isSmoke && env["MC001_SHELL_SMOKE_GLANCE"] == "1"
-        let startInGlance = attachedVersionLabel == nil && verifiedDaemon != nil &&
-            (smokeGlance || (!isSmoke && UserDefaults.standard.bool(forKey: GlanceView.preference)))
+        let local = attachedVersionLabel == nil && verifiedDaemon != nil && !token.isEmpty
+        let choice: LaunchView = isSmoke ? (testMenu ? .menu : smokeGlance ? .glance : .console) : LaunchView.current()
+        if local && choice == .menu {
+            statusMenu.install(hidden: testMenu)
+            awaitingFirstWindow = true
+            emit(["stage": "menu-only-ready", "windowless": window == nil && webView == nil])
+            if testMenu {
+                statusMenu.exercise { [weak self] ok in
+                    guard let self else { return }
+                    guard ok, self.window == nil, self.webView == nil else { self.finish(code: 16); return }
+                    emit(["stage": "menu-only-read"])
+                    self.restoreMainWindow(NSApp)
+                }
+            }
+            return
+        }
+        if !isSmoke && UserDefaults.standard.bool(forKey: LaunchView.menuVisible) { statusMenu.install() }
         glanceSmokePending = smokeGlance
+        presentWindow(glance: local && choice == .glance)
+    }
+
+    private func presentWindow(glance startInGlance: Bool, fromMenu: Bool = false) {
+        guard window == nil, !quitting, !finished, !stopInProgress else { return }
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1964,7 +2017,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.delegate = self
         window.center()
         self.window = window
-        if !isSmoke && UserDefaults.standard.bool(forKey: IslandStatusMenu.preference) { statusMenu.install() }
+        if fromMenu {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: !isSmoke)
+            openVerifiedConsole(from: .menu)
+            return
+        }
         if startInGlance { openGlance() }
         else { window.contentView = makeWebView() }
         window.makeKeyAndOrderFront(nil)
@@ -1982,6 +2040,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func restoreMainWindow(_ app: NSApplication) {
+        if awaitingFirstWindow {
+            guard !finished, !quitting, !stopInProgress else { return }
+            awaitingFirstWindow = false
+            presentWindow(glance: false, fromMenu: true)
+            return
+        }
         // AppKit counts minimized windows as visible in the reopen callback.
         // Use the retained window's actual state and keep its WebView session.
         guard let window, !quitting else { return }
@@ -2340,10 +2404,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         if case .loading(let attempt) = recovery.phase {
             guard navigation === recoveryNavigation, recoveryCommitted else { return }
             recovery.completed(attempt)
-            if returningFromGlance {
-                returningFromGlance = false
+            if let origin = openingFrom {
+                openingFrom = nil
                 recovery = ConsoleRecoveryPolicy()
-                emit(["stage": "glance-returned"])
+                emit(["stage": origin == .glance ? "glance-returned" : "menu-only-returned"])
             }
             recoveryNavigation = nil
             recoveryCommitted = false
@@ -2353,7 +2417,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             recovered = false
         }
         emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
-        guard isSmoke, !recovered || env["MC001_SHELL_SMOKE_GLANCE"] == "1" else { return }
+        guard isSmoke, !recovered || env["MC001_SHELL_SMOKE_GLANCE"] == "1" ||
+              env["MC001_SHELL_SMOKE_START_IN_MENU"] == "1" else { return }
         if let instance = env["MC001_SHELL_SMOKE_BACKUP_INSTANCE"], UUID(uuidString: instance) != nil,
            let backup = env["MC001_SHELL_SMOKE_BACKUP_ID"], UUID(uuidString: backup) != nil {
             Task { @MainActor in
@@ -2686,6 +2751,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(shell.makeInstanceMenu())
 
         let window = group("窗口")
+        let startup = NSMenu(title: "启动时打开")
+        for view in LaunchView.allCases {
+            let row = startup.addItem(withTitle: view.title, action: #selector(Shell.chooseLaunchView(_:)), keyEquivalent: "")
+            row.tag = view.rawValue
+            row.target = shell
+        }
+        window.addItem(withTitle: startup.title, action: nil, keyEquivalent: "").submenu = startup
         let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
         glance.target = shell
         window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
