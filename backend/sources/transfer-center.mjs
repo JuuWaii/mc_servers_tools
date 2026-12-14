@@ -206,7 +206,7 @@ class Task {
   view() {
     const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
     const finished = terminal.has(this.op.state);
-    const window = this.pausedWindow ?? this.window?.snapshot();
+    const window = this.pausedWindow ?? this.window?.snapshot({ includeFiles: true });
     const state = finished ? this.op.state : this.pause ? 'paused' : window?.state ?? (this.cacheIO ? 'verifying' : this.status);
     const currentFile = window ?? this;
     const timing = state === 'downloading' ? currentFile.meter.read(currentFile.total - currentFile.bytes)
@@ -250,6 +250,7 @@ class Task {
       ...(group && { [pack ? 'pack' : 'libraries']: { ...group, receivedBytes: group.verifiedBytes + current,
         ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } }),
       connections,
+      ...(group && connections > 1 && window?.parallelProgress && { parallelProgress: window.parallelProgress }),
       ...(segments && { segments }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,

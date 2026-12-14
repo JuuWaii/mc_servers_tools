@@ -175,6 +175,10 @@ test('out-of-order verification refills the idle lane, keeps one primary file an
   await waitFor(() => view().pack?.receivedBytes === 3 * KiB);
   assert.deepEqual([view().bytes, view().total, view().attempt], [KiB, f.bodies[0].length, 1]);
   assert.deepEqual([view().connections, view().pack.parallelFiles], [2, 2]);
+  assert.deepEqual(view().parallelProgress, [
+    { index: 1, total: f.bodies[0].length, bytes: KiB, attempt: 1 },
+    { index: 2, total: f.bodies[1].length, bytes: 2 * KiB, attempt: 1 },
+  ]);
   assert.equal(view().pack.verifiedBytes, 0);
   assert.deepEqual(f.rows(), []);
   assert.deepEqual(f.locks(), []);
@@ -190,6 +194,7 @@ test('out-of-order verification refills the idle lane, keeps one primary file an
   responses.get(0)();
   await waitFor(() => view().pack?.completed === 3);
   assert.equal(view().pack.parallelFiles, undefined);
+  assert.equal(view().parallelProgress, undefined);
   assert.equal(view().connections, 1);
   assert.deepEqual([view().bytes, view().total, view().attempt], [4 * KiB, f.bodies[3].length, 1]);
   responses.get(3)();

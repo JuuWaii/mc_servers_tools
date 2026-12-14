@@ -108,7 +108,7 @@ export class PackWindow {
     if (spare && spare.status !== 'verifying') spare.interrupt.abort();
   }
 
-  snapshot() {
+  snapshot({ includeFiles = false } = {}) {
     const files = [...this.active].filter(file => !file.verified);
     const downloading = files.filter(file => file.downloading);
     const main = this.primary();
@@ -118,6 +118,12 @@ export class PackWindow {
     else if (files.some(file => file.status === 'retrying')) state = 'retrying';
     return { state, connections: downloading.length, bytes: main?.bytes ?? 0, total: main?.total ?? null,
       index: main?.index, label: main?.label ?? null,
+      // Keep request URLs, local names and internal file objects out of the
+      // progress feed. The public position is one-based within this group.
+      ...(includeFiles && downloading.length > 1 && {
+        parallelProgress: downloading.map(({ index, total, bytes, attempt }) =>
+          ({ index: index + 1, total, bytes, attempt })),
+      }),
       retry: files.length === 1 ? main?.retryState.window : undefined,
       attempt: main?.attempt ?? 1, fallback: main?.fallback ?? null, meter: main?.meter,
       received: files.reduce((n, file) => n + file.bytes, 0) };

@@ -169,6 +169,12 @@ test('one row covers both streams, a faster spare refills, batch pause saves the
   assert.equal(item.files, null);
   assert.deepEqual(item.libraries, { completed: 0, total: 3, verifiedBytes: 0, totalBytes: 28000,
     receivedBytes: 3072, parallelFiles: 2 });
+  assert.deepEqual(item.parallelProgress, [
+    { index: 1, total: 16000, bytes: 1024, attempt: 1 },
+    { index: 2, total: 8000, bytes: 2048, attempt: 1 },
+  ]);
+  item.parallelProgress[0].bytes = 0;
+  assert.equal(job.view().parallelProgress[0].bytes, 1024);
   assert.ok(item.libraryRate);
   item.libraries.receivedBytes = 99;
   assert.equal(job.view().libraries.receivedBytes, 3072);
@@ -185,6 +191,7 @@ test('one row covers both streams, a faster spare refills, batch pause saves the
   assert.deepEqual(job.view().libraries, { completed: 1, total: 3, verifiedBytes: 8000,
     totalBytes: 28000, receivedBytes: 12096 });
   assert.equal(job.view().libraryRate, undefined);
+  assert.equal(job.view().parallelProgress, undefined);
   assert.equal(f.events.length, 3);
   assert.equal(f.center.controlQueue([job.view()], 'resume', 'other'), 0);
   await f.center.configure({ parallelism: 1 });

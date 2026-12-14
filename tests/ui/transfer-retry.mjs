@@ -225,7 +225,8 @@ test('loader libraries combine two streams, keep the primary file and settle at 
   await row.getByText('并行下载 2 个依赖').waitFor();
   await row.getByText('已核对依赖 0 / 3').waitFor();
   assert.equal(await row.getByRole('progressbar', { name: '加载器依赖总进度' }).getAttribute('value'), String(384 * 1024));
-  assert.equal(await row.getByRole('progressbar', { name: '当前文件进度' }).getAttribute('value'), String(128 * 1024));
+  assert.equal(await row.getByRole('progressbar', { name: '依赖 1 接收进度' }).getAttribute('value'), String(128 * 1024));
+  assert.equal(await row.getByRole('progressbar', { name: '依赖 2 接收进度' }).getAttribute('value'), String(256 * 1024));
   assert.doesNotMatch(await row.innerText(), /分段详情|整包|Mojang|https?:/);
   await checkFit(390, 'dark');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
