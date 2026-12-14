@@ -119,7 +119,7 @@ test('unsupported ZIPs, unsafe YAML and links never supply a name or turn uncert
     zip([[legacy, text], [legacy, text]]), zip([[legacy, text, { mode: 0o120777 }]]),
     zip([[modern, huge, { deflate: true }]]), zip([[legacy, huge, { deflate: true, claim: 128 }]]),
     zip([[modern, Buffer.from([255])], [legacy, text]]),
-    jar('../INJECTED'), jar('a'.repeat(65)), jar('INJECTED', 'name: Duplicate'),
+    jar('../INJECTED'), jar('A..B'), jar('--_'), jar('a'.repeat(65)), jar('INJECTED', 'name: Duplicate'),
     jar('INJECTED', '---\nname: DocTwo'), jar('INJECTED', 'depend: &a [*a]'),
     jar('INJECTED', 'data: !!binary AQID'), jar('INJECTED', '<<: {x: y}'),
     jar('INJECTED', 'ignored: ' + '['.repeat(64) + ']'.repeat(64)),

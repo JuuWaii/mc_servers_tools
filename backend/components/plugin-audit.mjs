@@ -6,7 +6,8 @@ import { charge, check, inspectArchive } from './component-audit-jar.mjs';
 const paper = 'paper-plugin.yml';
 const bukkit = 'plugin.yml';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const valid = name => typeof name === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(name) && name !== '.' && name !== '..';
+const valid = name => typeof name === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(name) &&
+  !name.includes('..') && /[a-zA-Z0-9]/.test(name);
 const mapping = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const phases = ['bootstrap', 'server'];
 
