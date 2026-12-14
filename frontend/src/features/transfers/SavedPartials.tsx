@@ -72,7 +72,8 @@ function Times({ item }: { item: PartialItem }) {
   </div>;
 }
 
-function PartialRow({ item, availableBytes, onDelete, onResume, busy }: {
+function PartialRow({ item, availableBytes, onDelete, onResume, busy, retry }: {
+  retry: boolean;
   availableBytes?: number;
   item: PartialItem; onDelete: () => void; onResume: () => void; busy: boolean;
 }) {
@@ -94,7 +95,7 @@ function PartialRow({ item, availableBytes, onDelete, onResume, busy }: {
     </div>
     <div className="partial-actions">
       {resumable(item) && <button type="button" className="btn btn--primary" disabled={busy}
-        aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); onResume(); }}>继续下载…</button>}
+        aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); onResume(); }}>{retry ? "重新核对版本…" : "继续下载…"}</button>}
       {target && <a className="btn btn--secondary" href={target.href}>{target.name}</a>}
       <button type="button" className="btn btn--ghost" disabled={busy}
         onClick={event => { event.currentTarget.focus(); onDelete(); }}>删除断点</button>
@@ -103,10 +104,16 @@ function PartialRow({ item, availableBytes, onDelete, onResume, busy }: {
 }
 
 type Selection = { item: PartialItem; snapshot: PartialList; action: "delete" | "resume"; plan?: ResumePlan };
-type Feedback = { error: boolean; message: string; fallback?: { name: string; href: string } };
+type Feedback = { error: boolean; message: string; reviewId?: string; fallback?: { name: string; href: string } };
 function resumeFailure(item: PartialItem, error: unknown, submitted: boolean): Feedback {
   const status = error instanceof ApiError ? error.status : null;
   if (status === 401 || status === 403) return { error: true, message: "当前会话无权续传，请检查管理员身份。" };
+  // Only the backend's explicit pre-admission lookup error establishes that
+  // the request was not queued. A proxy error or a lost reply is ambiguous.
+  if (error instanceof ApiError && status === 502 && error.code === "RESUME_LOOKUP_FAILED") {
+    return { error: true, reviewId: item.id,
+      message: "暂时无法核对官方版本，本次没有提交下载。若列表中仍有这份断点，请稍后重新核对版本。" };
+  }
   const message = status === 409 || status === 404 || status === 400
     ? "断点已变化、过期或正在使用，或来源已更新。请重新核对最新列表。"
     : submitted ? "未能确认续传结果。请先查看下载队列，避免重复提交。"
@@ -327,7 +334,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
       {data && !!data.items.length && <>
         {short && <p className="partial-shortfall">请先在服务器所在设备腾出空间，再点「刷新断点」。</p>}
         <p>{hasResume ? "「继续下载…」会先核对版本。没有该按钮时，请从原入口重选相同文件。" : "请从原入口重选相同文件，确认后续传。"}</p>
-        {data.items.map(item => <PartialRow key={item.id} item={item} availableBytes={availableBytes} busy={loading || removing || resuming}
+        {data.items.map(item => <PartialRow key={item.id} item={item} availableBytes={availableBytes}
+          retry={feedback?.reviewId === item.id} busy={loading || removing || resuming}
           onResume={() => void prepare(item)}
           onDelete={() => selectForRemoval(item)} />)}
       </>}

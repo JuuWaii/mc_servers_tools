@@ -193,12 +193,12 @@ it("只删除选中版本，默认取消，Esc 归还焦点，等待时不可重
   expect(btn("收起断点")).toHaveFocus();
 });
 
-it.each([400, 404, 409, 503])("删除响应 %i 不重放旧 ID，重读并要求重新确认", async status => {
+it.each([400, 404, 409, 502, 503])("删除响应 %i 不重放旧 ID，重读并要求重新确认", async status => {
   const client = api();
   let finish!: (items: PartialList) => void;
   client.getTransferPartials.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
     .mockResolvedValue(list(part({ id: second, label: "Paper 1.21.5" })));
-  client.removeTransferPartial.mockRejectedValue(new ApiError({ status, code: "ERROR", message: "/private/internal" }));
+  client.removeTransferPartial.mockRejectedValue(new ApiError({ status, code: status === 502 ? "RESUME_LOOKUP_FAILED" : "ERROR", message: "/private/internal" }));
   render(page(client));
   const area = await open();
   // The panel can open before the first read returns. No stale row can be
@@ -207,7 +207,7 @@ it.each([400, 404, 409, 503])("删除响应 %i 不重放旧 ID，重读并要求
   await act(async () => finish(list(part())));
   fireEvent.click(await area.findByRole("button", { name: "删除断点" }));
   fireEvent.click(btn("确认删除"));
-  expect(await area.findByRole("alert")).toHaveTextContent(status === 503 ? /未能确认/ : /断点已变化.*核对最新列表/);
+  expect(await area.findByRole("alert")).toHaveTextContent(status >= 500 ? /未能确认删除结果/ : /断点已变化.*核对最新列表/);
   await area.findByText("Paper 1.21.5");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.body.innerHTML).not.toContain("/private");
@@ -561,4 +561,41 @@ it.each([403, 503])("收到 %i 时显示权限或未知结果提示，核对队�
   expect(client.planTransferPartial).toHaveBeenCalledOnce();
   expect(client.getTransfers).toHaveBeenCalledTimes(2);
   expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});
+
+it.each(["plan", "resume"] as const)("来源查询暂时失败时只标记对应的 %s 断点，重新核对后仍要确认", async stage => {
+  const { client, corePlan } = resumableClient();
+  const problem = new ApiError({ status: 502, code: "RESUME_LOOKUP_FAILED", message: "private url" });
+  (stage === "plan" ? client.planTransferPartial : client.resumeTransferPartial).mockRejectedValueOnce(problem);
+  render(page(client));
+  const area = await open();
+  fireEvent.click((await area.findAllByRole("button", { name: "继续下载…" }))[0]!);
+  if (stage === "resume") fireEvent.click(await screen.findByRole("button", { name: "确认继续下载" }));
+  expect(await area.findByRole("alert")).toHaveTextContent("本次没有提交下载");
+  const retry = await area.findByRole("button", { name: "重新核对版本…" });
+  expect(retry).toBeEnabled();
+  expect(area.getAllByRole("button", { name: "继续下载…" })).toHaveLength(1);
+  expect(document.body.innerHTML).not.toContain("private url");
+  expect(client.planTransferPartial).toHaveBeenCalledOnce();
+  client.planTransferPartial.mockResolvedValueOnce({ plan: { ...corePlan, fingerprint: "new-version-check" } });
+  fireEvent.click(retry);
+  const submit = await screen.findByRole("button", { name: "确认继续下载" });
+  expect(client.planTransferPartial).toHaveBeenCalledTimes(2);
+  expect(client.resumeTransferPartial).toHaveBeenCalledTimes(stage === "plan" ? 0 : 1);
+  expect(document.body.innerHTML).not.toContain("new-version-check");
+  fireEvent.click(submit);
+  await area.findByText(/已提交续传任务/);
+  expect(client.resumeTransferPartial).toHaveBeenLastCalledWith(id, "new-version-check", expect.any(AbortSignal));
+});
+
+it("代理的 502 不能证明续传请求未生效，不提示直接重试", async () => {
+  const { client } = resumableClient();
+  client.resumeTransferPartial.mockRejectedValueOnce(new ApiError({ status: 502, code: "GATEWAY", message: "unknown" }));
+  render(page(client));
+  const area = await open();
+  fireEvent.click((await area.findAllByRole("button", { name: "继续下载…" }))[0]!);
+  fireEvent.click(await screen.findByRole("button", { name: "确认继续下载" }));
+  expect(await area.findByRole("alert")).toHaveTextContent("请先查看下载队列");
+  expect(area.queryByRole("button", { name: "重新核对版本…" })).toBeNull();
+  expect(client.resumeTransferPartial).toHaveBeenCalledOnce();
 });

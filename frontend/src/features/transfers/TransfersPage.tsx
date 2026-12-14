@@ -196,7 +196,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
 
   return <article ref={row} tabIndex={-1} className="transfer-row" data-state={item.state} aria-label={[context, title, hint].filter(Boolean).join(" · ")}>
     <div className="transfer-name">
-      <h3>{item.label || title}</h3>
+      <h3>{libraries && liveFiles ? "加载器依赖" : item.label || title}</h3>
       {hint && <span className="mono">{hint}</span>}
       <span>{context}{item.label ? " · " + title : ""}</span>
       <time dateTime={new Date(item.createdAtMs).toISOString()}>{when.format(item.createdAtMs)}</time>
@@ -407,7 +407,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         {data.items.some(item => item.libraries) && <p>安装 Forge 或 NeoForge 时，依赖总进度包括已核对的缓存和当前传输中的文件。单个文件的编号表示它在清单中的位置。依赖就绪后还需要运行安装器。</p>}
         {data.items.some(item => item.pack || item.libraries) && <p>总进度包含已校验的内容和正在接收的部分。下方按清单编号显示当前文件。重试或让出连接时进度可能回退，剩余时间不含安装。</p>}
-        <p id="transfer-parallelism-hint">单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。0.35 起，四连接空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
+        <p id="transfer-parallelism-hint">单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。新版后台在空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
