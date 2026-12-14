@@ -1,7 +1,7 @@
 {
   "name": "mc001-frontend",
   "private": true,
-  "version": "0.30.0",
+  "version": "0.31.0",
   "type": "module",
   "description": "方屿 BlockIsle · 桌面和浏览器共用的中文服务器控制台",
   "scripts": {
