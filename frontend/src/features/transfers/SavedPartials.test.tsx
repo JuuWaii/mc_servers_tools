@@ -407,6 +407,10 @@ it.each(["plan", "resume"] as const)("遇到 %s 冲突时刷新并保留跳回�
   expect(alert).toHaveTextContent(/重新核对最新列表/);
   expect(within(alert).getByRole("link", { name: "去核心库" })).toHaveAttribute("href", "#/library/cores");
   expect(document.body.innerHTML).not.toContain("/private");
+  // The conflict alert renders before the effect that reads the new revision.
+  // Observe the new empty list too, so a stale snapshot cannot pass this test.
+  expect(await area.findByText("暂无可用断点")).toBeVisible();
+  expect(area.queryByRole("button", { name: "继续下载…" })).toBeNull();
   expect(client.getTransferPartials).toHaveBeenCalledTimes(2);
   expect(client.planTransferPartial).toHaveBeenCalledOnce();
   expect(client.resumeTransferPartial).toHaveBeenCalledTimes(action === "plan" ? 0 : 1);
