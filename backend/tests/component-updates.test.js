@@ -95,6 +95,7 @@ async function fixture(t, core = 'paper') {
       title: 'Example', server_side: 'required', client_side: 'unsupported', license: { id: 'MIT' } };
     const current = release(key, 2), next = release(key, 3);
     const versions = [current, next];
+    api.set('/v2/search', { hits: [{ project_id: key, project_type: info.project_type, server_side: info.server_side }], total_hits: 1 });
     api.set('/v2/project/' + key, info);
     api.set('/v2/project/' + key + '/version', versions);
     return { info, current, next, versions };
@@ -131,7 +132,7 @@ async function fixture(t, core = 'paper') {
   async function request(route, body, { token = 'owner', signal, key } = {}) {
     const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
     if (key) headers['idempotency-key'] = key;
-    const url = route === '/meta' ? route : '/instances/' + id + '/components' + route;
+    const url = route === '/meta' || route.startsWith('/sources/') ? route : '/instances/' + id + '/components' + route;
     const response = await fetch(base + url, { headers, method: body === undefined ? 'GET' : 'POST',
       body: JSON.stringify(body), signal });
     return { status: response.status, body: await response.json() };
@@ -171,6 +172,75 @@ function prerequisite(f, version) {
 function confirmed(f, version) {
   return { ...prerequisite(f, version), confirm: true, expectedSha512: version.files[0].hashes.sha512 };
 }
+
+for (const core of ['paper', 'fabric']) {
+  test(core + ': the verified release list, default plan and unpinned install agree, while upgrade honors a pinned preview', async t => {
+    const f = await fixture(t, core);
+    const { next, versions } = f.project(pid);
+    const snapshot = { ...f.release(pid, 10, 'SNAPSHOT'), version_type: 'alpha' };
+    const beta = { ...f.release(pid, 8), version_type: 'beta' };
+    versions.unshift(snapshot, beta);
+    if (core === 'paper') {
+      for (const row of versions) row.loaders = ['folia', 'paper', 'velocity'];
+    }
+    const query = '/sources/marketplace?kind=' + f.kind + '&verifyRelease=1&instanceId=' + f.id;
+    const search = await f.request(query);
+    assert.equal(search.status, 200);
+    assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ['/v2/search', '/v2/project/' + pid + '/version']);
+    const [hit] = search.body.results;
+    const [choice] = hit.compatibleVersions;
+    assert.equal(choice.id, next.id);
+    assert.equal(hit.compatibleVersionId, choice.id);
+    const body = { source: 'modrinth', kind: f.kind, projectIdOrSlug: pid };
+    const fallback = (await f.request('/plan', { source: 'modrinth', projectIdOrSlug: pid })).body.plan;
+    assert.equal(fallback.version.id, choice.id);
+    const { plan } = (await f.request('/plan', body)).body;
+    assert.equal(plan.installable, true);
+    assert.deepEqual({ id: plan.version.id, version: plan.version.versionNumber, channel: plan.version.channel,
+      publishedAt: plan.version.datePublished, size: plan.file.size, sha512: plan.file.sha512 }, choice);
+    assert.equal(plan.version.channel, 'release');
+    assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+
+    versions.reverse();
+    await f.settled(await f.request('', body));
+    const entry = (await listComponents(f.root))[componentId(pid)];
+    assert.equal(entry.artifact.upstream.versionId, choice.id);
+    assert.equal(sha(await readFile(join(f.root, entry.path)), 'sha512'), choice.sha512);
+    const pinned = (await f.request('/plan', { ...body, versionId: beta.id })).body.plan;
+    assert.equal(pinned.version.channel, 'beta');
+    await f.settled(await f.request(action(pid, 'upgrade'), { versionId: beta.id }));
+    const updated = (await listComponents(f.root))[entry.id];
+    assert.equal(updated.artifact.upstream.versionId, beta.id);
+    assert.equal(sha(await readFile(join(f.root, updated.path)), 'sha512'), pinned.file.sha512);
+    assert.deepEqual(f.calls.filter(c => f.files.has(c.url)).map(c => c.url), [next.files[0].url, beta.files[0].url]);
+  });
+}
+
+test('preview-only plans label the channel and never substitute a disappeared, ambiguous or changed selection', async t => {
+  const f = await fixture(t);
+  const { current, next, versions } = f.project(pid);
+  current.version_type = 'beta';
+  next.version_type = 'alpha';
+  const body = { source: 'modrinth', kind: 'plugin', projectIdOrSlug: pid };
+  const { plan } = (await f.request('/plan', body)).body;
+  assert.equal(plan.version.id, next.id);
+  assert.equal(plan.version.channel, 'alpha');
+  const pinned = { ...body, versionId: next.id };
+  const confirm = { ...pinned, confirm: true, expectedSha512: plan.file.sha512 };
+  const submit = () => f.request('', confirm, { key: randomUUID() });
+  for (const replacements of [[], [next, next], [{ ...next, project_id: 'Other123' }], [{ ...next, status: 'unlisted' }]]) {
+    versions.splice(1, Infinity, ...replacements);
+    const blocked = (await f.request('/plan', pinned)).body.plan;
+    assert.equal(blocked.installable, false);
+    assert.equal(blocked.blockers[0].code, 'MARKETPLACE_PLAN_STALE');
+    assert.equal((await f.settled(await submit(), 'failed')).error.code, 'MARKETPLACE_PLAN_STALE');
+  }
+  versions.splice(1, Infinity, next);
+  next.files[0].hashes.sha512 = '0'.repeat(128);
+  assert.equal((await f.settled(await submit(), 'failed')).error.code, 'MARKETPLACE_PLAN_STALE');
+  assert.ok(f.calls.every(c => c.url.startsWith('https://api.modrinth.com/')));
+  assert.deepEqual(await listComponents(f.root), {});
+});
 
 for (const core of ['fabric', 'paper']) {
   test(core + ': plan a missing prerequisite, install exactly one reviewed artifact, then refresh the original plan', async t => {
@@ -234,7 +304,9 @@ test('an unpinned prerequisite selects the latest listed compatible release by d
   versions.reverse();
   assert.equal((await plan()).version.id, next.id);
   assert.equal((await plan(current)).version.id, current.id);
-  assert.equal((await plan(beta)).version.id, beta.id);
+  const pinnedBeta = await plan(beta);
+  assert.equal(pinnedBeta.version.id, beta.id);
+  assert.equal(pinnedBeta.version.channel, 'beta');
   const tied = { ...f.release(pid, 15), date_published: next.date_published };
   versions.push(tied);
   assert.equal((await plan()).installable, false);

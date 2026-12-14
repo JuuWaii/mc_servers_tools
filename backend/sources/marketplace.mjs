@@ -6,7 +6,9 @@ import { inspectMrpack } from "../imports/mrpack.mjs";
 import { downloadArtifact } from "./download.mjs";
 import { runOperation } from "./operations.mjs";
 import { requireMarketplaceAttempts } from "./marketplace-attempts.mjs";
-import { getVersions, pluginLoadersFor, resolveComponent, searchProjects } from "./providers/modrinth.mjs";
+import {
+  abbreviatedVersions, getVersions, pluginLoadersFor, resolveComponent, searchProjects, serverJarReleases,
+} from "./providers/modrinth.mjs";
 
 const MOD_LOADERS = new Set(["fabric", "forge", "neoforge", "quilt"]);
 const PACK_LOADERS = { "fabric-loader": "fabric", "quilt-loader": "quilt", forge: "forge", neoforge: "neoforge" };
@@ -18,6 +20,7 @@ const SHA512 = /^[a-f0-9]{128}$/i;
 const MC_VERSION = /^\d+\.\d+(?:\.\d+)?$/;
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const LIMIT = 20;
+const VERSION_LIMIT = 32;
 
 export class MarketplaceError extends Error {
   constructor(status, code, message) {
@@ -61,7 +64,34 @@ function packFilters({ kind, target, gameVersion, loader }) {
   return { gameVersion: gameVersion ?? undefined, loader: loader ?? undefined };
 }
 
-async function matchedJarVersions(hits, loaders, gameVersion, opts) {
+function verifiedHit({ projectType = "mod", projectStatus, ...hit }, versions, kind, loaders, gameVersion) {
+  if (!["mod", "plugin"].includes(projectType) || !["required", "optional"].includes(hit.serverSide) ||
+      (projectStatus !== undefined && projectStatus !== "approved")) return null;
+  if (abbreviatedVersions(versions)) {
+    // Legacy facet-only replies have no publication metadata or CDN URL.
+    // Retain their old hint only. Never fabricate selectable version details.
+    const compatible = versions.find(row => typeof row.id === "string" && PROJECT_ID.test(row.id) &&
+      Array.isArray(row.game_versions) && row.game_versions.includes(gameVersion) &&
+      Array.isArray(row.loaders) && row.loaders.some(loader => loaders.includes(loader)) &&
+      Array.isArray(row.files) && row.files.length === 1 && row.files.every(file =>
+        typeof file?.filename === "string" && /\.jar$/i.test(file.filename) && file.url === undefined && file.size === undefined &&
+        file.env?.server !== "unsupported" && SHA1.test(file.hashes?.sha1 ?? "") && SHA512.test(file.hashes?.sha512 ?? "")));
+    return compatible ? { ...hit, compatibleVersionId: compatible.id } : null;
+  }
+  // Search has the project identity, type and server side. The existing
+  // versions response is sufficient, so no extra per-project GET is needed.
+  const project = { id: hit.id, project_type: projectType, server_side: hit.serverSide, status: projectStatus };
+  const releases = serverJarReleases(project, versions, { kind, loaders, gameVersion, limit: VERSION_LIMIT + 1 });
+  if (!releases.length) return null;
+  const compatibleVersions = releases.slice(0, VERSION_LIMIT).map(({ resolved, time }) => ({
+    id: resolved.version.id, version: resolved.version.versionNumber, channel: resolved.version.channel,
+    publishedAt: new Date(time).toISOString(), size: resolved.artifact.size, sha512: resolved.artifact.hashes.sha512,
+  }));
+  return { ...hit, compatibleVersionId: compatibleVersions[0].id, compatibleVersions,
+    versionsTruncated: releases.length > VERSION_LIMIT };
+}
+
+async function matchedJarVersions(hits, kind, loaders, gameVersion, opts) {
   const matches = [];
   let failures = 0;
   let firstError;
@@ -71,15 +101,10 @@ async function matchedJarVersions(hits, loaders, gameVersion, opts) {
     const entries = hits.slice(start, start + 4);
     if (opts.signal.aborted) { failures += hits.length - start; firstError ??= opts.signal.reason; break; }
     const batch = await Promise.allSettled(entries.map(async hit => {
-      if (!PROJECT_ID.test(hit.id)) return null;
+      if (typeof hit.id !== "string" || !PROJECT_ID.test(hit.id)) return null;
       const versions = await getVersions(hit.id, { loaders, gameVersions: [gameVersion], opts });
       if (!Array.isArray(versions)) fail(502, "MARKETPLACE_RELEASES_INVALID", "发布方的版本数据无法读取");
-      const compatible = versions.find(version => PROJECT_ID.test(version?.id ?? "") &&
-        Array.isArray(version.game_versions) && version.game_versions.includes(gameVersion) &&
-        Array.isArray(version.loaders) && version.loaders.some(loader => loaders.includes(loader)) &&
-        Array.isArray(version.files) && version.files.some(file => typeof file?.filename === "string" && /\.jar$/i.test(file.filename) &&
-          file.env?.server !== "unsupported" && SHA1.test(file.hashes?.sha1 ?? "") && SHA512.test(file.hashes?.sha512 ?? "")));
-      return compatible ? { ...hit, compatibleVersionId: compatible.id } : null;
+      return verifiedHit(hit, versions, kind, loaders, gameVersion);
     }));
     for (const checked of batch) {
       if (checked.status === "rejected") { failures++; firstError ??= checked.reason; }
@@ -92,7 +117,7 @@ async function matchedJarVersions(hits, loaders, gameVersion, opts) {
   return { results: matches, incomplete: failures > 0 };
 }
 
-export async function findMarketplaceProjects({ url, session, services, opts }) {
+export async function findMarketplaceProjects({ url, session, services, opts = services?.marketplaceModrinthOptions }) {
   const kind = url.searchParams.get("kind");
   if (!["mod", "plugin", "modpack"].includes(kind)) fail(400, "MARKETPLACE_KIND_INVALID", "资源类型无效");
   const query = url.searchParams.get("q")?.trim() ?? "";
@@ -122,9 +147,11 @@ export async function findMarketplaceProjects({ url, session, services, opts }) 
   ];
   const upstreamOptions = verifyRelease ? { ...opts, signal: opts?.signal
     ? AbortSignal.any([opts.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) } : opts;
-  const { hits, totalHits } = await searchProjects({ query, filters, limit: LIMIT, offset, opts: upstreamOptions });
+  const { hits, totalHits } = await searchProjects({
+    query, filters, limit: LIMIT, offset, opts: upstreamOptions, includeProjectMetadata: verifyRelease,
+  });
   if (!verifyRelease) return { ...response, results: hits, totalHits, incompatibility: null };
-  const { results, incomplete } = await matchedJarVersions(hits, loaders, gameVersion, upstreamOptions);
+  const { results, incomplete } = await matchedJarVersions(hits.slice(0, LIMIT), kind, loaders, gameVersion, upstreamOptions);
   const nextOffset = offset + LIMIT <= 1000 && offset + LIMIT < totalHits ? offset + LIMIT : null;
   return { ...response, results, totalHits, nextOffset, incomplete, incompatibility: null };
 }

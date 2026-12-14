@@ -1,5 +1,6 @@
 import { SOURCE_CATALOG, USER_AGENT, allowedHostsFor } from "../catalog.mjs";
-import { fetchJson } from "../http.mjs";
+import { DEFAULT_MAX_BYTES, fetchJson } from "../http.mjs";
+import { publicFile } from "../../runtime/client-pack/modrinth.js";
 
 const API = SOURCE_CATALOG.modrinth.endpoints.api;
 const HOSTS = [...allowedHostsFor(["modrinth"])];
@@ -24,6 +25,7 @@ export async function searchProjects({
   limit = 20,
   offset = 0,
   filters = undefined,
+  includeProjectMetadata = false,
   opts = {},
 } = {}) {
   const params = new URLSearchParams();
@@ -45,6 +47,7 @@ export async function searchProjects({
       categories: h.categories,
       versions: h.versions,
       serverSide: h.server_side,
+      ...(includeProjectMetadata && { projectType: h.project_type, projectStatus: h.status }),
     })),
     totalHits: json.total_hits,
     offset: json.offset,
@@ -116,12 +119,102 @@ function componentKind(projectType, loaders, version) {
   return kinds.values().next().value ?? "mod";
 }
 
+const publicId = value => typeof value === "string" && /^[A-Za-z0-9]{8}$/.test(value);
+const serverSide = value => value === "required" || value === "optional";
+const channels = new Set(["release", "beta", "alpha"]);
+
+// Require an actual instant, with an explicit zone. Date.parse alone accepts
+// local time and silently rolls some invalid calendar dates into the next month.
+export function publicationTime(value) {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms <= Date.now() &&
+    new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10) ? ms : NaN;
+}
+
+// Shared by the marketplace, plans, prerequisite checks and update checks.
+// Validate the actual descriptor's selected file, not another file on the row.
+export function verifiedServerJar(project, version, { kind, gameVersion, loaders, maxBytes = DEFAULT_MAX_BYTES }) {
+  if (!publicId(project?.id) || !publicId(version?.id) || version.project_id !== project.id ||
+      version.status !== "listed" || !Array.isArray(version.loaders) ||
+      !version.loaders.some(l => loaders.includes(l)) || !version.loaders.every(l => typeof l === "string") ||
+      (kind === "plugin" && version.loaders.some(l => !pluginTargets.has(l) && !proxyTargets.has(l))) ||
+      !Array.isArray(version.game_versions) || !version.game_versions.includes(gameVersion) ||
+      !Array.isArray(version.files) || version.files.length > 128 ||
+      !version.files.every(file => file && typeof file.filename === "string" &&
+        (file.primary === undefined || typeof file.primary === "boolean")) ||
+      !Array.isArray(version.dependencies) || version.dependencies.length > 256) return null;
+  try {
+    const resolved = describeComponent(project, version, {
+      fileExtension: ".jar", gameVersion, requireUnique: true,
+    });
+    const { artifact } = resolved;
+    const address = publicFile(artifact.url);
+    if (address.project !== project.id || address.version !== version.id || address.filename !== artifact.fileName) return null;
+    const files = version.files.filter(f => f.url === artifact.url);
+    if (files.length !== 1 || files[0].file_type != null ||
+        (files[0].env?.server !== undefined && !serverSide(files[0].env.server)) ||
+        resolved.kind !== kind || !Number.isSafeInteger(artifact.size) || artifact.size < 1 || artifact.size > maxBytes ||
+        !/^[a-f0-9]{40}$/.test(artifact.hashes.sha1) || !/^[a-f0-9]{128}$/.test(artifact.hashes.sha512) ||
+        (artifact.sha256 != null && !/^[a-f0-9]{64}$/.test(artifact.sha256))) return null;
+    if (channels.has(version.version_type)) resolved.version.channel = version.version_type;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+// Compatibility for old abbreviated results only. A damaged or mixed modern
+// listing must never fall back to the old "first JAR" heuristic.
+export function abbreviatedVersions(versions) {
+  return versions.every(row => row && typeof row === "object" && !Array.isArray(row) &&
+    ["project_id", "status", "version_type", "version_number", "date_published"].every(key => !Object.hasOwn(row, key)));
+}
+
+// Keep the best N distinct versions, not the first N upstream rows. A fixed
+// selection may be outside the search window, and must never be substituted.
+export function serverJarReleases(project, versions, { kind, gameVersion, loaders, versionId, limit = 1 }) {
+  if (!publicId(project?.id) || (project.status !== undefined && project.status !== "approved") ||
+      !serverSide(project.server_side) || !["mod", "plugin"].includes(project.project_type) ||
+      !gameVersion || !loaders?.length || versions.length > 4096) return [];
+  const seen = new Set(), duplicates = new Set();
+  for (const row of versions) {
+    if (!publicId(row?.id)) continue;
+    if (seen.has(row.id)) duplicates.add(row.id);
+    seen.add(row.id);
+  }
+  const candidates = [];
+  for (const row of versions) {
+    if (!publicId(row?.id) || duplicates.has(row.id) || (versionId != null && row.id !== versionId) ||
+        !channels.has(row.version_type) || typeof row.version_number !== "string" ||
+        !/^[^\p{C}/\\]{1,128}$/u.test(row.version_number) || !row.version_number.trim()) continue;
+    const time = publicationTime(row.date_published);
+    if (!Number.isFinite(time)) continue;
+    // Modrinth can publish timestamps with more precision than Date.parse.
+    const fraction = row.date_published.match(/\.\d{3}(\d{1,6})/)?.[1];
+    candidates.push({ row, time, nanos: fraction ? Number(fraction.padEnd(6, "0")) : 0,
+      preview: row.version_type !== "release" });
+  }
+  candidates.sort((a, b) => a.preview - b.preview || b.time - a.time || b.nanos - a.nanos ||
+    (a.row.id < b.row.id ? -1 : 1));
+  const releases = [];
+  for (const { row, time } of candidates) {
+    const resolved = verifiedServerJar(project, row, { kind, gameVersion, loaders });
+    if (!resolved || !resolved.version.dependencies.every(dep => dep && typeof dep === "object" && !Array.isArray(dep))) continue;
+    releases.push({ resolved, time });
+    if (releases.length === limit) break;
+  }
+  return releases;
+}
+
 /**
  * Resolve one Modrinth project version for a server component.
  * Returns metadata only; downloads go through the shared verified downloader.
  */
 export async function resolveComponent({
   projectIdOrSlug,
+  kind,
   gameVersion,
   loader,
   loaders = loader ? [loader] : undefined,
@@ -145,6 +238,16 @@ export async function resolveComponent({
     const err = new Error(`no Modrinth version for ${projectIdOrSlug} (${gameVersion || "any"}/${loader || "any"})`);
     err.code = "VERSION_NOT_FOUND";
     throw err;
+  }
+  const serverJar = side === "server" && fileExtension === ".jar" && (kind ?? project?.project_type) !== "datapack";
+  if (serverJar && (project?.status !== undefined || !abbreviatedVersions(versions))) {
+    if (publicId(projectIdOrSlug) && projectIdOrSlug !== project?.id && projectIdOrSlug !== project?.slug) {
+      throw Object.assign(new Error("项目与所选编号不符。"), { code: "VERSION_NOT_FOUND" });
+    }
+    const target = kind ?? (loaders?.some(loader => pluginTargets.has(loader)) ? "plugin" : "mod");
+    const [selected] = serverJarReleases(project, versions, { kind: target, gameVersion, loaders, versionId });
+    if (!selected) throw Object.assign(new Error("没有可核实的兼容服务端版本，请重新选择。"), { code: "VERSION_NOT_FOUND" });
+    return selected.resolved;
   }
   const version = versionId
     ? versions.find((v) => v.id === versionId)

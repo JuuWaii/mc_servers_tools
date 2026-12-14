@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 
 import { findMarketplaceProjects, importMarketplacePack, reviewMarketplacePack } from "../../../backend/sources/marketplace.mjs";
+import { resolveComponent } from "../../../backend/sources/providers/modrinth.mjs";
 
 const ID = "00000000-0000-4000-8000-000000000001";
 const PROJECT = "Ab123CdE";
@@ -94,7 +95,196 @@ test("instance Folia search requires a server JAR for the exact game version and
   } });
   assert.deepEqual(checked.sort(), [`/v2/project/${PROJECT}/version`, `/v2/project/${incompatible}/version`].sort());
   assert.deepEqual(result.results.map(hit => [hit.id, hit.compatibleVersionId]), [[PROJECT, VERSION]]);
+  assert.equal(result.results[0].compatibleVersions, undefined);
   assert.equal(result.nextOffset, 20);
+});
+
+function release(n, patch = {}, project = PROJECT) {
+  const id = "v" + String(n).padStart(7, "0");
+  const filename = "example-" + n + "+mc.jar";
+  return {
+    id, project_id: project, status: "listed", version_number: "1." + n,
+    version_type: "release", date_published: new Date(Date.UTC(2025, 0, n)).toISOString(),
+    game_versions: ["1.21.4"], loaders: ["fabric"], dependencies: [],
+    files: [{ primary: true, filename, size: 1024 + n,
+      url: "https://cdn.modrinth.com/data/" + project + "/versions/" + id + "/" + encodeURIComponent(filename),
+      hashes: { sha1, sha512: n.toString(16).padStart(128, "0") } }],
+    ...patch,
+  };
+}
+
+async function verifiedSearch(versions, { core = "fabric", hit = {}, verify = true } = {}) {
+  const kind = core === "fabric" ? "mod" : "plugin";
+  const url = new URL("http://127.0.0.1/?kind=" + kind + "&instanceId=" + ID);
+  if (verify) url.searchParams.set("verifyRelease", "1");
+  const calls = [];
+  const opts = { resolver, requestImpl: async raw => {
+    const address = new URL(raw);
+    calls.push(address.pathname);
+    assert.equal(address.origin, "https://api.modrinth.com");
+    const project = { project_id: PROJECT, project_type: "mod", server_side: "required", ...hit };
+    if (address.pathname === "/v2/search") return jsonResponse({ hits: [project], total_hits: 1 });
+    if (address.pathname === "/v2/project/" + PROJECT) return jsonResponse({ ...project, id: PROJECT, status: "approved" });
+    assert.equal(address.pathname, "/v2/project/" + PROJECT + "/version");
+    return jsonResponse(versions);
+  } };
+  const result = await findMarketplaceProjects({ url, session: scoped, services: target(core), opts });
+  assert.deepEqual(calls, verify ? ["/v2/search", "/v2/project/" + PROJECT + "/version"] : ["/v2/search"]);
+  const resolve = versionId => resolveComponent({ projectIdOrSlug: PROJECT, kind, gameVersion: "1.21.4",
+    loader: core, versionId, fileExtension: ".jar", opts });
+  return { hit: result.results[0], resolve };
+}
+
+test("verified hits list stable releases first and previews by instant, using the exact plan JAR", async () => {
+  const newest = release(2, { date_published: "2025-01-03T00:20:00+02:00" });
+  newest.files.unshift({ ...newest.files[0], filename: "other.jar", primary: false,
+    url: newest.files[0].url.replace(/[^/]+$/, "other.jar"), size: 888, hashes: { sha1, sha512 } });
+  const previous = release(1, { date_published: "2025-01-02T20:30:00Z", version_number: "99.0" });
+  const beta = release(5, { version_type: "beta" });
+  const snapshot = release(9, { version_type: "alpha", version_number: "SNAPSHOT" });
+  const rows = [beta, previous, snapshot, newest];
+  const { hit, resolve } = await verifiedSearch(rows);
+  assert.equal(hit.compatibleVersionId, newest.id);
+  assert.equal(hit.versionsTruncated, false);
+  assert.deepEqual(hit.compatibleVersions, [newest, previous, snapshot, beta].map(row => {
+    const file = row.files.find(f => f.primary);
+    return { id: row.id, version: row.version_number, channel: row.version_type,
+      publishedAt: new Date(row.date_published).toISOString(), size: file.size, sha512: file.hashes.sha512 };
+  }));
+  assert.doesNotMatch(JSON.stringify(hit.compatibleVersions), /https|\.jar|project_id|dependency|sha1/);
+  assert.equal((await resolve()).version.id, newest.id);
+  for (const row of hit.compatibleVersions) {
+    const selected = await resolve(row.id);
+    assert.deepEqual([selected.version.id, selected.version.channel, selected.artifact.size, selected.artifact.hashes.sha512],
+      [row.id, row.channel, row.size, row.sha512]);
+  }
+  rows.reverse();
+  assert.equal((await resolve()).version.id, newest.id);
+  const previews = await verifiedSearch([beta, snapshot]);
+  assert.equal(previews.hit.compatibleVersionId, snapshot.id);
+  assert.equal((await previews.resolve()).version.channel, "alpha");
+  const ordinary = await verifiedSearch(rows, { verify: false });
+  for (const key of ["compatibleVersionId", "compatibleVersions", "versionsTruncated", "projectType", "projectStatus"]) {
+    assert.equal(Object.hasOwn(ordinary.hit, key), false);
+  }
+});
+
+test("only verified unique identities count toward truncation; explicit selection can reach an older release", async () => {
+  const versions = Array.from({ length: 32 }, (_, i) => release(i + 1));
+  versions.push(release(34, { status: "unlisted" }), release(35, { game_versions: ["1.20.4"] }));
+  assert.equal((await verifiedSearch(versions)).hit.versionsTruncated, false);
+  versions.push(release(33));
+  const { hit, resolve } = await verifiedSearch(versions);
+  assert.equal(hit.versionsTruncated, true);
+  assert.equal(hit.compatibleVersionId, release(33).id);
+  assert.deepEqual(hit.compatibleVersions.map(v => v.id), Array.from({ length: 32 }, (_, i) => release(33 - i).id));
+  assert.equal((await resolve(versions[0].id)).version.id, versions[0].id);
+  await assert.rejects(resolve(release(34).id), { code: "VERSION_NOT_FOUND" });
+  await assert.rejects(resolve("NotFound"), { code: "VERSION_NOT_FOUND" });
+});
+
+test("sub-millisecond publication order and equal instants remain deterministic across repeated queries", async () => {
+  const versions = [release(1, { date_published: "2025-01-01T00:00:00.123100Z" }),
+    release(3, { date_published: "2025-01-01T01:00:00.123200+01:00" }),
+    release(2, { date_published: "2025-01-01T00:00:00.123200Z" })];
+  const { hit, resolve } = await verifiedSearch(versions);
+  assert.deepEqual(hit.compatibleVersions.map(v => v.id), [release(2).id, release(3).id, release(1).id]);
+  versions.reverse();
+  assert.equal((await resolve()).version.id, hit.compatibleVersionId);
+});
+
+test("version verification remains four-wide, isolates individual failures and stops admitting requests on abort", async () => {
+  const hits = Array.from({ length: 9 }, (_, n) => ({ project_id: "Project" + n, project_type: "mod", server_side: "required" }));
+  const url = new URL("http://127.0.0.1/?kind=mod&instanceId=" + ID + "&verifyRelease=1");
+  for (const interrupt of [false, true]) {
+    const controller = new AbortController();
+    let active = 0, peak = 0;
+    const seen = [];
+    const request = findMarketplaceProjects({ url, session: scoped, services: target(), opts: {
+      resolver, signal: controller.signal, requestImpl: async (raw, { signal }) => {
+        const { pathname } = new URL(raw);
+        if (pathname.endsWith("/search")) return jsonResponse({ hits, total_hits: hits.length });
+        const project = pathname.split("/")[3];
+        seen.push(project);
+        peak = Math.max(peak, ++active);
+        try {
+          if (interrupt) {
+            const stopped = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+            if (active === 4) controller.abort();
+            await stopped;
+          } else await new Promise(resolve => setImmediate(resolve));
+          signal.throwIfAborted();
+          return jsonResponse(project === "Project3" ? { private: "bad metadata" } : [release(1, {}, project)]);
+        } finally { active--; }
+      },
+    } });
+    if (interrupt) {
+      await assert.rejects(request, { code: "MARKETPLACE_RELEASES_UNAVAILABLE" });
+      assert.equal(seen.length, 4);
+    } else {
+      const result = await request;
+      assert.equal(result.incomplete, true);
+      assert.equal(seen.length, hits.length);
+      assert.deepEqual(result.results.map(hit => hit.id), hits.map(hit => hit.project_id).filter(id => id !== "Project3"));
+      assert.doesNotMatch(JSON.stringify(result), /private|bad metadata/);
+    }
+    assert.equal(peak, 4);
+    assert.equal(active, 0);
+    assert.equal(new Set(seen).size, seen.length);
+  }
+});
+
+test("damaged, ambiguous, mismatched or mixed replies never supply a fallback version", async () => {
+  const bad = [
+    { project_id: "Other001" }, { project_id: undefined }, { status: "draft" }, { status: undefined },
+    { version_type: "nightly" }, { version_number: "bad\nlabel" }, { version_number: "https://private/" },
+    { version_number: "x".repeat(129) }, { date_published: "2025-02-30T12:00:00Z" },
+    { date_published: "2025-01-01T00:00:00" }, { game_versions: ["1.20.2"] }, { loaders: ["quilt"] },
+    { loaders: ["fabric", "bukkit"] }, { dependencies: [null] },
+  ].map((patch, i) => release(i + 2, patch));
+  for (const mutate of [
+    (file, row) => { file.url = file.url.replace(row.id, "other123"); },
+    file => { file.url = file.url.replace(PROJECT, "other123"); },
+    file => { file.url += "?private=token"; },
+    file => { file.url = "https://example.invalid/mod.jar"; },
+    file => { file.filename = "alias.jar"; },
+    file => { file.env = { server: "unsupported" }; },
+    file => { file.file_type = "required-resource-pack"; },
+    file => { file.size = 0; }, file => { file.size = Number.MAX_SAFE_INTEGER; },
+    file => { file.hashes.sha1 = "bad"; }, file => { file.hashes.sha512 = "0".repeat(127); },
+    (file, row) => { row.files.push({ ...file }); },
+    (file, row) => { file.primary = false; row.files.push({ ...file, filename: "other.jar" }); },
+    (file, row) => { row.files.push({ ...file, primary: false }); file.hashes = {}; },
+  ]) {
+    const row = release(100 + bad.length);
+    mutate(row.files[0], row);
+    bad.push(row);
+  }
+  bad.push(release(70), release(70, { version_type: "alpha" }));
+  bad.push({ id: VERSION, game_versions: ["1.21.4"], loaders: ["fabric"],
+    files: [{ filename: "fixture.jar", hashes: { sha1, sha512 } }] });
+  const unusable = await verifiedSearch(bad);
+  assert.equal(unusable.hit, undefined);
+  await assert.rejects(unusable.resolve(), { code: "VERSION_NOT_FOUND" });
+  const good = release(1);
+  const { hit, resolve } = await verifiedSearch([...bad, good]);
+  assert.deepEqual(hit.compatibleVersions.map(v => v.id), [good.id]);
+  assert.equal((await resolve()).version.id, good.id);
+  await assert.rejects(resolve(release(70).id), { code: "VERSION_NOT_FOUND" });
+  for (const patch of [{ server_side: "unsupported" }, { status: "rejected" }, { project_type: "modpack" }]) {
+    assert.equal((await verifiedSearch([good], { hit: patch })).hit, undefined);
+  }
+});
+
+test("Paper can select a shared proxy distribution, not a proxy-only, split or mixed mod release", async () => {
+  const shared = release(1, { loaders: ["folia", "paper", "velocity"] });
+  const split = release(3, { loaders: ["paper", "velocity"] });
+  split.files.push({ ...split.files[0], primary: false, filename: "proxy.jar",
+    url: split.files[0].url.replace(/[^/]+$/, "proxy.jar") });
+  const { hit, resolve } = await verifiedSearch([release(5, { loaders: ["velocity"] }),
+    release(4, { loaders: ["paper", "velocity", "fabric"] }), split, shared], { core: "paper" });
+  assert.deepEqual(hit.compatibleVersions.map(v => v.id), [shared.id]);
+  assert.equal((await resolve()).version.id, shared.id);
 });
 
 test("pack review selects the official mrpack and confirms on a new instance only", async () => {

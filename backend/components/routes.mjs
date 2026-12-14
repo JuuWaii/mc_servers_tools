@@ -194,13 +194,20 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
     : null;
   const resolved = prerequisite?.resolved ?? await resolveModrinth({
     projectIdOrSlug: body.projectIdOrSlug ?? body.projectId ?? body.slug,
+    kind: body.kind,
     gameVersion: instance.mcVersion,
     loader: body.loader ?? loaderOf(instance),
-    ...(body.kind === "plugin" && pluginLoaders.length ? { loaders: pluginLoaders } : {}),
+    ...((body.kind == null || body.kind === "plugin") && pluginLoaders.length ? { loaders: pluginLoaders } : {}),
     versionId: body.versionId ?? null,
     side: "server",
     fileExtension: ".jar",
     opts,
+  }).catch(error => {
+    if (error.code !== "VERSION_NOT_FOUND") throw error;
+    if (body.versionId != null) {
+      throw new HttpError(409, "MARKETPLACE_PLAN_STALE", "无法核实所选项目、版本或兼容文件，请重新选择版本。");
+    }
+    throw new HttpError(409, "COMPONENT_RELEASE_NOT_FOUND", "没有可核实的兼容服务端版本，请核对游戏版本和加载器。");
   });
   const kind = resolved.kind;
   if (!kind) {
@@ -586,7 +593,7 @@ async function handleInstall(req, res, session, services, config, instance, inst
     return send(res, 202, { operation: services.operations.view(op), kind: "components.install", restartRequired: false });
   }
 
-  const prepared = await prepareModrinthInstall(body, instance, instanceRoot);
+  const prepared = await prepareModrinthInstall(body, instance, instanceRoot, { opts: services.marketplaceModrinthOptions });
   const op = runOperation({
     services,
     kind: "components.install",

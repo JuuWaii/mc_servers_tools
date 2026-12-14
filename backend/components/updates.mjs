@@ -7,7 +7,7 @@ import { isUuid } from '../core/ids.js';
 import { fileChecks } from '../runtime/client-pack/inventory.js';
 import { publicFile } from '../runtime/client-pack/modrinth.js';
 import { withMetadataCleanup } from '../sources/http.mjs';
-import { describeComponent, getProject, getVersions, pluginLoadersFor } from '../sources/providers/modrinth.mjs';
+import { getProject, getVersions, pluginLoadersFor, publicationTime, verifiedServerJar } from '../sources/providers/modrinth.mjs';
 import { MOD_CORES, preflightComponent } from './preflight.mjs';
 import { dependencyCheck } from './dependencies.mjs';
 import { hasUpgradeBaseline, removalRevision } from './install.mjs';
@@ -74,33 +74,16 @@ async function verifyLocal(checks, root, entry, componentId) {
 }
 
 export function publication(value) {
-  // Modrinth timestamps are ISO instants. Reject rolled dates and ambiguous local time.
-  ensure(valid(/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/, value));
-  const ms = Date.parse(value);
-  ensure(Number.isFinite(ms) && ms <= Date.now() && new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10));
+  const ms = publicationTime(value);
+  ensure(Number.isFinite(ms));
   return ms;
 }
 
 export function describeVerifiedComponent(project, version, kind, instance, loaders) {
-  ensure(valid(ID, version.id) && version.project_id === project.id && version.status === 'listed' &&
-    Array.isArray(version.loaders) && version.loaders.some(l => loaders.includes(l)) &&
-    Array.isArray(version.game_versions) && version.game_versions.includes(instance.mcVersion) &&
-    Array.isArray(version.files) && version.files.length <= 128 &&
-    version.files.every(file => file && (file.primary === undefined || typeof file.primary === 'boolean')) &&
-    Array.isArray(version.dependencies) &&
-    version.dependencies.length <= 256);
-  const resolved = describeComponent(project, version, {
-    fileExtension: '.jar', gameVersion: instance.mcVersion, requireUnique: true,
+  const resolved = verifiedServerJar(project, version, {
+    kind, gameVersion: instance.mcVersion, loaders, maxBytes: MAX_JAR,
   });
-  const { artifact } = resolved;
-  const address = publicFile(artifact.url);
-  ensure(address.project === project.id && address.version === version.id && address.filename === artifact.fileName);
-  const files = version.files.filter(f => f.url === artifact.url);
-  ensure(files.length === 1 && files[0].file_type == null &&
-    (files[0].env?.server === undefined || supported(files[0].env.server)) &&
-    resolved.kind === kind && Number.isSafeInteger(artifact.size) && artifact.size > 0 && artifact.size <= MAX_JAR &&
-    valid(/^[a-f0-9]{40}$/, artifact.hashes.sha1) && valid(SHA512, artifact.hashes.sha512) &&
-    (!artifact.sha256 || valid(SHA256, artifact.sha256)));
+  ensure(resolved);
   return resolved;
 }
 
