@@ -144,6 +144,8 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 - [整合包小文件缓存](backend/sources/pack-cache.mjs) 默认关闭。沿用 [连接复用](backend/sources/loader-connections.mjs) 的来源边界。命中必须复核目标文件及摘要，独立复制到实例，继续执行授权和队列约束。`reusedBytes` 进入整包进度，不得进入网络速度。修改后运行 [缓存测试](tests/sources/node/pack-cache.test.mjs) 和 [下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，覆盖未启用、重启、损坏、暂停、清理和并发。
 
+[批量续传界面](frontend/src/features/transfers/BatchResumeDialog.tsx)只编排既有逐项 API。阅读[核对和提交顺序](frontend/src/features/transfers/batchResume.ts)及[批量交互测试](frontend/src/features/transfers/BatchResumeDialog.test.tsx)。每次 1 至 6 项，最多两个核对请求并发。Java 和核心库各自只允许一个活动任务。另一个库空闲时可先提交。同库后续任务要等前一项进入终态。回执不明确时停止，禁止靠重发探测。若用户离开页面，不再发出剩余提交。验证弹窗、收起进度、任务取消、会话切换和窄屏总量显示。
+
 资源库断点仅在返回 `resumeKind` 时提供原地续传。先核对官方发布信息，再由用户确认。提交时重新核对会话、版本、传输键和断点状态。不能从标签重建安装参数，不能重放旧账号权限。需要回归「下载一部分 → 退出后台 → 查看断点 → 取消核对 → 再次核对并续传 → 整包校验」，同时验证过期、并发、旧版本、实例范围限制和官方文件摘要变化。
 
 先运行离线回归。前端覆盖提交响应丢失、只重读原任务、错误归属和长下载。传输用例覆盖超时、断流、续传、取消、校验及暂存清理。真实 Adoptium 用例默认跳过。
