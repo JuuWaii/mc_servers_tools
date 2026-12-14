@@ -332,7 +332,7 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     }
 }
 
-private struct DaemonIdentity {
+private struct DaemonIdentity: Equatable {
     let pid: pid_t
     let nonce: String
     let start: String
@@ -559,29 +559,65 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         glanceRefresh = timer
     }
 
-    private func refreshGlance() {
-        guard glanceView != nil, !windowClosed, !quitting, !finished,
-              !stopInProgress, glanceRequest == nil, let owner = verifiedDaemon else { return }
-        let attempt = UUID()
-        glanceRequest = attempt
+    private lazy var statusMenu: IslandStatusMenu = {
+        let menu = IslandStatusMenu()
+        menu.read = { [weak self] done in
+            guard let self else { done(nil); return }
+            self.readGlance(done)
+        }
+        menu.restore = { [weak self] in self?.restoreMainWindow(NSApp) }
+        menu.remove = { [weak self] in self?.setStatusMenu(false) }
+        return menu
+    }()
+
+    private func setStatusMenu(_ enabled: Bool) {
+        guard !isSmoke else { return }
+        if enabled { statusMenu.install() } else { statusMenu.uninstall() }
+        UserDefaults.standard.set(enabled, forKey: IslandStatusMenu.preference)
+    }
+
+    @objc func toggleStatusMenu(_ sender: NSMenuItem) {
+        setStatusMenu(!statusMenu.installed)
+    }
+
+    private func readGlance(_ reply: @escaping (GlanceSnapshot?) -> Void) {
+        guard !quitting, !finished, !stopInProgress, attachedVersionLabel == nil,
+              let owner = verifiedDaemon, !token.isEmpty else { reply(nil); return }
         let session = token
         DispatchQueue.global(qos: .utility).async {
-            let reply = self.sendDesktopRequest(["action": "desktop.glance", "sessionToken": session],
-                                                identity: owner, receiveSeconds: 3)
-            let snapshot = GlanceSnapshot.decode(reply)
-            DispatchQueue.main.async {
-                guard let panel = self.glanceView, self.glanceRequest == attempt else { return }
-                self.glanceRequest = nil
-                guard !self.windowClosed, !self.quitting, !self.finished, !self.stopInProgress else { return }
-                panel.display(snapshot, animate: false)
-                if snapshot != nil && !self.observedGlance {
-                    self.observedGlance = true
-                    emit(["stage": "glance-ready"])
-                }
-                if self.glanceSmokePending {
-                    self.glanceSmokePending = false
-                    guard snapshot != nil, self.webView == nil else { self.finish(code: 15); return }
-                    emit(["stage": "glance-confirmed", "appKitOnly": true])
+            let data = self.sendDesktopRequest(["action": "desktop.glance", "sessionToken": session],
+                                               identity: owner, receiveSeconds: 3)
+            // AppKit runs its own event loop while the menu is tracking.
+            RunLoop.main.perform(inModes: [.common, .eventTracking]) {
+                guard !self.quitting, !self.finished, !self.stopInProgress,
+                      self.attachedVersionLabel == nil, self.verifiedDaemon == owner,
+                      self.token == session else { reply(nil); return }
+                reply(GlanceSnapshot.decode(data))
+            }
+        }
+    }
+
+    private func refreshGlance() {
+        guard glanceView != nil, !windowClosed, !quitting, !finished,
+              !stopInProgress, glanceRequest == nil else { return }
+        let attempt = UUID()
+        glanceRequest = attempt
+        readGlance { [weak self] snapshot in
+            guard let self, let panel = self.glanceView, self.glanceRequest == attempt else { return }
+            self.glanceRequest = nil
+            guard !self.windowClosed, !self.quitting, !self.finished, !self.stopInProgress else { return }
+            panel.display(snapshot, animate: false)
+            if snapshot != nil && !self.observedGlance {
+                self.observedGlance = true
+                emit(["stage": "glance-ready"])
+            }
+            if self.glanceSmokePending {
+                self.glanceSmokePending = false
+                guard snapshot != nil, self.webView == nil else { self.finish(code: 15); return }
+                emit(["stage": "glance-confirmed", "appKitOnly": true])
+                self.statusMenu.exercise { ok in
+                    guard ok, self.webView == nil else { self.finish(code: 15); return }
+                    emit(["stage": "status-menu-confirmed", "cleared": true])
                     self.openConsoleFromGlance()
                 }
             }
@@ -1089,8 +1125,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             let budget = UInt64(max(1, budgetSeconds)) * 1_000_000_000
             while DispatchTime.now().uptimeNanoseconds - start < budget {
                 if let text = self.readTokenStrict(path: tokenPath) {
-                    self.token = text
-                    DispatchQueue.main.async { completion(true) }
+                    DispatchQueue.main.async {
+                        self.token = text
+                        completion(true)
+                    }
                     return
                 }
                 Thread.sleep(forTimeInterval: 0.1)
@@ -1667,6 +1705,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleStatusMenu(_:)) {
+            menuItem.state = statusMenu.installed ? .on : .off
+            return !isSmoke && !quitting && !finished && !stopInProgress && window != nil
+        }
         if menuItem.action == #selector(toggleGlance(_:)) {
             menuItem.title = glanceView == nil ? "切换到轻量看板…" : "打开控制台"
             return supportsGlance
@@ -1922,6 +1964,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.delegate = self
         window.center()
         self.window = window
+        if !isSmoke && UserDefaults.standard.bool(forKey: IslandStatusMenu.preference) { statusMenu.install() }
         if startInGlance { openGlance() }
         else { window.contentView = makeWebView() }
         window.makeKeyAndOrderFront(nil)
@@ -2645,6 +2688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let window = group("窗口")
         let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
         glance.target = shell
+        window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
         window.addItem(.separator())
         window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")

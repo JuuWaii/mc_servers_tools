@@ -90,13 +90,14 @@ const ga = stages(glance.out);
 const names = ga.map(s => s.stage);
 const started = names.indexOf("glance-opened");
 const confirmed = names.indexOf("glance-confirmed");
+const menuReady = names.indexOf("status-menu-confirmed");
 const loaded = names.indexOf("webview-load");
 const returned = names.indexOf("glance-returned");
 if (glance.code !== 0 || started < 0 || confirmed <= started || !ga[confirmed].appKitOnly ||
-    loaded <= confirmed || returned <= loaded || !ga.some(s => s.stage === "smoke-check" && s.eulaBridge === true)) {
+    menuReady <= confirmed || !ga[menuReady].cleared || loaded <= menuReady || returned <= loaded || !ga.some(s => s.stage === "smoke-check" && s.eulaBridge === true)) {
   fail("native glance and return to authenticated console failed: " + names.join(" "));
 }
-log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, returned: true }));
+log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, statusMenuCleared: true, returned: true }));
 safeRemove(dataGlance, "blockisle-glance-data-");
 
 // A2) Only modify our temporary copy. Even a valid environment override must

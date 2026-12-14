@@ -97,12 +97,48 @@ struct GlanceSnapshot: Decodable, Equatable {
         }
     }
 
+    struct Countdown: Decodable, Equatable {
+        enum Action: String, Decodable { case restart, stop }
+        enum Phase: String, Decodable { case waiting, executing }
+        let index: Int
+        let action: Action
+        let state: Phase
+        let remainingSeconds: Int
+
+        func caption(at sampledAtMs: Int64, calendar: Calendar = .current) -> String {
+            let verb = action == .restart ? "重启" : "停服"
+            if state == .executing { return "正在" + verb }
+            if remainingSeconds == 0 { return "即将" + verb }
+            // A menu is a single sample. Show the projected time on the
+            // wall clock rather than a countdown which would silently stop.
+            let target = Date(timeIntervalSince1970: Double(sampledAtMs) / 1000 + Double(remainingSeconds))
+            let clock = calendar.dateComponents([.hour, .minute, .second], from: target)
+            return String(format: "约 %02d:%02d:%02d ", clock.hour ?? 0, clock.minute ?? 0, clock.second ?? 0) + verb
+        }
+    }
+
+    var plans: [Int: String] {
+        Dictionary(uniqueKeysWithValues: countdowns.map { ($0.index, $0.caption(at: sampledAtMs)) })
+    }
+
+    /// Bounded titles for a compact menu. Preserve zero, unavailable counts
+    /// and the maintenance notices even when a display name is very long.
+    var menuRows: [String] {
+        let labels = plans
+        return items.enumerated().map { index, row in
+            let name = row.name.count > 22 ? String(row.name.prefix(21)) + "…" : row.name
+            let players = row.state == .running ? "在线 " + row.players : nil
+            return [name, row.state.title, players, labels[index]].compactMap { $0 }.joined(separator: "  ·  ")
+        }
+    }
+
     let sampledAtMs: Int64
     let total: Int
     let items: [Row]
     let downloads: Downloads?
+    let countdowns: [Countdown]
 
-    private enum CodingKeys: String, CodingKey { case sampledAtMs, total, items, downloads }
+    private enum CodingKeys: String, CodingKey { case sampledAtMs, total, items, downloads, countdowns }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -112,6 +148,15 @@ struct GlanceSnapshot: Decodable, Equatable {
         // A missing or unusable optional summary must not hide healthy servers.
         let value = try? fields.decode(Downloads.self, forKey: .downloads)
         downloads = value?.isValid == true ? value : nil
+        let size = items.count
+        if let plans = try? fields.decode([Countdown].self, forKey: .countdowns),
+           (1...8).contains(plans.count), Set(plans.map(\.index)).count == plans.count,
+           plans.allSatisfy({ (0..<size).contains($0.index) && (0...1800).contains($0.remainingSeconds) &&
+               ($0.state == .waiting || $0.remainingSeconds == 0) }) {
+            countdowns = plans
+        } else {
+            countdowns = []
+        }
     }
 
     static func decode(_ response: [String: Any], now: Date = Date()) -> Self? {
@@ -126,6 +171,138 @@ struct GlanceSnapshot: Decodable, Equatable {
 }
 
 #if canImport(AppKit) && !GLANCE_MODEL_TEST
+/// One read on open, no timer, web view, player data or server controls.
+/// The two interactive rows stay in place while the reply is in flight.
+@MainActor
+final class IslandStatusMenu: NSObject, NSMenuDelegate {
+    static let preference = "BlockIsleShowStatusItem"
+    private let menu = NSMenu()
+    #if STATUS_MENU_TEST
+    var testMenu: NSMenu { menu }
+    #endif
+    private var item: NSStatusItem?
+    private var attempt: UUID?
+    private var fixedRows = 0
+    var read: ((@escaping (GlanceSnapshot?) -> Void) -> Void)?
+    var restore: (() -> Void)?
+    var remove: (() -> Void)?
+    var installed: Bool { item != nil }
+
+    override init() {
+        super.init()
+        menu.autoenablesItems = false
+        menu.addItem(withTitle: "打开方屿", action: #selector(openWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "从菜单栏移除", action: #selector(removeItem), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        fixedRows = menu.numberOfItems
+        menu.delegate = self
+    }
+
+    func install(hidden: Bool = false) {
+        guard item == nil else { return }
+        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if hidden { status.isVisible = false }
+        status.button?.image = Self.mark()
+        status.button?.toolTip = "方屿 · 查看本机状态"
+        status.button?.setAccessibilityLabel("方屿，本机服务器与下载")
+        status.menu = menu
+        item = status
+    }
+
+    func uninstall() {
+        clear()
+        guard let item else { return }
+        item.menu = nil
+        NSStatusBar.system.removeStatusItem(item)
+        self.item = nil
+    }
+
+    // A monochrome version of the floating island, for both appearances.
+    private static func mark() -> NSImage {
+        let icon = NSImage(size: NSSize(width: 18, height: 18))
+        icon.lockFocus()
+        NSColor.black.setFill()
+        for shape: [NSPoint] in [
+            [.init(x: 1, y: 12), .init(x: 9, y: 16), .init(x: 17, y: 12), .init(x: 9, y: 8)],
+            [.init(x: 1, y: 10.5), .init(x: 8.3, y: 6.9), .init(x: 8.3, y: 1.5), .init(x: 3.3, y: 5.5)],
+            [.init(x: 17, y: 10.5), .init(x: 9.7, y: 6.9), .init(x: 9.7, y: 1.5), .init(x: 14.7, y: 5.5)]
+        ] {
+            let path = NSBezierPath()
+            path.move(to: shape[0])
+            for point in shape.dropFirst() { path.line(to: point) }
+            path.close()
+            path.fill()
+        }
+        icon.unlockFocus()
+        icon.isTemplate = true
+        return icon
+    }
+
+    @objc private func openWindow() { restore?() }
+    @objc private func removeItem() { remove?() }
+
+    private func clear() {
+        attempt = nil
+        while menu.numberOfItems > fixedRows { menu.removeItem(at: fixedRows) }
+    }
+
+    private func detail(_ label: String, hint: String? = nil) {
+        let row = menu.addItem(withTitle: label, action: nil, keyEquivalent: "")
+        row.isEnabled = false
+        row.toolTip = hint
+    }
+
+    private func show(_ snapshot: GlanceSnapshot?) {
+        clear()
+        guard let snapshot else {
+            detail("暂时无法核实状态，请打开方屿检查")
+            return
+        }
+        let stamp = Date(timeIntervalSince1970: Double(snapshot.sampledAtMs) / 1000)
+        let clock = DateFormatter.localizedString(from: stamp, dateStyle: .none, timeStyle: .medium)
+        let scope = snapshot.total > 8 ? "本机 \(snapshot.total) 台，显示前 8 台" : "本机 \(snapshot.total) 台"
+        detail(scope + "  ·  " + clock + " 采样")
+        for (i, label) in snapshot.menuRows.enumerated() {
+            let row = snapshot.items[i]
+            detail(label, hint: [row.name, row.detail].filter { !$0.isEmpty }.joined(separator: " · "))
+        }
+        if let downloads = snapshot.downloads, downloads.hasWork {
+            menu.addItem(.separator())
+            detail(downloads.summary)
+            if !downloads.rate.isEmpty { detail("合计速度  " + downloads.rate) }
+        }
+    }
+
+    private func present(_ done: ((Bool) -> Void)? = nil) {
+        clear()
+        guard installed, let read else { done?(false); return }
+        detail("正在读取本机状态…")
+        let id = UUID()
+        attempt = id
+        read { [weak self] snapshot in
+            guard let self, self.attempt == id, self.installed else { return }
+            self.show(snapshot)
+            done?(snapshot != nil && self.menu.numberOfItems > self.fixedRows)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { present() }
+    func menuDidClose(_ menu: NSMenu) { clear() }
+
+    /// Exercise the real, hidden item with the private socket in packaging
+    /// smoke tests. Never read or write a user's choice in this path.
+    func exercise(_ done: @escaping (Bool) -> Void) {
+        install(hidden: true)
+        present { [weak self] ok in
+            guard let self else { done(false); return }
+            self.menuDidClose(self.menu)
+            let clean = self.menu.numberOfItems == self.fixedRows && self.attempt == nil
+            self.uninstall()
+            done(ok && clean && !self.installed)
+        }
+    }
+}
+
 /// AppKit only. Hosting this view never constructs a WKWebView or installs a web bridge.
 @MainActor
 final class GlanceView: NSView {
@@ -257,10 +434,11 @@ final class GlanceView: NSView {
         return row
     }
 
-    private func cells(_ item: GlanceSnapshot.Row) -> NSView {
+    private func cells(_ item: GlanceSnapshot.Row, plan: String?) -> NSView {
         let name = Self.label(item.name, .systemFont(ofSize: 14, weight: .medium))
         name.toolTip = item.name
-        let detail = Self.label(item.detail, .systemFont(ofSize: 11), .secondaryLabelColor)
+        let detail = Self.label(plan ?? item.detail, .systemFont(ofSize: 11), plan == nil ? .secondaryLabelColor : .labelColor)
+        if let plan { detail.toolTip = plan + " · " + item.detail }
         let title = NSStackView(views: [name, detail])
         title.orientation = .vertical
         title.alignment = .leading
@@ -310,7 +488,7 @@ final class GlanceView: NSView {
             speed.setAccessibilityLabel(speed.stringValue.isEmpty ? "" : "合计速度 \(speed.stringValue)")
         }
         if resized { transfers.isHidden = hide }
-        if !resized, let snap, let previous, snap.total == previous.total,
+        if !resized, let snap, let previous, snap.total == previous.total, snap.plans == previous.plans,
            snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) {
             self.previous = snap
             return
@@ -325,7 +503,8 @@ final class GlanceView: NSView {
         if let snap {
             scope.stringValue = snap.total > 8 ? "本机 \(snap.total) 台 · 运行优先显示 8 台" : "本机 \(snap.total) 台 · 仅供查看"
             if snap.total == 0 { list.addArrangedSubview(message("还没有实例。在控制台创建或导入一个服务器。")) }
-            for row in snap.items { list.addArrangedSubview(cells(row)) }
+            let plans = snap.plans
+            for (i, row) in snap.items.enumerated() { list.addArrangedSubview(cells(row, plan: plans[i])) }
         } else {
             scope.stringValue = "无法核实本机状态"
             list.addArrangedSubview(message("未连接到原后台，请打开控制台检查。"))

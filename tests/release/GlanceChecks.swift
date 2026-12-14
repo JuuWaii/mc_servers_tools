@@ -14,6 +14,30 @@ import Foundation
             return GlanceSnapshot.decode(reply.merging(changes) { _, new in new }, now: now)
         }
         let snapshot = request()!
+        precondition(snapshot.menuRows == ["试验岛  ·  运行中  ·  在线 0 / 24"])
+        precondition(request(rowUpdates: ["state": "stopped"])?.menuRows == ["试验岛  ·  已停止"])
+        let longName = String(repeating: "岛", count: 60)
+        let longRow = request(rowUpdates: ["name": longName])!
+        precondition(longRow.items[0].name == longName && longRow.menuRows[0].contains("…  ·  运行中"))
+        let restart: [String: Any] = ["index": 0, "state": "waiting", "action": "restart", "remainingSeconds": 1800]
+        func patch(_ values: [String: Any]) -> [String: Any] { restart.merging(values) { _, new in new } }
+        let pending = request(["countdowns": [restart]])!
+        precondition(pending.plans[0]!.hasSuffix(" 重启") && pending.menuRows[0].hasSuffix(" 重启"))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        precondition(pending.countdowns[0].caption(at: 86_382_000, calendar: utc) == "约 00:29:42 重启")
+        let stop = patch(["action": "stop", "state": "executing", "remainingSeconds": 0])
+        precondition(request(["countdowns": [stop]])?.plans == [0: "正在停服"])
+        precondition(request(["countdowns": [patch(["remainingSeconds": 0])]])?.plans == [0: "即将重启"])
+        let multi = request(["total": 2, "items": [row, row], "countdowns": [patch(["index": 1]), stop]])!
+        precondition(multi.menuRows[0].hasSuffix("正在停服") && multi.menuRows[1].hasSuffix(" 重启"))
+        for bad: Any in [NSNull(), [], "bad", [restart, stop], [patch(["index": -1])], [patch(["index": 1])],
+                         [patch(["remainingSeconds": 1801])], [patch(["remainingSeconds": -1])],
+                         [patch(["remainingSeconds": 2.5])], [patch(["action": "destroy"])],
+                         [patch(["state": "unknown"])], [patch(["state": "executing"])]] {
+            let result = request(["countdowns": bad])!
+            precondition(result.plans.isEmpty && result.menuRows == snapshot.menuRows)
+        }
         precondition(snapshot.items[0].players == "0 / 24")
         precondition(snapshot.items[0].elapsed == "< 1 分")
         precondition(snapshot.items[0].detail == "paper · 1.21.4")

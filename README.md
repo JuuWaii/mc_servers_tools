@@ -80,7 +80,7 @@
 <details>
 <summary>看看 Mac 轻量看板和手机访客页面</summary>
 
-Mac 上的原生小窗口，使用四台示例服务器展示不同的运行状态。
+在「窗口 → 在菜单栏显示方屿」打勾，点小岛图标就能查看本机服务器、在线人数、维护时间和下载速度。这个选项默认关闭，打开它会保留当前编辑页面。也可以切换到下图的[轻量看板](docs/USER_GUIDE.md#用轻量看板查看本机)，这里用四台示例服务器展示不同状态。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/glance-dark.png">

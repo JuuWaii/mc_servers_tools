@@ -7,7 +7,7 @@
 | 要修改的行为 | 从这里开始 | 验证入口 |
 | --- | --- | --- |
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
-| 原生轻量看板、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
+| 原生轻量看板、菜单栏、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
 | 本机换包比较与文件选择 | [只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
 | 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[资源库续传](backend/sources/resume-library.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表、续传与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
 | 开服限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |
@@ -19,7 +19,7 @@
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
 
-访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板只走已校验的桌面套接字。`desktop.glance` 的可选 `downloads` 读取同一时刻的传输中心快照，仅返回任务分类计数与合计速度。任一活跃任务还未取得速度样本时，速度为 `null`。该字段不得出现在访客响应中。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
+访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板和可选的菜单栏图标只走已校验的桌面套接字。图标偏好为 `BlockIsleShowStatusItem`，默认关闭。菜单每次展开只请求一次，收起时丢弃行和未完成的请求标识。可选 `countdowns` 按此快照的 `index` 关联最多 8 个实例，按 `sampledAtMs` 和剩余秒数计算预计本地时刻。访客页面不接收维护计划或下载信息。`desktop.glance` 的可选 `downloads` 读取同一时刻的传输中心快照，仅返回任务分类计数与合计速度。任一活跃任务还未取得速度样本时，速度为 `null`。该字段不得出现在访客响应中。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
 
 ## 主要修改路径
 
