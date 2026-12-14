@@ -1,5 +1,5 @@
 // Manual and local to the Mac. No backend, web view, bearer token or saved
-// preferences are involved. The browser owns the download and its quarantine.
+// preferences are involved. InstallerDownload handles explicit native downloads.
 import Foundation
 import CryptoKit
 import Darwin

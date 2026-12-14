@@ -1,0 +1,545 @@
+// A manual download from the native update panel. No background requests,
+// automatic installation, mounting, or modification of the installed app.
+import Foundation
+import CryptoKit
+import Darwin
+
+enum InstallerDownload {
+    typealias Progress = @Sendable (Int64, Int64) -> Void
+
+    enum Failure: Error, LocalizedError, Equatable {
+        case invalid, unavailable, limited, network, busy, exists, destination, space, changed, mismatch, quarantine
+
+        var explanation: String {
+            switch self {
+            case .invalid: return "无法核验本机版本、安装包来源或下载响应。请重新检查更新。"
+            case .unavailable: return "安装包已不可用。请重新检查更新。"
+            case .limited: return "GitHub 暂时拒绝了下载请求。请稍后重试。"
+            case .network: return "下载中断。请检查网络，在同一位置重试以继续下载。"
+            case .busy: return "此位置正在下载。请先暂停下载或选择其他文件夹。"
+            case .exists: return "已有同名文件，未覆盖。请选择其他文件夹，或校验本地 DMG。"
+            case .destination: return "请保留安装包原文件名，选择可写且不含链接的本机文件夹。"
+            case .space: return "可用磁盘空间不足。请腾出空间再试。"
+            case .changed: return "临时下载或保存位置已变化。请另选文件夹，或清除本次临时下载后重试。"
+            case .mismatch: return "安装包的 SHA-256 与发行版不符，未交付文件。请重新检查更新。"
+            case .quarantine: return "无法确认 macOS 下载隔离标记，未交付文件。请选择其他本机文件夹。"
+            }
+        }
+        var errorDescription: String? { explanation }
+
+        fileprivate static func disk(_ code: Int32) -> Self {
+            switch code {
+            case ENOSPC, EDQUOT: return .space
+            case EWOULDBLOCK: return .busy
+            case EEXIST: return .exists
+            default: return .destination
+            }
+        }
+    }
+
+    static func receive(_ release: MacRelease, to destination: URL, progress: @escaping Progress) async throws {
+        try await receive(release, to: destination, configuration: .ephemeral, progress: progress)
+    }
+
+    static func discard(_ release: MacRelease, at destination: URL) async throws {
+        try Task.checkCancellation()
+        let folder = try InstallerFolder(release, destination)
+        guard let partial = try InstallerPartial(folder, create: false) else { return }
+        try Task.checkCancellation()
+        try partial.remove()
+    }
+
+    // Only protocol classes are injectable for the isolated URLProtocol tests.
+    static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
+                        progress: @escaping Progress) async throws {
+        try Task.checkCancellation()
+        let folder = try InstallerFolder(release, destination)
+        try folder.requireVacant()
+        guard let part = try InstallerPartial(folder, create: true) else { throw Failure.destination }
+        // URLSession may keep its delegate alive past invalidateAndCancel.
+        // Release the lock before the panel can immediately retry or discard.
+        defer { part.releaseFile() }
+        try part.restore()
+        do {
+            if !part.complete {
+                var url = release.downloadURL
+                var fresh = false
+                while true {
+                    try Task.checkCancellation()
+                    let transfer = InstallerRequest(part: part, url: url, fresh: fresh, progress: progress)
+                    switch try await transfer.run(protocols: configuration.protocolClasses) {
+                    case .redirect(let next): url = next; continue
+                    case .restart: fresh = true; continue
+                    case .finished: break
+                    }
+                    break
+                }
+            } else {
+                progress(part.count, part.count)
+            }
+            try Task.checkCancellation()
+            try part.publish()
+        } catch {
+            // Never persist an asset URL, headers or a URLSession error. The
+            // saved prefix is re-hashed on the next explicit user request.
+            if part.count == 0 || error as? Failure == .mismatch || (part.complete && error as? Failure == .invalid) {
+                try? part.remove()
+            } else {
+                try part.checkpoint()
+            }
+            try Task.checkCancellation()
+            throw error as? Failure ?? Failure.network
+        }
+    }
+}
+
+private typealias Failure = InstallerDownload.Failure
+private let sizeLimit: ClosedRange<Int64> = 1_048_576...536_870_912
+
+private func hex(_ hasher: SHA256) -> String {
+    hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+private func fingerprint(_ value: String) -> String {
+    var hash = SHA256()
+    hash.update(data: Data(value.utf8))
+    return hex(hash)
+}
+
+private final class InstallerFolder {
+    let release: MacRelease
+    let parent: String
+    let fd: Int32
+    let partialName: String
+
+    init(_ release: MacRelease, _ destination: URL) throws {
+        let name = "BlockIsle-\(release.version)-macos-\(MacChip.native.rawValue).dmg"
+        let page = MacRelease.project + "/releases/tag/v\(release.version)"
+        let source = MacRelease.project + "/releases/download/v\(release.version)/" + name
+        guard release.fileName == name, release.downloadURL.absoluteString == source,
+              release.detailsURL.absoluteString == page, release.size.map(sizeLimit.contains) ?? true,
+              release.sha256.utf8.count == 64,
+              release.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw Failure.invalid
+        }
+        let selected = destination.deletingLastPathComponent().path
+        // Foundation can present the system's /private aliases even after
+        // resolvingSymlinksInPath(). Never resolve links below those roots.
+        let systemAlias = ["/tmp", "/var"].contains { selected == $0 || selected.hasPrefix($0 + "/") }
+        let parent = systemAlias ? "/private" + selected : selected
+        guard destination.isFileURL, !destination.hasDirectoryPath, destination.lastPathComponent == name,
+              destination.host?.isEmpty ?? true, destination.query == nil, destination.fragment == nil,
+              destination.user == nil, destination.password == nil, destination.port == nil,
+              parent.hasPrefix("/"), !parent.utf8.contains(0),
+              !parent.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+            throw Failure.destination
+        }
+        let dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dir >= 0 else { throw Failure.destination }
+        self.fd = dir
+        self.parent = parent
+        self.release = release
+        self.partialName = ".blockisle-" + fingerprint(name + ":" + release.sha256) + ".partial"
+    }
+    deinit { close(fd) }
+
+    func validate() throws {
+        let dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dir >= 0 else { throw Failure.changed }
+        defer { close(dir) }
+        var current = stat(), held = stat()
+        guard fstat(dir, &current) == 0, fstat(fd, &held) == 0,
+              current.st_dev == held.st_dev, current.st_ino == held.st_ino else { throw Failure.changed }
+    }
+
+    func requireVacant() throws {
+        var st = stat()
+        if fstatat(fd, release.fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 { throw Failure.exists }
+        guard errno == ENOENT else { throw Failure.destination }
+    }
+}
+
+private final class InstallerPartial {
+    private static let marker = "local.blockisle.installer"
+    private static let quarantine = "com.apple.quarantine"
+
+    // An inode-bound record on the private partial itself. File length alone
+    // is never accepted as evidence of a resumable prefix.
+    private struct Record: Codable {
+        let binding: String
+        let quarantine: String
+        var origin = ""
+        var validator = ""
+        var total: Int64 = 0
+        var length: Int64 = 0
+        var digest = ""
+    }
+    let folder: InstallerFolder
+    private var fd: Int32
+    private var record: Record
+    private var hasher = SHA256()
+    private(set) var count: Int64 = 0
+    var total: Int64 { record.total }
+    var complete: Bool { count > 0 && count == total }
+
+    private static func safe(_ st: stat) -> Bool {
+        (st.st_mode & S_IFMT) == S_IFREG && (st.st_mode & 0o7777) == 0o600 &&
+            st.st_uid == geteuid() && st.st_nlink == 1 && (0...sizeLimit.upperBound).contains(st.st_size)
+    }
+
+    private static func check(_ folder: InstallerFolder, _ fd: Int32) throws -> stat {
+        var held = stat(), named = stat()
+        guard fstat(fd, &held) == 0, safe(held),
+              fstatat(folder.fd, folder.partialName, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              held.st_dev == named.st_dev, held.st_ino == named.st_ino else { throw Failure.changed }
+        return held
+    }
+
+    private static func attribute(_ fd: Int32, _ key: String) -> Data? {
+        var bytes = [UInt8](repeating: 0, count: 2048)
+        let n = fgetxattr(fd, key, &bytes, bytes.count, 0, 0)
+        return n > 0 ? Data(bytes.prefix(n)) : nil
+    }
+
+    private static func save(_ fd: Int32, _ record: Record, create: Bool) throws {
+        guard let data = try? JSONEncoder().encode(record), data.count <= 2048 else { throw Failure.changed }
+        let result = data.withUnsafeBytes {
+            fsetxattr(fd, marker, $0.baseAddress, $0.count, 0, create ? XATTR_CREATE : XATTR_REPLACE)
+        }
+        guard result == 0 else { throw Failure.disk(errno) }
+    }
+
+    init?(_ folder: InstallerFolder, create: Bool) throws {
+        let name = folder.partialName
+        var prior = stat()
+        let existing = fstatat(folder.fd, name, &prior, AT_SYMLINK_NOFOLLOW) == 0
+        if existing {
+            guard Self.safe(prior) else { throw Failure.changed }
+        } else {
+            guard errno == ENOENT else { throw Failure.destination }
+            if !create { return nil }
+        }
+        // Acquire the advisory lock in openat itself, including on creation.
+        let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK
+        let file = openat(folder.fd, name, existing ? flags : flags | O_CREAT | O_EXCL, 0o600)
+        guard file >= 0 else { throw errno == EEXIST ? Failure.busy : Failure.disk(errno) }
+        do {
+            let st = try Self.check(folder, file)
+            let born = st.st_birthtimespec
+            let binding = fingerprint("\(name):\(st.st_dev):\(st.st_ino):\(born.tv_sec):\(born.tv_nsec)")
+            if existing {
+                guard st.st_dev == prior.st_dev, st.st_ino == prior.st_ino,
+                      let data = Self.attribute(file, Self.marker),
+                      let saved = try? JSONDecoder().decode(Record.self, from: data),
+                      saved.binding == binding else { throw Failure.changed }
+                record = saved
+            } else {
+                // Mark even the unfinished bytes as downloaded. Set the
+                // quarantine on our open inode, never through a mutable path.
+                let stamp = String(Int(Date().timeIntervalSince1970), radix: 16)
+                let mark = "0081;\(stamp);BlockIsle;\(UUID().uuidString)"
+                let data = Data(mark.utf8)
+                let result = data.withUnsafeBytes {
+                    fsetxattr(file, Self.quarantine, $0.baseAddress, $0.count, 0, XATTR_CREATE)
+                }
+                guard result == 0, Self.attribute(file, Self.quarantine) == data else { throw Failure.quarantine }
+                let initial = Record(binding: binding, quarantine: mark)
+                try Self.save(file, initial, create: true)
+                record = initial
+            }
+        } catch {
+            if !existing, (try? Self.check(folder, file)) != nil { unlinkat(folder.fd, name, 0) }
+            close(file)
+            throw error
+        }
+        self.folder = folder
+        self.fd = file
+    }
+    func releaseFile() {
+        if fd >= 0 { close(fd); fd = -1 }
+    }
+    deinit { releaseFile() }
+
+    private func validateQuarantine() throws {
+        let mark = record.quarantine
+        guard mark.range(of: #"^0081;[a-f0-9]{8,16};BlockIsle;[A-F0-9-]{36}$"#, options: .regularExpression) != nil,
+              Self.attribute(fd, Self.quarantine) == Data(mark.utf8) else { throw Failure.quarantine }
+    }
+
+    private func unchanged(_ before: stat, _ after: stat) -> Bool {
+        before.st_size == after.st_size &&
+            before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec &&
+            before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec &&
+            before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+            before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+    }
+
+    private func diskHash(_ length: Int64) throws -> (hasher: SHA256, stamp: stat) {
+        let before = try Self.check(folder, fd)
+        guard before.st_size == length else { throw Failure.changed }
+        var hash = SHA256(), offset: Int64 = 0
+        var bytes = [UInt8](repeating: 0, count: 256 * 1024)
+        while offset < length {
+            try Task.checkCancellation()
+            let n = bytes.withUnsafeMutableBytes {
+                pread(fd, $0.baseAddress, min($0.count, Int(length - offset)), offset)
+            }
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw Failure.changed }
+            bytes.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<n])) }
+            offset += Int64(n)
+        }
+        let after = try Self.check(folder, fd)
+        guard unchanged(before, after) else { throw Failure.changed }
+        return (hash, after)
+    }
+
+    func restore() throws {
+        try validateQuarantine()
+        guard try Self.check(folder, fd).st_size == record.length else { throw Failure.changed }
+        if record.length == 0 { return }
+        guard sizeLimit.contains(total), folder.release.size.map({ $0 == total }) ?? true,
+              record.length <= total else { throw Failure.changed }
+        hasher = try diskHash(record.length).hasher
+        guard hex(hasher) == record.digest else { throw Failure.changed }
+        count = record.length
+    }
+
+    static func strong(_ tag: String?) -> String? {
+        guard let tag, (3...130).contains(tag.utf8.count), tag.first == "\"", tag.last == "\"",
+              tag.utf8.dropFirst().dropLast().allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+              }) else { return nil }
+        return tag
+    }
+
+    func validator(for origin: String) -> String? {
+        count > 0 && record.origin == origin ? Self.strong(record.validator) : nil
+    }
+
+    func reset(total: Int64, origin: String, tag: String?) throws {
+        try folder.validate()
+        try folder.requireVacant()
+        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
+        if count > 0, ftruncate(fd, 0) != 0 { throw Failure.disk(errno) }
+        count = 0
+        hasher = SHA256()
+        record.total = total
+        record.origin = origin
+        record.validator = Self.strong(tag) ?? ""
+    }
+
+    func append(_ data: Data) throws {
+        guard data.count <= total - count else { throw Failure.invalid }
+        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
+        try data.withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                let start = bytes.baseAddress!.advanced(by: written)
+                let n = pwrite(fd, start, bytes.count - written, count)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw Failure.disk(errno) }
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: start, count: n))
+                count += Int64(n)
+                written += n
+            }
+        }
+    }
+
+    func checkpoint() throws {
+        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
+        record.length = count
+        record.digest = hex(hasher)
+        try Self.save(fd, record, create: false)
+        guard fsync(fd) == 0 else { throw Failure.disk(errno) }
+    }
+
+    func remove() throws {
+        try folder.validate()
+        _ = try Self.check(folder, fd)
+        guard unlinkat(folder.fd, folder.partialName, 0) == 0 else { throw Failure.disk(errno) }
+    }
+
+    func publish() throws {
+        guard complete, hex(hasher) == folder.release.sha256 else { throw Failure.mismatch }
+        guard fsync(fd) == 0 else { throw Failure.disk(errno) }
+        let checked = try diskHash(total)
+        guard hex(checked.hasher) == folder.release.sha256 else { throw Failure.changed }
+        try folder.validate()
+        try folder.requireVacant()
+        try validateQuarantine()
+        guard try unchanged(checked.stamp, Self.check(folder, fd)) else { throw Failure.changed }
+        try Task.checkCancellation()
+        guard renameatx_np(folder.fd, folder.partialName, folder.fd, folder.release.fileName, UInt32(RENAME_EXCL)) == 0 else {
+            throw Failure.disk(errno)
+        }
+        // The commit point is the exclusive rename. Only drop our private
+        // checkpoint, never the system quarantine or an existing destination.
+        _ = fremovexattr(fd, Self.marker, 0)
+        _ = fsync(folder.fd)
+    }
+}
+
+// One request, one serial URLSession delegate queue. The delegate owns the
+// file until didCompleteWithError; cancellation waits for all writes to drain.
+private final class InstallerRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    enum Result { case redirect(URL), restart, finished }
+
+    private let part: InstallerPartial
+    private let url: URL
+    private let origin: String
+    private let validator: String?
+    private let progress: InstallerDownload.Progress
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Result, Error>?
+    private var decision: Result?
+    private var failure: Failure?
+    private var lastProgress: TimeInterval = 0
+
+    init(part: InstallerPartial, url: URL, fresh: Bool, progress: @escaping InstallerDownload.Progress) {
+        self.part = part
+        self.url = url
+        // Release asset signatures expire. Only the fixed object identity
+        // and a strong entity tag can authorize a range on the new request.
+        let origin = fingerprint(String(url.absoluteString.prefix(while: { $0 != "?" })))
+        self.origin = origin
+        self.validator = fresh ? nil : part.validator(for: origin)
+        self.progress = progress
+    }
+
+    func run(protocols: [AnyClass]?) async throws -> Result {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = protocols
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 6 * 3600
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let validator {
+            request.setValue("bytes=\(part.count)-", forHTTPHeaderField: "Range")
+            request.setValue(validator, forHTTPHeaderField: "If-Range")
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { reply in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !cancelled else { reply.resume(throwing: CancellationError()); return }
+                continuation = reply
+                task = session.dataTask(with: request)
+                task?.resume()
+            }
+        } onCancel: {
+            self.lock.lock()
+            self.cancelled = true
+            let running = self.task
+            self.lock.unlock()
+            running?.cancel()
+        }
+    }
+
+    private var stopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil) // Read the original response; construct a fresh GET ourselves.
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+                          ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    }
+
+    private func accept(_ response: URLResponse) throws -> Result {
+        guard let http = response as? HTTPURLResponse, http.url?.absoluteString == url.absoluteString else {
+            throw Failure.invalid
+        }
+        func header(_ field: String) -> String? { http.value(forHTTPHeaderField: field) }
+        switch http.statusCode {
+        case 302, 307:
+            guard url == part.folder.release.downloadURL, let location = header("Location"),
+                  let asset = try? MacRelease.storageLocation(location),
+                  asset.absoluteString == location else { throw Failure.invalid }
+            return .redirect(asset)
+        case 403, 429: throw Failure.limited
+        case 404: throw Failure.unavailable
+        case 500...599: throw Failure.network
+        case 416 where validator != nil: return .restart
+        case 200, 206: break
+        default: throw Failure.invalid
+        }
+        guard ["application/octet-stream", "application/x-apple-diskimage"].contains(http.mimeType),
+              (header("Content-Encoding")?.lowercased() ?? "identity") == "identity",
+              header("Transfer-Encoding") == nil, let field = header("Content-Length"),
+              let length = Int64(field), length > 0, String(length) == field else { throw Failure.invalid }
+        let tag = header("ETag")
+        if http.statusCode == 206 {
+            guard let validator, length == part.total - part.count,
+                  header("Content-Range") == "bytes \(part.count)-\(part.total - 1)/\(part.total)" else {
+                throw Failure.invalid
+            }
+            if validator != tag { return .restart }
+        } else {
+            guard header("Content-Range") == nil, sizeLimit.contains(length),
+                  part.folder.release.size.map({ $0 == length }) ?? true else { throw Failure.invalid }
+            try part.reset(total: length, origin: origin, tag: tag)
+        }
+        progress(part.count, part.total)
+        return .finished
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard !stopped, decision == nil, failure == nil else { completionHandler(.cancel); return }
+        do { decision = try accept(response) }
+        catch { failure = error as? Failure ?? .invalid }
+        if case .finished = decision { completionHandler(.allow) }
+        else { completionHandler(.cancel) }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard case .finished = decision, failure == nil, !stopped else { return }
+        do {
+            try part.append(data)
+            let now = ProcessInfo.processInfo.systemUptime
+            if part.complete || now - lastProgress >= 0.1 {
+                lastProgress = now
+                progress(part.count, part.total)
+            }
+        } catch {
+            failure = error as? Failure ?? .destination
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let reply = continuation
+        continuation = nil
+        self.task = nil
+        let aborted = cancelled
+        lock.unlock()
+        if aborted { reply?.resume(throwing: CancellationError()) }
+        else if let failure { reply?.resume(throwing: failure) }
+        else if let decision {
+            if case .finished = decision, error != nil || !part.complete {
+                reply?.resume(throwing: Failure.network)
+            } else { reply?.resume(returning: decision) }
+        } else { reply?.resume(throwing: Failure.network) }
+    }
+}
