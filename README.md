@@ -33,7 +33,7 @@
 | Apple 芯片（M 系列） | [方屿 0.37.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.37.0/BlockIsle-0.37.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.37.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.37.0/BlockIsle-0.37.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.37.0/BlockIsle-Mods.html)，用浏览器打开。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.37.0/BlockIsle-Mods.html)，用浏览器打开。下载时可以在同一页面暂停、继续和查看剩余时间。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 
