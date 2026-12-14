@@ -365,7 +365,7 @@
 .fabric-launch > strong { display: flex; align-items: center; gap: var(--space-2); }
 .fabric-launch > strong span { margin-inline-start: auto; color: var(--color-text-secondary); font-size: var(--text-sm); }
 .fabric-launch p { margin: 0; }
-.fabric-launch [role="status"] { color: var(--color-accent); }
+.fabric-launch [role="status"] { color: var(--color-accent); margin-inline-end: auto; }
 .instance-fold + .instance-fold { border-top: 1px solid var(--color-divider); }
 .instance-fold > summary {
   cursor: pointer;

@@ -81,7 +81,7 @@ describe("Fabric 预下载", () => {
   });
 
   it.each([{ receiptId: "r2" }, { gameVersion: "1.21" }, { size: -1 }, { sha1: "wrong" },
-    { fingerprint: null }, { ready: "false" }, { retainedTempBytes: -1 }, { retainedTempBytes: "1" }])("计划异常时不允许下载 %j", async mismatch => {
+    { fingerprint: null }, { ready: "false" }, { retainedTempBytes: plan.size + 1 }, { retainedTempBytes: -1 }, { retainedTempBytes: "1" }])("计划异常时不允许下载 %j", async mismatch => {
     const { open, click } = fixture({ planFabricServer: async () => ({ plan: { ...plan, ...mismatch } }) });
     await open();
     await click(/检查官方服务端/);

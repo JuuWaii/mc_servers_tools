@@ -17,7 +17,7 @@ export function fabricReceipt(instance: InstanceDetail, meta: Meta | null, check
 function matches(plan: FabricServerPlan, receipt: StartupReceipt) {
   return plan?.receiptId === receipt.id && plan.gameVersion === receipt.gameVersion &&
     typeof plan.ready === "boolean" && Number.isSafeInteger(plan.size) && plan.size > 0 &&
-    (plan.retainedTempBytes === undefined || (Number.isSafeInteger(plan.retainedTempBytes) && plan.retainedTempBytes >= 0)) &&
+    (plan.retainedTempBytes === undefined || (Number.isSafeInteger(plan.retainedTempBytes) && plan.retainedTempBytes >= 0 && plan.retainedTempBytes <= plan.size)) &&
     typeof plan.sha1 === "string" && /^[a-f0-9]{40}$/.test(plan.sha1) &&
     typeof plan.fingerprint === "string" && /^[a-f0-9]{64}$/.test(plan.fingerprint);
 }
@@ -97,24 +97,26 @@ export function FabricServer({ preparation, launch = false, disabled = false }: 
   preparation: FabricPreparation; launch?: boolean; disabled?: boolean;
 }) {
   const { receipt, task, plan, busy, error, poll, request, ready, running } = preparation;
+  const compact = launch && ready;
   const content = <>
-    <p className="section-hint">{launch
+    {!compact && !running && <p className="section-hint">{launch
       ? "网络慢时，可先用方屿下载原版服务端，支持暂停和续传。也可以直接启动，交给 Fabric 下载。"
-      : `提前下载 Minecraft ${receipt.gameVersion} 原版服务端。此操作不会开服或代你同意 EULA。`}首次启动时 Fabric 仍可能下载依赖库。</p>
-    {plan && <div className="fabric-server__file">
+      : `提前下载 Minecraft ${receipt.gameVersion} 原版服务端。此操作不会开服或代你同意 EULA。`}首次启动时 Fabric 仍可能下载依赖库。</p>}
+    {plan && !compact && <div className="fabric-server__file">
       <strong>Mojang · {plan.gameVersion} · {downloadSize(plan.size)}</strong>
       <code>SHA-1 {plan.sha1}</code>
     </div>}
     {plan?.retainedTempBytes !== undefined && <p className="section-hint">Fabric 上次留下的临时文件
       （{plan.retainedTempBytes < 104858 ? plan.retainedTempBytes + " 字节" : downloadSize(plan.retainedTempBytes)}）将原样保留。
       {!ready && "方屿将单独准备原版服务端，不从这个临时文件续传。"}</p>}
-    {ready && <p role="status">原版服务端已校验，{launch ? "请核对核心后确认启动。" : "按上方开服步骤继续即可。"}</p>}
+    {ready && !launch && <p role="status">原版服务端已校验，按上方开服步骤继续即可。</p>}
     {running && task && <p role="status">{poll.message || (phases[task.progress?.phase ?? ""] ?? "等待准备") + transferText(task.progress)}</p>}
     {task?.state === "failed" && <p role="alert">{task.error?.message || "准备失败，请重新检查。"}</p>}
     {task?.state === "cancelled" && <p role="status">预下载已取消。</p>}
     {error ? <ErrorState error={error} compact /> : null}
     {poll.error ? <ErrorState error={poll.error} compact onRetry={poll.retry} /> : null}
     <div className="fabric-server__actions">
+      {compact && <p role="status">Minecraft {receipt.gameVersion} 原版服务端已校验</p>}
       {plan && !plan.ready && <Button variant={launch ? "secondary" : "primary"} disabled={disabled} onClick={() => void request(plan)}>确认预下载 · {downloadSize(plan.size)}</Button>}
       {!running && <Button variant={plan ? "ghost" : "secondary"} disabled={disabled || !!busy} onClick={() => void request()}>
         {busy === "check" ? "正在核对 Mojang…" : busy === "submit" ? "正在提交…" : plan || task || error ? "重新检查" : "检查官方服务端"}
@@ -123,7 +125,7 @@ export function FabricServer({ preparation, launch = false, disabled = false }: 
     </div>
   </>;
   if (launch) return <section className="fabric-launch" aria-label="Fabric 原版服务端">
-    <strong><IconDownload />首次启动加速 <span>{ready ? "已就绪" : running ? "准备中" : "可选"}</span></strong>
+    {!compact && <strong><IconDownload />首次启动加速 <span>{running ? "准备中" : "可选"}</span></strong>}
     {content}
   </section>;
   return <details className="instance-fold fabric-server">

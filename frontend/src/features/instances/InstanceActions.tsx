@@ -414,7 +414,8 @@ export function InstanceActions({
                   />
                   <span>
                     我确认信任 {eligibility.receipt.provider} · Minecraft {eligibility.receipt.gameVersion} 作为本次启动的核心。
-                    文件字节未验证，检查通过不保证启动成功。核心变化后需重新确认。
+                    {fabric?.ready && !restarting ? "启动时会单独核验 Fabric 启动器，还可能需要下载依赖库。"
+                      : "文件字节未验证，检查通过不保证启动成功。核心变化后需重新确认。"}
                   </span>
                 </label>
               ) : null}
