@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, fileBody, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
 import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
-import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from './range-balance.mjs';
+import { checkpointParts, lendTail, MAX_HANDOFFS, SlowTail, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 import { checkpointBytes, checkpointDescription, checkpointLibrary, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
 
@@ -47,10 +47,14 @@ function joinUnread(parts) {
 async function consume(stream, file, part, signal, idleMs, report, lease, take, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
+  const beforeWrite = (bytes, active) => {
+    if (lease.observing) lease.busySince = performance.now();
+    return take ? take(bytes, active) : bytes;
+  };
   signal.addEventListener('abort', interrupt, { once: true });
   try {
     throwIfSourceAborted(signal);
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take, size: wireEnd, start: part.next, earlyResume })) {
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take: beforeWrite, size: wireEnd, start: part.next, earlyResume })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
       // Never write past an ownership boundary shortened after the response headers.
@@ -66,6 +70,10 @@ async function consume(stream, file, part, signal, idleMs, report, lease, take, 
         }
       } finally { lease.writing = false; }
       report();
+      if (lease.busySince !== undefined) {
+        lease.localMs += performance.now() - lease.busySince;
+        lease.busySince = undefined;
+      }
       if (part.end !== wireEnd && part.next === part.end) return;
     }
     throwIfSourceAborted(signal);
@@ -160,12 +168,13 @@ export async function downloadRanges(url, options, task) {
         receipt = { finalUrl: response.finalUrl, chain: response.chain };
         if (lanes > 1) launchOthers();
       }
-      const lease = { part, stream };
+      const lease = { part, stream, localMs: 0 };
       if (status === 206 && lanes > 1) owners.add(lease);
       try {
         const earlyResume = budget.attempt === 1 && status === 206
           ? () => !task.center.bandwidth.limitKiBps : undefined;
         await consume(stream, file, part, group, idleTimeoutMs, report, lease, options.take, earlyResume);
+        return lease.restart;
       } finally { owners.delete(lease); }
     } finally {
       stream.destroy?.();
@@ -180,6 +189,10 @@ export async function downloadRanges(url, options, task) {
     let cause;
     const workers = [];
     const owners = new Set();
+    const { bandwidth } = task.center;
+    let revision = bandwidth.revision;
+    let recovery = lanes > 1 && !task.slowRestarts && !bandwidth.limitKiBps
+      ? new SlowTail(performance.now(), received(parts), lanes) : null;
     const launchOthers = () => {
       while (task.connections < lanes && pending.length && !group.aborted) workers.push(worker(false));
     };
@@ -189,7 +202,20 @@ export async function downloadRanges(url, options, task) {
       try {
         while (pending.length && !group.aborted) {
           const part = pending.shift();
-          await fetchPart(part, group, first, launchOthers, owners);
+          const restart = await fetchPart(part, group, first, launchOthers, owners);
+          if (restart && !group.aborted) {
+            // The old response has drained, no other worker owns a hole.
+            // Keep the same permit, cursor, If-Range and retry budget. Only
+            // now can a replacement safely use the first-response 200 path.
+            // One proactive restart per operation, including pauses and
+            // later files. Ordinary failures still use the download budget.
+            task.slowRestarts = 1;
+            recovery = null;
+            task.meter.reset();
+            pending.push(part);
+            first = true;
+            continue;
+          }
           if (first && lanes === 1 && !parts.includes(part)) pending.length = 0;
           first = false;
         }
@@ -201,13 +227,32 @@ export async function downloadRanges(url, options, task) {
     // Sample only after the normal queue drains. Keep donors running while
     // helpers start and never lend from a response whose headers are pending.
     const balance = () => {
-      if (group.aborted || !handoffs || lanes === 1) return;
+      if (group.aborted || lanes === 1 || (!handoffs && task.slowRestarts)) return;
+      const now = performance.now();
+      if (revision !== bandwidth.revision || task.center.parallelism === 1) {
+        revision = bandwidth.revision;
+        recovery = null;
+        for (const owner of owners) owner.sample = null;
+      }
+      if (bandwidth.limitKiBps || task.center.parallelism === 1) return;
+      if (!task.slowRestarts) {
+        const bytes = received(parts);
+        recovery ??= new SlowTail(now, bytes, lanes);
+        const last = !pending.length && task.connections === 1 && owners.size === 1
+          ? owners.values().next().value : null;
+        if (last) last.observing = true;
+        if (recovery.observe(now, bytes, last, handoffs)) {
+          last.retired = last.restart = true;
+          last.stream.destroy();
+          return;
+        }
+      }
+      if (!handoffs) return;
       // Local throttling isn't evidence of a slow peer. Avoid speculative handoffs.
-      if (task.center.bandwidth.limitKiBps || pending.length || task.connections >= lanes) {
+      if (pending.length || task.connections >= lanes) {
         for (const owner of owners) owner.sample = null;
         return;
       }
-      const now = performance.now();
       const candidates = [...owners].filter(o => !o.retired && o.part.next < o.part.end);
       for (const owner of candidates) {
         const slots = Math.min(lanes - task.connections, handoffs, candidates.length > 1 ? 1 : lanes);
@@ -218,7 +263,7 @@ export async function downloadRanges(url, options, task) {
         launchOthers();
       }
     };
-    const timer = lanes > 1 && handoffs ? setInterval(() => {
+    const timer = lanes > 1 && (handoffs || !task.slowRestarts) ? setInterval(() => {
       try { balance(); }
       catch (error) { cause ??= error; cancel.abort(); }
     }, 250) : null;

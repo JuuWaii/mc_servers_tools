@@ -17,15 +17,19 @@ export class Bandwidth {
   #refilled = this.#last;
   #tokens = 0;
   #limit = 0;
+  #revision = 0;
   #window = WINDOW_MS;
   #whole = false;
 
   get limitKiBps() { return this.#limit; }
+  // Detect even a short-lived game or user cap between two range samples.
+  get revision() { return this.#revision; }
 
   setLimit(value) {
     if (!validLimit(value)) throw new RangeError('Invalid download rate');
     if (this.#limit === value) return;
     this.#limit = value;
+    this.#revision++;
     this.#credit.clear();
     this.#writing = undefined;
     this.#tokens = 0;

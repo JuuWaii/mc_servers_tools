@@ -71,10 +71,13 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   assert.equal(reader.status, 200);
   assert.deepEqual(reader.body.items.map(i => i.id), ['java', 'first']);
   assert.ok(reader.body.items.every(i => !i.pausable && !i.cancellable && i.instanceName === '服务器 A'));
+  assert.ok(reader.body.items.every(i => !Object.hasOwn(i, 'slowRestarts')));
+  transferFor(a.controller.signal).slowRestarts = 1;
   assert.doesNotMatch(JSON.stringify(reader.body), /private-path/);
   assert.equal((await request('reader', '/first/pause')).status, 403);
   const op = (await request('operator')).body;
   assert.deepEqual(op.items.map(i => i.id), ['java', 'private', 'first']);
+  assert.deepEqual(op.items.map(i => i.slowRestarts), [undefined, undefined, 1]);
   assert.equal(op.items[0].pausable, false);
   assert.equal(op.canConfigure, false);
   assert.equal((await request('operator', '/java/pause')).status, 403);
@@ -87,6 +90,7 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   a.committing = true;
   assert.equal((await request('owner', '/first/pause')).status, 409);
   assert.deepEqual((await request('limited')).body.items.map(i => i.id), ['second']);
+  assert.ok(!Object.hasOwn((await request('limited')).body.items[0], 'slowRestarts'));
   assert.equal((await request('limited', '/preferences', { parallelism: 4 })).status, 403);
   assert.equal((await request('owner', '/preferences', { parallelism: 8 })).status, 400);
   assert.equal((await request('owner', '/preferences', { parallelism: 4, url: 'untrusted' })).status, 400);

@@ -182,6 +182,7 @@ class Task {
       ...(pack ? { pack: { ...pack, receivedBytes: pack.verifiedBytes + current,
         ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } } : {}),
       connections,
+      ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
   }

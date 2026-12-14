@@ -58,10 +58,11 @@ async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0, 
     });
     res.flushHeaders();
     if (behavior.stall) return;
-    for (let n = start; n < end && !res.destroyed; n += 65536) {
+    const chunkBytes = behavior.chunkBytes ?? 65536;
+    for (let n = start; n < end && !res.destroyed; n += chunkBytes) {
       if (behavior.stopAfter && n - start >= behavior.stopAfter) return;
       if (behavior.cut && n - start >= behavior.cut) { res.destroy(); return; }
-      let chunk = body.subarray(n, Math.min(end, n + 65536));
+      let chunk = body.subarray(n, Math.min(end, n + chunkBytes));
       if (behavior.mapChunk) chunk = behavior.mapChunk(chunk, n);
       sent += chunk.length;
       if (!res.write(behavior.corrupt ? Buffer.alloc(chunk.length, 7) : chunk)) {

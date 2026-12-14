@@ -94,3 +94,74 @@ export function lendTail(parts, lease, slots, now) {
   }
   return helpers;
 }
+
+// A small hole can outlive all four ordinary loans. A trickle is different
+// from an idle socket: require actual progress in two slow windows before
+// asking the worker to replace its connection. No stream history is retained.
+const SLOW_WINDOW_MS = 2500;
+const MIN_REMAINDER = 256 * 1024;
+const MAX_SLOW_RATE = 64 * 1024;
+const MIN_REMAINING_SECONDS = 20;
+
+export class SlowTail {
+  #start;
+  #last;
+  #lanes;
+  #reference = 0;
+  #sample;
+  #slow = false;
+
+  constructor(now, bytes, lanes) {
+    this.#start = { now, bytes };
+    this.#last = now;
+    this.#lanes = lanes;
+  }
+
+  // bytes is the sum of real file cursors; the starting point includes
+  // saved islands. Compare against a conservative rate per configured lane,
+  // even if fewer were actually active. Don't extrapolate a short burst.
+  observe(now, bytes, owner, loansLeft = 0) {
+    const gap = now - this.#last;
+    this.#last = now;
+    const advance = bytes - this.#start.bytes;
+    const elapsed = now - this.#start.now;
+    if (advance >= MiB) {
+      const rate = advance * 1000 / Math.max(2000, elapsed) / this.#lanes;
+      this.#reference = Math.max(this.#reference, rate);
+    }
+    if (elapsed >= 4000) this.#start = { now, bytes };
+
+    const remaining = owner && owner.part.end - owner.part.next;
+    if (!owner || this.#lanes < 2 || gap > 1250 || this.#reference < MAX_SLOW_RATE ||
+        owner.retired || remaining < MIN_REMAINDER || (loansLeft && remaining >= MIN_RANGE) ||
+        typeof owner.stream.destroy !== 'function' || owner.stream.destroyed ||
+        owner.stream.readableEnded || owner.stream.readableLength > 0) {
+      this.#sample = null;
+      this.#slow = false;
+      return false;
+    }
+    // The timer can see the stream during a local write or token grant.
+    // Exclude those waits even if they fit entirely between timer ticks.
+    if (owner.writing || owner.busySince !== undefined) return false;
+    const time = now - owner.localMs;
+    const { next, end } = owner.part;
+    if (this.#sample?.owner !== owner) {
+      this.#sample = { owner, now, time, next };
+      this.#slow = false;
+      return false;
+    }
+    const duration = time - this.#sample.time;
+    const delta = next - this.#sample.next;
+    if (duration < SLOW_WINDOW_MS || !delta) return false;
+    const wall = now - this.#sample.now;
+    this.#sample = { owner, now, time, next };
+    const rate = delta * 1000 / duration;
+    // Require network wait to dominate. Heavy local backpressure can also
+    // make the sender go idle, even after subtracting the write time.
+    const slow = duration >= wall * 0.75 && rate <= MAX_SLOW_RATE && rate * 8 <= this.#reference &&
+      rate * MIN_REMAINING_SECONDS <= end - next;
+    const restart = slow && this.#slow;
+    this.#slow = slow;
+    return restart;
+  }
+}
