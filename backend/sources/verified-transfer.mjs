@@ -81,6 +81,8 @@ async function singleStream(url, {
       try {
         const result = await downloadImpl(url, {
           ...options, partialPath, keepPartial: pinned, resumeFrom,
+          earlyResume: budget && attempt === 1 && task && (hashes.sha512 || hashes.sha256 || hashes.sha1)
+            ? () => !task.center.bandwidth.limitKiBps : undefined,
           onProgress: onProgress && ((bytes, total) => onProgress(bytes, total, attempt)),
         });
         return { ...result, attempts: attempt };

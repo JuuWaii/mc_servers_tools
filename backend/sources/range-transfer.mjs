@@ -44,13 +44,13 @@ function joinUnread(parts) {
   return joined;
 }
 
-async function consume(stream, file, part, signal, idleMs, report, lease, take) {
+async function consume(stream, file, part, signal, idleMs, report, lease, take, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
   signal.addEventListener('abort', interrupt, { once: true });
   try {
     throwIfSourceAborted(signal);
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take, size: wireEnd, start: part.next })) {
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take, size: wireEnd, start: part.next, earlyResume })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
       // Never write past an ownership boundary shortened after the response headers.
@@ -163,7 +163,9 @@ export async function downloadRanges(url, options, task) {
       const lease = { part, stream };
       if (status === 206 && lanes > 1) owners.add(lease);
       try {
-        await consume(stream, file, part, group, idleTimeoutMs, report, lease, options.take);
+        const earlyResume = budget.attempt === 1 && status === 206
+          ? () => !task.center.bandwidth.limitKiBps : undefined;
+        await consume(stream, file, part, group, idleTimeoutMs, report, lease, options.take, earlyResume);
       } finally { owners.delete(lease); }
     } finally {
       stream.destroy?.();

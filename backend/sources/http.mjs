@@ -585,28 +585,55 @@ export async function hashPrefix(fh, before, digests, signal) {
 // Check each network chunk before pacing it. Limit consumption at the stream
 // boundary so socket backpressure bounds buffering. A local wait must not
 // look like a network stall, even when one chunk takes minutes to deliver.
-export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0 }) {
+export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume }) {
   let timer;
   let stalled = false;
   let received = start;
+  const recoveryMs = 12_000;
+  // Only a pinned, range-capable first attempt can opt in. A connection
+  // that was already slow gets the original minute, as do all retries.
+  let quick = idleTimeoutMs === 60_000 && deadline === undefined &&
+    Number.isSafeInteger(size) && typeof earlyResume === "function";
+  let since;
+  let timerMs;
+  let waiting = false;
+  function expire() {
+    // An idle timeout measures waiting for the peer, never disk or quota.
+    if (idleTimeoutMs !== undefined && !waiting) return;
+    if (quick && timerMs === recoveryMs && (!earlyResume() || stream.readableLength > 0)) {
+      // A cap may have appeared since the last chunk. Honour the remainder
+      // now, then restore a full minute after any new progress.
+      quick = false;
+      timerMs = Math.max(1, idleTimeoutMs - (performance.now() - since));
+      timer = setTimeout(expire, timerMs);
+      return;
+    }
+    stalled = true;
+    stream.destroy?.();
+  }
   function arm() {
-    if (timer) {
+    waiting = true;
+    if (quick) since = performance.now();
+    const accelerate = quick && received - start >= 64 * 1024 && received < size && earlyResume();
+    const duration = accelerate ? recoveryMs : idleTimeoutMs;
+    if (timer && timerMs === duration) {
       if (idleTimeoutMs !== undefined) timer.refresh();
       return;
     }
-    const remaining = deadline === undefined ? idleTimeoutMs : deadline - performance.now();
+    clearTimeout(timer);
+    timerMs = duration;
+    const remaining = deadline === undefined ? timerMs : deadline - performance.now();
     if (remaining === undefined) return;
     if (remaining <= 0) throw new SourcePolicyError("TIMEOUT", "download timed out");
-    timer = setTimeout(() => {
-      stalled = true;
-      stream.destroy?.();
-    }, remaining);
+    timer = setTimeout(expire, remaining);
   }
   arm();
   try {
     for await (const chunk of stream) {
       throwIfSourceAborted(signal);
       if (!chunk.length) continue;
+      waiting = false;
+      if (quick && performance.now() - since >= 3_000) quick = false;
       received += chunk.length;
       if (received > maxBytes) throw new SourcePolicyError("RESPONSE_TOO_LARGE", "body exceeds limit");
       if (received > size) throw new SourcePolicyError("SIZE_MISMATCH", "body exceeds expected length");
@@ -653,6 +680,7 @@ export async function downloadVerified(rawUrl, {
   idleTimeoutMs = undefined,
   take = undefined,
   onVerifying = undefined,
+  earlyResume = undefined,
   partialPath = undefined,
   keepPartial = false,
   resumeFrom = null,
@@ -754,7 +782,9 @@ export async function downloadVerified(rawUrl, {
     } else {
       await fh.truncate(0);
     }
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size: expected.size, start })) {
+    const ranges = append || String(headerValue(responseHeaders, "accept-ranges")).trim().toLowerCase() === "bytes";
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes,
+      size: expected.size, start, earlyResume: ranges ? earlyResume : undefined })) {
       bytes += chunk.length;
       for (const d of Object.values(digests)) d.update(chunk);
       await fh.writeFile(chunk);
