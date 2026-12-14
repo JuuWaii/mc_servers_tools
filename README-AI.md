@@ -140,7 +140,7 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 ## 玩家套件和迁移就绪
 
-- 为手工 JAR 补充来源仅走 `clientPackReference` 声明的 [三个 POST](docs/API.md#用公开版本编号核对手工模组)。`ReferenceVersions.tsx` 在本机解析方屿旧包或明确粘贴的版本编号。请求仅传去重后的 ID，版本页和 CDN 链接只用于提取编号。不要上传文件名、哈希或旧包。保留已有来源的约束、全量唯一匹配、依赖检查和导出时的 `If-Match`。不能将候选写回组件索引或用于分享码。
+- 为手工 JAR 补充来源时，预览和下载走 `clientPackReference` 声明的 [三个 POST](docs/API.md#用公开版本编号核对手工模组)。`ReferenceVersions.tsx` 在本机解析方屿旧包或明确粘贴的版本编号。请求仅传去重后的 ID，版本页和 CDN 链接只用于提取编号。不要上传文件名、哈希或旧包。保留已有来源的约束、全量唯一匹配、依赖检查和导出时的 `If-Match`。不能将候选写回组件索引。仅同时具备 `clientPackReferenceShare` 和 `canManagePackShares` 的本机会话可在确认后提交 `pack-shares/reference`。沿用全部已核对编号和清单的 `versionId`，变更后重新确认。不要回退到普通签发接口。
 - 玩家套件由 `backend/runtime/client-pack/kit.js` 写入四个固定条目。只打包本次验证过的 `.mrpack` 和静态离线页，使用 `backend/server/kit-checker.js` 检查静态文件。领取码、原始客户端包和套件是三个不同的请求。保留下载前后的权限复核。
 - 本地比较与玩家核对共用 `archive-reader.ts`。只读方屿原始四项 ZIP（8 MiB）或单清单包（4 MiB）。校验结构、CRC 和摘要，不执行包内脚本。目录支持分批拖入和 `webkitdirectory`，最多 4,096 项、1,024 个顶层 JAR。不要保留相对路径、上传文件或把本机文件名与搜索词写进分享摘要。运行 `npm test -- player-check client-pack` 和 `tests/release/offline-player.test.mjs`。
 - 前端在 `frontend/src/api/client-pack.ts` 校验 ZIP 的长度、类型、文件名和 SHA-256。桌面通过独立的 `saveClientKit` 消息进入系统保存窗口，拒绝路径参数和已有文件。使用 `backend/tests/player-kit.test.js`、前端 `client-kit` 与 `ClientPack` 测试，加上 `desktop/shell/backup-save-smoke.mjs` 验证。

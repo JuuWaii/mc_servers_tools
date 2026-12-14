@@ -507,7 +507,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 #### 用公开版本编号核对手工模组
 
-当 `meta.capabilities.clientPackReference=true`，管理端可在用户主动选择后调用以下三个 POST。三者都需要 read、operate 和该实例的访问权，读取请求后和返回前会复核同一会话。原 GET 和限时分享仍只使用已登记来源，不会继承本次核对结果。
+当 `meta.capabilities.clientPackReference=true`，管理端可在用户主动选择后调用以下三个 POST。三者都需要 read、operate 和该实例的访问权，读取请求后和返回前会复核同一会话。原 GET 和普通的 `pack-shares` 请求仍只使用已登记来源。用补充来源签发时，须显式提交同一组编号。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -530,9 +530,12 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
 | POST | `/api/v1/instances/{id}/pack-shares` | 用刚核对的预览提交 `{"versionId":"…","confirm":true}`。后台复用导出服务重新核对，成功返回 201 和 `{code,item}`。无法核对或版本已变返回 409，请重新预览。 |
+| POST | `/api/v1/instances/{id}/pack-shares/reference` | 需要 `meta.capabilities.clientPackReferenceShare=true` 和同一组已核对的公开版本编号。提交 `{"versionId":"…","confirm":true,"versions":["…"]}`。成功返回与普通分享相同的 201 和 `{code,item}`。 |
 | GET | `/api/v1/instances/{id}/pack-shares` | 返回 `{items:[item]}`，仅含本实例未领取且有效的分享，不返回领取码。 |
 | DELETE | `/api/v1/instances/{id}/pack-shares/{shareId}` | 无正文。撤销未领取的分享，返回 `{"revoked":true}`。已领取的文件无法收回。 |
 | POST | `/api/v1/pack-shares/redeem` | 无需登录，不带 Authorization 或 Cookie。仅提交 `{"code":"…"}`，成功直接返回 200 和 ZIP 文件。无效、过期、已领取、撤销、实例已删除均返回相同的 404。 |
+
+补充来源签发接口的 JSON 正文最多 8192 字节，同时受后台正文上限约束。`versions` 包含 1 至 512 个不重复的 8 位英数字版本编号，沿用[手工模组核对规则](#用公开版本编号核对手工模组)。服务端会再次核对文件和来源，并比较用户确认的 `versionId`。编号仅用于本次生成，不写入分享条目。普通签发和领取的请求正文仍最多 512 字节。旧版后台不支持此接口时，请下载文件手动转交，不得自动改用普通签发。
 
 `item` 仅含 `id`（撤销时的 `shareId`，32 位小写十六进制）、`versionId`、`createdAtMs`、`expiresAtMs`（Unix 毫秒）、`size`（实际包字节数）和 `sha256`（实际包摘要）。版本标识和文件摘要均为 64 位小写十六进制。分享冻结创建时生成的 `.mrpack`，实例更新不刷新旧包。需要新版本时请撤销旧分享并重新核对。领取不会联网检查模组或触发安装。
 
