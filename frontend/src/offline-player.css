@@ -1,0 +1,19 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: var(--text-base)/var(--leading-base) var(--font-ui);
+  color: var(--color-text-primary);
+  background: var(--color-bg);
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+h1, h2, h3, p, dl, dd, dt, ul, ol { margin: 0; }
+:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-ring-offset); }
+.offline-licenses {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 1rem;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+.offline-licenses summary { cursor: pointer; }
+.offline-licenses pre { white-space: pre-wrap; overflow-wrap: anywhere; }
