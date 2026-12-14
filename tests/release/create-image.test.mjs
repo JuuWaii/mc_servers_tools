@@ -109,3 +109,49 @@ test("existing output and broken links are left intact", t => {
   assert.equal(link.run().status, 2);
   assert.equal(existsSync(join(link.stage, "missing")), false);
 });
+
+test("ejection waits only for a busy reader, on the same image, with no forced fallback", t => {
+  const helper = fileURLToPath(new URL("../../desktop/shell/create-image.sh", import.meta.url));
+  for (const [mode, runs, code] of [["recover", 3, 0], ["persistent", 5, 16], ["changed", 1, 16],
+    ["missing", 1, 16], ["parent", 0, 1], ["denied", 1, 13]]) {
+    for (const tool of ["diskutil", "hdiutil"]) {
+      const stage = mkdtempSync(join(tmpdir(), "blockisle eject "));
+      t.after(() => rmSync(stage, { recursive: true, force: true }));
+      const trace = join(stage, "events");
+      writeFileSync(trace, "");
+      const command = `
+        set -euo pipefail
+        source "$1"
+        trace="$2" mode="$3" tool="$4" mountpoint="$5"
+        stat() {
+          if [ "$3" != "$mountpoint" ] || [ "$mode" = parent ]; then echo 1; return; fi
+          if [ -s "$trace" ]; then
+            if [ "$mode" = changed ]; then echo 3; return; fi
+            if [ "$mode" = missing ]; then return 1; fi
+          fi
+          echo 2
+        }
+        sleep() { echo "wait $1" >> "$trace"; }
+        attempt() {
+          [ "$#" = 3 ] && [ "$3" = "$mountpoint" ] || return 99
+          echo "$1 $2" >> "$trace"
+          if [ "$mode" = denied ]; then echo "Operation not permitted" >&2; return 13; fi
+          if [ "$mode" = recover ] && grep -q 'wait 2' "$trace"; then return 0; fi
+          echo "Unmount was dissented by PID 695 (/usr/libexec/syspolicyd)" >&2
+          return 16
+        }
+        diskutil() { attempt diskutil "$@"; }
+        hdiutil() { attempt hdiutil "$@"; }
+        detach_blockisle_image "$mountpoint" "$tool"
+      `;
+      const r = spawnSync("/bin/bash", ["-c", command, "fixture", helper, trace, mode, tool, join(stage, "mount")],
+        { encoding: "utf8", timeout: 3000 });
+      assert.equal(r.status, code, mode + " " + r.stderr);
+      const events = readFileSync(trace, "utf8").split("\n").filter(Boolean);
+      const action = tool === "diskutil" ? "diskutil eject" : "hdiutil detach";
+      assert.deepEqual(events.filter(event => !event.startsWith("wait ")), Array(runs).fill(action));
+      assert.deepEqual(events.filter(event => event.startsWith("wait ")),
+        ["wait 1", "wait 2", "wait 4", "wait 8"].slice(0, ["changed", "missing"].includes(mode) ? 1 : Math.max(0, runs - 1)));
+    }
+  }
+});

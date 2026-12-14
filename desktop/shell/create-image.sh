@@ -23,11 +23,34 @@ attach_blockisle_image() {
 }
 
 detach_blockisle_image() {
-  if [ "$2" = diskutil ]; then
-    diskutil eject "$1"
+  local mount="$1" tool="$2" device host diagnostic status wait=1
+  local -a detach
+  if [ "$tool" = diskutil ]; then
+    detach=(diskutil eject)
   else
-    hdiutil detach "$1"
+    detach=(hdiutil detach)
   fi
+  # Gatekeeper can still be reading the verified bundle. Only retry this
+  # same mount. Never force ejection, signal a reader or switch utilities.
+  device="$(stat -f '%d' "$mount")" || return 1
+  host="$(stat -f '%d' "$(dirname "$mount")")" || return 1
+  [ "$device" != "$host" ] && [ ! -L "$mount" ] || return 1
+  while :; do
+    if diagnostic="$(LC_ALL=C "${detach[@]}" "$mount" 2>&1)"; then
+      printf '%s\n' "$diagnostic"
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$diagnostic" >&2
+    if [ "$wait" -gt 8 ] ||
+        ! grep -Eq 'Unmount was dissented by PID |Resource busy|[Dd]evice busy' <<< "$diagnostic"; then
+      return "$status"
+    fi
+    sleep "$wait" || return 1
+    [ ! -L "$mount" ] && [ "$(stat -f '%d' "$mount")" = "$device" ] || return "$status"
+    wait=$((2 * wait))
+  done
 }
 
 # Keep each attempt separate. A failed hdiutil can leave a partial image.
