@@ -581,6 +581,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 `id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。可选的 `slowRestarts` 是慢速分段触发的重连次数，当前每项任务只允许一次，触发后才返回 `1`。它与下载轮次 `attempt`、从磁盘恢复的 `resumedBytes` 分开统计。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
 
+下载列表中每项可带两个非负整数字段。顶层 `receivedBytes` 是本次任务通过受管下载器读取的文件正文总字节数，跨文件、并行连接与重试累计，不含断点存量、本地复用、元数据、协议开销或第三方安装器的网络请求。`elapsedMs` 由单调时钟计量，自任务登记开始，包含队列、暂停与处理时间，终态后冻结。缺少字段表示没有统计，不能用 `bytes`、时间戳之差或 0 代填。嵌套的 `pack.receivedBytes` 和 `libraries.receivedBytes` 保留原来的文件进度含义。[查看示例](DOWNLOADS.md#核对实际下载量)
+
 多段文件在下载或暂停时可有 `segments`，按文件位置排列，含 2 至 24 项。每项的 `size` 是该段总字节数，`bytes` 是段内已写入字节数，`active` 表示该段正分配给传输任务。各段 `size` 和 `bytes` 合计分别等于当前文件的 `total` 和 `bytes`。暂停时所有 `active` 均为 `false`。分段边界和数量可以变化，不能把数组序号当成断点。快照不可用、回退和结束时省略该字段。
 
 `core.installer.install` 的依赖阶段使用 `phase: "loader-libraries"`。可选 `libraries` 和 `libraryRate` 分别沿用下述 `pack` 和 `packRate` 的统计口径，覆盖同一批加载器依赖，不包含安装器本身或原版服务端。`libraries.completed` 统计已核对的独立副本，包含提取的内置依赖和命中缓存的文件。`libraries.reusedFiles` 仅统计依赖缓存命中。并行期间的文件名和当前文件进度只对应其中一个依赖。任务的 `files` 仍为 `null`。
