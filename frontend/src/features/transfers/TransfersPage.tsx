@@ -54,6 +54,31 @@ function status(item: Transfer, pack?: PackProgress) {
   return states[item.state];
 }
 
+function pauseAdvice(item: Transfer) {
+  if (item.kind === "import.commit" && item.pack && !item.resumable) {
+    return "继续后，未完成且无法续传的文件会从头下载。";
+  }
+  // The bar is frozen at the click. Only the writer knows what reached disk.
+  const checkpoint = item.pauseCheckpoint;
+  if (item.resumable && !item.parallelProgress?.length && item.fallback !== "range") {
+    if (checkpoint?.state === "saving") return "正在保存断点，请稍后再退出后台。";
+    if (checkpoint?.state === "saved" && Number.isSafeInteger(checkpoint.bytes) && checkpoint.bytes > 0 &&
+      item.total !== null && Number.isSafeInteger(item.total) && checkpoint.bytes <= item.total) {
+      const saved = checkpoint.bytes;
+      const difference = Number.isSafeInteger(item.bytes) && item.bytes >= 0 ? saved - item.bytes : 0;
+      return <>
+        <strong className="transfer-saved" title={saved + " B"}>当前文件已保存 {size(saved)}</strong>
+        {difference > 0 && <span>，比暂停时多写入 {size(difference)}</span>}
+        {difference < 0 && <span>，部分数据需重新接收</span>}
+        <span>。继续时会先核对断点。</span>
+      </>;
+    }
+    if (checkpoint?.state === "unavailable") return "当前文件没有可用断点，继续时可能需要重新下载。";
+  }
+  if (!item.bytes) return "继续后将重新排队。";
+  return item.resumable ? "继续时会检查断点。来源不支持续传时会重新下载这个文件。" : "继续时将重新下载当前文件。";
+}
+
 function advice(item: Transfer) {
   if (item.state === "failed") {
     const code = item.errorCode ?? "";
@@ -62,13 +87,7 @@ function advice(item: Transfer) {
     if (/TIMEOUT|NETWORK|HTTP_ERROR|DOWNLOAD_FAILED/.test(code)) return "请检查网络和下载来源，稍后从原入口重试。";
     return "请回到原入口查看失败原因，确认后再试。";
   }
-  if (item.state === "paused" && item.kind === "import.commit" && item.pack && !item.resumable) {
-    return "继续后，未完成且无法续传的文件会从头下载。";
-  }
-  if (item.state === "paused" && !item.bytes) return "继续后将重新排队。";
-  if (item.state === "paused") return item.resumable
-    ? "已保留当前进度。来源不支持续传时会重新下载这个文件。"
-    : "继续时将重新下载当前文件。";
+  if (item.state === "paused") return pauseAdvice(item);
   if (item.state === "retrying") {
     // Use the same snapshot as the row's status. A local countdown could
     // promise a retry while the tab is hidden or the job has been paused.
@@ -214,7 +233,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         </div>
         {pack && (!libraries || active || paused || item.state === "retrying") && fileMeter}
       </>}
-      {message && <p>{message}</p>}
+      {message && <p role={paused ? "status" : undefined}>{message}</p>}
       {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
     </div>
     {done && <TransferReceipt item={item} />}

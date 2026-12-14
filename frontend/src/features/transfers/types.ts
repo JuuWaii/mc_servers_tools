@@ -60,6 +60,8 @@ export interface Transfer {
   eta: number | null;
   connections: number;
   resumedBytes: number;
+  /** Current paused file only. A saved checkpoint can include writes completed after the progress bar froze. */
+  pauseCheckpoint?: { state: "saving" | "unavailable" } | { state: "saved"; bytes: number };
   /** Only present after an observed slow range was reconnected. */
   slowRestarts?: number;
   fallback: "range" | "limit" | "network" | null;

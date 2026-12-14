@@ -159,6 +159,11 @@
   accent-color: var(--color-accent);
 }
 .transfer-meter p { margin: 0; }
+.transfer-saved {
+  color: var(--color-success);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
 .transfer-actions { justify-content: flex-end; gap: var(--space-1); max-width: 190px; }
 .transfer-actions span { width: 100%; text-align: end; }
 

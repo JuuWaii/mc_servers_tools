@@ -86,6 +86,47 @@ it.each(["ENOSPC", "EDQUOT", "JAVA_DISK_FULL", "DISK_SPACE_INSUFFICIENT"])("expl
   expect(screen.queryByText(/已保留当前进度/)).not.toBeInTheDocument();
 });
 
+it("keeps frozen progress separate from the checkpoint that finished writing on pause", async () => {
+  const job = transfer({ state: "paused", pauseCheckpoint: { state: "saving" } });
+  const api = client([job]);
+  show(api);
+  expect(await screen.findByText(/正在保存断点/)).toBeVisible();
+  expect(screen.queryByText(/当前文件已保存/)).not.toBeInTheDocument();
+  api.getTransfers.mockResolvedValue(response([{ ...job, pauseCheckpoint: { state: "saved", bytes: job.bytes + 28219 } }]));
+  fireEvent.click(button("刷新"));
+  expect(await screen.findByText("当前文件已保存 2.0 MiB")).toHaveAttribute("title", "2125371 B");
+  expect(screen.getByText(/比暂停时多写入 27.6 KiB/)).toBeVisible();
+  expect(screen.getByRole("progressbar")).toHaveAttribute("value", String(job.bytes));
+  expect(button("继续")).toBeEnabled();
+  api.getTransfers.mockResolvedValue(response([transfer({ resumedBytes: job.bytes + 28219 })]));
+  fireEvent.click(button("继续"));
+  await screen.findByText("正在下载");
+  expect(screen.queryByText(/当前文件已保存|比暂停时多写入/)).not.toBeInTheDocument();
+});
+
+it("can show a saved first write even when paused at zero, and shows no invented progress for queued tasks", async () => {
+  show(client([transfer({ state: "paused", bytes: 0, pauseCheckpoint: { state: "saved", bytes: 512 } }),
+    transfer({ id: "empty", state: "paused", bytes: 0 }),
+    transfer({ id: "none", state: "paused", pauseCheckpoint: { state: "unavailable" } })]));
+  expect(await screen.findByText("当前文件已保存 512 B")).toBeVisible();
+  expect(screen.getByText("继续后将重新排队。")).toBeVisible();
+  expect(screen.getByText(/没有可用断点/)).toBeVisible();
+});
+
+it("does not assume a checkpoint from legacy capability, malformed data or another phase", async () => {
+  const checkpoint = { state: "saved" as const, bytes: 512 };
+  const jobs: Partial<Transfer>[] = [
+    {}, { pauseCheckpoint: { ...checkpoint, bytes: 0 } }, { pauseCheckpoint: { ...checkpoint, bytes: -1 } },
+    { pauseCheckpoint: { ...checkpoint, bytes: 0.7 } }, { pauseCheckpoint: { ...checkpoint, bytes: 2 ** 24 } },
+    { total: null, pauseCheckpoint: checkpoint }, { pauseCheckpoint: checkpoint, fallback: "range" },
+    { pauseCheckpoint: checkpoint, resumable: false }, { pauseCheckpoint: checkpoint, state: "succeeded" },
+    { pauseCheckpoint: checkpoint, parallelProgress: [{ index: 1, total: 1024, bytes: 12, attempt: 1 }] },
+  ];
+  show(client(jobs.map((fields, i) => transfer({ id: String(i), state: "paused", ...fields }))));
+  expect((await screen.findAllByText(/继续时会检查断点/)).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/当前文件已保存|已保留当前进度|多写入/)).not.toBeInTheDocument();
+});
+
 it("keeps seconds in short estimates", async () => {
   show(client([transfer({ speed: 2048, eta: 82 })]));
   expect(await screen.findByText("约剩 1 分钟 22 秒")).toBeVisible();
