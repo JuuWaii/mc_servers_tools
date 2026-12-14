@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import type { AsyncState } from "../../app/hooks";
@@ -7,6 +7,8 @@ import { Button, EmptyState, ErrorState, Spinner } from "../../components/primit
 import { importTaskHint } from "./importTaskHint";
 import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedPartials } from "./SavedPartials";
+import { IconChevronRight, IconSliders } from "../../components/icons";
+import { rate } from "./transferLimit";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
 import type { PackProgress, Transfer, TransferList, TransferState } from "./types";
@@ -76,7 +78,18 @@ function advice(item: Transfer) {
   if (item.state === "paused") return item.resumable
     ? "已保留当前进度。来源不支持续传时会重新下载这个文件。"
     : "继续时将重新下载当前文件。";
-  if (item.state === "retrying") return "正在等待下载来源恢复，无需再次提交。";
+  if (item.state === "retrying") {
+    // Use the same snapshot as the row's status. A local countdown could
+    // promise a retry while the tab is hidden or the job has been paused.
+    const ms = item.retryInMs;
+    const reason = item.retryReason === "rate-limit" ? "来源限制请求频率"
+      : item.retryReason === "unavailable" ? "来源暂时不可用" : item.retryReason === "network" ? "网络连接中断" : null;
+    if (reason && ms !== undefined && Number.isSafeInteger(ms) && ms > 0 && ms <= 60000) {
+      const duration = ms < 1000 ? "即将" : "约 " + remaining(Math.ceil(ms / 1000)) + "后";
+      return reason + "，" + duration + "自动重试。";
+    }
+    return "正在等待下载来源恢复，无需再次提交。";
+  }
   if (item.fallback && item.state === "downloading") return fallback[item.fallback];
   return null;
 }
@@ -314,6 +327,8 @@ function ActiveJobs({ active, data, api, reload, snapshot }: {
 // Browsers receive the authenticated app client. The native shell can inject
 // request credentials itself, so embedding this page there needs no props.
 export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?: boolean } = {}) {
+  const preferencesId = useId();
+  const [expanded, setExpanded] = useState(false);
   const client = useMemo(() => api ?? new ApiClient(), [api]);
   const [state, reload] = useVisibleRead(signal => client.getTransfers(signal), [client], {
     interval: snapshot => snapshot.error instanceof ApiError && [401, 403, 404].includes(snapshot.error.status)
@@ -332,6 +347,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
   const downloading = active.filter(item => item.state === "downloading").length;
   const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || timing(item).meter === "stalled");
   const queued = active.filter(waiting).length;
+  const retrying = active.filter(item => item.state === "retrying").length;
   const paused = active.filter(item => item.state === "paused").length;
 
   const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
@@ -351,18 +367,28 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
       <div className="transfer-toolbar">
         <div className="transfer-summary">
           <strong aria-label="可见任务合计速度">{speed > 0 ? size(speed) + "/s" : waitingForData ? "等待数据" : downloading ? "测速中" : active.length ? "等待传输" : "空闲"}</strong>
-          <span>下载 {downloading} 项</span><span>排队 {queued} 项</span><span>暂停 {paused} 项</span>
+          <span>下载 {downloading} 项</span><span>排队 {queued} 项</span>
+          {retrying > 0 && <span>重连 {retrying} 项</span>}
+          <span>暂停 {paused} 项</span>
         </div>
         {downloading > 0 && state.loadedAtMs !== null &&
           <SpeedTrend at={state.loadedAtMs} speed={speed > 0 || waitingForData ? speed : null} format={size} />}
         <QueueControls data={data} client={client} reload={reload} />
-        <TransferSettings data={data} client={client} reload={reload} />
-        {data.limitKiBps !== undefined && (!data.canConfigure || data.dailyLimit === undefined) && <p className="transfer-scope">
-          {data.canConfigure && data.gameLimitKiBps !== undefined
-            ? "本机开服时取两个上限中较低的值，最后一台服务器退出后恢复普通限速。"
-            : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}连接数从下个文件生效。
-        </p>}
-        {packReuse === true && data.canConfigure === true && <PackCacheSettings client={client} />}
+        {data.canConfigure && data.resumable && <button type="button" className="transfer-preferences-toggle"
+          aria-expanded={expanded} aria-controls={preferencesId} onClick={() => setExpanded(value => !value)}>
+          <IconSliders />下载设置
+          <span>{!expanded && data.effectiveLimitKiBps !== undefined && "总上限 · " + rate(data.effectiveLimitKiBps)}</span>
+          <IconChevronRight />
+        </button>}
+        <div id={preferencesId} className="transfer-preferences" onFocusCapture={() => setExpanded(true)}>
+          <TransferSettings data={data} client={client} reload={reload} />
+          {data.limitKiBps !== undefined && (!data.canConfigure || data.dailyLimit === undefined) && <p className="transfer-scope">
+            {data.canConfigure && data.gameLimitKiBps !== undefined
+              ? "本机开服时取两个上限中较低的值，最后一台服务器退出后恢复普通限速。"
+              : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}连接数从下个文件生效。
+          </p>}
+          {packReuse === true && data.canConfigure === true && <PackCacheSettings client={client} />}
+        </div>
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
       <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} />

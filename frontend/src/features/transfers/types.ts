@@ -42,6 +42,9 @@ export interface Transfer {
   packRate?: { speed: number; eta: number | null; meter: "starting" | "active" | "stalled" };
   files: { completed: number; total: number } | null;
   attempt: number;
+  /** Server's monotonic delay at sampling time, not a browser retry instruction. */
+  retryInMs?: number;
+  retryReason?: "rate-limit" | "unavailable" | "network";
   speed: number;
   meter?: "starting" | "active" | "stalled" | null;
   eta: number | null;

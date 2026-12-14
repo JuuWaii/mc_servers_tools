@@ -776,6 +776,45 @@ it("keeps parallel imports as one task, with both streams in pack totals and jus
   expect(screen.getByLabelText("每个大文件")).toHaveAccessibleDescription(/最多同时下载 2 个文件.*单连接.*逐个下载.*2 或 4 个连接.*空余名额/);
 });
 
+it("shows the server's remaining retry delay and reason without scheduling a client retry", async () => {
+  vi.useFakeTimers();
+  const retry = (ms: number, reason: Transfer["retryReason"]) =>
+    transfer({ state: "retrying", attempt: 2, retryInMs: ms, retryReason: reason });
+  const api = client([retry(2100, "rate-limit")]);
+  show(api);
+  await advance(0);
+  const row = within(screen.getByRole("article"));
+  const pause = button("暂停");
+  pause.focus();
+  expect(screen.getByText("重连 1 项")).toBeVisible();
+  expect(row.getByText("来源限制请求频率，约 3 秒后自动重试。")).toBeVisible();
+  expect(row.queryByText(/MiB\/s|约剩/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([retry(1000, "unavailable")]));
+  await advance(1000);
+  expect(row.getByText("来源暂时不可用，约 1 秒后自动重试。")).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([retry(80, "network")]));
+  await advance(1000);
+  expect(row.getByText("网络连接中断，即将自动重试。")).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([transfer({ attempt: 2, retryInMs: 1000, retryReason: "network" })]));
+  await advance(1000);
+  expect(screen.queryByText(/自动重试|重连 1 项/)).toBeNull();
+  expect(pause).toHaveFocus();
+  expect(api.getTransfers).toHaveBeenCalledTimes(4);
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(api.cancelOperation).not.toHaveBeenCalled();
+});
+
+it("falls back on older or inconsistent snapshots, without exposing unknown retry fields", async () => {
+  const reason = "internal-detail" as Transfer["retryReason"];
+  const items = [{}, { retryInMs: 500, retryReason: reason }, { retryInMs: 0 }, { retryInMs: 61000 },
+    { retryInMs: 3.5 }, { retryInMs: -1 }].map((props, index) => transfer({
+      state: "retrying", retryReason: "network", id: "retry-" + index, ...props,
+    }));
+  show(client(items));
+  expect(await screen.findAllByText("正在等待下载来源恢复，无需再次提交。")).toHaveLength(items.length);
+  expect(screen.queryByText(/自动重试|internal-detail/)).toBeNull();
+});
+
 it("reconciles live snapshots, retry backoff and a return to one file without moving keyboard focus", async () => {
   vi.useFakeTimers();
   const api = client([dualImport({ pack, connections: 4 })]);

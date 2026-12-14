@@ -503,6 +503,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 - 含 `dailyLimit` 的设置响应包含上述三项，另有 `dailyLimit`、`dailyLimitActive`、`serverTime`（后台本地 HH:mm）和 `serverTimeZone`。例如提交 `{"dailyLimit":{"start":"19:30","end":"01:00","limitKiBps":512}}`，每日从 19:30（含）到次日 01:00（不含）生效。时间按 24 小时制写为 HH:mm，起止不能相同，上限为 1 至 1048576 的整数。提交 `{"dailyLimit":null}` 关闭。
 - 只有配置字段可写。三个上限取当前有效的最低值。时段内可能有更低的普通或开服上限，所以 `dailyLimitActive` 为 true 时，`limitReason` 未必是 `daily`。[用法和兼容性](DOWNLOADS.md)
 
+当任务状态为 `retrying` 且能确定退避时间时，条目可附带 `retryInMs`（采样时距离下次可尝试的剩余毫秒数）和 `retryReason`（`rate-limit`、`unavailable` 或 `network`）。这两个字段只作进度提示。等待结束仍可能排队，请勿据此重新提交写操作。未提供或出现其他值时，显示通用的等待提示。
+
 `limitKiBps` 为整数，0 表示不限速，1 至 1048576 表示所有受管文件共享的 KiB/s 上限。设置成功后对正在传输的文件也生效。`parallelism` 可选 1、2、4，影响后续文件。空对象、未知字段、非整数和越界值返回 400。同时有其他设置正在保存时返回 409。旧后台未提供限速和队列字段时不显示这些控制。
 
 `canControlQueue` 表示会话可使用批量暂停与恢复。批量暂停只处理请求到达时可见且可暂停的任务，不阻止后续提交。批量恢复只处理本会话此前批量暂停且现在仍可操作的任务（`batchPaused` 和 `pausable` 均为真）。单独暂停、其他会话暂停、不可取消的写入阶段和已结束的任务均跳过。有权操作的用户仍可逐项继续。

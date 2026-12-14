@@ -19,7 +19,7 @@
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
 
-访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板和可选的菜单栏图标只走已校验的桌面套接字。图标偏好为 `BlockIsleShowStatusItem`，默认关闭。`LaunchView.current` 仅在图标启用且 `BlockIsleOpenMenuOnly` 为真时返回 `.menu`，兼容 `BlockIsleOpenGlance`。仅菜单栏启动限同版已验证后台，首次显示窗口需重新核对后台身份和凭据。移除图标会清除仅菜单栏偏好。菜单每次展开只请求一次，收起时丢弃行和未完成的请求标识。可选 `countdowns` 按此快照的 `index` 关联最多 8 个实例，按 `sampledAtMs` 和剩余秒数计算预计本地时刻。访客页面不接收维护计划或下载信息。`desktop.glance` 的可选 `downloads` 读取同一时刻的传输中心快照，仅返回任务分类计数与合计速度。任一活跃任务还未取得速度样本时，速度为 `null`。该字段不得出现在访客响应中。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
+访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板和可选的菜单栏图标只走已校验的桌面套接字。图标偏好为 `BlockIsleShowStatusItem`，默认关闭。`LaunchView.current` 仅在图标启用且 `BlockIsleOpenMenuOnly` 为真时返回 `.menu`，兼容 `BlockIsleOpenGlance`。仅菜单栏启动和临时收起限同版已验证后台。临时收起由用户确认，先撤销旧页面回调，再释放 WebView，保留菜单读取能力。再次打开控制台需重新核对同一后台的身份和凭据，临时图标随窗口恢复移除，不改启动偏好。普通关闭和最小化保留编辑内容。移除图标会清除仅菜单栏偏好。菜单每次展开只请求一次，收起时丢弃行和未完成的请求标识。可选 `countdowns` 按此快照的 `index` 关联最多 8 个实例，按 `sampledAtMs` 和剩余秒数计算预计本地时刻。访客页面不接收维护计划或下载信息。`desktop.glance` 的可选 `downloads` 读取同一时刻的传输中心快照，仅返回任务分类计数与合计速度。任一活跃任务还未取得速度样本时，速度为 `null`。该字段不得出现在访客响应中。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
 
 ## 主要修改路径
 
@@ -29,6 +29,7 @@
 - [整合包并行](backend/sources/pack-window.mjs)最多借用第二个空闲文件名额，保留单个导入任务和提交点。改动时运行[整合包队列、失败与缓存测试](tests/sources/node/pack-parallel.test.mjs)和[停滞续传测试](tests/sources/node/stall-recovery.test.mjs)。验证额度等待与磁盘写入不计入断流，重试仍受原预算和哈希校验约束。
 - 下载任务由 `OperationService` 注册到 [TransferCenter](backend/sources/transfer-center.mjs)，[分段传输](backend/sources/range-transfer.mjs) 和 [断点存储](backend/sources/transfer-store.mjs) 处理文件。保留原 Operation 的取消、提交和授权边界。切勿把临时签名 URL、授权头或本地路径存进公开摘要。运行[下载测试与基准](docs/DOWNLOADS.md)时记录来源是否支持 Range。
 - [下载磁盘空间](backend/sources/range-space.mjs)按目标卷的可用块和所有同卷活跃分段下载的剩余字节估算。未获得可信采样时省略 `availableBytes`。仅全局管理员的断点列表返回该值，发布前复核会话。空间不足时要保留可信的旧检查点，切换完整响应、主动取消、校验失败时禁止复用错误数据。运行[写盘和恢复](tests/sources/node/range-space.test.mjs)、[断点权限](backend/tests/partials.test.js)和[断点面板](frontend/src/features/transfers/SavedPartials.test.tsx)测试。
+- 文件重试使用[统一的时间和次数限制](backend/sources/download-budget.mjs)。以单调时间计算剩余等待，暂停和重新排队不能缩短来源的 Retry-After。界面只使用服务器的任务快照，不在客户端重发操作。见[调度回归](tests/sources/node/retry-lane.test.mjs)和[浏览器回归](tests/ui/transfer-retry.mjs)。
 - [尾段调度](backend/sources/range-balance.mjs)先分配空闲连接，再在仅剩一条持续慢速的响应时考虑从已写入的偏移重连。限速和本地写盘不能当成网络降速。改动时运行[恢复测试](tests/sources/node/range-recovery.test.mjs)和[下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，同时检查请求区间、验证器、并发上限、收尾文件及摘要。
 - [组件更新](docs/API.md#检查已安装组件更新)仅由用户触发。后端 [updates.mjs](backend/components/updates.mjs) 复核安装记录与实际文件，前端 [updateReview.ts](frontend/src/features/components/updateReview.ts) 对齐检查结果与升级计划。保持权限、停服、锁内再次核对和原有升级方式兼容。测试入口见 [后端](backend/tests/component-updates.test.js) 与 [组件页](frontend/src/features/components/ComponentUpdates.test.tsx)。
 - [Fabric 检查](backend/components/fabric-audit.mjs) 只在用户发起时读取元数据。保持独立 worker 的大小、时限和并发限制，区分内嵌可选项、无法判断和已确认的问题。缺少前置只能在本地预填，搜索和安装都需要用户操作。
