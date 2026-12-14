@@ -1,6 +1,7 @@
 import { ERRORS } from '../core/errors.js';
 import { Bandwidth, validLimit } from './bandwidth.mjs';
 import { retryRemaining, waitForRetry } from './download-budget.mjs';
+import { segmentSnapshot } from './range-progress.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { PackWindow } from './pack-window.mjs';
 import { TransferStore } from './transfer-store.mjs';
@@ -61,6 +62,7 @@ class Task {
   #packWritten = 0;
   #lastSampleAttempt = 1;
   #pausedBytes = 0;
+  #pausedSegments;
 
   constructor(center, op) {
     this.center = center;
@@ -198,6 +200,8 @@ class Task {
     // on retry and remains populated after verification for legacy clients.
     const displayedBytes = window?.bytes ?? (state === 'paused' ? this.#pausedBytes : this.bytes);
     const running = !finished && !this.signal.aborted;
+    const segments = running && !window && (state === 'paused' ? this.#pausedSegments?.map(segment => ({ ...segment }))
+      : state === 'downloading' ? segmentSnapshot(this, displayedBytes) : null);
     const current = !running ? 0 : window?.received ?? (this.#packFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
     const packRate = (window || this.#packFileActive) && state === 'downloading' && running
       ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
@@ -213,6 +217,7 @@ class Task {
       ...(pack ? { pack: { ...pack, receivedBytes: pack.verifiedBytes + current,
         ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } } : {}),
       connections,
+      ...(segments && { segments }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
@@ -226,6 +231,7 @@ class Task {
     this.batchSession = this.pause ? batchSession : null;
     if (this.pause) {
       this.#pausedBytes = this.bytes;
+      this.#pausedSegments = segmentSnapshot(this, this.bytes, true);
       if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: { ...this.#pack } };
       this.resetTiming();
       // While parked for a cooldown there are no live streams. Keep the
@@ -233,6 +239,7 @@ class Task {
       if (!this.#cooling) this.round?.abort();
     } else {
       this.pausedWindow = null;
+      this.#pausedSegments = undefined;
       if (!this.#cooling && this.status !== 'waiting') this.status = 'queued';
       for (const wake of this.waiters) wake();
       this.waiters.clear();
@@ -350,6 +357,7 @@ class Task {
       }
     } finally {
       this.retryState = null;
+      this.#pausedSegments = undefined;
       this.status = 'processing';
       this.pause = false;
       this.batchSession = null;

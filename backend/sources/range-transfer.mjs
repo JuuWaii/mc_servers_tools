@@ -7,6 +7,7 @@ import { DownloadBudget, isTransientDownload, backoff, retryWindow } from './dow
 import { checkpointParts, lendTail, MAX_HANDOFFS, SlowTail, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 import { checkpointBytes, checkpointDescription, checkpointLibrary, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
+import { followSegments, forgetSegments } from './range-progress.mjs';
 import { reserveRangeSpace } from './range-space.mjs';
 
 const MiB = 1024 ** 2;
@@ -247,6 +248,7 @@ export async function downloadRanges(url, options, task) {
     let refusal;
     const workers = [];
     const owners = new Set();
+    const assigned = new Set();
     const { bandwidth } = task.center;
     let revision = bandwidth.revision;
     let recovery = lanes > 1 && !task.slowRestarts && !bandwidth.limitKiBps
@@ -260,7 +262,11 @@ export async function downloadRanges(url, options, task) {
       try {
         while (pending.length && !group.aborted) {
           const part = pending.shift();
-          const restart = await fetchPart(part, group, first, launchOthers, owners);
+          let restart;
+          assigned.add(part);
+          try {
+            restart = await fetchPart(part, group, first, launchOthers, owners);
+          } finally { assigned.delete(part); }
           if (restart && !group.aborted) {
             // The old response has drained, no other worker owns a hole.
             // Keep the same permit, cursor, If-Range and retry budget. Only
@@ -327,11 +333,15 @@ export async function downloadRanges(url, options, task) {
       catch (error) { cause ??= error; cancel.abort(); }
     }, 250) : null;
     try {
+      followSegments(task, parts, assigned);
       // The first response validates Range support before opening siblings.
       // A live iterator also drains workers appended by late handoffs.
       await worker(true);
       for (const work of workers) await work;
-    } finally { clearInterval(timer); }
+    } finally {
+      forgetSegments(task);
+      clearInterval(timer);
+    }
     if (refusal && (cause.code === 'RANGE_INVALID' || isTransientDownload(cause))) {
       if (cause.code === 'RANGE_INVALID') await resetToSerial();
       throw refusal;
