@@ -4,7 +4,7 @@ import { CheckError, checkPlayerMods, type ExpectedMod, type PlayerManifest } fr
 import { useFileDrop } from "../client-pack/fileDrop";
 import { droppedMods, pickedFolder } from "../player-check/folder";
 import { MAX_BATCH_BYTES, modrinthVersionPage } from "./engine";
-import { choose, planBatches, size } from "./selection";
+import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
   manifest: PlayerManifest;
@@ -13,7 +13,6 @@ interface Props {
   start: (groups: ExpectedMod[][]) => void;
 }
 
-const PAGE = 10;
 export function ChooseMods({ manifest, busy, select, start }: Props) {
   const { mods } = manifest;
   const [matched, setMatched] = useState<Set<string>>(new Set());

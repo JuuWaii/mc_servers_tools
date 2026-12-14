@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { IconCheck, IconDownload } from "../../components/icons";
+import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { modrinthVersionPage, type DownloadItem } from "./engine";
 import type { Run } from "./session";
-import { size } from "./selection";
+import { FILES_PER_PAGE as PAGE, size } from "./selection";
+import { duration, percentage } from "./meter";
 
 interface Props {
   run: Run;
@@ -15,6 +16,24 @@ const label: Record<DownloadItem["status"], string> = {
   queued: "等待", downloading: "正在下载", verifying: "校验中", verified: "校验通过", failed: "未通过",
 };
 
+const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted }: DownloadItem) {
+  const partial = bytes > 0 && (status === "queued" || status === "failed");
+  const inFlight = status === "downloading" || partial;
+  return <li className="pd-file">
+    <div>
+      <b>{mod.title}</b>
+      <small className={status === "verified" ? "pd-good" : ""}>
+        {status === "verified" && <IconCheck size={14} />}
+        {partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
+        {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
+        {restarted && !partial && !resumedBytes && " · 下载源返回完整文件，已从头接收"}
+      </small>
+      {error && <p className="pd-error">{error}</p>}
+    </div>
+    <a href={modrinthVersionPage(mod)} target="_blank" rel="noopener noreferrer" aria-label={mod.title + " 的 Modrinth 版本页"}>版本页 ↗</a>
+  </li>;
+});
+
 export function BatchView({ run: { batch, groups, index }, version, onBack, onNext }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes } = view;
@@ -22,15 +41,32 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   const [intent, setIntent] = useState<"next" | "back" | null>(null);
   const [problem, setProblem] = useState("");
   const [failuresOnly, setFailuresOnly] = useState(false);
+  const [page, setPage] = useState(0);
+  const [search, setSearch] = useState("");
   const anchor = useRef<HTMLAnchorElement>(null);
   const download = useRef("");
   const active = phase === "active", saving = phase === "saving";
   const complete = verified === items.length;
   const nextGroup = groups[index + 1];
   const missing = items.length - verified;
+  const { bytesPerSecond, secondsLeft } = view.reading;
+  const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
+  const transferring = active && items.some(row => row.status === "downloading");
   const state = saving ? "正在打包" : active ? "下载中" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
-  const visible = failuresOnly && failed ? items.filter(row => row.status === "failed") : items;
+  const query = search.trim().toLowerCase();
+  const filtered = failuresOnly && failed ? items.filter(row => row.status === "failed") : items;
+  const visible = query ? filtered.filter(({ mod }) =>
+    mod.title.toLowerCase().includes(query) || mod.project.toLowerCase().includes(query)) : filtered;
+  const pages = Math.ceil(visible.length / PAGE);
+  const current = Math.min(page, Math.max(0, pages - 1));
+  const receiving = items.findIndex(row => row.status === "downloading" || row.status === "verifying");
+  const target = Math.floor(receiving / PAGE);
+  function showPage(next: number) {
+    setPage(next);
+    setSearch("");
+    setFailuresOnly(false);
+  }
   const grouped = groups.length > 1;
   const prefix = "BlockIsle-mods-" + version.slice(0, 12);
   const name = prefix + (grouped ? "-" + String(index + 1).padStart(2, "0") : "") + (complete ? "" : "-partial") + ".zip";
@@ -61,7 +97,7 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   }
 
   function leave(action: "next" | "back") {
-    if (intent !== action && (verified > saved || (action === "next" && !complete))) {
+    if (intent !== action && (verified > saved || kept > 0 || (action === "next" && !complete))) {
       setIntent(action);
       return;
     }
@@ -73,9 +109,14 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
     <section className="pd-batch">
       <div className="pd-split">
         <h2 role="status">{grouped && `第 ${index + 1} / ${groups.length} 批 · `}{state}</h2>
-        <span className="pd-total">{size(receivedBytes)} / {size(totalBytes)}</span>
+        <span className="pd-total"><b>{percentage(receivedBytes, totalBytes)}</b> · {size(receivedBytes)} / {size(totalBytes)}</span>
       </div>
       <progress aria-label="本批已读取" max={totalBytes} value={receivedBytes} />
+      {active && <div className="pd-rate">
+        <b>{!transferring ? "等待校验" : bytesPerSecond === null ? "速度待测" : size(bytesPerSecond) + "/s"}</b>
+        {transferring && bytesPerSecond === 0 && <span>近 5 秒没有收到新数据</span>}
+        {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
+      </div>}
       <div className="pd-split">
         <p>已验证 <b>{verified} / {items.length}</b> · 失败 {failed}</p>
         <div className="pd-actions">
@@ -83,7 +124,7 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
           {!active && !complete && <button type="button" disabled={saving} onClick={() => {
             setIntent(null);
             setProblem("");
-            setFailuresOnly(false);
+            showPage(0);
             void batch.resume();
           }}>{phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
           {!active && verified > 0 && <button type="button" className="pd-primary" disabled={saving} onClick={() => void save()}>
@@ -93,29 +134,40 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
         </div>
       </div>
       {(view.issue || problem) && <p role="alert">{view.issue || problem}</p>}
-      {active || phase === "stopped" ? <p>暂停会保留已验证的文件。继续时，未完成的文件将从头下载。</p>
-        : !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
+      {active && <p>可暂停后在本页继续。刷新或关闭页面会清除进度。</p>}
+      {!active && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。继续时会尝试续传，下载源不支持时会重新下载。请保留本页。</p>}
+      {phase === "stopped" && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
+      {phase === "finished" && !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
       {saved > 0 && <p className="pd-saved" role="status">已请求保存 {saved} 个文件。请在浏览器下载列表确认保存成功。将 ZIP 解压到对应游戏实例，检查 <code>mods</code> 中是否有重复版本。</p>}
     </section>
     <div className="pd-split">
       <h2>文件详情</h2>
-      {failed > 0 && <button type="button" className="pd-quiet" onClick={() => setFailuresOnly(!failuresOnly)}>
+      {items.length > PAGE && <label className="pd-search"><IconSearch size={16} />
+        <input type="search" value={search} aria-label="搜索下载文件" placeholder="名称或项目编号" maxLength={200}
+          onChange={e => { setSearch(e.currentTarget.value); setPage(0); }} />
+      </label>}
+      {failed > 0 && <button type="button" className="pd-quiet" onClick={() => {
+        setFailuresOnly(!failuresOnly);
+        setPage(0);
+      }}>
         {failuresOnly ? "显示全部" : "只看失败"}</button>}
     </div>
-    <ul className="pd-list" aria-label="下载文件">
-      {visible.map(({ mod, status, bytes, error }) => <li key={mod.project} className="pd-file">
-        <div>
-          <b>{mod.title}</b>
-          <small className={status === "verified" ? "pd-good" : ""}>
-            {status === "verified" && <IconCheck size={14} />}{label[status]} · {status === "downloading" && size(bytes) + " / "}{size(mod.size)}
-          </small>
-          {error && <p className="pd-error">{error}</p>}
-        </div>
-        <a href={modrinthVersionPage(mod)} target="_blank" rel="noopener noreferrer" aria-label={mod.title + " 的 Modrinth 版本页"}>版本页 ↗</a>
-      </li>)}
+    {items.length > PAGE && <div className="pd-split pd-pages">
+      <div className="pd-actions">
+        {pages > 1 && <button disabled={!current} onClick={() => setPage(current - 1)}>上一页</button>}
+        <span>{pages > 1 ? `${current + 1} / ${pages} 页` : `${visible.length} 项`}</span>
+        {pages > 1 && <button disabled={current + 1 >= pages} onClick={() => setPage(current + 1)}>下一页</button>}
+      </div>
+      {active && target >= 0 && (current !== target || !!query || failuresOnly) &&
+        <button className="pd-quiet" onClick={() => showPage(target)}>定位下载中</button>}
+    </div>}
+    {!visible.length && <p role="status">未找到匹配项。搜索只影响列表，不改变本批下载或保存的文件。</p>}
+    <ul className="pd-list" aria-label="下载文件" hidden={!visible.length}>
+      {visible.slice(current * PAGE, (current + 1) * PAGE).map(row => <FileRow key={row.mod.project} {...row} />)}
     </ul>
     {!active && <div className="pd-exit">
       {intent && <div className="pd-warning" role="alert">
+        {kept > 0 && <p>离开本批会清除 {size(kept)} 未完成数据。</p>}
         {verified > saved && <p>还有 {verified - saved} 个已验证的文件未保存，离开本批后需要重新下载。</p>}
         {intent === "next" && !complete && <p>跳过 {missing} 个未完成的文件后，下一批不会包含它们。</p>}
         <div className="pd-actions">

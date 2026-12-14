@@ -1,6 +1,8 @@
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 import { MAX_BATCH_BYTES } from "./engine";
 
+export const FILES_PER_PAGE = 10;
+
 export function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KiB";

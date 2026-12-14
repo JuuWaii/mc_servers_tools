@@ -121,6 +121,74 @@ it("aborts in-flight downloads on pause or pagehide and never starts more via ef
   expect(screen.queryByText("public-3.jar")).toBeNull();
 });
 
+it.each([206, 200])("keeps a paused prefix on the page, handles a %i reply and verifies the full ZIP", async status => {
+  const file = row(1);
+  const offset = 256 * 1024;
+  const bytes = Buffer.alloc(offset * 2, 65);
+  bytes.fill(66, offset);
+  file.fileSize = bytes.length;
+  file.hashes = { sha1: createHash("sha1").update(bytes).digest("hex"), sha512: createHash("sha512").update(bytes).digest("hex") };
+  await load(pack([file]));
+  const headers = { "Content-Length": String(bytes.length), ETag: '"same"' };
+  const cors = (r: Response) => Object.defineProperties(r, { url: { value: source(1) }, type: { value: "cors" } });
+  const cancel = vi.fn();
+  let observed = false;
+  get.mockResolvedValueOnce(cors(new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(Uint8Array.from(bytes.subarray(0, offset))); },
+    pull() { observed = true; },
+    cancel,
+  }), { headers })));
+  press("下载并校验");
+  await waitFor(() => expect(observed).toBe(true));
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(screen.getByText("50%")).toBeVisible();
+  expect(screen.getByText(/已保留 256.0 KiB 未完成数据/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /保存.*ZIP/ })).toBeNull();
+  press("返回选择");
+  expect(screen.getByRole("alert")).toHaveTextContent("离开本批会清除 256.0 KiB");
+  press("留在本批");
+  expect(get).toHaveBeenCalledTimes(1);
+  const body = Uint8Array.from(status === 206 ? bytes.subarray(offset) : bytes);
+  get.mockResolvedValueOnce(cors(new Response(body, {
+    status, headers: status === 206 ? { ...headers, "Content-Length": String(body.length),
+      "Content-Range": `bytes ${offset}-${bytes.length - 1}/${bytes.length}` } : headers,
+  })));
+  press("继续下载");
+  await screen.findByText("全部通过校验");
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(new Headers(get.mock.calls[1]![1].headers).get("range")).toBe(`bytes=${offset}-`);
+  expect(screen.getByText(status === 206 ? /续传复用 256.0 KiB/ : /已从头接收/)).toBeVisible();
+  press("保存 1 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  const data = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(data).equals(storedArchive([[file.path, bytes]]))).toBe(true);
+});
+
+it("pages large batches and lets players find a download without submitting anything else", async () => {
+  const count = 21;
+  await load(pack(Array.from({ length: count }, (_, i) => row(i + 1))));
+  get.mockImplementation(() => new Promise(() => {}));
+  press("下载并校验");
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("list", { name: "下载文件" }).children).toHaveLength(10);
+  press("下一页");
+  expect(screen.getByRole("list", { name: "下载文件" })).toHaveTextContent("public-11.jar");
+  press("定位下载中");
+  expect(screen.getByRole("list", { name: "下载文件" })).toHaveTextContent("public-1.jar");
+  fireEvent.change(screen.getByLabelText("搜索下载文件"), { target: { value: "p0000021" } });
+  const files = screen.getByRole("list", { name: "下载文件" });
+  expect(files.children).toHaveLength(1);
+  expect(files).toHaveTextContent("public-21.jar");
+  fireEvent.change(screen.getByLabelText("搜索下载文件"), { target: { value: "missing.jar" } });
+  expect(screen.getByText(/搜索只影响列表/)).toBeVisible();
+  press("定位下载中");
+  expect(get).toHaveBeenCalledTimes(2);
+  press("暂停下载");
+  await screen.findByText("已暂停");
+});
+
 it("excludes oversized files and asks before advancing from a failed batch", async () => {
   await load(pack([row(1, "required", MAX_BATCH_BYTES + 1), row(2, "required", MAX_BATCH_BYTES), row(3)]));
   expect(screen.getByLabelText("public-1.jar")).toBeDisabled();
