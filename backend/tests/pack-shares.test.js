@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +18,7 @@ import { PackIssue } from '../runtime/client-pack/modrinth.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
+import { modrinthLoopback } from './fixtures/modrinth-loopback.js';
 
 const redeem = '/pack-shares/redeem';
 const remote = 'https://friend.example';
@@ -121,6 +122,106 @@ test('real reviewed export is frozen once and atomically redeemed without any cl
   assert.equal(services.audit.list().length, audits);
 });
 
+test('reference grant rechecks the manual JAR, public sources and identity, then freezes exactly the reviewed download', async t => {
+  const { call, url, services, tokenStore, bus, db } = await fixture(t);
+  const { id } = services.instanceService.create({
+    name: 'PRIVATE-MANUAL', core: 'forge', loaderVersion: '54.0.1', mcVersion: '1.21.4', port: 36003,
+  });
+  const dir = join(services.instances.get(id).rootDir, 'mods');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'PRIVATE-RENAMED.jar');
+  const bytes = Buffer.from('PRIVATE-MANUAL-BYTES');
+  await writeFile(file, bytes);
+  const jar = { filename: 'public.jar', size: bytes.length, url: 'https://cdn.modrinth.com/data/Project1/versions/Version1/public.jar',
+    hashes: { sha512: createHash('sha512').update(bytes).digest('hex'), sha1: createHash('sha1').update(bytes).digest('hex') } };
+  const version = { id: 'Version1', project_id: 'Project1', status: 'listed', files: [jar],
+    loaders: ['forge'], game_versions: ['1.21.4'], dependencies: [] };
+  const project = { id: 'Project1', status: 'approved', project_type: 'mod', title: 'Public Mod',
+    license: { id: 'MIT' }, client_side: 'required', server_side: 'optional' };
+  const versions = ['Unused99', version.id];
+  let onProject;
+  const requests = await modrinthLoopback(t, (req, res) => {
+    if (req.url.startsWith('/v2/versions?')) {
+      return res.end(JSON.stringify([version, { id: 'Unused99', files: [] }]));
+    }
+    onProject?.();
+    res.end(JSON.stringify([project]));
+  });
+  const path = shares(id);
+  const exportPath = '/instances/' + id + '/client-pack/reference';
+  const events = bus.seq;
+  const audits = services.audit.list().length;
+  const preview = await call(exportPath, post({ versions }, admin));
+  assert.equal(preview.referenceMatches, 1);
+  const versionId = preview.versionId;
+  const tag = '"' + versionId + '"';
+  const original = await fetch(url(exportPath + '/download'), post({ versions }, { ...admin, 'if-match': tag }));
+  assert.equal(original.status, 200);
+  const local = Buffer.from(await original.arrayBuffer());
+  const body = { versionId, confirm: true, versions };
+  const issue = status => call(path + '/reference', post(body, { ...admin, 'x-request-id': 'Unused99' }), status);
+  assert.equal(requests.length, 4);
+  await call(path, post({ versionId, confirm: true }, admin), 409);
+  assert.equal(requests.length, 4);
+
+  // Changed client requirement changes the exact player manifest. Reject the
+  // stale confirmation even though the JAR itself is the same.
+  project.client_side = 'optional';
+  const stale = await issue(409);
+  assert.doesNotMatch(JSON.stringify(stale), /Unused99|Version1|PRIVATE|BP1-/);
+  project.client_side = 'required';
+  project.license.id = 'unknown';
+  assert.doesNotMatch(JSON.stringify(await issue(409)), /Public Mod|Unused99|Version1|PRIVATE/);
+  project.license.id = 'MIT';
+  const verify = tokenStore.verify.bind(tokenStore);
+  for (const change of [{ sessionId: 'different' }, { actor: 'another-account' }, { instanceIds: [id] }, null]) {
+    onProject = () => {
+      tokenStore.verify = header => change && { ...verify(header), ...change };
+    };
+    await issue(change ? 403 : 401);
+    tokenStore.verify = verify;
+  }
+  onProject = () => db.prepare('UPDATE instance SET created_at_ms=created_at_ms+1 WHERE id=?').run(id);
+  await issue(409);
+  onProject = undefined;
+  await writeFile(file, 'PRIVATE-CHANGED');
+  assert.doesNotMatch(JSON.stringify(await issue(409)), /Unused99|Version1|PRIVATE/);
+  assert.deepEqual(await call(path), { items: [] });
+  await writeFile(file, bytes);
+
+  const before = requests.length;
+  const grant = await issue(201);
+  assert.equal(requests.length, before + 2);
+  const { item, code } = grant;
+  assert.deepEqual(Object.keys(grant).sort(), ['code', 'item']);
+  assert.match(code, /^BP1(?:-[0-9A-F]{4}){6}$/);
+  assert.deepEqual(item, { id: item.id, versionId, createdAtMs: item.createdAtMs,
+    expiresAtMs: item.createdAtMs + ttl, size: local.length, sha256: sha(local) });
+  assert.deepEqual(await call(path), { items: [item] });
+  for (const options of requests) {
+    assert.equal(options.hostname, 'api.modrinth.com');
+    assert.equal(options.method, 'GET');
+    assert.ok(['/v2/versions?ids=%5B%22Unused99%22%2C%22Version1%22%5D',
+      '/v2/projects?ids=%5B%22Project1%22%5D'].includes(options.path));
+    for (const secret of [id, admin.authorization, dir, 'PRIVATE', jar.hashes.sha1, jar.hashes.sha512, versionId]) {
+      assert.ok(!JSON.stringify(options).includes(secret));
+    }
+  }
+  await writeFile(file, 'PRIVATE-AFTER-GRANT');
+  await call(redeem, post({ code, versions }), 404);
+  const claimed = await fetch(url(redeem), post({ code }));
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.headers.get('etag'), tag);
+  assert.equal(claimed.headers.get('x-blockisle-sha256'), item.sha256);
+  assert.deepEqual(Buffer.from(await claimed.arrayBuffer()), local);
+  assert.ok(!local.includes('Unused99') && !local.includes('PRIVATE') && !local.includes(id));
+  await call(redeem, post({ code }), 404);
+  assert.deepEqual(await call(path), { items: [] });
+  assert.equal(requests.length, before + 2);
+  assert.equal(bus.seq, events);
+  assert.equal(services.audit.list().length, audits);
+});
+
 test('authenticated creation distinguishes temporary checks without publishing or replaying a share', async t => {
   const { preview, path, call, services, a } = await fixture(t);
   const { versionId } = await preview();
@@ -192,11 +293,18 @@ test('only the direct local static administrator can manage; remote opt-in opens
   const grant = await f.issue();
   const { versionId, id } = grant.item;
   const body = { versionId, confirm: true };
-  assert.equal((await call('/meta')).canManagePackShares, true);
+  const meta = await call('/meta');
+  assert.equal(meta.canManagePackShares, true);
+  assert.equal(meta.capabilities.clientPackReferenceShare, true);
+  const reference = path + '/reference';
+  const supplemented = { ...body, versions: ['Version1'] };
   const denied = async headers => {
-    assert.ok(!Object.hasOwn(await call('/meta', { headers }), 'canManagePackShares'));
+    const meta = await call('/meta', { headers });
+    assert.ok(!Object.hasOwn(meta, 'canManagePackShares'));
+    assert.ok(!Object.hasOwn(meta.capabilities, 'clientPackReferenceShare'));
     await call(path, { headers }, 403);
     await call(path, post(body, headers), 403);
+    await call(reference, post(supplemented, headers), 403);
     await call(path + '/' + id, { method: 'DELETE', headers }, 403);
   };
   for (const scopes of [['read', 'operate', 'admin'], ['read']]) {
@@ -209,8 +317,10 @@ test('only the direct local static administrator can manage; remote opt-in opens
   for (const extra of [{ origin: remote }, { forwarded: 'for=127.0.0.1' }, { via: 'proxy' },
     { 'x-forwarded-host': 'localhost' }, { 'x-real-ip': '127.0.0.1' }]) await denied({ ...admin, ...extra });
   await call(path, post(body), 401);
+  await call(reference, post(supplemented), 401);
   const options = { method: 'OPTIONS', headers: { origin: remote, 'access-control-request-method': 'POST' } };
   await call(path, options, 403);
+  await call(reference, options, 403);
   const preflight = await fetch(f.url(redeem), options);
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-headers'), 'content-type');
@@ -224,6 +334,57 @@ test('only the direct local static administrator can manage; remote opt-in opens
   assert.equal(ok.status, 200);
   assert.equal(ok.headers.get('access-control-allow-origin'), remote);
   assert.equal(sha(Buffer.from(await ok.arrayBuffer())), grant.item.sha256);
+});
+
+test('only reference creation accepts up to 512 explicit public IDs and an 8 KiB body; grants share revocation and expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { path, call, preview, url, config } = await fixture(t);
+  const reference = path + '/reference';
+  const { versionId } = await preview();
+  const ordinary = { confirm: true, versionId };
+  const body = { ...ordinary, versions: ['Version1'] };
+  const versions = Array.from({ length: 512 }, (_, i) => String(i).padStart(8, '0'));
+  const padded = (input, size, headers = admin) => ({ ...post(input, headers), body: JSON.stringify(input).padEnd(size) });
+  await call(path, post(body, admin), 400);
+  await call(path, padded(ordinary, 513), 413);
+  await call(redeem, padded({ code: 'anything' }, 513, {}), 413);
+  for (const method of ['GET', 'DELETE', 'PUT']) await call(reference, { headers: admin, method }, 405);
+  await call(reference + '?versions=Version1', post(body, admin), 400);
+  await call(reference + '/', post(body, admin), 404);
+  for (const extra of [{ cookie: 'a=b' }, { range: 'bytes=1-' }, { 'content-type': 'text/plain' },
+    { 'content-encoding': 'gzip' }]) await call(reference, post(body, { ...admin, ...extra }), 400);
+  for (const bad of [null, [], ordinary, { ...body, confirm: 1 }, { ...body, versionId: 'wrong' },
+    { ...body, archive: 'PRIVATE' }, { versions, confirm: true }, { versions, versionId },
+    ...[null, [], 'Version1', ['Version1', 'Version1'], [...versions, 'Version1'],
+      ['../token'], ['Version_'], ['Version1\n'], ['版本000000'], [12345678], [['Version1']]]
+      .map(versions => ({ ...body, versions }))]) {
+    const { error } = await call(reference, post(bad, admin), 400);
+    assert.doesNotMatch(JSON.stringify(error), /PRIVATE|Version1|token/i);
+  }
+  await call(reference, padded(body, 8193), 413);
+  const req = request(url(reference), { method: 'POST', headers: post(body, admin).headers });
+  const done = once(req, 'response');
+  req.write(JSON.stringify(body));
+  req.end(' '.repeat(8192));
+  const [res] = await done;
+  res.resume();
+  assert.equal(res.statusCode, 413);
+  assert.deepEqual(await call(path), { items: [] });
+
+  // A pack without manual mods has zero matches. The explicit input remains
+  // valid, even at the limit, without having to look up unrelated versions.
+  const grant = await call(reference, padded({ ...ordinary, versions }, 8192), 201);
+  assert.equal(grant.item.versionId, versionId);
+  assert.equal(grant.item.expiresAtMs - grant.item.createdAtMs, ttl);
+  assert.deepEqual(await call(path), { items: [grant.item] });
+  assert.deepEqual(await call(path + '/' + grant.item.id, { method: 'DELETE', headers: admin }), { revoked: true });
+  await call(redeem, post({ code: grant.code }), 404);
+  const another = await call(reference, post(body, admin), 201);
+  t.mock.timers.tick(ttl);
+  await call(redeem, post({ code: another.code }), 404);
+  assert.deepEqual(await call(path), { items: [] });
+  config.limits.maxBodyBytes = 1024;
+  await call(reference, padded(body, 1025), 413);
 });
 
 test('noncanonical requests, ambiguous headers and credentials cannot spend a code or submit an upload', async t => {
@@ -381,20 +542,19 @@ test('disconnect cancels preparation, drops an undelivered code and never reopen
   const row = { id: randomUUID(), createdAtMs: 1 };
   const path = '/api/v1' + shares(row.id);
   const versionId = 'a'.repeat(64);
-  const started = Promise.withResolvers();
   const prepared = { preview: { ready: true, versionId }, archive: Buffer.alloc(4 * 1024 ** 2) };
-  let interrupted = false;
-  let delay = true;
+  let started;
+  let interrupted = 0;
   const routes = createPackShareRoutes({
     config: { limits: {} },
     services: { instances: { get: () => row } },
     tokenStore: { hasScope: () => true, staticStore: { verify: () => true } },
     authenticate: () => ({ clientName: 'static-local', instanceIds: null, expiresAtMs: null, sessionId: 'admin' }),
-    loadClientPacks: async () => async (_, signal) => {
-      if (delay) {
-        started.resolve();
+    loadClientPacks: async () => async (_, signal, versions) => {
+      if (started) {
+        started.resolve(versions);
         await once(signal, 'abort');
-        interrupted = true;
+        interrupted++;
       }
       return prepared;
     },
@@ -410,14 +570,21 @@ test('disconnect cancels preparation, drops an undelivered code and never reopen
   };
   const list = () => request(new EventEmitter());
   const body = { versionId, confirm: true };
-  const closed = new EventEmitter();
-  const pending = request(closed, body);
-  await started.promise;
-  closed.destroyed = true;
-  closed.emit('close');
-  await assert.rejects(pending, { status: 403 });
-  assert.ok(interrupted);
-  delay = false;
+  const reference = { ...body, versions: ['Version1'] };
+  for (const input of [body, reference]) {
+    started = Promise.withResolvers();
+    const closed = new EventEmitter();
+    const pending = request(closed, input, input.versions ? path + '/reference' : path);
+    assert.deepEqual(await started.promise, input.versions);
+    closed.destroyed = true;
+    closed.emit('close');
+    await assert.rejects(pending, { status: 403 });
+  }
+  assert.equal(interrupted, 2);
+  started = undefined;
+  // A legacy verifier which ignored the extra argument cannot issue a grant.
+  await assert.rejects(request(new EventEmitter(), reference, path + '/reference'), { status: 409 });
+  assert.deepEqual(await list(), { items: [] });
   const lost = new EventEmitter();
   const missing = await request(lost, body);
   lost.emit('close');

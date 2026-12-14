@@ -273,6 +273,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       if (kitChecker) meta.capabilities.clientPackKit = true;
       if (services.instances?.get && config.dataDir) meta.capabilities.clientPackReference = true;
+      const canManagePackShares = services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore);
+      if (canManagePackShares) meta.capabilities.clientPackReferenceShare = true;
       if (services.processManager?.canPreviewMemory && canReadMemoryPreview(session) && !services.isClosing?.()) {
         meta.capabilities.memoryPreview = true;
       }
@@ -285,8 +287,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         canOperateInstances: tokenStore.hasScope(session, 'operate'),
         canDeleteInstance: tokenStore.hasScope(session, 'admin'),
         canManageWatch: canManageWatch(req, session, tokenStore, services),
-        ...(services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore)
-          ? { canManagePackShares: true } : {}),
+        ...(canManagePackShares ? { canManagePackShares: true } : {}),
         canRenameInstance: Boolean(services.instanceLocks && services.instanceService?.rename)
           && tokenStore.hasScope(session, 'operate'),
         localSession: session.clientName === 'static-local' && session.expiresAtMs === null

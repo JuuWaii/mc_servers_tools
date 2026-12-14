@@ -4,7 +4,7 @@ import { assertGuestTransport, isLocalStaticAdmin, readGuestJson } from './watch
 import { PackShares } from './pack-shares.js';
 
 const REDEEM = '/api/v1/pack-shares/redeem';
-const MANAGEMENT = /^\/api\/v1\/instances\/([^/]+)\/pack-shares(?:\/([a-f0-9]{32}))?$/;
+const MANAGEMENT = /^\/api\/v1\/instances\/([^/]+)\/pack-shares(?:\/(reference|[a-f0-9]{32}))?$/;
 
 function transport(req, pathname, config, guest) {
   if (req.url !== pathname) throw ERRORS.BAD_REQUEST('分享接口不接受查询参数或路径改写。');
@@ -68,12 +68,13 @@ export function createPackShareRoutes({ config, services, tokenStore, authentica
       }
       transport(req, pathname, config, guest);
     };
-    const read = () => readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 512, 512));
-    const admin = () => {
+    const read = (limit = 512) => readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? limit, limit));
+    const admin = expected => {
       check();
       const session = authenticate(req);
       if (!isLocalStaticAdmin(req, session, tokenStore)) throw ERRORS.FORBIDDEN('仅本机管理员可管理客户端包分享。');
-      return session.sessionId;
+      if (expected && (session.sessionId !== expected.sessionId || session.actor !== expected.actor)) throw ERRORS.FORBIDDEN();
+      return { sessionId: session.sessionId, actor: session.actor };
     };
     try {
       if (guest) {
@@ -91,29 +92,49 @@ export function createPackShareRoutes({ config, services, tokenStore, authentica
       }
       const match = MANAGEMENT.exec(pathname);
       if (!match || !isUuid(match[1]) || match[1] !== match[1].toLowerCase()) throw ERRORS.NOT_FOUND();
-      const [, instanceId, id] = match;
+      const [, instanceId, action] = match;
+      const reference = action === 'reference';
       const actor = admin();
-      if (id) {
+      if (action && !reference) {
         if (req.method !== 'DELETE') throw ERRORS.METHOD_NOT_ALLOWED();
-        return send(200, store.revoke(instanceId, id));
+        return send(200, store.revoke(instanceId, action));
       }
-      if (req.method === 'GET') return send(200, store.list(instanceId));
+      if (!action && req.method === 'GET') return send(200, store.list(instanceId));
       if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
       const target = store.target(instanceId);
-      const body = await read();
-      if (admin() !== actor) throw ERRORS.FORBIDDEN();
-      const plan = store.plan(instanceId, body);
+      let confirmation = await read(reference ? 8192 : 512);
+      let referenceVersions;
+      if (reference) {
+        const { validReferenceVersions } = await import('../runtime/client-pack/modrinth.js');
+        // Only the live verifier needs these IDs. All other keys must still
+        // pass the original, strict two-field confirmation check.
+        const { versions, ...rest } = confirmation;
+        if (!Object.hasOwn(confirmation, 'versions') || !validReferenceVersions(versions)) {
+          throw ERRORS.BAD_REQUEST('请提交 1 至 512 个不重复的 Modrinth 版本编号，每个编号为 8 位英文字母或数字。');
+        }
+        referenceVersions = versions;
+        confirmation = rest;
+      }
+      admin(actor);
+      const plan = store.plan(instanceId, confirmation);
       if (plan.createdAtMs !== target.createdAtMs) throw ERRORS.CONFLICT('实例已变更，请重新检查。');
       const prepare = await loadClientPacks();
-      if (admin() !== actor) throw ERRORS.FORBIDDEN();
+      admin(actor);
       if (store.target(instanceId).createdAtMs !== plan.createdAtMs) throw ERRORS.CONFLICT('实例已变更，请重新检查。');
       const abort = new AbortController();
       const disconnect = () => abort.abort();
       res.once('close', disconnect);
       try {
-        const prepared = await prepare(instanceId, abort.signal);
+        const prepared = await prepare(instanceId, abort.signal, referenceVersions);
         // No await between the final identity checks, capacity check and publication.
-        if (admin() !== actor) throw ERRORS.FORBIDDEN();
+        if (abort.signal.aborted) throw ERRORS.FORBIDDEN();
+        admin(actor);
+        if (reference && prepared.preview?.ready === true) {
+          const count = prepared.preview.referenceMatches;
+          if (!Number.isSafeInteger(count) || count < 0 || count > referenceVersions.length) {
+            throw ERRORS.CONFLICT('无法确认补充编号的核对结果，请重新检查后再分享。');
+          }
+        }
         sendGrant(res, send, store, instanceId, store.issue(plan, prepared));
       } finally {
         res.off('close', disconnect);

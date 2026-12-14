@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import dns from 'node:dns/promises';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { createServer, request } from 'node:http';
-import https from 'node:https';
-import { syncBuiltinESMExports } from 'node:module';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,6 +12,7 @@ import { listEntries, readEntryBuffer } from '../imports/zip.mjs';
 import { clientArchive } from '../runtime/client-pack/archive.js';
 import { playerKit } from '../runtime/client-pack/kit.js';
 import { createApp } from '../server/app.js';
+import { modrinthLoopback } from './fixtures/modrinth-loopback.js';
 
 const sha = (data, format = 'hex') => createHash('sha256').update(data).digest(format);
 const htmlName = 'BlockIsle-Check.html';
@@ -173,24 +171,8 @@ test('real HTTP reference preview, kit and download re-read official records, se
     loaders: ['forge'], game_versions: ['1.21.4'], dependencies: [] };
   const project = { id: 'Project1', status: 'approved', project_type: 'mod', title: 'Public Mod',
     license: { id: 'MIT' }, client_side: 'required', server_side: 'optional' };
-  // Keep the production lookup, response limits and policy; route only the
-  // final transport into this test's loopback server, with no external DNS.
-  const requests = [];
-  const upstream = createServer((req, res) => {
+  const requests = await modrinthLoopback(t, (req, res) => {
     res.end(JSON.stringify([req.url.startsWith('/v2/versions?') ? version : project]));
-  });
-  upstream.listen(0, '127.0.0.1');
-  await once(upstream, 'listening');
-  const resolve = t.mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
-  syncBuiltinESMExports();
-  t.after(() => {
-    resolve.mock.restore();
-    syncBuiltinESMExports();
-    return new Promise(done => upstream.close(done));
-  });
-  t.mock.method(https, 'request', (options, cb) => {
-    requests.push(options);
-    return request({ ...options, protocol: 'http:', hostname: '127.0.0.1', port: upstream.address().port }, cb);
   });
   assert.equal((await (await f.get('')).json()).code, 'SOURCE');
   assert.equal((await f.get('/download')).status, 409);
