@@ -191,6 +191,12 @@ arm64 应用输出为 `desktop/shell/.build/BlockIsle.app`。将 `MC001_PACKAGE_
 - `backend/runtime/maintenance-countdown.js` 管理本进程内的计划。以服务器时间为准，后台停止不补跑。涉及身份、维护锁、回执或正常退出时，请保留[到期检查](docs/API.md#延时正常停服与重启)。状态查询和撤销与单个实例、单个计划绑定。
 - 运行 `node --test backend/tests/maintenance-countdown.test.js` 和 `npm --prefix frontend test -- src/api/maintenance.contract.test.ts src/features/instances/InstanceActions`。实机验证应使用隔离服务器，在倒计时时关闭浏览器，检查游戏通知、新旧进程切换、保存和失效请求。
 
+## 多服内存预演
+
+- 入口由 `meta.capabilities.memoryPreview` 控制。全局 `admin` 和 `read` 才能使用 [POST /api/v1/memory/preview](docs/API.md)。按顺序提交 1 到 16 个不同的实例 ID，一次采样，结果不可用于实际启动授权。
+- [InstanceMemory](backend/runtime/instance-memory.js) 与启动检查共用内存计算。已占用或缺少 Java 的项目跳过，只有符合预算的项目扣减余额。均衡建议独立计算。不得借用预留、排队启动、保存设置或回传本地路径。
+- [预演页面](frontend/src/features/instances/MemoryPlanner.tsx) 仅在显式操作时发送请求。只在当前会话保留顺序，选择或状态变化时撤销旧请求。变更时同时运行 [接口测试](backend/tests/memory-preview.test.js)、[预算测试](backend/tests/instance-memory.test.js) 和 [前端测试](frontend/src/features/instances/MemoryPlanner.test.tsx)。
+
 ## 实例首启与运行状态
 
 概览与启动弹窗通过 `useStartupCheck` 共享当前实例的 `startup-eligibility`。检查仅表示前置条件，提交前必须再次读取并比对核心凭证和指纹。启动时后端再次核验文件与 EULA。端口配置检查涵盖 1–65535，自动分配仍使用高端口。实例操作、删除和本机会话分别读取 `meta.canOperateInstances`、`canDeleteInstance` 和 `localSession`。地址复制还要求页面来自回环主机且 `port-status` 证明本实例拥有该监听端口。旧后端没有这些证据时不展示可复制地址。
