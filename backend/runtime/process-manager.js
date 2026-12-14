@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ApiError, ERRORS } from '../core/errors.js';
-import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
+import { assertNativeJavaBinding, buildJavaEnv, javaRebindIssue } from './java.js';
 import { InstanceMemory } from './instance-memory.js';
 import { LogBuffer, LogLineFramer } from './log-buffer.js';
 import { diagnoseExit } from './exit-diagnosis.js';
@@ -508,6 +508,26 @@ export class ProcessManager {
     const instance = this.instances.get(instanceId);
     if (!instance || instance.deletedAtMs !== null) throw ERRORS.INSTANCE_NOT_FOUND();
     return this.memory.inspect(instance, this.bindings.activeForInstance(instanceId));
+  }
+
+  get canPreviewMemory() {
+    return typeof this.memory?.preview === 'function' && typeof this.instances?.get === 'function' &&
+      typeof this.bindings?.activeForInstance === 'function' && typeof this.db?.prepare === 'function';
+  }
+
+  previewMemory(instanceIds) {
+    // Read lock evidence only. Starting the real admission path (even just
+    // reconciliation) could clear stale rows or change an instance's state.
+    const held = this.db.prepare(`SELECT 1 FROM instance_lock WHERE instance_id=? AND owner_pid IS NOT NULL
+      UNION ALL SELECT 1 FROM instance_operation_lock WHERE instance_id=? AND purpose='start' LIMIT 1`);
+    const selection = instanceIds.map(id => {
+      const instance = this.instances.get(id);
+      if (!instance || instance.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
+      const busy = this.children.has(id) || Boolean(held.get(id, id));
+      const binding = !busy && instance.state === 'stopped' ? this.bindings.activeForInstance(id) : null;
+      return { instance, busy, binding: javaRebindIssue(binding) ? null : binding };
+    });
+    return this.memory.preview(selection);
   }
 
   async updateMemory(instanceId, input) {

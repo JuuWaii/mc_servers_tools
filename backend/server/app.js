@@ -18,7 +18,7 @@ import { buildMigrationPublicationStatus } from '../runtime/migration-publicatio
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
 import { numberWaitingTransfers, prioritizeTransfer } from '../sources/operations.mjs';
-import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin } from '../auth/watch-routes.js';
+import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin, readGuestJson } from '../auth/watch-routes.js';
 import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
@@ -218,6 +218,29 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
     const session = authenticate(req, res);
     const parts = url.pathname.split('/').filter(Boolean); // api, v1, ...
+    if (url.pathname === '/api/v1/memory/preview') {
+      const manager = services.processManager;
+      const authorize = current => {
+        if (current.sessionId !== session.sessionId || !canReadMemoryPreview(current)) throw ERRORS.FORBIDDEN();
+        if (!manager?.canPreviewMemory || manager !== services.processManager || services.isClosing?.()) {
+          throw ERRORS.NOT_IMPLEMENTED();
+        }
+      };
+      authorize(session);
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (req.url !== url.pathname || req.headers['content-encoding'] !== undefined) throw ERRORS.BAD_REQUEST();
+      const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 2048, 2048));
+      const ids = body.instanceIds;
+      if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'instanceIds') ||
+          !Array.isArray(ids) || ids.length < 1 || ids.length > 16 ||
+          !ids.every(id => isUuid(id) && id === id.toLowerCase()) || new Set(ids).size !== ids.length) {
+        throw ERRORS.BAD_REQUEST('请按预演顺序选择 1 到 16 个不同的实例。');
+      }
+      authorize(authenticate(req));
+      const preview = manager.previewMemory(ids);
+      authorize(authenticate(req));
+      return sendJson(res, 200, preview, requestId);
+    }
     if (parts[2] === 'instances' && parts[4] === 'join-check') {
       // Reject other transports and credentials before looking up an instance.
       const manager = services.processManager;
@@ -249,6 +272,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       if (kitChecker) meta.capabilities.clientPackKit = true;
+      if (services.processManager?.canPreviewMemory && canReadMemoryPreview(session) && !services.isClosing?.()) {
+        meta.capabilities.memoryPreview = true;
+      }
       if (typeof services.processManager?.joinCheck === 'function' && isLocalStaticAdmin(req, session, tokenStore)) {
         meta.capabilities.joinCheck = true;
       }
@@ -1334,6 +1360,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   function requireCloneAccess(session) {
     for (const scope of ['read', 'operate', 'admin']) requireScope(session, scope);
     if (session.instanceIds !== null) throw ERRORS.FORBIDDEN('限定会话无法克隆实例');
+  }
+
+  function canReadMemoryPreview(session) {
+    return session.instanceIds === null && tokenStore.hasScope(session, 'read') && tokenStore.hasScope(session, 'admin');
   }
 
   function requireScope(session, scope) {

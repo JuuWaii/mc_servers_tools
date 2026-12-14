@@ -335,6 +335,7 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | GET | `/api/v1/instances/{id}/metrics` | read | 玩家数来自当前受管 JVM 的回环 Minecraft Status，每实例最多每 10 秒采集一次。未取得数据时返回空值和原因。TPS/MSPT 仍按数据来源分别报告。 |
 | GET | `/api/v1/instances/{id}/memory` | read + 实例 ACL | 返回已保存模式、自动建议、当前预算与缺口估算、下次启动堆、当前进程启动堆和 RSS 采样。 |
 | PUT | `/api/v1/instances/{id}/memory` | operate + 实例 ACL | 提交 `{mode:"auto"}` 或 `{mode:"manual",initialMiB,maxMiB}`，保存后在下次启动或正常重启时生效。 |
+| POST | `/api/v1/memory/preview` | 全局 read + admin | 提交 `{"instanceIds":["…","…"]}`，按选择顺序预演各实例的启动内存，并提供独立的均衡分配参考。 |
 | GET | `/api/v1/instances/{id}/files?path=` | read | 沙箱内的目录条目和 `editable` 标记。根目录的 `parent` 为 `null`，一级目录的 `parent` 为空字符串。 |
 | GET | `/api/v1/instances/{id}/config?path=` 或 `/api/v1/instances/{id}/files/content?path=` | read | 返回相对路径、格式、脱敏文本、`etag`、`redactedKeys` 和 `errors`。 |
 | PUT | `/api/v1/instances/{id}/config?path=` 或 `/api/v1/instances/{id}/files/content?path=` | operate | 请求正文为 `{content}`，带 `If-Match`。语法校验和敏感值还原通过后原子保存。 |
@@ -355,6 +356,25 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | `shortfallMiB` | 当前缺口，等于 `max(0, requestedMiB - budget.budgetMiB)`。 |
 
 例如，NeoForge 自动模式最低堆为 1536 MiB，启动总需求为 2240 MiB。若预算为 2239 MiB，缺口为 1 MiB，手动堆最多可设 1535 MiB。手动上限只反映预算，过小的堆可能无法运行整合包。运行中实例的估算会计入本实例已核实、停服后可回收的 RSS。释放内存后可重新读取预算，缺口为零也不保证稍后能启动。
+
+**多服内存预演**
+
+仅当 `meta.capabilities.memoryPreview === true` 时可用。会话须同时有 `read`、`admin`，且 `instanceIds === null`。请求使用 `application/json`，只接受 1 到 16 个不重复的小写实例 UUID，不接受查询参数、外部负载或自填预算。格式错误返回 400，超过 2 KiB 返回 413。未认证返回 401，权限不足返回 403。任一实例已删除或不存在时整批返回 `404 INSTANCE_NOT_FOUND`，请刷新列表后重新选择。
+
+成功返回 200 和 `{sampledAtMs,budget,items,remainingMiB,balanced}`。后端只采样一次，`sampledAtMs` 为 Unix 毫秒，内存容量均以 MiB 计。预演只读，不启动进程、不预占内存、不改设置，也不检查协议、核心和端口等其他启动条件。
+
+| 字段 | 含义 |
+| --- | --- |
+| `budget` | `budgetMiB` 是初始可用量，已考虑系统预留 `systemReserveMiB` 和现有进程、在途启动等承诺量 `otherCommittedMiB`。同一实例重启只计较大的一份。 |
+| `items[]` | 按请求顺序返回 `instanceId`、已保存的 `mode`（`auto` 或 `manual`）、`status`、本项之前的 `budgetMiB` 和之后的 `remainingMiB`。 |
+| `items[].status` | 只有 `fits` 扣减本项需求。`insufficient-memory` 保留预算供后续实例使用。`java-binding` 表示缺少绑定或需要重新绑定，`not-stopped` 表示状态或进程、启动锁、预留记录无法确认已停服。后两类跳过，以下六项均为 `null`。 |
+| `initialMiB`、`maxMiB`、`nativeMiB` | 初始堆、最大堆、堆外预留。手动模式保留实际设置，自动模式按该步预算计算，自动档放不下时列出最低档。 |
+| `requestedMiB`、`shortfallMiB`、`minimumRequiredMiB` | 本项总需求、按本项之前余额计算的缺口、自动模式最低总需求。 |
+| 顶层 `remainingMiB` | 按当前设置依次扣减能放下的实例后的余额。各项缺口不可相加。 |
+
+`balanced` 从初始预算独立计算，`count` 只统计可估算的实例，含手动和顺序预演中预算不足的实例。`minimumRequiredMiB` 为这些实例的自动最低总需求，`shortfallMiB` 为整体最低缺口。若缺口大于零或没有可估算实例，返回 `items: []` 和 `remainingMiB: null`。否则先满足各自最低档，再按选择顺序轮流将最大堆增加 64 MiB，同时计入相应的堆外增量，直至余额不足或各自达到推荐上限。`balanced.items[]` 包含 `instanceId`、`initialMiB`、`maxMiB`、`nativeMiB`、`requestedMiB`，`balanced.remainingMiB` 为该方案的余额。这些值仅供调整参考，实际启动仍使用已保存设置并重新采样。
+
+例如两台使用自动模式的 Forge 和 NeoForge 各需至少 2240 MiB。初始可用 4479 MiB 时，第一台放得下，第二台差 1 MiB。顺序预演结余为 2239 MiB，均衡预览的整体最低缺口为 1 MiB，暂不列出分配建议。
 
 `meta.capabilities.serverProperties` 声明可视化属性能力。行号和英文键与 ETag 一同确定更新目标，普通重复键按文件中的行分别显示，旧值无需重写。变更经服务器校验，支持保持注释、未修改行的原始转义和换行。端口同步使用当前实例已分配的端口，创建文件时按同一分配写入。
 

@@ -186,3 +186,101 @@ test('a verified running instance credits only its own reclaimable whole MiB and
   memory.sampleHost = () => ({ totalMiB: 4096, availableMiB: 1856 });
   assert.deepEqual(memory.reserve(vanilla, modern, options), preview.next);
 });
+
+test('preview agrees with ordered real reservations across both capacity limits without consuming them', t => {
+  const { reopen, vanilla, forge } = store(t, { legacyProcess: false });
+  const memory = reopen();
+  const repo = new InstanceRepository(memory.db);
+  const add = core => repo.insert({ ...forge, id: core, name: core, core });
+  const selection = [forge, vanilla, ...['neoforge', 'paper', 'fabric', 'purpur', 'folia'].map(add)]
+    .map(instance => ({ instance, binding: ['vanilla', 'fabric'].includes(instance.core) ? legacy : modern }));
+  memory.set(forge.id, { mode: 'manual', initialMiB: 129, maxMiB: 1537 });
+  memory.set('paper', { mode: 'manual', initialMiB: 128, maxMiB: 128 });
+  const options = { creditCurrentRss: false };
+  for (const availableMiB of [0, 1024, 1711, 1712, 3265, 3266, 5504, 9000, 16384, 65536]) {
+    memory.sampleHost = () => ({ totalMiB: availableMiB === 65536 ? 65536 : 16384, availableMiB });
+    for (const order of [selection, selection.toReversed()]) {
+      const result = memory.preview(order);
+      const reserved = [];
+      let remaining = result.budget.budgetMiB;
+      for (const [i, { instance, binding }] of order.entries()) {
+        const row = result.items[i];
+        const actual = memory.inspect(instance, binding, options);
+        assert.equal(row.instanceId, instance.id);
+        assert.equal(row.budgetMiB, remaining);
+        assert.equal(row.budgetMiB, actual.budget.budgetMiB);
+        assert.equal(row.shortfallMiB, actual.capacity.shortfallMiB);
+        assert.equal(row.minimumRequiredMiB, actual.capacity.minimumRequiredMiB);
+        assert.equal(row.requestedMiB, actual.capacity.requestedMiB);
+        assert.equal(row.requestedMiB, row.maxMiB + row.nativeMiB);
+        if (row.status === 'fits') {
+          const heap = memory.reserve(instance, binding, options);
+          reserved.push([instance.id, heap]);
+          const { mode, initialMiB, maxMiB, nativeMiB } = row;
+          assert.deepEqual(heap, { mode, initialMiB, maxMiB, nativeMiB });
+          remaining -= row.requestedMiB;
+        } else {
+          assert.equal(row.status, 'insufficient-memory');
+          assert.throws(() => memory.reserve(instance, binding, options), { code: 'INSTANCE_MEMORY_INSUFFICIENT' });
+        }
+        assert.equal(row.remainingMiB, remaining);
+      }
+      assert.equal(result.remainingMiB, remaining);
+      for (const [id, heap] of reserved) memory.release(id, heap);
+    }
+  }
+});
+
+test('Forge pair: balance funds all automatic minima or none, then steps fairly without replacing manual settings', t => {
+  const { reopen, vanilla, forge } = store(t, { legacyProcess: false });
+  const memory = reopen();
+  const neo = { ...vanilla, core: 'neoforge' };
+  const preview = (budget, order = [forge, neo]) => {
+    memory.sampleHost = () => ({ totalMiB: 16384, availableMiB: budget + 1024 });
+    return memory.preview(order.map(instance => ({ instance, binding: modern })));
+  };
+  const low = preview(4479);
+  assert.deepEqual(low.items.map(row => [row.status, row.maxMiB, row.nativeMiB, row.shortfallMiB]),
+    [['fits', 1536, 704, 0], ['insufficient-memory', 1536, 704, 1]]);
+  assert.equal(low.remainingMiB, 2239);
+  assert.deepEqual(low.balanced, { count: 2, minimumRequiredMiB: 4480, shortfallMiB: 1, remainingMiB: null, items: [] });
+  const exact = preview(4480);
+  assert.equal(exact.remainingMiB, 0);
+  assert.equal(exact.balanced.remainingMiB, 0);
+  assert.deepEqual(exact.balanced.items.map(row => row.requestedMiB), [2240, 2240]);
+
+  memory.set(forge.id, { mode: 'manual', initialMiB: 1536, maxMiB: 3073 });
+  const mixed = preview(4705);
+  assert.deepEqual(mixed.items.map(row => [row.mode, row.maxMiB, row.requestedMiB, row.shortfallMiB]),
+    [['manual', 3073, 3970, 0], ['auto', 1536, 2240, 1505]]);
+  assert.deepEqual(mixed.balanced, { count: 2, minimumRequiredMiB: 4480, shortfallMiB: 0, remainingMiB: 9, items: [
+    { instanceId: forge.id, initialMiB: 832, maxMiB: 1664, nativeMiB: 720, requestedMiB: 2384 },
+    { instanceId: neo.id, initialMiB: 768, maxMiB: 1600, nativeMiB: 712, requestedMiB: 2312 },
+  ] });
+  assert.deepEqual(preview(4705, [neo, forge]).balanced.items.map(row => [row.instanceId, row.maxMiB]),
+    [[neo.id, 1664], [forge.id, 1600]]);
+  assert.equal(preview(4705).items[0].maxMiB, 3073);
+  const capped = preview(12000, [vanilla, forge]).balanced;
+  assert.deepEqual(capped.items.map(row => row.maxMiB), [2048, 4096]);
+  assert.equal(capped.remainingMiB, 4320);
+});
+
+test('preview counts legacy RSS and a pending replacement only once, plus a separate pending start', t => {
+  const { reopen, vanilla, forge } = store(t);
+  const memory = reopen();
+  memory.set(vanilla.id, { mode: 'manual', initialMiB: 128, maxMiB: 4096 });
+  memory.set(forge.id, { mode: 'manual', initialMiB: 128, maxMiB: 768 });
+  const restart = memory.reserve(vanilla, modern);
+  const start = memory.reserve(forge, modern);
+  const read = () => memory.preview([vanilla, forge].map(instance => ({ instance, binding: modern })));
+  const sample = read();
+  assert.deepEqual(sample.budget, { budgetMiB: 1248, systemReserveMiB: 2458, otherCommittedMiB: 4864 + 1376 });
+  assert.deepEqual(sample.items.map(row => row.status), ['not-stopped', 'not-stopped']);
+  assert.equal(sample.remainingMiB, 1248);
+  assert.equal(sample.balanced.count, 0);
+  assert.deepEqual(read().budget, sample.budget);
+  memory.release(forge.id, start);
+  assert.equal(read().budget.otherCommittedMiB, 4864);
+  memory.release(vanilla.id, restart);
+  assert.equal(read().budget.otherCommittedMiB, 4352);
+});
