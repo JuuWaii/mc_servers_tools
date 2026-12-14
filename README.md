@@ -30,10 +30,10 @@
 
 | 这台 Mac 的芯片 | 安装包 |
 | --- | --- |
-| Apple 芯片（M 系列） | [方屿 0.46.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.46.0/BlockIsle-0.46.0-macos-arm64.dmg) |
-| Intel 处理器 | [方屿 0.46.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.46.0/BlockIsle-0.46.0-macos-x86_64.dmg) |
+| Apple 芯片（M 系列） | [方屿 0.47.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.47.0/BlockIsle-0.47.0-macos-arm64.dmg) |
+| Intel 处理器 | [方屿 0.47.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.47.0/BlockIsle-0.47.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.46.0/BlockIsle-Mods.html)，用浏览器打开。随时可以暂停、查看剩余时间或[保存进度，关掉浏览器后继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.47.0/BlockIsle-Mods.html)，用浏览器打开。随时可以暂停、查看剩余时间或[保存进度，关掉浏览器后继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 
@@ -42,7 +42,7 @@
 > [!IMPORTANT]
 > 从 MC-001 升级会沿用旧数据。请在旧版先正常停服，选择「停止服务并退出」，并离线备份整个 `~/Library/Application Support/MC001`。只关窗口或按 ⌘Q 会保留后台。[升级与退回步骤](docs/USER_GUIDE.md#从旧版升级或退回)
 
-当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.46.0/SHA256SUMS) 中同名文件的校验值。
+当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.47.0/SHA256SUMS) 中同名文件的校验值。
 
 ## 第一次开服
 
