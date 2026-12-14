@@ -228,3 +228,33 @@
   .pack-cache__actions label { width: 100%; }
   .pack-cache__actions button { flex: 1 0 auto; }
 }
+
+/* Keep file positions stable as the same grouped task gains or yields connections. */
+.parallel-files {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  list-style: none;
+}
+.parallel-files li {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--color-surface-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+.parallel-files li > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; justify-content: space-between; }
+.parallel-files b { color: var(--color-accent); font-weight: var(--weight-semibold); }
+.parallel-files small { font-size: 12px; }
+.transfer-meter .parallel-files progress { height: 5px; }
+@media (forced-colors: active) {
+  .parallel-files li { border: 1px solid CanvasText; }
+}

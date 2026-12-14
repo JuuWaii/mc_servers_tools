@@ -40,6 +40,8 @@ export interface Transfer {
   queuePosition?: number;
   /** Optional samples, ordered by offset. Not resumable handles or URLs. */
   segments?: { size: number; bytes: number; active: boolean }[];
+  /** In-flight files only. index is one-based within this list, not a path or a media ID. */
+  parallelProgress?: { index: number; bytes: number; total: number; attempt: number }[];
   pack?: PackProgress;
   libraries?: PackProgress;
   libraryRate?: Transfer["packRate"];

@@ -179,7 +179,7 @@ it("respects read-only and commit barriers and distinguishes processing from com
 it("changes one preference without resubmitting downloads; re-reads the saved value", async () => {
   const api = client([]);
   show(api);
-  const select = await screen.findByRole("combobox", { name: "每个大文件" });
+  const select = await screen.findByRole("combobox", { name: "下载连接" });
   expect(select).toHaveValue("2");
   api.getTransfers.mockResolvedValue(response([], { parallelism: 4 }));
   await act(async () => fireEvent.change(select, { target: { value: "4" } }));
@@ -814,7 +814,7 @@ it("keeps parallel imports as one task, with both streams in pack totals and jus
   const single = row.getByRole("progressbar", { name: "当前文件进度" });
   expect([whole, single].map(bar => [bar.getAttribute("value"), bar.getAttribute("max")]))
     .toEqual([[10 * MiB, 40 * MiB], [MiB, 4 * MiB]].map(pair => pair.map(String)));
-  expect(screen.getByLabelText("每个大文件")).toHaveAccessibleDescription(/最多同时下载 2 个文件.*单连接.*逐个下载.*2 或 4 个连接.*空余名额/);
+  expect(screen.getByLabelText("下载连接")).toHaveAccessibleDescription(/单连接.*逐个下载.*双连接.*四连接.*最多同时下载 4 个小文件.*让出连接/);
 });
 
 it("shows the server's remaining retry delay and reason without scheduling a client retry", async () => {
@@ -937,4 +937,75 @@ it("waits for pack timing instead of promoting one file to the total, and respec
   expect(row.getByText("等待来源继续传输")).toBeVisible();
   expect(row.queryByText(/MiB\/s|约剩/)).toBeNull();
   expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("等待数据");
+});
+
+const batch = [
+  { index: 4, bytes: MiB, total: 4 * MiB, attempt: 2 },
+  { index: 6, bytes: MiB / 2, total: MiB, attempt: 1 },
+  { index: 5, bytes: MiB / 4, total: MiB, attempt: 1 },
+  { index: 9, bytes: MiB / 4, total: MiB / 2, attempt: 1 },
+];
+
+it.each([2, 3, 4])("shows each active file and one aggregate rate at concurrency %i", async count => {
+  const item = dualImport({ pack: { ...pack, parallelFiles: count },
+    connections: count, parallelProgress: batch.slice(0, count) });
+  const api = client([item]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("并行下载 " + count + " 个文件")).toBeVisible();
+  expect(row.getAllByRole("progressbar")).toHaveLength(count + 1);
+  const files = within(row.getByRole("list", { name: "正在下载的文件" }));
+  expect(files.getAllByRole("listitem")).toHaveLength(count);
+  expect(files.getByText("第 2 次连接")).toBeVisible();
+  expect(files.getByRole("progressbar", { name: "文件 4 接收进度" })).toHaveAttribute("aria-valuetext", "25% · 1.0 MiB / 4.0 MiB");
+  expect(files.getByRole("progressbar", { name: "文件 6 接收进度" })).toHaveAttribute("value", String(MiB / 2));
+  expect(row.getByText("整包 3.0 MiB/s")).toBeVisible();
+  expect(row.queryByText(/其中一个文件/)).toBeNull();
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+});
+
+it("uses the dependency index, drops stopped streams and keeps the action in focus across a refill", async () => {
+  vi.useFakeTimers();
+  const active = dualImport({ kind: "core.installer.install", phase: "loader-libraries",
+    connections: 4, libraries: { ...pack, parallelFiles: 4 }, pack: undefined,
+    packRate: undefined, libraryRate: { speed: MiB, meter: "active", eta: 30 }, parallelProgress: batch });
+  const api = client([active]);
+  show(api);
+  await advance(0);
+  const row = within(screen.getByRole("article"));
+  const pause = row.getByRole("button", { name: /暂停/ });
+  pause.focus();
+  expect(row.getByText("并行下载 4 个依赖")).toBeVisible();
+  expect(row.getByRole("progressbar", { name: "依赖 9 接收进度" })).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([{ ...active, connections: 2, parallelProgress: batch.slice(0, 2),
+    libraries: { ...pack, parallelFiles: 2 } }]));
+  await advance(1000);
+  expect(pause).toHaveFocus();
+  expect(row.getByText("并行下载 2 个依赖")).toBeVisible();
+  expect(row.queryByText(/依赖 9/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([{ ...active, state: "paused" }]));
+  await advance(1000);
+  const paused = within(screen.getByRole("article"));
+  expect(paused.getByText("已暂停")).toBeVisible();
+  expect(paused.queryByRole("list", { name: "正在下载的依赖" })).toBeNull();
+  expect(paused.queryByText(/并行下载/)).toBeNull();
+});
+
+it("uses the single-file fallback for missing, inconsistent or stale stream samples", async () => {
+  const invalid = [
+    undefined, [], batch.slice(1), [...batch, batch[0]!],
+    ...[{ index: 0 }, { index: 99 }, { index: 6 }, { bytes: -1 }, { bytes: MiB + 1 },
+      { total: 0 }, { total: 9 }, { attempt: 0 }, { attempt: 1 }, { bytes: 3.5 }]
+      .map(change => [{ ...batch[0]!, ...change }, ...batch.slice(1)]),
+    [batch[0]!, { ...batch[1]!, bytes: MiB }, ...batch.slice(2)],
+  ];
+  show(client(invalid.map((parallelProgress, i) => dualImport({ id: String(i), connections: 4,
+    pack: { ...pack, parallelFiles: 4 }, parallelProgress }))));
+  const rows = await screen.findAllByRole("article");
+  expect(rows).toHaveLength(invalid.length);
+  for (const row of rows) {
+    expect(row).toHaveTextContent("并行下载 4 个文件");
+    expect(row).toHaveTextContent("其中一个文件");
+    expect(within(row).queryByRole("list")).toBeNull();
+  }
 });

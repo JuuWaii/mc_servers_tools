@@ -9,6 +9,7 @@ import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
+import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
 import { FileProgress } from "./FileProgress";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
@@ -51,16 +52,17 @@ function remaining(seconds: number) {
 }
 
 function status(item: Transfer, pack?: PackProgress) {
+  const count = parallelCount(item, pack);
   if (item.state === "paused" && item.batchPaused) return "随队列暂停";
   if (item.state === "processing" && item.phase === "installing" && item.kind === "core.installer.install") return "安装器正在准备依赖";
   if (item.state === "processing" && item.phase && Object.hasOwn(phases, item.phase)) return phases[item.phase];
   if (item.state === "downloading" && item.kind === "core.installer.install") {
-    if (item.phase === "loader-libraries") return parallelImport(item, pack) ? "并行下载 2 个依赖" : "正在下载加载器依赖";
+    if (item.phase === "loader-libraries") return count ? "并行下载 " + count + " 个依赖" : "正在下载加载器依赖";
     if (item.phase === "downloading") return "正在下载 Mojang 原版服务端";
     if (item.phase === "download") return "正在下载官方安装器";
   }
   if (item.state === "downloading" && item.phase === "pack-download") return "正在下载整合包";
-  if (parallelImport(item, pack)) return "并行下载 2 个文件";
+  if (count) return "并行下载 " + count + " 个文件";
   if (item.state === "downloading" && (pack || item.files)) return "正在下载包内文件";
   return states[item.state];
 }
@@ -103,13 +105,6 @@ function packProgress(item: Transfer) {
   return pack;
 }
 
-// Connections can also be ranges of a single file. Only the live group
-// snapshot can tell us that a second file is actually being downloaded.
-function parallelImport(item: Transfer, pack?: PackProgress) {
-  return item.state === "downloading" && item.phase !== "pack-download" &&
-    pack?.parallelFiles === 2 && pack.total - pack.completed >= 2;
-}
-
 // The same writes drive both meters. Use just one per transfer in the total.
 // A server that only reports the current file keeps the original labels.
 function timing(item: Transfer, pack = packProgress(item)) {
@@ -118,7 +113,7 @@ function timing(item: Transfer, pack = packProgress(item)) {
   if (!rate || !Number.isFinite(rate.speed) || rate.speed < 0 ||
       !["starting", "active", "stalled"].includes(rate.meter)) {
     // A primary file's sample cannot stand in for the combined network rate.
-    if (parallelImport(item, pack)) return { whole: true, speed: 0, eta: null, meter: "starting" };
+    if (parallelCount(item, pack)) return { whole: true, speed: 0, eta: null, meter: "starting" };
     return { whole: false, speed: item.speed, eta: item.eta, meter: item.meter };
   }
   const eta = rate.eta != null && Number.isSafeInteger(rate.eta) && rate.eta > 0 &&
@@ -167,7 +162,8 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
   const pack = packProgress(item);
   const libraries = item.kind === "core.installer.install" && !!pack;
   const files = pack ?? item.files;
-  const parallel = parallelImport(item, pack);
+  const parallel = parallelCount(item, pack) > 0;
+  const liveFiles = progressRows(item, pack);
   const attempt = item.attempt > 1 && !done && <span>{item.state === "retrying" && "准备"}第 {item.attempt} 次连接</span>;
   const rate = timing(item, pack);
   const title = names[item.kind] ?? "下载文件";
@@ -213,19 +209,21 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         {active && item.connections > 0 && <span>{item.connections} 个连接</span>}
       </div>
       {pack ? <GroupMeter pack={pack} done={done} rate={rate} libraries={libraries} /> : fileMeter}
-      <div className="transfer-line">
-        {(total || item.bytes > 0) && <span>
-          {files && (done || (libraries && !active && !paused) ? "最近文件 " : parallel ? "其中一个文件 " : "当前文件 ")}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
-        </span>}
-        {pack && attempt}
-        {!rate.whole && rate.meter === "stalled" && <span>等待来源继续传输</span>}
-        {!rate.whole && rate.speed > 0 && <span>{size(rate.speed)}/s</span>}
-        {!rate.whole && rate.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
-        {Number.isSafeInteger(item.slowRestarts) && (item.slowRestarts ?? 0) > 0 &&
-          <span>慢速分段已重连 {item.slowRestarts} 次</span>}
-        {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
-      </div>
-      {pack && (!libraries || active || paused || item.state === "retrying") && fileMeter}
+      {liveFiles ? <ParallelFiles rows={liveFiles} libraries={libraries} size={size} /> : <>
+        <div className="transfer-line">
+          {(total || item.bytes > 0) && <span>
+            {files && (done || (libraries && !active && !paused) ? "最近文件 " : parallel ? "其中一个文件 " : "当前文件 ")}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}
+          </span>}
+          {pack && attempt}
+          {!rate.whole && rate.meter === "stalled" && <span>等待来源继续传输</span>}
+          {!rate.whole && rate.speed > 0 && <span>{size(rate.speed)}/s</span>}
+          {!rate.whole && rate.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
+          {Number.isSafeInteger(item.slowRestarts) && (item.slowRestarts ?? 0) > 0 &&
+            <span>慢速分段已重连 {item.slowRestarts} 次</span>}
+          {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
+        </div>
+        {pack && (!libraries || active || paused || item.state === "retrying") && fileMeter}
+      </>}
       {message && <p>{message}</p>}
       {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
     </div>
@@ -408,8 +406,8 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         {data.canConfigure && data.gameLimitKiBps !== undefined && <p>只有当前后台启动并管理的服务器会触发开服限速。启动游戏进程时立即切换，停服保存期间仍然有效。后台重启后，失去管理的旧进程不计入。</p>}
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         {data.items.some(item => item.libraries) && <p>安装 Forge 或 NeoForge 时，依赖总进度包括已核对的缓存和当前传输中的文件。单个文件的编号表示它在清单中的位置。依赖就绪后还需要运行安装器。</p>}
-        {data.items.some(item => item.pack) && <p>整包进度包含已校验的文件和各文件已接收的未校验部分。并行时，下方进度条仅显示其中一个文件。重试时进度可能回退，剩余时间不含安装。</p>}
-        <p id="transfer-parallelism-hint">全局最多同时下载 2 个文件。单连接时，整合包文件和加载器依赖逐个下载。选择 2 或 4 个连接后，符合条件的小文件可利用空余名额并行下载。</p>
+        {data.items.some(item => item.pack || item.libraries) && <p>总进度包含已校验的内容和正在接收的部分。下方按清单编号显示当前文件。重试或让出连接时进度可能回退，剩余时间不含安装。</p>}
+        <p id="transfer-parallelism-hint">单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。0.35 起，四连接空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>

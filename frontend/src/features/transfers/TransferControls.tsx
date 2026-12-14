@@ -90,7 +90,7 @@ export function TransferSettings({ data, client, reload }: Props) {
     <div className="transfer-options">
       {limit !== undefined && limitControl("normal", limit)}
       {gameLimit !== undefined && limitControl("game", gameLimit)}
-      {data.resumable && (editable ? <label>每个大文件
+      {data.resumable && (editable ? <label>下载连接
         <select aria-describedby="transfer-parallelism-hint" value={data.parallelism} disabled={saving} onChange={event => {
           const lanes = Number(event.currentTarget.value) as Parallelism;
           void save(() => client.setTransferParallelism(lanes));
@@ -99,7 +99,7 @@ export function TransferSettings({ data, client, reload }: Props) {
           <option value="2">双连接 · 均衡</option>
           <option value="4">四连接 · 加速</option>
         </select>
-      </label> : <span>每个大文件最多 {data.parallelism} 个连接</span>)}
+      </label> : <span>下载连接上限 · 每项 {data.parallelism} 个</span>)}
       {editable && data.dailyLimit !== undefined &&
         <DailyLimitSettings data={data} disabled={saving}
           save={next => save(() => client.setDailyTransferLimit(next))} />}
