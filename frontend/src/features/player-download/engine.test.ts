@@ -478,3 +478,92 @@ describe("bounded streaming and interruption", () => {
     expect(get).not.toHaveBeenCalled();
   });
 });
+
+describe("progress transfer between independent local download sessions", () => {
+  for (const tag of [null, '"server-choice"']) it("rechecks complete files and a resumed suffix with tag " + tag, async () => {
+    const headers = new Headers();
+    if (tag) headers.set("etag", tag);
+    const old = createDownloadBatch([mod(1), mod(2)]);
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(0, 4)), { headers }));
+    get.mockResolvedValueOnce(reply(url(2), Uint8Array.from(jar(2))));
+    expect(await old.run(fresh())).toMatchObject({ verified: 1, failed: 1 });
+    const pieces = await old.savePieces(fresh());
+    expect(pieces[0]?.tagHash).toBe(tag ? hash(Buffer.from(tag), "sha256") : null);
+    expect(pieces[1]?.tagHash).toBeNull();
+    old.dispose();
+    const encoded = await Promise.all(pieces.map(async ({ project, blob, tagHash }) =>
+      ({ project, tagHash, bytes: Uint8Array.from(await blobBytes(blob)) })));
+    const next = createDownloadBatch([mod(1), mod(2)]);
+    await next.restore(encoded, fresh());
+    for (const row of encoded) row.bytes.fill(255);
+    expect(next.snapshot()).toMatchObject({ transferredBytes: 0, receivedBytes: 13, verified: 1, failed: 0 });
+    expect(await blobBytes(await next.zip(fresh()))).toEqual(expected(2));
+    await expect(next.restore(encoded, fresh())).rejects.toThrow(DownloadError);
+    expect(get).toHaveBeenCalledTimes(2);
+    const again = await next.savePieces(fresh());
+    expect(again[0]?.tagHash).toBe(pieces[0]?.tagHash);
+    expect(await blobBytes(again[0]!.blob)).toEqual(jar(1).subarray(0, 4));
+    headers.set("content-range", "bytes 4-8/9");
+    get.mockResolvedValueOnce(reply(url(1), Uint8Array.from(jar(1).subarray(4)), { status: 206, headers }));
+    const result = await next.run(fresh());
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(get.mock.calls[2]?.[1].headers).toEqual({ Range: "bytes=4-" });
+    expect(result).toMatchObject({ transferredBytes: 5, receivedBytes: 18, verified: 2 });
+    expect(result.items[0]?.resumedBytes).toBe(4);
+    expect(await blobBytes(await next.zip(fresh()))).toEqual(expected(1, 2));
+    next.dispose();
+  });
+
+  it("rejects incomplete saves, wrong ordering and injected verified data atomically", async () => {
+    const next = createDownloadBatch([mod(1), mod(2)]);
+    const first = { project: "Project1", bytes: Uint8Array.from(jar(1)), tagHash: null };
+    const second = { project: "Project2", bytes: Uint8Array.from(jar(2)), tagHash: null };
+    for (const input of [[], [first, first], [second, first], [first, { ...second, bytes: first.bytes }],
+      [{ ...first, bytes: new Uint8Array(0) }], [{ ...first, bytes: new Uint8Array(10) }],
+      [{ ...first, tagHash: "0".repeat(64) }], [{ ...first, project: "Project0" }],
+      [{ ...first, tagHash: '"invalid"', bytes: first.bytes.slice(0, 2) }]]) {
+      await expect(next.restore(input, fresh())).rejects.toThrow(DownloadError);
+      expect(next.snapshot().receivedBytes).toBe(0);
+    }
+    await expect(next.savePieces(fresh())).rejects.toThrow(DownloadError);
+    await expect(next.zip(fresh())).rejects.toThrow(DownloadError);
+    expect(get).not.toHaveBeenCalled();
+    await next.restore([first, second], fresh());
+    expect(await blobBytes(await next.zip(fresh()))).toEqual(expected(1, 2));
+    next.dispose();
+  });
+
+  it("never splices mismatched validators or treats an unverified prefix as a complete file", async () => {
+    const good = Uint8Array.from(jar(1));
+    const tagHash = hash(Buffer.from('"issued"'), "sha256");
+    for (const returned of [undefined, '"changed"', 'W/"issued"', '"issued"']) {
+      const batch = createDownloadBatch([mod(1)]);
+      await batch.restore([{ project: "Project1", bytes: good.slice(0, 4).fill(7), tagHash }], fresh());
+      const headers = new Headers({ "content-range": "bytes 4-8/9" });
+      if (returned) headers.set("etag", returned);
+      get.mockResolvedValueOnce(reply(url(1), good.slice(4), { status: 206, headers }));
+      const result = await batch.run(fresh());
+      expect(result.items[0]?.error).toMatch(returned === '"issued"' ? /SHA-512/ : /范围/);
+      expect(result.receivedBytes).toBe(0);
+      await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+      batch.dispose();
+    }
+  });
+
+  it("restarts on a full reply and aborts local work without a partial commit", async () => {
+    const batch = createDownloadBatch([mod(1)]);
+    const full = { project: "Project1", bytes: Uint8Array.from(jar(1)), tagHash: null };
+    const abort = new AbortController();
+    const restoring = batch.restore([full], abort.signal);
+    await expect(batch.savePieces(fresh())).rejects.toThrow(DownloadError);
+    abort.abort();
+    await expect(restoring).rejects.toThrow();
+    expect(batch.snapshot().verified).toBe(0);
+    await batch.restore([{ ...full, bytes: full.bytes.slice(0, 4) }], fresh());
+    get.mockResolvedValueOnce(reply(url(1), full.bytes));
+    const result = await batch.run(fresh());
+    expect(result.items[0]).toMatchObject({ restarted: true, bytes: 9, status: "verified" });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+    batch.dispose();
+  });
+});

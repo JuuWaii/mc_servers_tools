@@ -11,10 +11,14 @@ interface Props {
   manifest: PlayerManifest;
   busy: boolean;
   select?: () => void;
+  restoring: boolean;
+  restore: (file: File) => void;
+  cancelRead: () => void;
   start: (groups: ExpectedMod[][]) => void;
 }
 
-export function ChooseMods({ manifest, busy, select, start }: Props) {
+export function ChooseMods({ manifest, busy, select, restoring, restore, cancelRead, start }: Props) {
+  const progress = useRef<HTMLInputElement>(null);
   const { mods } = manifest;
   const [matched, setMatched] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState(() => choose(mods, matched, false));
@@ -77,6 +81,21 @@ export function ChooseMods({ manifest, busy, select, start }: Props) {
   const drop = useFileDrop(!disabled, dt => void inspect(signal => droppedMods(dt, signal)));
 
   return <>
+    <div className="pd-resume">
+      <input type="file" ref={progress} hidden accept=".biresume" aria-label="选择下载进度文件" disabled={disabled}
+        onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file && !disabled) restore(file);
+        }} />
+      {restoring ? <>
+        <small role="status">正在本机校验进度文件…</small>
+        <button type="button" onClick={cancelRead}>取消读取</button>
+      </> : <>
+        <small>上次已保存 .biresume 文件？可以从这里继续。</small>
+        <button type="button" className="pd-quiet" disabled={disabled} onClick={() => progress.current?.click()}>打开下载进度</button>
+      </>}
+    </div>
     <section className="pd-existing" {...drop}>
       <div>
         <h2>{checked ? "已匹配 " + matched.size + " / " + mods.length + " 个模组" : "已有模组？可以先排除相同的文件"}</h2>

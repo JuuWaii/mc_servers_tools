@@ -83,6 +83,15 @@
 }
 .pd-drop p { margin-bottom: 21px; }
 .pd-drop small { display: block; margin: 16px auto 0; }
+.pd-resume {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-block: 2px 12px;
+}
+.pd-resume .pd-quiet { color: var(--color-accent); }
 .pd-existing, .pd-batch { background: var(--color-surface-subtle); border-radius: var(--radius-lg); padding: 19px; }
 .pd-existing > div:first-child, .pd-order > div { flex: 1 1 22rem; }
 .pd-existing p, .pd-order p, .pd-batch p { font-size: 14px; }
@@ -129,6 +138,9 @@
   .pd-batch progress::-moz-progress-bar { background-color: var(--color-accent); border-radius: 6px; }
 }
 .pd-batch p { margin: 0; }
+.pd-progress-help { font-size: 14px; }
+.pd-progress-help summary { cursor: pointer; color: var(--color-accent); }
+.pd-progress-help[open] summary { margin-bottom: 6px; }
 .pd-total, .pd-rate, .pd-kept { font-variant-numeric: tabular-nums; }
 .pd-rate {
   display: flex;

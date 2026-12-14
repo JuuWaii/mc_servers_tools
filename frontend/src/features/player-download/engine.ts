@@ -1,4 +1,5 @@
 import { active, digestHex, MAX_MODS } from "../client-pack/compare";
+import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
 import { jarZip, updateCrc, type StoredJar } from "./zip";
 
@@ -28,6 +29,9 @@ export interface DownloadProgress {
 
 export interface DownloadBatch {
   snapshot(): DownloadProgress;
+  /** Restore only into a fresh batch. This does not grant permission to run. */
+  restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
+  savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
   /** Explicit user action only. A second run skips every verified file. */
   run(signal: AbortSignal, onProgress?: (progress: DownloadProgress) => void): Promise<DownloadProgress>;
   zip(signal: AbortSignal): Promise<Blob>;
@@ -40,7 +44,8 @@ const wrongSize = "文件大小与清单不符，请核对版本或向服主索�
 const wrongRange = "无法核对续传范围或文件已变化。";
 const network = "连接中断或浏览器无法读取官方文件。请检查网络后重试，或到 Modrinth 版本页下载。";
 const id = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9]{8}$/.test(s);
-type Prefix = { data: Uint8Array<ArrayBuffer>; crc: number; tag: string | null };
+type Prefix = { data: Uint8Array<ArrayBuffer>; crc: number } &
+  ({ tag: string | null; tagHash?: never } | { tagHash: string | null; tag?: never });
 type Row = DownloadItem & { url: string; transferred: number; prefix?: Prefix; jar?: StoredJar };
 
 export function modrinthVersionPage({ project, version }: Pick<ExpectedMod, "project" | "version">) {
@@ -97,7 +102,7 @@ function resumableTag(tag: string | null) {
   return tag === null || (tag.length <= 256 && /^"[\x21\x23-\x7e]*"$/.test(tag));
 }
 
-function selectBuffer(row: Row, response: Response): Prefix {
+async function selectBuffer(row: Row, response: Response, signal: AbortSignal): Promise<Prefix> {
   const { headers, status } = response;
   const { size } = row.mod;
   const encoding = headers.get("content-encoding");
@@ -108,10 +113,12 @@ function selectBuffer(row: Row, response: Response): Prefix {
   const tag = headers.get("etag");
   if (status === 206) {
     const expected = "bytes " + row.bytes + "-" + (size - 1) + "/" + size;
-    if (!row.prefix || !row.bytes || range !== expected || !resumableTag(tag) || tag !== row.prefix.tag) {
+    if (!row.prefix || !row.bytes || range !== expected || !resumableTag(tag) ||
+        (row.prefix.tagHash === undefined ? tag !== row.prefix.tag : await tagDigest(tag, signal) !== row.prefix.tagHash)) {
       throw new DownloadError(wrongRange);
     }
     if (length !== null && length !== String(size - row.bytes)) throw new DownloadError(wrongSize);
+    active(signal);
     return row.prefix;
   }
   if (range !== null) throw new DownloadError(wrongRange);
@@ -164,7 +171,7 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
       throw new DownloadError("官方文件暂时不可用，请稍后重试或检查 Modrinth 版本页。");
     }
 
-    const prefix = row.prefix = selectBuffer(row, response);
+    const prefix = row.prefix = await selectBuffer(row, response, signal);
     const { data } = prefix;
     reader = response.body.getReader();
     if (offset && response.status === 200) {
@@ -205,7 +212,8 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
   } catch (error) {
     // Only an interrupted transport can keep a strictly incomplete prefix.
     // EOF mismatches, failed verification and invalid responses fail closed.
-    const keep = transient && row.bytes > 0 && row.bytes < mod.size && row.prefix && resumableTag(row.prefix.tag);
+    const keep = (transient || (signal.aborted && !(error instanceof DownloadError))) && row.bytes > 0 && row.bytes < mod.size && row.prefix &&
+      (row.prefix.tagHash !== undefined || resumableTag(row.prefix.tag));
     const restart = !keep && (offset > 0 || response?.ok || response?.status === 416);
     if (!keep) discard(row);
     active(parent);
@@ -224,12 +232,63 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
   }
 }
 
+async function restoreRows(rows: Row[], pieces: RestoredPiece[], signal: AbortSignal) {
+  const invalidProgress = "进度文件与本批模组不符。请检查清单或重新下载。";
+  if (!Array.isArray(pieces) || !pieces.length || pieces.length > rows.length) throw new DownloadError(invalidProgress);
+  let cursor = 0;
+  for (const { project, bytes, tagHash } of pieces) {
+    active(signal);
+    while (cursor < rows.length && rows[cursor]!.mod.project !== project) cursor++;
+    const row = rows[cursor++];
+    if (!row || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > row.mod.size ||
+        (tagHash !== null && (typeof tagHash !== "string" || !/^[a-f0-9]{64}$/.test(tagHash)))) {
+      throw new DownloadError(invalidProgress);
+    }
+    // Take a private copy before hashing. Restored partial buffers can never
+    // be packaged until the entire file passes the manifest's SHA-512.
+    const content = new Uint8Array(row.mod.size);
+    content.set(bytes);
+    row.bytes = bytes.length;
+    const crc = updateCrc(0, content.subarray(0, row.bytes));
+    if (row.bytes < row.mod.size) {
+      row.prefix = { data: content, crc, tagHash };
+    } else {
+      if (tagHash !== null || await digestHex("SHA-512", content, signal) !== row.mod.sha512) {
+        throw new DownloadError(invalidProgress);
+      }
+      active(signal);
+      row.jar = { project, version: row.mod.version, crc, blob: new Blob([content]) };
+      row.status = "verified";
+    }
+  }
+}
+
+async function tagDigest(tag: string | null, signal: AbortSignal) {
+  return tag === null ? null : digestHex("SHA-256", new TextEncoder().encode(tag), signal);
+}
+
+async function keepPieces(rows: Row[], signal: AbortSignal) {
+  const pieces: SavedPiece[] = [];
+  for (const { mod, jar, prefix, bytes } of rows) {
+    active(signal);
+    if (jar) {
+      pieces.push({ project: mod.project, tagHash: null, blob: jar.blob });
+    } else if (prefix && bytes > 0 && bytes < mod.size) {
+      const tagHash = prefix.tagHash !== undefined ? prefix.tagHash : await tagDigest(prefix.tag, signal);
+      pieces.push({ project: mod.project, tagHash, blob: new Blob([prefix.data.subarray(0, bytes)]) });
+    }
+  }
+  if (!pieces.length) throw new DownloadError("还没有可保存的进度。");
+  return pieces;
+}
+
 // Keep the two-request ceiling even if multiple controls submit different
 // batches in the same page. There is no automatic queue of deferred actions.
 let downloading = false;
 
 export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch {
-  const rows = plan(mods);
+  let rows = plan(mods);
+  let fresh = true;
   let busy = false;
   let disposed = false;
   let running: AbortController | undefined;
@@ -256,12 +315,36 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
 
   return {
     snapshot,
+    async restore(pieces, signal) {
+      ready(signal);
+      if (!fresh) throw new DownloadError("请先返回选择，再打开保存的进度。");
+      busy = true;
+      try {
+        const staged = plan(rows.map(({ mod }) => mod));
+        await restoreRows(staged, pieces, signal);
+        active(signal);
+        if (disposed) throw new DOMException("已取消。", "AbortError");
+        rows = staged;
+        fresh = false;
+      } finally { busy = false; }
+    },
+    async savePieces(signal) {
+      ready(signal);
+      busy = true;
+      try {
+        const pieces = await keepPieces(rows, signal);
+        active(signal);
+        if (disposed) throw new DOMException("已取消。", "AbortError");
+        return pieces;
+      } finally { busy = false; }
+    },
     async run(signal, onProgress) {
       ready(signal);
       if (downloading) throw new DownloadError("已有一批模组正在下载，请等它结束或先取消。");
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
       }
+      fresh = false;
       busy = downloading = true;
       const batch = running = new AbortController();
       const stop = () => batch.abort();

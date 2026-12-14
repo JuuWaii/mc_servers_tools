@@ -299,3 +299,83 @@ it("a pinned manifest cannot be replaced; version URLs need no pop-up permission
     history.replaceState(null, "", route);
   }
 });
+
+it("saves a useful local progress file, needs the matching manifest after a fresh visit, then resumes on request", async () => {
+  const row1 = row(1);
+  const bytes = Buffer.from("abcdefghij");
+  row1.fileSize = bytes.length;
+  row1.hashes = { sha1: createHash("sha1").update(bytes).digest("hex"), sha512: createHash("sha512").update(bytes).digest("hex") };
+  const original = pack([row1, row(2)]);
+  await load(original);
+  const tag = '"not-persisted"';
+  let ready = false;
+  const cors = (r: Response) => Object.defineProperties(r, { url: { value: source(1) }, type: { value: "cors" } });
+  get.mockResolvedValueOnce(cors(new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(Uint8Array.from(bytes.subarray(0, 6))); },
+    pull() { ready = true; },
+  }), { headers: { ETag: tag } })));
+  get.mockResolvedValueOnce(response(2));
+  press("下载并校验");
+  await waitFor(() => { expect(ready).toBe(true); expect(screen.getByText(/已验证/)).toHaveTextContent("1 / 2"); });
+  expect(screen.queryByRole("button", { name: "保存下载进度" })).toBeNull();
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  press("保存下载进度");
+  await waitFor(() => expect(clicked[0]).toMatch(/^BlockIsle-mods-[0-9a-f]{12}\.biresume$/));
+  const progress = save.mock.calls[0]![0];
+  const signal = new AbortController().signal;
+  const content = Buffer.from(await readLocalFile(progress, signal));
+  expect(content.includes(Buffer.from(tag))).toBe(false);
+  expect(content.includes(Buffer.from("private-source"))).toBe(false);
+  expect(content.includes(Buffer.from("https://"))).toBe(false);
+  expect(get).toHaveBeenCalledTimes(2);
+  fireEvent(window, new Event("pagehide"));
+  expect(screen.queryByText("已暂停")).toBeNull();
+  input("选择方屿清单", pack([row(1)]));
+  await screen.findByText("选择模组");
+  const resume = new File([progress], "saved.biresume");
+  input("选择下载进度文件", resume);
+  expect(await screen.findByRole("alert")).toHaveTextContent("另一份客户端清单");
+  expect(screen.getByLabelText("public-1.jar")).toBeChecked();
+  expect(get).toHaveBeenCalledTimes(2);
+  input("选择方屿清单", original);
+  await screen.findByLabelText("public-2.jar");
+  input("选择下载进度文件", resume);
+  await screen.findByText("已暂停");
+  expect(screen.getByText(/已从本机读取/)).toHaveTextContent("7 B");
+  expect(screen.getByText(/已验证/)).toHaveTextContent("1 / 2");
+  expect(get).toHaveBeenCalledTimes(2);
+  get.mockResolvedValueOnce(cors(new Response(Uint8Array.from(bytes.subarray(6)), {
+    status: 206, headers: { "content-range": "bytes 6-9/10", "content-length": "4", etag: tag },
+  })));
+  press("继续下载");
+  await screen.findByText("全部通过校验");
+  expect(get).toHaveBeenCalledTimes(3);
+  expect(get.mock.calls[2]![1].headers).toEqual({ Range: "bytes=6-" });
+  expect(screen.getByText(/续传复用 6 B/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "保存下载进度" })).toBeNull();
+  press("保存 2 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(2));
+  const zip = await readLocalFile(save.mock.calls[1]![0], signal);
+  expect(Buffer.from(zip).equals(storedArchive([[row1.path, bytes], [row(2).path, Buffer.from("2")]]))).toBe(true);
+});
+
+it("ignores a late progress file after cancel or navigation without replacing the original selection", async () => {
+  await load();
+  const inputFile = new File([new Uint8Array(512)], "untrusted.biresume");
+  const unread = (start: number, end: number) => ({ size: end - start, arrayBuffer: () => new Promise(() => {}) });
+  Object.defineProperty(inputFile, "slice", { value: unread });
+  press("包含可选");
+  input("选择下载进度文件", inputFile);
+  await screen.findByText("正在本机校验进度文件…");
+  expect(button("下载并校验")).toBeDisabled();
+  press("取消读取");
+  await waitFor(() => expect(button("下载并校验")).toBeEnabled());
+  expect(screen.getByLabelText("public-2.jar")).toBeChecked();
+  expect(screen.queryByRole("alert")).toBeNull();
+  input("选择下载进度文件", inputFile);
+  await screen.findByText("正在本机校验进度文件…");
+  fireEvent(window, new Event("pagehide"));
+  expect(screen.getByText("选择 .mrpack 或 ZIP")).toBeVisible();
+  expect(get).not.toHaveBeenCalled();
+});

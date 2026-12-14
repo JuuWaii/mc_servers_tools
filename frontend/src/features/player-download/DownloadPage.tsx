@@ -3,8 +3,9 @@ import { ConsoleMark, WorldArt } from "../../components/WorldArt";
 import { IconCheck, IconShield } from "../../components/icons";
 import { droppedPack, useFileDrop } from "../client-pack/fileDrop";
 import { CheckError, readPlayerManifest, type ExpectedMod, type PlayerManifest } from "../client-pack/verify";
+import { CheckpointError } from "./checkpoint";
 import { DownloadError } from "./engine";
-import { startBatch, type Run, type Session } from "./session";
+import { openProgress, startBatch, type Run, type Session } from "./session";
 import { describe } from "./selection";
 import { ChooseMods } from "./ChooseMods";
 import { BatchView } from "./BatchView";
@@ -15,6 +16,7 @@ type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boole
 export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const [manifest, setManifest] = useState<PlayerManifest | undefined>(initialManifest);
   const [job, setJob] = useState<Run>();
+  const [restoring, setRestoring] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -31,6 +33,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     batch.current = null;
     setError("");
     setBusy(false);
+    setRestoring(false);
     setJob(undefined);
     setManifest(undefined);
     setRevision(current => current + 1);
@@ -76,6 +79,29 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       if (!current.signal.aborted) setError(e instanceof CheckError ? e.message : "无法读取文件，请重新选择。");
     } finally {
       if (reader.current === current) { reader.current = null; setBusy(false); }
+    }
+  }
+
+  async function restore(file: File) {
+    if (!manifest || !secure || reader.current || batch.current) return;
+    const current = reader.current = new AbortController();
+    setRestoring(true);
+    setBusy(true);
+    setError("");
+    try {
+      const next = await openProgress(file, manifest, current.signal);
+      if (reader.current !== current) { next.batch.dispose(); return; }
+      batch.current = next.batch;
+      setJob(next);
+    } catch (e) {
+      if (!current.signal.aborted) setError(e instanceof DownloadError || e instanceof CheckpointError ? e.message
+        : "进度文件与这份清单不符或没有通过校验。请重新选择同一版清单和完整的 .biresume 文件。");
+    } finally {
+      if (reader.current === current) {
+        reader.current = null;
+        setRestoring(false);
+        setBusy(false);
+      }
     }
   }
 
@@ -127,13 +153,16 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
           <button type="button" className="pd-primary" disabled={!secure || busy} onClick={select}>
             {busy ? "正在读取…" : "选择 .mrpack 或 ZIP"}
           </button>
-          <small>清单只在本机读取。你选择要下载的模组后才会联网。</small>
+          <small>清单只在本机读取，确认下载后才会联网。已有 .biresume 文件？先打开原来的清单，再点「打开下载进度」。</small>
         </section> : !manifest.mods.length ? <section className="pd-drop">
           <h2>这个客户端包没有玩家模组</h2>
           <p>请在启动器里核对游戏和加载器版本。插件通常只需要装在服务端。</p>
           {!initialManifest && <button type="button" onClick={select} disabled={busy}>换一个包</button>}
         </section> : <>
-          <div hidden={!!job}><ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select} start={start} /></div>
+          <div hidden={!!job}>
+            <ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
+              restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={start} />
+          </div>
           {job && <BatchView key={job.index} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;

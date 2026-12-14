@@ -1,16 +1,37 @@
-import { createDownloadBatch, DownloadError, type DownloadProgress } from "./engine";
+import { CheckpointError, readCheckpoint, writeCheckpoint } from "./checkpoint";
+import { createDownloadBatch, DownloadError, type DownloadBatch, type DownloadProgress } from "./engine";
 import { createMeter, pending, type Reading } from "./meter";
-import type { ExpectedMod } from "../client-pack/verify";
+import { active } from "../client-pack/compare";
+import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 
-export type SessionView = DownloadProgress & { reading: Reading; phase: "active" | "stopped" | "finished" | "saving"; issue: string };
+export type SessionView = DownloadProgress & { reading: Reading; phase: "active" | "stopped" | "finished" | "saving" | "exporting"; issue: string };
 
 // One user gesture, one batch. Keep the request lifetime independent of
 // React effects and the verified buffers outside of rendered state.
 export function startBatch(files: ExpectedMod[]) {
-  const batch = createDownloadBatch(files);
+  return session(createDownloadBatch(files), true);
+}
+
+export async function openProgress(file: File, manifest: PlayerManifest, signal: AbortSignal): Promise<Run> {
+  const { groups, index, pieces } = await readCheckpoint(file, manifest, signal);
+  const batch = createDownloadBatch(groups[index]!);
+  try {
+    await batch.restore(pieces, signal);
+    active(signal);
+    return { groups, index, batch: session(batch, false) };
+  } catch (error) {
+    batch.dispose();
+    throw error;
+  }
+}
+
+function session(batch: DownloadBatch, start: boolean) {
   let closed = false;
   let current: AbortController | undefined;
-  let view: SessionView = { ...batch.snapshot(), phase: "active", issue: "", reading: pending };
+  const first = batch.snapshot();
+  const restored = start ? 0 : first.receivedBytes;
+  let view: SessionView = { ...first, phase: start ? "active" : first.verified === first.items.length ? "finished" : "stopped",
+    issue: "", reading: pending };
   let tick: ReturnType<typeof setInterval> | undefined;
   let measure: ReturnType<typeof createMeter> | undefined;
   function stopMeter() {
@@ -48,8 +69,24 @@ export function startBatch(files: ExpectedMod[]) {
       current = undefined;
     }
   }
-  void run();
+  async function save(phase: "saving" | "exporting", build: (signal: AbortSignal) => Promise<Blob>) {
+    if (closed || current) return;
+    const controller = current = new AbortController();
+    const before = view.phase;
+    update(phase);
+    try {
+      const file = await build(controller.signal);
+      if (closed || controller.signal.aborted) return;
+      update(before);
+      return file;
+    } catch (error) {
+      if (!closed) update(before, batch.snapshot(), error instanceof DownloadError || error instanceof CheckpointError ? error.message
+        : phase === "saving" ? "无法生成 ZIP。请清理浏览器内存后再试。" : "无法生成进度文件，请重试或先保存已通过的模组。");
+    } finally { current = undefined; }
+  }
+  if (start) void run();
   return {
+    restored,
     get: () => view,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -58,18 +95,12 @@ export function startBatch(files: ExpectedMod[]) {
     resume: run,
     stop: () => current?.abort(),
     async zip() {
-      if (closed || current || !view.verified) return;
-      const controller = current = new AbortController();
-      const before = view.phase;
-      update("saving");
-      try {
-        const zip = await batch.zip(controller.signal);
-        if (closed || controller.signal.aborted) return;
-        update(before);
-        return zip;
-      } catch (e) {
-        if (!closed) update(before, batch.snapshot(), e instanceof DownloadError ? e.message : "无法生成 ZIP。请清理浏览器内存后再试。");
-      } finally { current = undefined; }
+      if (view.verified) return save("saving", signal => batch.zip(signal));
+    },
+    async checkpoint(version: string, groups: ExpectedMod[][], index: number) {
+      if (!view.receivedBytes) return;
+      return save("exporting", async signal =>
+        writeCheckpoint(version, groups, index, await batch.savePieces(signal), signal));
     },
     dispose() {
       closed = true;

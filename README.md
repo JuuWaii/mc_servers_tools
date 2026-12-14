@@ -33,7 +33,7 @@
 | Apple 芯片（M 系列） | [方屿 0.43.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.43.0/BlockIsle-0.43.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.43.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.43.0/BlockIsle-0.43.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.43.0/BlockIsle-Mods.html)，用浏览器打开。下载时可以在同一页面暂停、继续和查看剩余时间。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.43.0/BlockIsle-Mods.html)，用浏览器打开。随时可以暂停、查看剩余时间或[保存进度，关掉浏览器后继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 
@@ -122,6 +122,8 @@
 **刚刚领到包，想沿用自己的游戏实例？** 在领取结果点「用这份清单下载模组」，核对现有的 `mods` 文件夹，再点「下载并校验」。已匹配的文件会跳过，可选项按需勾选。不必再次选择客户端包或输入领取码。[查看步骤](docs/CLIENT_PACK.md#用领取码发给一名玩家)
 
 **进服时提示缺少模组？** 在「玩家客户端」或领取页打开[模组核对工具](docs/CLIENT_PACK.md#核对本机模组)，拖入玩家套件 ZIP 或 `.mrpack`，再选择游戏的 `mods` 文件夹。核对在玩家自己的电脑上完成，可以搜索缺失和重复的模组，改过名的文件也能识别。点「保存离线版」可得到一个 HTML 文件，断网也能核对。
+
+**要关掉浏览器？** 暂停后点「保存下载进度」，同时留下原来的客户端包。下次先打开同一份清单，选择「打开下载进度」，再选中保存的 `.biresume` 文件。工具会先核对数据，点「继续下载」才联网。
 
 [下载缺少的模组](docs/CLIENT_PACK.md#只下载缺少的模组)时，工具只向 Modrinth 请求你选择的文件，核对大小和 SHA-512 后打成 ZIP。确认游戏版本和加载器一致，再把 ZIP 里的模组放进对应实例。也可以[自己从版本页下载并核对](docs/CLIENT_PACK.md#补齐缺少的模组)。
 

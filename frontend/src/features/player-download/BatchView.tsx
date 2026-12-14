@@ -39,6 +39,7 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
 export function BatchView({ run: { batch, groups, index }, version, onBack, onNext, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes } = view;
+  const [savedProgress, setSavedProgress] = useState(0);
   const [saved, setSaved] = useState(0);
   const [intent, setIntent] = useState<"next" | "back" | null>(null);
   const [problem, setProblem] = useState("");
@@ -47,16 +48,17 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   const [search, setSearch] = useState("");
   const anchor = useRef<HTMLAnchorElement>(null);
   const download = useRef("");
-  const active = phase === "active", saving = phase === "saving";
+  const active = phase === "active", saving = phase === "saving" || phase === "exporting";
   const complete = verified === items.length;
   const nextGroup = groups[index + 1];
   const missing = items.length - verified;
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
+  const justRestored = batch.restored > 0 && !view.transferredBytes && !active && phase !== "finished";
   const pending = active || saving || verified > saved || kept > 0;
   useLayoutEffect(() => { onBatchChange?.(pending); }, [onBatchChange, pending]);
   const transferring = active && items.some(row => row.status === "downloading");
-  const state = saving ? "正在打包" : active ? "下载中" : complete ? "全部通过校验"
+  const state = phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? "下载中" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
   const query = search.trim().toLowerCase();
   const filtered = failuresOnly && failed ? items.filter(row => row.status === "failed") : items;
@@ -73,7 +75,8 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   }
   const grouped = groups.length > 1;
   const prefix = "BlockIsle-mods-" + version.slice(0, 12);
-  const name = prefix + (grouped ? "-" + String(index + 1).padStart(2, "0") : "") + (complete ? "" : "-partial") + ".zip";
+  const stem = prefix + (grouped ? "-" + String(index + 1).padStart(2, "0") : "");
+  const name = stem + (complete ? "" : "-partial") + ".zip";
 
   function release() {
     const url = download.current;
@@ -83,18 +86,19 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   }
   useLayoutEffect(() => release, []);
 
-  async function save() {
+  async function save(progress = false) {
     setProblem("");
     setIntent(null);
-    const zip = await batch.zip();
-    if (!zip || !anchor.current) return;
+    const file = progress ? await batch.checkpoint(version, groups, index) : await batch.zip();
+    if (!file || !anchor.current) return;
     try {
       release();
-      download.current = URL.createObjectURL(zip);
+      download.current = URL.createObjectURL(file);
       anchor.current.href = download.current;
-      anchor.current.download = name;
+      anchor.current.download = progress ? stem + ".biresume" : name;
       anchor.current.click();
-      setSaved(verified);
+      if (progress) setSavedProgress(receivedBytes);
+      else setSaved(verified);
     } catch {
       setProblem("浏览器未能保存文件。请检查下载权限，或减少选择后重试。");
     }
@@ -125,23 +129,35 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
         <p>已验证 <b>{verified} / {items.length}</b> · 失败 {failed}</p>
         <div className="pd-actions">
           {active && <button type="button" onClick={batch.stop}>暂停下载</button>}
-          {!active && !complete && <button type="button" disabled={saving} onClick={() => {
+          {!active && !complete && <button type="button" className="pd-primary" disabled={saving} onClick={() => {
             setIntent(null);
             setProblem("");
             showPage(0);
+            setSavedProgress(0);
             void batch.resume();
           }}>{phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
-          {!active && verified > 0 && <button type="button" className="pd-primary" disabled={saving} onClick={() => void save()}>
+          {!active && !complete && receivedBytes > 0 &&
+            <button type="button" disabled={saving} onClick={() => void save(true)}>保存下载进度</button>}
+          {!active && verified > 0 && <button type="button" className={complete ? "pd-primary" : undefined} disabled={saving} onClick={() => void save()}>
             <IconDownload size={17} />{saved === verified ? "重新保存 ZIP" : `保存 ${verified} 个模组 ZIP`}
           </button>}
           <a hidden ref={anchor} rel="noreferrer" />
         </div>
       </div>
       {(view.issue || problem) && <p role="alert">{view.issue || problem}</p>}
-      {active && <p>可暂停后在本页继续。刷新或关闭页面会清除进度。</p>}
-      {!active && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。继续时会尝试续传，下载源不支持时会重新下载。请保留本页。</p>}
-      {phase === "stopped" && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
+      {active && <p>暂停后可保存进度文件，供下次继续。刷新或关闭页面会清除未保存的进度。</p>}
+      {justRestored && !savedProgress && <p className="pd-saved" role="status">
+        已从本机读取 {size(batch.restored)}。{!complete && "请核对本批文件，再点「继续下载」。"}
+      </p>}
+      {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
+      {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
       {phase === "finished" && !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
+      {!active && !complete && receivedBytes > 0 && (savedProgress > 0 ?
+        <p className="pd-saved" role="status">已请求保存 {size(savedProgress)} 进度，请在浏览器中确认。下次先选择原客户端包，再点「打开下载进度」。</p>
+        : <details className="pd-progress-help">
+          <summary>下次如何继续？</summary>
+          <p>点「保存下载进度」，同时保留原客户端包。下次先打开原清单，再点「打开下载进度」。进度文件含本批已收到的数据，仅供自己续传，请勿分享或放进游戏目录。</p>
+        </details>)}
       {saved > 0 && <p className="pd-saved" role="status">已请求保存 {saved} 个文件。请在浏览器下载列表确认保存成功。将 ZIP 解压到对应游戏实例，检查 <code>mods</code> 中是否有重复版本。</p>}
     </section>
     <div className="pd-split">
