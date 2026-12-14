@@ -223,6 +223,24 @@ if (checks.EULA_CONSENT_PRESENT?.ok !== false) fail("eligibility must fail-close
 if (checks.CORE_RECEIPT_PRESENT?.ok !== false) fail("eligibility must fail-closed on missing core receipt");
 if (checks.INSTANCE_STOPPED?.ok !== true) fail("fresh instance should be stopped");
 log(JSON.stringify({ stage: "startup-eligibility-blocked", eligibility: eligibleBody.eligibility, eula: checks.EULA_CONSENT_PRESENT?.ok, coreReceipt: checks.CORE_RECEIPT_PRESENT?.ok, instanceId: smokeInstance.id }));
+// Attach twice to the same disposable, stopped instance. The native shortcuts
+// must route after owner verification, without opening a second daemon.
+for (const [flag, shortcut, from] of [
+  ["MC001_SHELL_SMOKE_GLANCE", smokeInstance.id, "glance-returned"],
+  ["MC001_SHELL_SMOKE_START_IN_MENU", "downloads", "menu-only-returned"],
+]) {
+  const result = await run(bin, dataB, { [flag]: "1", MC001_SHELL_SMOKE_SHORTCUT: shortcut });
+  const entries = stages(result.out);
+  if (result.code !== 0 || entries.some(s => s.stage === "daemon-spawn") ||
+      !entries.some(s => s.stage === from) || !entries.some(s => s.stage === "island-shortcut" && s.ok) ||
+      !entries.some(s => s.stage === "island-destination" && s.ok)) {
+    fail("desktop shortcut failed from " + flag + ": " + entries.map(s => s.stage).join(" "));
+  }
+}
+const afterOpen = await fetch(`${api}/instances/${smokeInstance.id}`, { headers: authHeaders });
+if (!afterOpen.ok || (await afterOpen.json()).instance.state !== "stopped") fail("shortcut affected the instance");
+log(JSON.stringify({ stage: "desktop-shortcuts", instance: true, downloads: true, stopped: true }));
+
 const shutdown = await fetch(`${api}/admin/shutdown`, { method: "POST", headers: authHeaders, body: '{"confirm":true}' });
 if (shutdown.status !== 403 || (await shutdown.json()).error?.code !== 'DESKTOP_CONTROL_REQUIRED') fail(`HTTP shutdown status ${shutdown.status}`);
 const native = await run(bin, dataB, { MC001_SHELL_SMOKE_STOP_AND_QUIT: '1' });

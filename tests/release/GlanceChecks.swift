@@ -16,6 +16,34 @@ import Foundation
         let snapshot = request()!
         precondition(snapshot.menuRows == ["试验岛  ·  运行中  ·  在线 0 / 24"])
         precondition(request(rowUpdates: ["state": "stopped"])?.menuRows == ["试验岛  ·  已停止"])
+        let first = "01a2651a-01a2-7df0-8ea1-f115f5e622ab"
+        let second = UUID().uuidString.lowercased()
+        let linked = request(["instanceIds": [first]])!
+        let target = IslandDestination.instance(UUID(uuidString: first)!)
+        precondition(snapshot.destination(at: 0) == nil && linked.destination(at: 0) == target)
+        precondition(linked.destination(at: 1) == nil && linked.destination(at: -1) == nil)
+        precondition(linked.menuRows == snapshot.menuRows && target.fragment == "#/instance/" + first + "/overview")
+        precondition(IslandDestination.downloads.fragment == "#/transfers")
+        let pair = request(["total": 2, "items": [row, row], "instanceIds": [first, second]])!
+        let reversed = request(["total": 2, "items": [row, row], "instanceIds": [second, first]])!
+        precondition(pair.menuRows == reversed.menuRows && !pair.sameDestinations(as: reversed))
+        precondition(pair.destination(at: 1) == reversed.destination(at: 0))
+        for bad: Any in [NSNull(), [], "invalid", [first], [first, first], [first, first.uppercased()],
+                         [first, second + "/../tasks"], [first, second, first], [first, false] as [Any]] {
+            let partial = request(["total": 2, "items": [row, row], "instanceIds": bad])!
+            precondition(partial.destination(at: 0) == nil && partial.destination(at: 1) == nil)
+        }
+        let base = "http://127.0.0.1:12345/app/"
+        for path in ["", "#/instances", "#/transfers", "#/instance/" + first + "/tasks"] {
+            precondition(target.accepts(page: URL(string: base + path)!, port: 12345))
+        }
+        for path in ["?token=demo", "#check-pack", "#watch", "#get-pack", "BlockIsle-Mods.html", "#check-pack/file"] {
+            precondition(!target.accepts(page: URL(string: base + path)!, port: 12345))
+        }
+        for page in ["https://127.0.0.1:12345/app/", "http://localhost:12345/app/", "http://127.0.0.1:12346/app/",
+                     "http://example.test:12345/app/", "http://user@127.0.0.1:12345/app/", "file:///app/"] {
+            precondition(!target.accepts(page: URL(string: page)!, port: 12345))
+        }
         let longName = String(repeating: "岛", count: 60)
         let longRow = request(rowUpdates: ["name": longName])!
         precondition(longRow.items[0].name == longName && longRow.menuRows[0].contains("…  ·  运行中"))

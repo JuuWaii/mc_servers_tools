@@ -46,8 +46,40 @@ enum LaunchView: Int, CaseIterable {
     }
 }
 
-/// The desktop socket answers with an already-authorized, bounded projection.
-/// No paths, ids, credentials or per-player records are retained in this model.
+/// A shortcut can select a read-only landing page, never run an operation.
+/// Build the fragment here. Display text and server-provided URLs are not routes.
+enum IslandDestination: Equatable {
+    case instance(UUID)
+    case downloads
+
+    var fragment: String {
+        switch self {
+        case .instance(let id): return "#/instance/\(id.uuidString.lowercased())/overview"
+        case .downloads: return "#/transfers"
+        }
+    }
+
+    func accepts(page: URL, port: Int) -> Bool {
+        guard (1...65535).contains(port),
+              var parts = URLComponents(url: page, resolvingAgainstBaseURL: false) else { return false }
+        let fragment = parts.percentEncodedFragment ?? ""
+        // Guest, receipt and standalone player pages may have their own files
+        // and sessions, even when they live under the same loopback origin.
+        guard fragment.isEmpty || fragment.hasPrefix("/") else { return false }
+        parts.fragment = nil
+        return parts.string == "http://127.0.0.1:\(port)/app/"
+    }
+
+    var title: String {
+        switch self {
+        case .instance: return "实例概览"
+        case .downloads: return "下载中心"
+        }
+    }
+}
+
+/// The private navigation snapshot can include a bounded list of instance
+/// identities. Never place an identity in a menu title or an accessibility label.
 struct GlanceSnapshot: Decodable, Equatable {
     enum State: String, Decodable {
         case running, starting, stopping, stopped, unknown
@@ -243,7 +275,16 @@ struct GlanceSnapshot: Decodable, Equatable {
     let downloads: Downloads?
     let countdowns: [Countdown]
 
-    private enum CodingKeys: String, CodingKey { case sampledAtMs, total, items, downloads, countdowns }
+    private let instanceIds: [UUID]?
+
+    func destination(at index: Int) -> IslandDestination? {
+        guard let instanceIds, instanceIds.indices.contains(index) else { return nil }
+        return .instance(instanceIds[index])
+    }
+
+    func sameDestinations(as previous: Self) -> Bool { instanceIds == previous.instanceIds }
+
+    private enum CodingKeys: String, CodingKey { case sampledAtMs, total, items, downloads, countdowns, instanceIds }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -254,6 +295,14 @@ struct GlanceSnapshot: Decodable, Equatable {
         let value = try? fields.decode(Downloads.self, forKey: .downloads)
         downloads = value?.isValid == true ? value : nil
         let size = items.count
+        // Never compact an invalid row into the next server's position.
+        if let raw = try? fields.decode([String].self, forKey: .instanceIds),
+           raw.count == size, size <= 8, Set(raw).count == size,
+           raw.allSatisfy({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) {
+            instanceIds = raw.compactMap(UUID.init(uuidString:))
+        } else {
+            instanceIds = nil
+        }
         if let plans = try? fields.decode([Countdown].self, forKey: .countdowns),
            (1...8).contains(plans.count), Set(plans.map(\.index)).count == plans.count,
            plans.allSatisfy({ (0..<size).contains($0.index) && (0...1800).contains($0.remainingSeconds) &&
@@ -294,6 +343,7 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
     private var fixedRows = 0
     var read: ((@escaping (GlanceSnapshot?) -> Void) -> Void)?
     var restore: (() -> Void)?
+    var visit: ((IslandDestination) -> Void)?
     var remove: (() -> Void)?
     var installed: Bool { item != nil }
 
@@ -457,10 +507,24 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
         while menu.numberOfItems > fixedRows { menu.removeItem(at: fixedRows) }
     }
 
-    private func detail(_ label: String, hint: String? = nil) {
+    @objc private func follow(_ sender: NSMenuItem) {
+        guard installed, let destination = sender.representedObject as? IslandDestination else { return }
+        visit?(destination)
+    }
+
+    private func detail(_ label: String, hint: String? = nil, destination: IslandDestination? = nil) {
         let row = menu.addItem(withTitle: label, action: nil, keyEquivalent: "")
         row.isEnabled = false
         row.toolTip = hint
+        if let destination, visit != nil {
+            row.representedObject = destination
+            row.target = self
+            row.action = #selector(follow(_:))
+            row.isEnabled = true
+            let instruction = "打开" + destination.title
+            row.toolTip = [hint, instruction].compactMap { $0 }.joined(separator: " · ")
+            row.setAccessibilityHelp(instruction)
+        }
     }
 
     private func show(_ snapshot: GlanceSnapshot?) {
@@ -475,13 +539,14 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
         detail(scope + "  ·  " + clock + " 采样")
         for (i, label) in snapshot.menuRows.enumerated() {
             let row = snapshot.items[i]
-            detail(label, hint: [row.name, row.detail].filter { !$0.isEmpty }.joined(separator: " · "))
+            detail(label, hint: [row.name, row.detail].filter { !$0.isEmpty }.joined(separator: " · "),
+                   destination: snapshot.destination(at: i))
         }
         if let downloads = snapshot.downloads, downloads.hasWork {
             menu.addItem(.separator())
-            detail(downloads.summary)
-            if !downloads.rate.isEmpty { detail("合计速度  " + downloads.rate) }
-            if let amount = downloads.progress { detail(amount.caption) }
+            detail(downloads.summary, destination: .downloads)
+            if !downloads.rate.isEmpty { detail("合计速度  " + downloads.rate, destination: .downloads) }
+            if let amount = downloads.progress { detail(amount.caption, destination: .downloads) }
         }
     }
 
@@ -527,11 +592,29 @@ final class GlanceView: NSView {
     private let scope = NSTextField(labelWithString: "")
     private let progress = GlanceView.label("", .monospacedDigitSystemFont(ofSize: 12, weight: .medium))
     private let speed = GlanceView.label("", .monospacedDigitSystemFont(ofSize: 12, weight: .medium))
+    private static let linkInk = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.47, green: 0.79, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 0.03, green: 0.34, blue: 0.67, alpha: 1)
+    }
+
+    private var downloadsLink: NSButton?
     private lazy var transfers: NSStackView = {
         let symbol = NSImageView()
         symbol.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "下载任务")
         symbol.contentTintColor = .controlAccentColor
-        let line = Self.line([symbol, progress, NSView(), speed])
+        let link = NSButton(title: "下载中心", target: self, action: #selector(openDownloads))
+        link.isBordered = false
+        link.controlSize = .small
+        link.font = .systemFont(ofSize: 12, weight: .medium)
+        link.contentTintColor = Self.linkInk
+        link.image = NSImage(systemSymbolName: "arrow.up.forward", accessibilityDescription: nil)
+        link.imagePosition = .imageTrailing
+        link.imageScaling = .scaleProportionallyDown
+        link.toolTip = "前往下载中心"
+        link.setContentCompressionResistancePriority(.required, for: .horizontal)
+        downloadsLink = link
+        let line = Self.line([symbol, progress, NSView(), speed, link])
         line.heightAnchor.constraint(equalToConstant: 22).isActive = true
         speed.setContentCompressionResistancePriority(.required, for: .horizontal)
         line.toolTip = "下载中心的任务汇总。速度为所有正在下载任务的近期合计。"
@@ -560,6 +643,7 @@ final class GlanceView: NSView {
     private var failed = false
     var fittingSizeForWindow: NSSize { NSSize(width: Self.width, height: Self.height(0)) }
     var onConsole: (() -> Void)?
+    var onVisit: ((IslandDestination) -> Void)?
     var onLaunchChoice: ((LaunchView) -> Void)?
 
     init() {
@@ -666,9 +750,46 @@ final class GlanceView: NSView {
         return row
     }
 
-    private func cells(_ item: GlanceSnapshot.Row, plan: String?) -> NSView {
-        let name = Self.label(item.name, .systemFont(ofSize: 14, weight: .medium))
-        name.toolTip = item.name
+    private final class InstanceLink: NSButton {
+        var destination: IslandDestination?
+    }
+
+    @objc private func openInstance(_ button: InstanceLink) {
+        guard let destination = button.destination,
+              button.isDescendant(of: list), previous?.items.indices.contains(where: {
+                  previous?.destination(at: $0) == destination
+              }) == true else { return }
+        onVisit?(destination)
+    }
+
+    @objc private func openDownloads() {
+        guard previous?.downloads?.hasWork == true else { return }
+        onVisit?(.downloads)
+    }
+
+    private func cells(_ item: GlanceSnapshot.Row, plan: String?, destination: IslandDestination?) -> NSView {
+        let font = NSFont.systemFont(ofSize: 14, weight: .medium)
+        let name: NSView
+        if let destination, onVisit != nil {
+            let link = InstanceLink(title: item.name, target: self, action: #selector(openInstance(_:)))
+            link.destination = destination
+            link.font = font
+            link.isBordered = false
+            link.image = NSImage(systemSymbolName: "arrow.up.forward", accessibilityDescription: nil)
+            link.imagePosition = .imageTrailing
+            link.imageScaling = .scaleProportionallyDown
+            link.contentTintColor = Self.linkInk
+            link.alignment = .left
+            link.lineBreakMode = .byTruncatingTail
+            link.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            link.widthAnchor.constraint(lessThanOrEqualToConstant: 202).isActive = true
+            link.setAccessibilityLabel("打开 \(item.name) 的实例概览")
+            link.toolTip = "打开实例概览 · " + item.name
+            name = link
+        } else {
+            name = Self.label(item.name, font)
+            name.toolTip = item.name
+        }
         let detail = Self.label(plan ?? item.detail, .systemFont(ofSize: 11), plan == nil ? .secondaryLabelColor : .labelColor)
         if let plan { detail.toolTip = plan + " · " + item.detail }
         let title = NSStackView(views: [name, detail])
@@ -713,6 +834,7 @@ final class GlanceView: NSView {
         }
         let summary = snap?.downloads
         let hide = summary?.hasWork != true
+        downloadsLink?.isHidden = hide || onVisit == nil
         let hideAmount = summary?.progress == nil
         let resized = transfers.isHidden != hide || amountLine.isHidden != hideAmount
         if summary != previous?.downloads {
@@ -727,7 +849,7 @@ final class GlanceView: NSView {
             amountLine.isHidden = hideAmount
         }
         if !resized, let snap, let previous, snap.total == previous.total, snap.plans == previous.plans,
-           snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) {
+           snap.sameDestinations(as: previous), snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) {
             self.previous = snap
             return
         }
@@ -740,9 +862,12 @@ final class GlanceView: NSView {
         }
         if let snap {
             scope.stringValue = snap.total > 8 ? "本机 \(snap.total) 台 · 运行优先显示 8 台" : "本机 \(snap.total) 台 · 仅供查看"
+            if snap.total <= 8, onVisit != nil, snap.destination(at: 0) != nil {
+                scope.stringValue = "本机 \(snap.total) 台 · 点名称打开概览"
+            }
             if snap.total == 0 { list.addArrangedSubview(message("还没有实例。在控制台创建或导入一个服务器。")) }
             let plans = snap.plans
-            for (i, row) in snap.items.enumerated() { list.addArrangedSubview(cells(row, plan: plans[i])) }
+            for (i, row) in snap.items.enumerated() { list.addArrangedSubview(cells(row, plan: plans[i], destination: snap.destination(at: i))) }
         } else {
             scope.stringValue = "无法核实本机状态"
             list.addArrangedSubview(message("未连接到原后台，请打开控制台检查。"))

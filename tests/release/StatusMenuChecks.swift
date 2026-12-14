@@ -155,6 +155,55 @@ import AppKit
         precondition(panel.bounds.height == originalHeight + 30)
         panel.display(nil, animate: false)
         precondition(panel.bounds.height == originalHeight)
+        // A selection is bound to the typed ID supplied with its snapshot.
+        // Same names and identical status text can mask a change in row order.
+        let first = UUID(), second = UUID()
+        func linked(_ id: UUID) -> GlanceSnapshot {
+            var fixture = data
+            fixture["instanceIds"] = [id.uuidString.lowercased()]
+            return GlanceSnapshot.decode(fixture, now: now)!
+        }
+        var visits: [IslandDestination] = []
+        let linkedMenu = IslandStatusMenu()
+        linkedMenu.install(hidden: true)
+        linkedMenu.visit = { visits.append($0) }
+        linkedMenu.read = { done in done(linked(first)) }
+        let m = linkedMenu.testMenu
+        linkedMenu.menuWillOpen(m)
+        let current = m.items.first(where: { $0.title == snap.menuRows[0] })!
+        precondition(current.isEnabled && current.action != nil && current.toolTip!.contains("打开实例概览"))
+        precondition(!current.title.contains(first.uuidString) && !current.toolTip!.contains(first.uuidString))
+        m.performActionForItem(at: m.index(of: current))
+        m.performActionForItem(at: m.indexOfItem(withTitle: snap.downloads!.summary))
+        m.performActionForItem(at: m.indexOfItem(withTitle: snap.downloads!.progress!.caption))
+        precondition(visits == [.instance(first), .downloads, .downloads])
+        linkedMenu.menuDidClose(m)
+        precondition(m.items.map(\.title) == base)
+        linkedMenu.uninstall()
+        _ = NSApp.sendAction(current.action!, to: current.target, from: current)
+        precondition(visits.count == 3)
+        func buttons(_ view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap(buttons)
+        }
+        panel.onVisit = { visits.append($0) }
+        panel.display(linked(first), animate: false)
+        let old = buttons(panel).first { $0.title == "南岛" }!
+        old.performClick(nil)
+        panel.display(linked(second), animate: false)
+        old.performClick(nil)
+        let new = buttons(panel).first { $0.title == "南岛" }!
+        precondition(old !== new)
+        new.performClick(nil)
+        let download = buttons(panel).first { $0.title == "下载中心" }!
+        precondition(!download.isHidden)
+        download.performClick(nil)
+        precondition(visits == [.instance(first), .downloads, .downloads, .instance(first), .instance(second), .downloads])
+        panel.display(nil, animate: false)
+        precondition(download.isHidden)
+        new.performClick(nil)
+        download.performClick(nil)
+        precondition(visits.count == 6)
         print("Status menu lifetime passed")
     }
 }

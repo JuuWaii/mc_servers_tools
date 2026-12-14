@@ -504,6 +504,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var consoleFrame: NSRect?
     private var awaitingWindow = false
     private var openingFrom: LaunchView?
+    private var openingDestination: IslandDestination?
     private var glanceSmokePending = false
     private var observedGlance = false
 
@@ -544,6 +545,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         retireWebView()
         let panel = GlanceView()
         panel.onConsole = { [weak self] in self?.openConsoleFromGlance() }
+        panel.onVisit = { [weak self] target in self?.visitFromIsland(target) }
         panel.onLaunchChoice = { [weak self] in self?.selectLaunchView($0) }
         glanceView = panel
         observedGlance = false
@@ -587,6 +589,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         if glanceView == nil { consoleFrame = window.frame }
         cancelGlanceRefresh()
         glanceView?.onConsole = nil
+        glanceView?.onVisit = nil
         glanceView?.onLaunchChoice = nil
         glanceView = nil
         invalidatePageOperations()
@@ -642,6 +645,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         menu.mayShowRate = { [weak self] in self?.canShowRate == true }
         menu.toggleRate = { [weak self] in self?.toggleDownloadRate() }
         menu.restore = { [weak self] in self?.restoreMainWindow(NSApp) }
+        menu.visit = { [weak self] target in self?.visitFromIsland(target) }
         menu.remove = { [weak self] in self?.setStatusMenu(false) }
         return menu
     }()
@@ -690,7 +694,14 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func readGlance(_ reply: @escaping (GlanceSnapshot?) -> Void) {
-        readDesktopSummary("desktop.glance") { result in reply(result.flatMap { GlanceSnapshot.decode($0) }) }
+        readDesktopSummary("desktop.navigation") { [weak self] result in
+            if let self, result?["reason"] as? String == "invalid-request" {
+                // The legacy read remains informational and never guesses an ID.
+                self.readDesktopSummary("desktop.glance") { data in reply(data.flatMap { GlanceSnapshot.decode($0) }) }
+                return
+            }
+            reply(result.flatMap { GlanceSnapshot.decode($0) })
+        }
     }
 
     private func readDesktopSummary(_ action: String, _ reply: @escaping ([String: Any]?) -> Void) {
@@ -731,7 +742,15 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 self.statusMenu.exercise { ok in
                     guard ok, self.webView == nil else { self.finish(code: 15); return }
                     emit(["stage": "status-menu-confirmed", "cleared": true, "downloads": true])
-                    self.openConsoleFromGlance()
+                    if let expected = env["MC001_SHELL_SMOKE_SHORTCUT"] {
+                        guard let target = snapshot?.destination(at: 0),
+                              case let .instance(id) = target, id.uuidString.lowercased() == expected else {
+                            self.finish(code: 18); return
+                        }
+                        self.visitFromIsland(target)
+                    } else {
+                        self.openConsoleFromGlance()
+                    }
                 }
             }
         }
@@ -744,15 +763,74 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         if !wasPolling, glanceRefresh != nil { refreshGlance() }
     }
 
-    private func openConsoleFromGlance() {
+    /// A windowless launch and the native board have no edits to discard.
+    /// Cold shortcuts wait for regular daemon and navigation verification.
+    /// A retained web page is brought forward first and always asks before
+    /// changing pages. The default button preserves the current editor.
+    private func visitFromIsland(_ destination: IslandDestination) {
+        guard !finished, !quitting, !stopInProgress, !eulaInProgress, !directoryPickerInProgress,
+              !archiveSaveInProgress, verifiedDaemon != nil, attachedVersionLabel == nil,
+              !token.isEmpty, openingFrom == nil else { return }
+        if awaitingWindow {
+            openingDestination = destination
+            restoreMainWindow(NSApp)
+            return
+        }
+        guard let window, window.attachedSheet == nil else { return }
+        if !isSmoke || windowClosed || window.isMiniaturized { restoreMainWindow(NSApp) }
+        if glanceView != nil {
+            openConsoleFromGlance(destination)
+            return
+        }
+        guard let web = webView, recovery.phase == .ready, let url = web.url,
+              destination.accepts(page: url, port: daemonPort),
+              url.fragment != String(destination.fragment.dropFirst()) else { return }
+        let lifetime = pageLifetime
+        let alert = NSAlert()
+        alert.messageText = "前往\(destination.title)？"
+        alert.informativeText = "切换页面可能丢失未保存的编辑。可以留在当前页，保存后再切换。"
+        alert.addButton(withTitle: "留在当前页")
+        alert.addButton(withTitle: "前往" + destination.title)
+        alert.beginSheetModal(for: window) { [weak self, weak window, weak web] response in
+            guard response == .alertSecondButtonReturn else { return }
+            DispatchQueue.main.async {
+                guard let self, let window, let web, self.window === window, self.webView === web,
+                      lifetime === self.pageLifetime, lifetime.isCurrent, web.url == url else { return }
+                self.navigateToIslandDestination(destination, in: web)
+            }
+        }
+    }
+
+    private func navigateToIslandDestination(_ destination: IslandDestination, in web: WKWebView) {
+        guard web === webView, recovery.phase == .ready, pageLifetime.isCurrent,
+              !windowClosed, !quitting, !finished, !stopInProgress, !eulaInProgress,
+              !directoryPickerInProgress, !archiveSaveInProgress, window?.attachedSheet == nil,
+              verifiedDaemon != nil, attachedVersionLabel == nil, !token.isEmpty,
+              let url = web.url, destination.accepts(page: url, port: daemonPort) else { return }
+        // A same-document fragment keeps the verified origin, session and history.
+        // Never evaluate a server string or reload the controller on navigation.
+        web.callAsyncJavaScript("""
+            if (location.href !== expected) return false;
+            location.hash = target;
+            return location.hash === target;
+            """, arguments: ["expected": url.absoluteString, "target": destination.fragment],
+            in: nil, in: .page) { result in
+                guard isSmoke else { return }
+                emit(["stage": "island-shortcut", "ok": (try? result.get() as? Bool) == true])
+            }
+    }
+
+    private func openConsoleFromGlance(_ destination: IslandDestination? = nil) {
         guard let window, glanceView != nil, !windowClosed, !stopInProgress, !quitting,
               !window.isMiniaturized, window.isVisible else { return }
         cancelGlanceRefresh()
         glanceView?.onConsole = nil
+        glanceView?.onVisit = nil
         glanceView = nil
         window.title = "方屿 BlockIsle"
         window.styleMask.insert(.resizable)
         restoreConsoleFrame(window)
+        openingDestination = destination
         openVerifiedConsole(from: .glance)
     }
 
@@ -1926,6 +2004,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func invalidatePageOperations() {
+        openingDestination = nil
         pageLifetime.invalidate()
         instanceMenuContext = nil
         archiveDownload?.cancel()
@@ -2111,7 +2190,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                     guard let self else { return }
                     guard ok, self.window == nil, self.webView == nil else { self.finish(code: 16); return }
                     emit(["stage": "menu-only-read"])
-                    self.restoreMainWindow(NSApp)
+                    if env["MC001_SHELL_SMOKE_SHORTCUT"] == "downloads" {
+                        self.visitFromIsland(.downloads)
+                    } else {
+                        self.restoreMainWindow(NSApp)
+                    }
                 }
             }
             return
@@ -2602,6 +2685,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             if let origin = openingFrom {
                 openingFrom = nil
                 recovery = ConsoleRecoveryPolicy()
+                if let destination = openingDestination {
+                    openingDestination = nil
+                    navigateToIslandDestination(destination, in: webView)
+                }
                 emit(["stage": origin == .glance ? "glance-returned" : "menu-only-returned"])
             }
             recoveryNavigation = nil
@@ -2614,6 +2701,25 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
         guard isSmoke, !recovered || env["MC001_SHELL_SMOKE_GLANCE"] == "1" ||
               env["MC001_SHELL_SMOKE_START_IN_MENU"] == "1" || testedMenuFold else { return }
+        if recovered, let expected = env["MC001_SHELL_SMOKE_SHORTCUT"] {
+            Task { @MainActor in
+                let instance = UUID(uuidString: expected)
+                let target = instance.map(IslandDestination.instance) ?? .downloads
+                let ready = try? await webView.callAsyncJavaScript("""
+                    for (let n = 0; n < 130; n++) {
+                        const title = document.getElementById(heading);
+                        if (location.hash === route && title?.textContent.trim()) return true;
+                        await new Promise(r => setTimeout(r, 100));
+                    }
+                    return false;
+                    """, arguments: ["route": target.fragment, "heading": instance == nil ? "transfers-title" : "instance-title"],
+                    in: nil, contentWorld: .page)
+                let ok = ready as? Bool == true && self.webView === webView
+                emit(["stage": "island-destination", "ok": ok])
+                self.finish(code: ok ? 0 : 18)
+            }
+            return
+        }
         if let instance = env["MC001_SHELL_SMOKE_BACKUP_INSTANCE"], UUID(uuidString: instance) != nil,
            let backup = env["MC001_SHELL_SMOKE_BACKUP_ID"], UUID(uuidString: backup) != nil {
             Task { @MainActor in
