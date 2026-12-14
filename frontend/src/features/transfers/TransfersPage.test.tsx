@@ -718,3 +718,119 @@ it("a slow clear does not steal focus or allow concurrent writes", async () => {
   expect(button("保存复用设置")).toBeEnabled();
   expect(api.clearPackCache).toHaveBeenCalledOnce();
 });
+
+function dualImport(fields: Partial<Transfer> = {}) {
+  return transfer({
+    kind: "import.commit", instanceName: null, label: "Fabric 1.21.4",
+    bytes: MiB, total: 4 * MiB, attempt: 2, speed: MiB, eta: 3, connections: 2,
+    pack: { ...pack, parallelFiles: 2, reusedFiles: 1, reusedBytes: 2 * MiB },
+    packRate: { speed: 3 * MiB, eta: 10, meter: "active" }, ...fields,
+  });
+}
+
+it("keeps parallel imports as one task, with both streams in pack totals and just one file in the retry meter", async () => {
+  const api = client([dualImport()]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("并行下载 2 个文件")).toBeVisible();
+  expect(row.getByText("2 个连接")).toBeVisible();
+  expect(row.getByText("已完成文件 3 / 12")).toBeVisible();
+  expect(row.getByText("整包进度 10.0 MiB / 40.0 MiB · 25%")).toBeVisible();
+  expect(row.getByText("已校验 8.0 MiB")).toBeVisible();
+  expect(row.getByText(/其中复用 1 个小文件 · 2.0 MiB，不计入实时下载速度/)).toBeVisible();
+  expect(row.getByText("整包 3.0 MiB/s")).toBeVisible();
+  expect(row.getByText("整包约剩 10 秒")).toBeVisible();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("3.0 MiB/s");
+  expect(screen.getByText("下载 1 项")).toBeVisible();
+  const file = row.getByText("其中一个文件 1.0 MiB / 4.0 MiB · 25%");
+  expect(file.parentElement).toHaveTextContent("第 2 次连接");
+  expect(file.parentElement).not.toHaveTextContent(/整包|约剩|MiB\/s/);
+  const whole = row.getByRole("progressbar", { name: "整合包接收进度" });
+  const single = row.getByRole("progressbar", { name: "当前文件进度" });
+  expect([whole, single].map(bar => [bar.getAttribute("value"), bar.getAttribute("max")]))
+    .toEqual([[10 * MiB, 40 * MiB], [MiB, 4 * MiB]].map(pair => pair.map(String)));
+  expect(screen.getByLabelText("每个大文件")).toHaveAccessibleDescription(/最多同时下载 2 个文件.*单连接.*逐个下载.*2 或 4 个连接.*空余名额/);
+});
+
+it("reconciles live snapshots, retry backoff and a return to one file without moving keyboard focus", async () => {
+  vi.useFakeTimers();
+  const api = client([dualImport({ pack, connections: 4 })]);
+  show(api);
+  await advance(0);
+  const row = within(screen.getByRole("article"));
+  expect(row.getByText("正在下载包内文件")).toBeVisible();
+  const pause = button("暂停");
+  pause.focus();
+  api.getTransfers.mockResolvedValue(response([dualImport()]));
+  await advance(1000);
+  expect(row.getByText("并行下载 2 个文件")).toBeVisible();
+  expect(pause).toHaveFocus();
+  api.getTransfers.mockResolvedValue(response([dualImport({ state: "retrying", attempt: 3, bytes: 0,
+    pack: { ...pack, parallelFiles: 2, receivedBytes: 9 * MiB } })]));
+  await advance(1000);
+  expect(row.getByText("等待重连")).toBeVisible();
+  expect(row.getByText("准备第 3 次连接")).toBeVisible();
+  expect(row.getByText("整包已接收 9.0 MiB / 40.0 MiB · 22%")).toBeVisible();
+  expect(row.getByText("已校验 8.0 MiB")).toBeVisible();
+  expect(row.queryByText(/并行|其中一个文件|个连接|MiB\/s|约剩/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("等待传输");
+  api.getTransfers.mockResolvedValue(response([dualImport({ pack, connections: 1, bytes: 2 * MiB, total: 5 * MiB })]));
+  await advance(1000);
+  expect(row.getByText("当前文件 2.0 MiB / 5.0 MiB · 40%")).toBeVisible();
+  expect(pause).toHaveFocus();
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(api.getTransfers).toHaveBeenCalledTimes(4);
+});
+
+it("does not infer file concurrency from connections, preferences, unrelated kinds or inconsistent counts", async () => {
+  const jobs = [
+    dualImport({ kind: "core.install" }), dualImport({ phase: "pack-download" }),
+    dualImport({ pack: undefined, files: { completed: 3, total: 12 } }),
+    dualImport({ pack: { ...pack, parallelFiles: 2, completed: 11 } }),
+    ...[undefined, 0, 1, 3, 4, 2.5].map(parallelFiles => dualImport({ pack: { ...pack, parallelFiles } })),
+  ].map((item, index) => ({ ...item, id: String(index) }));
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(response(jobs, { parallelism: 4, canConfigure: false }));
+  show(api);
+  const rows = await screen.findAllByRole("article");
+  expect(rows).toHaveLength(jobs.length);
+  for (const row of rows) {
+    expect(row).not.toHaveTextContent(/并行|其中一个文件/);
+    expect(row).toHaveTextContent("2 个连接");
+  }
+});
+
+it("discards stale concurrency and speed in all inactive states, keeping the last verified amount visible", async () => {
+  const states = ["queued", "waiting", "paused", "processing", "verifying", "succeeded", "failed", "cancelled"] as const;
+  show(client(states.map(state => dualImport({ id: state, state, resumable: false }))));
+  const rows = await screen.findAllByRole("article");
+  expect(rows).toHaveLength(states.length);
+  for (const row of rows) {
+    expect(row).not.toHaveTextContent(/并行|其中一个文件|个连接|MiB\/s|约剩/);
+    expect(row).toHaveTextContent("已校验 8.0 MiB");
+    expect(row).toHaveTextContent("其中复用 1 个小文件");
+  }
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("等待传输");
+  expect(button("继续")).toBeEnabled();
+  expect(screen.getAllByText(/最近文件/)).toHaveLength(3);
+});
+
+it("waits for pack timing instead of promoting one file to the total, and respects unknown sizes and stalls", async () => {
+  const api = client([dualImport({ packRate: undefined })]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.queryByText(/MiB\/s|约剩/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("测速中");
+  const unknown = { ...pack, totalBytes: null, parallelFiles: 2 };
+  api.getTransfers.mockResolvedValue(response([dualImport({ pack: unknown })]));
+  await click(button("刷新"));
+  expect(row.getByText(/总量未知/)).toBeVisible();
+  expect(row.getByText("整包 3.0 MiB/s")).toBeVisible();
+  expect(row.queryByText(/约剩/)).toBeNull();
+  expect(row.getAllByRole("progressbar")).toHaveLength(1);
+  api.getTransfers.mockResolvedValue(response([dualImport({ packRate: { meter: "stalled", speed: MiB, eta: 6 } })]));
+  await click(button("刷新"));
+  expect(row.getByText("等待来源继续传输")).toBeVisible();
+  expect(row.queryByText(/MiB\/s|约剩/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("等待数据");
+});

@@ -8,6 +8,8 @@ export interface PackProgress {
   verifiedBytes: number;
   receivedBytes: number;
   totalBytes: number | null;
+  /** Concurrent files reported for this import, independent of range connections. */
+  parallelFiles?: number;
   reusedFiles?: number;
   reusedBytes?: number;
 }

@@ -98,7 +98,7 @@ export function TransferSettings({ data, client, reload }: Props) {
       {limit !== undefined && limitControl("normal", limit)}
       {gameLimit !== undefined && limitControl("game", gameLimit)}
       {data.resumable && (editable ? <label>每个大文件
-        <select value={data.parallelism} disabled={saving} onChange={event => {
+        <select aria-describedby="transfer-parallelism-hint" value={data.parallelism} disabled={saving} onChange={event => {
           const lanes = Number(event.currentTarget.value) as Parallelism;
           void save(() => client.setTransferParallelism(lanes));
         }}>
