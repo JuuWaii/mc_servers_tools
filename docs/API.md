@@ -410,6 +410,19 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 
 `GET /api/v1/instances/{id}/java-binding/provision` 的 `activeOperationId` 可找回当前配置任务。Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
 
+### Fabric 原版服务端预下载
+
+仅在 `meta.capabilities.fabricServerPrepare=true` 时提供。需要实例范围内的读取与操作权限，实例必须停服并具有可核验的官方 Fabric 启动器收据。两个请求均为 JSON，不接受查询参数、远程 URL 或路径。
+
+| 方法 | 路径 | 请求与响应 |
+| --- | --- | --- |
+| POST | `/api/v1/instances/{id}/core/fabric-server/plan` | 发送 `{}`。200 返回 `{plan:{gameVersion,receiptId,sha1,size,ready,fingerprint}}`，仅联网检查 Mojang 元数据，大小按字节计。 |
+| POST | `/api/v1/instances/{id}/core/fabric-server/prepare` | 发送 `{confirm:true,fingerprint}`。202 返回 `{operation,kind:"core.fabric.prepare"}`，通过原有任务和下载中心接口查询。 |
+
+`ready=true` 表示原版包已存在且符合当前官方校验值，无需再提交。`fingerprint` 是绑定本次会话、实例、核心和文件状态的短期凭据，最多有效 10 分钟，提交成功排队后失效。断线后先查任务。完成以 `operation.state=succeeded` 为准。启动器依赖库、Java、EULA 和启服操作均独立处理。
+
+收到 `FABRIC_PLAN_STALE` 后重新检查。`FABRIC_SERVER_TEMP` 提示已有临时下载，`FABRIC_SERVER_CONFLICT` 表示目标内容不一致，`FABRIC_PATH_UNSAFE` 表示无法核验本地路径。不会自动删除冲突文件。不能确认官方信息时返回 `FABRIC_SOURCE_UNAVAILABLE`。
+
 ### 核心缓存
 
 | 方法 | 路径 | 权限 | 说明 |

@@ -111,6 +111,13 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 设 `MC001_LOADER_REPEAT=1` 可在同一测试数据目录新建第二个实例，重新安装相同构建。`libraries` 给出首次与第二次安装耗时、受管文件数、外部缓存复用数。脚本比较两份输出的 SHA-256 和文件标识，并确认重复安装没有改写缓存或共用可写副本。
 
+## Fabric 原版包预下载
+
+- 入口位于 `frontend/src/features/instances/FabricServer.tsx`。检查 `fabricServerPrepare`、操作权限、停服状态及安装凭据，操作前重新确认。旧后台省略入口。
+- `backend/sources/fabric-server.mjs` 校验官方启动器、本地目录和 Mojang 版本文件。只发布核验无误的独立副本。下载不占用实例写锁，就位前在锁内复核快照。不能替换冲突文件、临时文件或用户链接。
+- 任务 `core.fabric.prepare` 走已有下载队列与实例作用域，应用重启会结束旧任务。重新检查，确认后才可使用仍有效的分段。预下载独立于 EULA、Java、启动和启动器信任。
+- 后端用 `node --test backend/tests/fabric-server.test.js`，前端在 `frontend` 下运行 `npm run test -- FabricServer`。接口和限制见 [API](docs/API.md#fabric-原版服务端预下载)。
+
 ## 下载验证
 
 - [整合包小文件缓存](backend/sources/pack-cache.mjs) 默认关闭。沿用 [连接复用](backend/sources/loader-connections.mjs) 的来源边界。命中必须复核目标文件及摘要，独立复制到实例，继续执行授权和队列约束。`reusedBytes` 进入整包进度，不得进入网络速度。修改后运行 [缓存测试](tests/sources/node/pack-cache.test.mjs) 和 [下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，覆盖未启用、重启、损坏、暂停、清理和并发。
