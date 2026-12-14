@@ -10,6 +10,7 @@ import { downloadArtifact } from './download.mjs';
 import { fetchJson, fetchText } from './http.mjs';
 import { PROVIDERS } from './index.mjs';
 import { runOperation } from './operations.mjs';
+import { resolveLibraryBuild as resolveFoliaBuild } from './providers/folia.mjs';
 
 const SOURCES = new Set(['mojang', 'paper', 'purpur', 'folia', 'forge', 'neoforge']);
 const GAME_VERSION = /^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/;
@@ -89,9 +90,9 @@ export async function coreLibraryPlan(input, signal) {
   let resolved;
   try {
     const opts = { signal, timeoutMs: 15_000 };
-    resolved = target.source === 'mojang'
-      ? await PROVIDERS.mojang(target.gameVersion, opts)
-      : await PROVIDERS[target.source]({ ...target, opts });
+    if (target.source === 'mojang') resolved = await PROVIDERS.mojang(target.gameVersion, opts);
+    else if (target.source === 'folia') resolved = await resolveFoliaBuild({ ...target, opts });
+    else resolved = await PROVIDERS[target.source]({ ...target, opts });
   } catch (cause) {
     if (signal?.aborted) throw cause;
     throw error('CORE_LIBRARY_PLAN_UNAVAILABLE', '无法核验该官方构建，请重新选择或重试。', 502);
@@ -220,6 +221,12 @@ export async function verifyCoreLibraryEntry(cacheRoot, key, signal) {
   } catch { throw error('CORE_LIBRARY_VERIFY_FAILED', '缓存文件缺失或校验失败。'); }
 }
 
+export function assertCoreLibraryIdle(operations) {
+  if (operations.activeLibraryOperation(CORE_LIBRARY_OPERATION)) {
+    throw error('CORE_LIBRARY_BUSY', '已有核心下载任务。');
+  }
+}
+
 /** Both library entry points use the same admission, verification and commit
  * path. A direct resume has already re-resolved the official plan immediately
  * before admission. It must never resolve a different target in the queue. */
@@ -227,9 +234,7 @@ export function startCoreLibrary(body, { services, dataDir, actor, resume = null
   if (body?.confirm !== true || typeof body.expectedKey !== 'string' || !SHA256.test(body.expectedKey)) {
     throw error('CORE_LIBRARY_CONFIRM_REQUIRED', '请核对具体构建及官方校验值。', 400);
   }
-  if (services.operations.activeLibraryOperation(CORE_LIBRARY_OPERATION)) {
-    throw error('CORE_LIBRARY_BUSY', '已有核心下载任务。');
-  }
+  assertCoreLibraryIdle(services.operations);
   return runOperation({ services, kind: CORE_LIBRARY_OPERATION, run: async ({ signal, progress, beginCommit }) => {
     try {
       progress({ phase: 'resolve', done: 0, total: 0 });

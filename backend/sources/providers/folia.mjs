@@ -67,6 +67,20 @@ export async function resolveServer({ gameVersion = "latest", build = "latest", 
     };
     throw err;
   }
+  return resolveBuild(version, build, opts, supportedVersions);
+}
+
+// Exact library pins never need the version picker. resolvePaper checks the
+// fresh Folia project and this version's builds, including the requested ID.
+// Do not fan out to every other version or consult the picker cache.
+export function resolveLibraryBuild({ gameVersion, build, opts }) {
+  if (!gameVersion || gameVersion === "latest" || !build || build === "latest") {
+    throw Object.assign(new Error("Expected a specific Folia build"), { code: "BUILD_NOT_FOUND" });
+  }
+  return resolveBuild(gameVersion, build, opts, [gameVersion]);
+}
+
+async function resolveBuild(version, build, opts, supportedVersions) {
   const base = await resolvePaper({ project: "folia", gameVersion: version, build, opts });
   const src = SOURCE_CATALOG.folia;
   return {

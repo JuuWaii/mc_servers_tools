@@ -59,7 +59,7 @@ async function listen(server) {
   return server.address().port;
 }
 
-async function fixture(t, source = 'mojang') {
+async function fixture(t, source = 'mojang', extra = []) {
   const root = await mkdtemp(join(tmpdir(), 'blockisle-resume-'));
   const db = openDatabase(':memory:', fileURLToPath(new URL('../../../backend/db/migrations/', import.meta.url)));
   const admin = generateToken();
@@ -68,39 +68,56 @@ async function fixture(t, source = 'mojang') {
   const services = {};
   const errors = [];
   const cache = join(root, 'cache', 'artifacts');
-  const settings = { stall: true, version, sha256, sha1, size: data.length, name: 'private-fixture.tar.gz' };
+  // Distinguish every target by both hash and size, with a single backing
+  // buffer. The same loopback origin serves interleaved official lookups.
+  const bytes = extra.length ? Buffer.concat([Buffer.alloc(extra.length, 1), data]) : data;
+  const assets = [picks[source], ...extra].map((input, i) => {
+    const payload = bytes.subarray(extra.length - i);
+    return { input, payload, size: payload.length, name: 'private-fixture.tar.gz',
+      version: input.major ? version.replace(/^21/, String(input.major)) : version,
+      sha256: i ? createHash('sha256').update(payload).digest('hex') : sha256,
+      sha1: i ? createHash('sha1').update(payload).digest('hex') : sha1 };
+  });
+  const [settings] = assets;
+  settings.stall = true;
   const files = [];
   const metadata = [];
+  const lookups = [];
   const installs = [];
   const isJava = source === 'java';
   const kind = isJava ? 'runtime.library.install' : 'core.library.download';
   const upstream = https.createServer(tls, async (req, res) => {
     const host = req.headers.host;
     const path = req.url;
-    const { name, version, sha256, sha1, size } = settings;
+    const major = Number(path.match(/(?:assets\/latest\/|temurin)(\d+)/)?.[1]);
+    const project = host.startsWith('fill') ? (path.includes('/folia') ? 'folia' : 'paper') : 'mojang';
+    const asset = assets.find(a => major ? a.input.major === major : a.input.source === project);
+    if (!asset) return res.writeHead(404).end();
+    const { name, version, sha256, sha1, size, payload } = asset;
     const release = 'jdk-' + version.replace(/-LTS$/, '');
-    const url = 'https://github.com/adoptium/temurin21-binaries/releases/download/' + encodeURIComponent(release) + '/' + name;
+    const url = 'https://github.com/adoptium/temurin' + major + '-binaries/releases/download/' + encodeURIComponent(release) + '/' + name;
     if (host === 'piston-data.mojang.com' || host === 'fill-data.papermc.io' ||
         (host === 'github.com' && path.endsWith('.tar.gz'))) {
       const { range } = req.headers;
       const match = !settings.ignoreRange && range?.match(/^bytes=(\d+)-(\d+)$/);
       const start = match ? Number(match[1]) : 0;
-      const end = match ? Number(match[2]) + 1 : data.length;
+      const end = match ? Number(match[2]) + 1 : payload.length;
       files.push({ range, start, end, tag: req.headers['if-range'] });
       res.writeHead(match ? 206 : 200, { 'content-length': end - start, etag: '"signed-tag"',
-        ...(match && { 'content-range': 'bytes ' + start + '-' + (end - 1) + '/' + data.length }) });
-      if (settings.stall) res.write(data.subarray(start, start + prefix));
-      else res.end(data.subarray(start, end));
+        ...(match && { 'content-range': 'bytes ' + start + '-' + (end - 1) + '/' + payload.length }) });
+      if (settings.stall) res.write(payload.subarray(start, start + prefix));
+      else res.end(payload.subarray(start, end));
       return;
     }
     metadata.push(host);
-    await settings.beforeMetadata?.();
+    lookups.push(path);
+    await settings.beforeMetadata?.(asset, path);
     if (host === 'api.adoptium.net') {
-      res.end(JSON.stringify([{ release_name: release, vendor: 'eclipse', version: { major: 21, openjdk_version: version },
+      res.end(JSON.stringify([{ release_name: release, vendor: 'eclipse', version: { major, openjdk_version: version },
         binary: { os: 'mac', architecture: 'aarch64', image_type: 'jdk', jvm_impl: 'hotspot', project: 'jdk', heap_size: 'normal',
           package: { name, checksum: sha256, size, link: url, checksum_link: url + '.sha256.txt' } } }]));
     } else if (host === 'github.com') {
-      res.end((settings.sidecar ?? sha256) + '  ' + name + '\n');
+      res.end((asset.sidecar ?? sha256) + '  ' + name + '\n');
     } else if (host === 'launchermeta.mojang.com') {
       res.end(JSON.stringify({ versions: [{ id: gameVersion, url: 'https://piston-meta.mojang.com/manifest' }] }));
     } else if (host === 'piston-meta.mojang.com') {
@@ -108,9 +125,9 @@ async function fixture(t, source = 'mojang') {
         url: settings.url ?? 'https://piston-data.mojang.com/v1/objects/' + sha1 + '/server.jar' } } }));
     } else if (host === 'fill.papermc.io') {
       res.end(JSON.stringify(path.endsWith('/builds')
-        ? [{ id: Number(picks[source].build), downloads: { 'server:default': {
-          name: 'private-server.jar', url: 'https://fill-data.papermc.io/core.jar', size, checksums: { sha256 } } } }]
-        : { versions: { '1.21': [gameVersion] } }));
+        ? [{ id: Number(asset.input.build), downloads: { 'server:default': {
+          name: 'private-server.jar', url: 'https://fill-data.papermc.io/' + project + '.jar', size, checksums: { sha256 } } } }]
+        : { versions: { '1.21': [gameVersion, '1.21.3', '1.21.2'] } }));
     } else res.writeHead(404).end();
   });
   const port = await listen(upstream);
@@ -136,7 +153,7 @@ async function fixture(t, source = 'mojang') {
     mockDns.mock.restore();
     syncBuiltinESMExports();
     db.close();
-    await removeCached(cache, sha256);
+    for (const asset of assets) await removeCached(cache, asset.sha256);
     await rm(root, { recursive: true, force: true });
     assert.deepEqual(errors, []);
   });
@@ -151,8 +168,10 @@ async function fixture(t, source = 'mojang') {
       javaService: { runtimes: { list: () => [] } },
       javaInstaller: { root: join(root, 'runtimes'), async install(input, context) {
         assert.equal(input.expectedArch, 'arm64');
-        assert.equal(input.expectedMajor, 21);
-        assert.deepEqual(await readFile(input.archivePath), data);
+        const asset = assets.find(a => a.input.major === input.expectedMajor);
+        assert.ok(asset);
+        assert.equal(input.sha256, asset.sha256);
+        assert.deepEqual(await readFile(input.archivePath), asset.payload);
         context.beginCommit();
         installs.push(input.sha256);
         return { id: 'managed-synthetic' };
@@ -176,23 +195,33 @@ async function fixture(t, source = 'mojang') {
     }
     return { status: res.statusCode, ...JSON.parse(text) };
   }
-  const first = await restart();
-  await first.configure({ parallelism: 1 });
-  const endpoint = isJava ? '/runtimes/library' : '/sources/core-library';
-  const input = picks[source];
-  const { plan } = await call(endpoint + '/plan', input);
-  const submitted = await call(endpoint, { ...input, confirm: true,
-    ...(isJava ? { expectedSha256: plan.sha256 } : { expectedKey: plan.key }) });
-  assert.equal(submitted.status, 202, JSON.stringify(submitted.error));
-  const original = services.operations.runs.get(submitted.operation.id);
-  await waitFor(() => first.list()[0]?.bytes === prefix || original.settled);
-  assert.equal(first.list()[0]?.bytes, prefix, JSON.stringify(original.error));
-  services.operations.beginShutdown();
-  await original.done;
-  assert.equal(original.state, 'cancelled');
-  const [old] = (await first.listPartials()).items;
+  // Create each checkpoint through its normal API and shutdown path. No
+  // fabricated keys or direct writes to the store, even in the six-file case.
+  let old;
+  for (const { input } of assets) {
+    const first = await restart();
+    if (first.parallelism !== 1) await first.configure({ parallelism: 1 });
+    const endpoint = input.major ? '/runtimes/library' : '/sources/core-library';
+    const { plan } = await call(endpoint + '/plan', input);
+    const submitted = await call(endpoint, { ...input, confirm: true,
+      ...(input.major ? { expectedSha256: plan.sha256 } : { expectedKey: plan.key }) });
+    assert.equal(submitted.status, 202, JSON.stringify(submitted.error));
+    const original = services.operations.runs.get(submitted.operation.id);
+    await waitFor(() => first.list()[0]?.bytes === prefix || original.settled);
+    assert.equal(first.list()[0]?.bytes, prefix, JSON.stringify(original.error));
+    services.operations.beginShutdown();
+    await original.done;
+    assert.equal(original.state, 'cancelled');
+    old ??= (await first.listPartials()).items[0];
+  }
   const center = await restart();
-  const [item] = (await call(parts)).items;
+  const { items } = await call(parts);
+  assert.equal(items.length, assets.length);
+  for (const asset of assets) {
+    asset.item = items.find(row => row.total === asset.size);
+    assert.equal(asset.item.bytes, prefix);
+  }
+  const { item } = settings;
   assert.equal(item.resumeKind, isJava ? 'java' : 'core');
   assert.equal(item.kind, kind);
   assert.equal(item.bytes, prefix);
@@ -202,7 +231,7 @@ async function fixture(t, source = 'mojang') {
   const key = names.find(n => n.endsWith('.part')).slice(0, -5);
   const part = join(center.store.root, key + '.part');
   assert.doesNotMatch(await readFile(json, 'utf8'), /https|private-|\.jar|\.gz|github|actor|instanceId|sessionId/);
-  assert.equal(files.length, 1);
+  assert.equal(files.length, assets.length);
   assert.equal(services.operations.runs.size, 0);
   files.length = metadata.length = 0;
   settings.stall = false;
@@ -216,7 +245,7 @@ async function fixture(t, source = 'mojang') {
     settings.beforeMetadata = () => { entered.resolve(); return gate.promise; };
     return entered.promise;
   };
-  return { services, tokenStore, pair, call, settings, installs, files, metadata, item, old, center, cache, json,
+  return { services, tokenStore, pair, call, settings, assets, installs, files, metadata, lookups, item, old, center, cache, json,
     part, key, path, review, submit, pauseLookup };
 }
 
@@ -258,8 +287,180 @@ for (const source of Object.keys(picks)) {
     assert.equal((await submit(plan)).status, 409);
     assert.equal((await submit(second.plan)).status, 409);
     assert.equal(files.length, 1);
+    if (source === 'folia') {
+      // Cold library plan + start, two reviews after restart, then submission.
+      // Neither an unrelated version sweep nor a cached plan is acceptable.
+      const project = '/v3/projects/folia';
+      assert.deepEqual(f.lookups, Array(5).fill([project, project + '/versions/1.21.4/builds']).flat());
+    }
   });
 }
+
+async function batch(t, count = 6) {
+  const targets = [picks.java, picks.paper, { ...picks.java, major: 17 }, picks.folia, { ...picks.java, major: 25 }];
+  const f = await fixture(t, 'mojang', targets.slice(0, count - 1));
+  const session = f.pair();
+  const path = i => parts + '/' + f.assets[i].item.id;
+  const review = (i, token = session.token) => f.call(path(i) + '/plan', {}, token);
+  const submit = (i, plan, token = session.token) => f.call(path(i) + '/resume', confirm(plan), token);
+  const admit = async (i, plan) => {
+    const result = await submit(i, plan);
+    assert.equal(result.status, 202, JSON.stringify(result.error));
+    const op = f.services.operations.runs.get(result.operation.id);
+    assert.equal(op.kind, f.assets[i].item.kind);
+    assert.equal(op.instanceId, null);
+    return op;
+  };
+  return { ...f, session, path, review, submit, admit };
+}
+
+test('six mixed library checkpoints: two reviews at a time, separate consent and exactly one range per file', async t => {
+  const f = await batch(t);
+  const { assets, files, metadata, services } = f;
+  const entered = f.pauseLookup();
+  const first = [f.review(0), f.review(1)];
+  await entered;
+  await waitFor(() => metadata.length === 2);
+  assert.equal((await f.review(0)).status, 409);
+  assert.equal((await f.review(2)).status, 429);
+  assert.equal(metadata.length, 2);
+  f.settings.release();
+  const results = await Promise.all(first);
+  for (const i of [2, 4]) results.push(...await Promise.all([f.review(i), f.review(i + 1)]));
+  const plans = results.map(({ status, plan }, i) => {
+    const { input, item, version, sha1, sha256 } = assets[i];
+    assert.equal(status, 200);
+    assert.equal(plan.id, item.id);
+    assert.equal(plan.total, item.total);
+    assert.equal(plan.bytes, prefix);
+    assert.equal(plan.kind, item.resumeKind);
+    assert.deepEqual(plan[plan.kind], input.major ? { ...input, version } : input);
+    assert.equal(plan.digest, input.source === 'mojang' ? sha1 : sha256);
+    return plan;
+  });
+  assert.equal(new Set(plans.map(p => p.fingerprint)).size, 6);
+  assert.equal((await f.submit(0, plans[2])).status, 409);
+  assert.equal((await f.submit(1, plans[1], f.pair().token)).status, 409);
+  assert.equal(metadata.length, 12);
+  assert.equal(files.length + services.operations.runs.size, 0);
+  for (const [i, plan] of plans.entries()) {
+    const op = await f.admit(i, plan);
+    await op.done;
+    assert.equal(op.state, 'succeeded', JSON.stringify(op.error));
+    assert.equal((await f.submit(i, plan)).status, 409);
+    assert.equal(metadata.length, 12 + 2 * (i + 1));
+    assert.equal(files.length, i + 1);
+    assert.deepEqual(files[i], { range: 'bytes=' + prefix + '-' + (plan.total - 1),
+      start: prefix, end: plan.total, tag: '"signed-tag"' });
+    assert.equal(f.center.list().find(row => row.id === op.id).resumedBytes, prefix);
+    if (plan.kind === 'core') assert.deepEqual(op.result, { sha256: assets[i].sha256 });
+  }
+  assert.deepEqual(f.installs, assets.filter(a => a.input.major).map(a => a.sha256));
+  assert.equal(services.operations.runs.size, 6);
+  assert.deepEqual((await f.call(parts)).items, []);
+  assert.deepEqual(await readdir(f.center.store.root), ['preferences.json']);
+  t.diagnostic('6 interrupted assets, 12 review GETs, 12 fresh confirmation GETs, 6 ranges, 3 Java installs, 3 cores');
+});
+
+test('changed and unverifiable neighbors do not consume other receipts or start replacement downloads', async t => {
+  const f = await batch(t);
+  const plans = [];
+  for (let i = 0; i < 6; i++) plans.push((await f.review(i)).plan);
+  assert.equal((await f.call(f.path(0), undefined, f.session.token, 'DELETE')).status, 200);
+  f.assets[2].sha256 = '0'.repeat(64);
+  f.assets[3].sidecar = 'f'.repeat(64);
+  const states = [];
+  for (const [i, plan] of plans.entries()) {
+    const { status, operation } = await f.submit(i, plan);
+    states.push(status);
+    if (operation) {
+      const op = f.services.operations.runs.get(operation.id);
+      await op.done;
+      assert.equal(op.state, 'succeeded');
+    }
+  }
+  assert.deepEqual(states, [409, 202, 409, 502, 202, 202]);
+  assert.equal(f.metadata.length, 12 + 5 * 2);
+  assert.deepEqual(f.files.map(file => file.end), [1, 4, 5].map(i => plans[i].total));
+  assert.deepEqual((await f.call(parts)).items.map(row => row.id).sort(), [plans[2].id, plans[3].id].sort());
+  assert.equal(f.services.operations.runs.size, 3);
+});
+
+test('one queued transfer per library holds its own lease; known busy siblings do not trigger official lookups', async t => {
+  const f = await batch(t, 4);
+  const plans = [];
+  for (let i = 0; i < 4; i++) plans.push((await f.review(i)).plan);
+  const signal = new AbortController().signal;
+  await f.center.acquire(signal);
+  await f.center.acquire(signal);
+  const admitted = [];
+  try {
+    for (const i of [0, 1]) admitted.push(await f.admit(i, plans[i]));
+    await waitFor(() => f.center.list().filter(item => item.state === 'queued').length === 2);
+    assert.deepEqual((await f.call(parts)).items.map(row => row.id).sort(), [plans[2].id, plans[3].id].sort());
+    for (const i of [0, 1]) {
+      assert.equal((await f.call(f.path(i), undefined, f.session.token, 'DELETE')).status, 409);
+      assert.equal((await f.review(i)).status, 409);
+      assert.equal((await f.submit(i, plans[i])).status, 409);
+      const result = await f.submit(i + 2, plans[i + 2]);
+      assert.equal(result.status, 409);
+      assert.equal(result.error.code, i ? 'JAVA_PROVISION_BUSY' : 'CORE_LIBRARY_BUSY');
+    }
+    assert.equal(f.metadata.length, 8 + 4);
+    assert.equal(f.files.length, 0);
+    assert.equal(f.services.operations.runs.size, 2);
+    assert.equal((await f.review(2)).status, 200);
+    f.services.operations.cancel(admitted[0].id);
+    await admitted[0].done;
+    assert.equal(admitted[0].state, 'cancelled');
+    assert.equal((await f.call(parts)).items.some(item => item.id === plans[0].id), true);
+    assert.equal((await f.call(f.path(1), undefined, f.session.token, 'DELETE')).status, 409);
+  } finally {
+    f.center.release();
+    f.center.release();
+  }
+  await admitted[1].done;
+  assert.equal(admitted[1].state, 'succeeded');
+  for (const i of [2, 3]) {
+    const op = await f.admit(i, plans[i]);
+    await op.done;
+    assert.equal(op.state, 'succeeded');
+  }
+  assert.deepEqual(f.files.map(file => file.end), plans.slice(1).map(p => p.total));
+  assert.deepEqual((await f.call(parts)).items, [f.assets[0].item]);
+});
+
+test('revoking a batch session during the next confirmation rejects pending items, leaving the accepted operation alone', async t => {
+  const f = await batch(t, 3);
+  const plans = [];
+  for (let i = 0; i < 3; i++) plans.push((await f.review(i)).plan);
+  const signal = new AbortController().signal;
+  await f.center.acquire(signal);
+  await f.center.acquire(signal);
+  let accepted;
+  try {
+    accepted = await f.admit(0, plans[0]);
+    const entered = f.pauseLookup();
+    const pending = f.submit(1, plans[1]);
+    await entered;
+    f.tokenStore.revoke(f.session.sessionId);
+    f.settings.release();
+    assert.equal((await pending).status, 401);
+    const count = f.metadata.length;
+    assert.equal((await f.submit(2, plans[2])).status, 401);
+    assert.equal((await f.submit(1, plans[1], f.pair().token)).status, 409);
+    assert.equal(f.metadata.length, count);
+    assert.equal(f.services.operations.runs.size, 1);
+    assert.equal(f.files.length, 0);
+  } finally {
+    f.center.release();
+    f.center.release();
+  }
+  await accepted.done;
+  assert.equal(accepted.state, 'succeeded');
+  assert.equal(f.files.length, 1);
+  assert.deepEqual((await f.call(parts)).items.map(item => item.id).sort(), plans.slice(1).map(p => p.id).sort());
+});
 
 test('requests require all global scopes, a canonical path, an empty review and session-bound explicit consent', async t => {
   const f = await fixture(t);

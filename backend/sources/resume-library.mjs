@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { allowedHostsFor } from './catalog.mjs';
-import { coreLibraryPlan, startCoreLibrary } from './core-library.mjs';
+import { assertCoreLibraryIdle, coreLibraryPlan, startCoreLibrary } from './core-library.mjs';
 import { artifactHashes } from './download.mjs';
 import { validateUrl } from './http.mjs';
 import { OperationQueueError } from './operations.mjs';
@@ -67,6 +67,16 @@ export async function resumeLibrary({ center, services, dataDir, session, reques
     const { item: { resumeKind: kind, bytes, total, expiresAtMs }, choice } = entry;
     recheck();
     entry.check();
+    // A 202 only admits one operation. A second confirmation for the same
+    // library cannot start while it is busy. Avoid redundant official lookups
+    // in that case; independent reviews remain possible. The real admission
+    // guards below still run after the lookup and lease acquisition.
+    if (submitting) {
+      if (kind === 'core') assertCoreLibraryIdle(operations);
+      if (kind === 'java' && java?.libraryOptions().operationId) {
+        throw new ApiError('JAVA_PROVISION_BUSY', '已有全局 Java 安装任务。', { status: 409 });
+      }
+    }
     const { plan, algorithm, digest } = await resolve(entry, java, signal);
     const summary = { id, kind, bytes, total, expiresAtMs, algorithm, digest, [kind]: choice };
     const validate = () => {
