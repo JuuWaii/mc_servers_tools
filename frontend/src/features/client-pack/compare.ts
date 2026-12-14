@@ -1,4 +1,7 @@
 import type { ClientPlan } from "../../api/client-pack";
+import {
+  check, ComparisonError, FORMAT, INTEGRITY, KIT_PREFIX_BYTES, MAX_KIT, MAX_MRPACK, readIndex, startsKit,
+} from "./archive-reader";
 
 export interface PackFile {
   version: string;
@@ -25,22 +28,12 @@ export interface PackDiff {
   changes: PackChange[];
 }
 
-const MAX_ARCHIVE = 4 * 1024 * 1024;
 export const MAX_MODS = 512;
-const INDEX = "modrinth.index.json";
-const FORMAT = "仅支持方屿原样导出的单清单 .mrpack。请检查旧包是否完整，或直接导出新版客户端包。";
 const CURRENT = "当前客户端方案不完整，请重新核对后再比较。";
-const INTEGRITY = "旧包的校验值不一致，文件可能已损坏或被修改。请重新选择原始导出包。";
 const ID = /^[A-Za-z0-9]{8}$/;
 const SHA512 = /^[a-f0-9]{128}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const CDN = /^https:\/\/cdn\.modrinth\.com\/data\/([A-Za-z0-9]{8})\/versions\/([A-Za-z0-9]{8})\/([^/?#\s\\]+\.jar)$/i;
-
-class ComparisonError extends Error {}
-
-function check(ok: unknown, message = FORMAT): asserts ok {
-  if (!ok) throw new ComparisonError(message);
-}
 
 export function active(signal: AbortSignal) {
   if (signal.aborted) throw new DOMException("已取消。", "AbortError");
@@ -64,7 +57,7 @@ export async function digestHex(algorithm: "SHA-256" | "SHA-512", data: BufferSo
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export function readLocalFile(file: File, signal: AbortSignal): Promise<ArrayBuffer> {
+export function readLocalFile(file: Blob, signal: AbortSignal): Promise<ArrayBuffer> {
   active(signal);
   if (typeof file.arrayBuffer === "function") return pending(file.arrayBuffer(), signal);
   return new Promise((resolve, reject) => {
@@ -79,44 +72,6 @@ export function readLocalFile(file: File, signal: AbortSignal): Promise<ArrayBuf
     reader.readAsArrayBuffer(file);
     signal.addEventListener("abort", stop, { once: true });
   });
-}
-
-const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
-  let value = byte;
-  for (let i = 0; i < 8; i++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
-  return value;
-});
-
-function crc32(bytes: Uint8Array) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255]!;
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-// Only clientArchive's exact stored layout. All offsets are derived from
-// actual length and constants, never from untrusted ZIP counts or offsets.
-function indexBytes(buffer: ArrayBuffer) {
-  const start = 30 + INDEX.length;
-  const end = buffer.byteLength - 22;
-  const central = end - 46 - INDEX.length;
-  const size = central - start;
-  check(size > 0);
-  const view = new DataView(buffer);
-  const u16 = (at: number) => view.getUint16(at, true);
-  const u32 = (at: number) => view.getUint32(at, true);
-  check(u32(0) === 0x04034b50 && u32(4) === 20 && u32(8) === 0 && u16(12) === 0x21 &&
-    u32(18) === size && u32(22) === size && u32(26) === INDEX.length);
-  check(u32(central) === 0x02014b50 && u16(central + 4) === 20);
-  for (let i = 4; i < 30; i++) check(view.getUint8(i) === view.getUint8(central + i + 2));
-  for (let i = 32; i < 46; i++) check(view.getUint8(central + i) === 0);
-  for (let i = 0; i < INDEX.length; i++) {
-    check(view.getUint8(30 + i) === INDEX.charCodeAt(i) && view.getUint8(central + 46 + i) === INDEX.charCodeAt(i));
-  }
-  check(u32(end) === 0x06054b50 && u32(end + 4) === 0 && u32(end + 8) === 0x00010001 &&
-    u32(end + 12) === 46 + INDEX.length && u32(end + 16) === central && u16(end + 20) === 0);
-  const data = new Uint8Array(buffer, start, size);
-  check(crc32(data) === u32(14), INTEGRITY);
-  return data;
 }
 
 // Bound container depth and cardinality before JSON.parse, including inputs
@@ -262,16 +217,22 @@ export async function readCheckedArchive(previous: File, signal: AbortSignal) {
   try {
     active(signal);
     const size = previous.size;
-    check(Number.isSafeInteger(size) && size > 0, FORMAT);
-    check(size <= MAX_ARCHIVE, "旧包不能超过 4 MiB。请使用方屿原样导出的客户端包。");
+    check(Number.isSafeInteger(size) && size > 0 && size <= MAX_KIT);
     check(globalThis.crypto?.subtle, "浏览器无法校验旧包，请使用本机、HTTPS 或桌面应用。");
+    if (size > MAX_MRPACK) {
+      const header = await readLocalFile(previous.slice(0, KIT_PREFIX_BYTES), signal);
+      active(signal);
+      check(startsKit(header));
+    }
     const buffer = await readLocalFile(previous, signal);
     active(signal);
     check(buffer.byteLength === size);
-    const { before, mods, versionId, content } = previousPlan(parseIndex(indexBytes(buffer)));
+    const { data, kitName } = await readIndex(buffer, bytes => digestHex("SHA-256", bytes, signal));
+    active(signal);
+    const { before, mods, versionId, content } = previousPlan(parseIndex(data));
     const hash = await digestHex("SHA-256", new TextEncoder().encode(content), signal);
-    check(hash === versionId, INTEGRITY);
-    return { before, mods, versionId };
+    check(hash === versionId && (!kitName || kitName === "BlockIsle-client-" + hash.slice(0, 12) + ".mrpack"), INTEGRITY);
+    return { before, mods, versionId, isKit: kitName !== undefined };
   } catch (error) {
     active(signal);
     if (error instanceof ComparisonError) throw error;

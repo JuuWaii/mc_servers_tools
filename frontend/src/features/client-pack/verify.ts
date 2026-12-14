@@ -64,10 +64,14 @@ function indexMods(mods: ExpectedMod[]) {
 export async function readPlayerManifest(file: File, signal: AbortSignal): Promise<PlayerManifest> {
   try {
     active(signal);
-    if (!/\.mrpack$/i.test(file.name)) throw new CheckError("请选择方屿原样导出的 .mrpack 客户端包。");
     requireCrypto();
     const archive = await readCheckedArchive(file, signal);
     active(signal);
+    // Kits are identified by their exact four entries, even after a rename.
+    // A standalone launcher manifest keeps its existing extension check.
+    if (!archive.isKit && !/\.mrpack$/i.test(file.name)) {
+      throw new CheckError("单独的客户端包应使用 .mrpack 扩展名。也可以直接选择方屿导出的 .zip 玩家套件。");
+    }
     const mods = Array.from(archive.mods, ([project, { title, file, sha512 }]) => ({ project, title, ...file, sha512 }));
     // The reader already enforces unique project and release IDs. Local
     // matching also needs a unique digest, unlike comparing two exports.
@@ -76,7 +80,7 @@ export async function readPlayerManifest(file: File, signal: AbortSignal): Promi
   } catch (error) {
     active(signal);
     if (error instanceof CheckError) throw error;
-    throw new CheckError("客户端包未通过格式或内容校验。请选择方屿原样导出、不超过 4 MiB 的 .mrpack 文件。");
+    throw new CheckError("客户端包未通过格式或内容校验。请选择方屿原样导出的 .mrpack（最大 4 MiB）或 .zip 玩家套件（最大 8 MiB），不要重新压缩。");
   }
 }
 
