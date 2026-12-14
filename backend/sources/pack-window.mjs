@@ -88,6 +88,14 @@ class PackFile {
   }
 }
 
+function modOrder(files, start, end, parent) {
+  if (parent.op.kind !== 'import.commit' || parent.center.parallelism !== 4 || end - start <= 4) return null;
+  const band = index => Math.floor(files[index].size / (256 * 1024));
+  const order = Array.from({ length: end - start - 1 }, (_, i) => i + start + 1);
+  order.sort((a, b) => band(b) - band(a));
+  return [start, ...order];
+}
+
 export class PackWindow {
   active = new Set();
 
@@ -143,7 +151,13 @@ export class PackWindow {
     const { center, signal } = parent;
     const retry = [];
     const interruptedFiles = new Map();
+    // In a four-connection modpack, let the heavier files overlap small
+    // ones instead of leaving the last large files for one or two lanes.
+    // Keep the very first request and ties stable. Publication and progress
+    // always use the original manifest index, including on interruption.
+    const order = modOrder(files, start, end, parent);
     let cursor = start;
+    const position = i => order?.[i - start] ?? i;
     let failure;
     let round;
     let notBefore;
@@ -203,7 +217,7 @@ export class PackWindow {
         }
         if (round.aborted) { center.release(); continue; }
         retry.sort((a, b) => a - b);
-        launch(retry.shift() ?? cursor++, 0);
+        launch(retry.shift() ?? position(cursor++), 0);
       }
       const peers = [...active];
       if (peers.length && peers.every(file => file.pending)) {
@@ -224,11 +238,11 @@ export class PackWindow {
           for (const file of active) file.pending.reject(error);
         }
       }
-      // Fill only free lanes. Preserve manifest order and every live TLS
+      // Fill only free lanes. Preserve the chosen order and every live TLS
       // pool's ownership, even when a middle file finishes first. A displaced
       // file can only restart as primary; matching hashes wait for cache fill.
       while (active.size && active.size < center.parallelism && !round.aborted && !parent.smallFilesLimited) {
-        const next = retry[0] ?? cursor;
+        const next = retry[0] ?? position(cursor);
         if (next >= end || deferred.has(next)) break;
         const live = [...active];
         if (live.some(file => !file.held || file.fallback || file.status === 'retrying' ||
@@ -236,7 +250,7 @@ export class PackWindow {
         if (!center.borrowFile(this)) break;
         let lane = 0;
         while (live.some(file => file.lane === lane)) lane++;
-        launch(retry.shift() ?? cursor++, lane);
+        launch(retry.shift() ?? position(cursor++), lane);
       }
       if (active.size) await new Promise(resolve => { this.wake = resolve; });
     }

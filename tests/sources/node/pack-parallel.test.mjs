@@ -32,7 +32,7 @@ function entry(id, body) {
 // Replace DNS and the TCP dial only. Use the regular PackConnections,
 // providers, queue, managed import transaction, port reservation and cache.
 async function setup(t, count = 4, size = 64 * KiB, tlsOptions) {
-  const bodies = Array.from({ length: count }, (_, i) => Buffer.alloc(size + i, i + 1));
+  const bodies = Array.from({ length: count }, (_, i) => Buffer.alloc(Array.isArray(size) ? size[i] : size + i, i + 1));
   const entries = bodies.map((body, i) => entry(i, body));
   const lookupMock = t.mock.method(dns, 'lookup', async host => {
     assert.equal(host, 'cdn.modrinth.com');
@@ -168,6 +168,38 @@ function stall(f) {
   };
   return responses;
 }
+
+test('four lanes overlap heavy tail files and keep original indices and publication after pause', async t => {
+  const sizes = [72, 112, 24, 780, 112, 1440, 2560, 820, 54].map(n => n * KiB);
+  const f = await setup(t, sizes.length, sizes);
+  await f.center.configure({ parallelism: 4 });
+  const replies = stall(f);
+  const job = await f.start();
+  await waitFor(() => job.view().parallelProgress?.length === 4 && job.view().pack.receivedBytes === 18 * KiB);
+  // Indices 3 and 7 share a 256 KiB band, so 3 gets the remaining slot.
+  assert.deepEqual(job.view().parallelProgress.map(row => row.index), [1, 7, 6, 4]);
+  assert.deepEqual(job.view().parallelProgress.map(row => row.total), [sizes[0], sizes[6], sizes[5], sizes[3]]);
+  replies.get(6)();
+  await waitFor(() => job.view().pack.completed === 1 && replies.has(7));
+  assert.equal(f.center.controlQueue([job.view()], 'pause', 'session'), 1);
+  await waitFor(() => f.stats.active === 0);
+  assert.equal(job.view().parallelProgress, undefined);
+  assert.equal(job.view().pack.verifiedBytes, sizes[6]);
+  assert.deepEqual(f.rows(), []);
+  f.stats.serve = ({ body, res }) => res.end(body);
+  assert.equal(f.center.controlQueue([job.view()], 'resume', 'session'), 1);
+  const row = await job.done();
+  assert.equal(row.pack.completed, sizes.length);
+  assert.equal(row.pack.verifiedBytes, sizes.reduce((sum, n) => sum + n, 0));
+  assert.equal(f.events.filter(e => e.index === 6).length, 1);
+  const root = join(f.root, 'instances', job.op.result.instanceId);
+  const published = JSON.parse(await readFile(join(root, '.mc-import.json')));
+  assert.deepEqual(published.files.map(file => file.path), f.entries.map(entry => entry.path));
+  for (const [i, entry] of f.entries.entries()) {
+    const data = await readFile(join(root, entry.path));
+    assert.equal(hash(data, 'sha512'), entry.hashes.sha512, 'original index ' + i);
+  }
+});
 
 test('out-of-order verification refills the idle lane, keeps one primary file and never mixes counters', async t => {
   const f = await setup(t);
