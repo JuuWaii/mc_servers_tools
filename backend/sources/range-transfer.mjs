@@ -8,9 +8,11 @@ import { DownloadBudget, isTransientDownload, backoff } from './download-budget.
 import { checkpointParts, lendTail, MAX_HANDOFFS, SlowTail, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 import { checkpointBytes, checkpointDescription, checkpointLibrary, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
+import { reserveRangeSpace } from './range-space.mjs';
 
 const MiB = 1024 ** 2;
 const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
+const diskFull = error => error?.code === 'ENOSPC' || error?.code === 'EDQUOT';
 const algorithms = ['sha512', 'sha256', 'sha1', 'md5'];
 
 export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, owner) {
@@ -106,25 +108,75 @@ export async function downloadRanges(url, options, task) {
   let lastCheckpoint = Date.now();
   let writing;
   let checkpointError;
-  let published = false;
+  let releaseSpace;
+  let durable = 0;
+  let publishing = false;
+  let failureCause;
   let preserve = false;
   const description = checkpointDescription(task.op.kind, url, options.displayName);
   const library = checkpointLibrary(slot.key, task.op, options.librarySelection);
   if (library) description.library = library;
   const checkpoint = async () => {
     const value = { size, tag, parts: checkpointParts(parts), ...description };
+    // A complete cursor is not a resumable checkpoint. After a failed
+    // final sync, leave one byte to fetch and recheck the entire digest.
+    if (received(value.parts) === size) value.parts.at(-1).next--;
     await file.datasync();
     await slot.checkpoint(value);
+    durable = received(value.parts);
   };
   const report = () => {
     const bytes = received(parts);
     onProgress(bytes, size, budget.attempt);
-    if (Date.now() - lastCheckpoint >= 1500 && !writing) {
+    if (checkpointError) throw checkpointError;
+    if (bytes > 0 && bytes < size && Date.now() - lastCheckpoint >= 1500 && !writing) {
       lastCheckpoint = Date.now();
       writing = checkpoint().catch(error => { checkpointError = error; }).finally(() => { writing = null; });
     }
-    if (checkpointError) throw checkpointError;
   };
+
+  async function resetToSerial() {
+    // Drain any outstanding snapshot before invalidating its byte ranges.
+    await writing;
+    durable = 0;
+    parts = split(size, 1);
+    lanes = 1;
+    tag = null;
+    task.fallback = 'range';
+    task.resumedBytes = 0;
+    await file.truncate(0);
+    if (checkpointError) throw checkpointError;
+  }
+
+  async function finish(error) {
+    // A selected library checkpoint still belongs to its original owner
+    // until admission. A failed initial read has no new state to commit.
+    if (slot.checkResume || (diskFull(error) && !parts)) return;
+    const cancelled = task.signal?.aborted && !task.center.closing;
+    const interrupted = signal.aborted && ['CANCELED', 'ABORT_ERR'].includes(error?.code);
+    const bytes = parts && received(parts);
+    if (!error || !bytes || cancelled || !(diskFull(error) || preserve || interrupted)) return slot.clear();
+
+    // chmod may already have run when the final sync or rename failed.
+    if (publishing) await file.chmod(0o600);
+    const stat = await file.stat();
+    const pathInfo = await lstat(slot.path);
+    if (!safePart(stat) || !safePart(pathInfo) || stat.ino !== pathInfo.ino || stat.dev !== pathInfo.dev ||
+        parts.some(part => part.next > part.start && part.next > stat.size)) return slot.clear();
+
+    // Do not refresh the timestamp/ID merely because admission was refused.
+    if (diskFull(error) && bytes === durable) return;
+    try {
+      await checkpoint();
+      // An in-flight write can outlive the pause progress callback.
+      if (signal.aborted) task.bytes = durable;
+    } catch (secondary) {
+      // Atomic sidecar replacement leaves the earlier checkpoint usable,
+      // except after a full restart which has invalidated all old intervals.
+      if (!durable) await slot.clear();
+      throw secondary;
+    }
+  }
 
   async function fetchPart(part, group, first, launchOthers, owners) {
     const headers = { ...options.headers };
@@ -145,11 +197,7 @@ export async function downloadRanges(url, options, task) {
         if (!first) throw failure('RANGE_INVALID');
         // A full response to the first request is already the serial fallback.
         // No sibling has started. Reuse the body rather than requesting it again.
-        await file.truncate(0);
-        lanes = 1;
-        task.fallback = 'range';
-        task.resumedBytes = 0;
-        parts = split(size, 1);
+        await resetToSerial();
         part = parts[0];
         tag = current;
         report();
@@ -281,19 +329,21 @@ export async function downloadRanges(url, options, task) {
     const original = await file.stat();
     if (!safePart(original)) throw failure('PARTIAL_INVALID');
     const saved = await slot.load();
-    if (slot.checkResume) {
-      slot.checkResume(await file.stat({ bigint: true }));
-      if (!checkpointBytes(saved, original.size, size)) throw failure('PARTIAL_INVALID');
-      // From here the operation owns the file. Later pause cycles read its
-      // own new checkpoint, not the version selected in the original list.
-      delete slot.checkResume;
-    }
-    if (checkpointBytes(saved, original.size, size)) {
+    durable = checkpointBytes(saved, original.size, size);
+    if (slot.checkResume && !durable) throw failure('PARTIAL_INVALID');
+    if (durable) {
       parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
     } else {
-      await file.truncate(0);
       parts = split(size, lanes);
+      await file.truncate(0);
+    }
+    releaseSpace = await reserveRangeSpace(slot.path, original.dev, () => size - received(parts));
+    if (slot.checkResume) {
+      slot.checkResume(await file.stat({ bigint: true }));
+      // From here the operation owns the file. Later pause cycles read its
+      // own new checkpoint, not the version selected in the original list.
+      delete slot.checkResume;
     }
     task.resumedBytes = received(parts);
     budget = new DownloadBudget(task.resumedBytes);
@@ -306,15 +356,10 @@ export async function downloadRanges(url, options, task) {
         break;
       } catch (error) {
         await writing;
-        if (checkpointError) throw checkpointError;
+        if (checkpointError && !diskFull(error) && error.code !== 'RANGE_INVALID') throw checkpointError;
         throwIfSourceAborted(signal);
         if (error.code === 'RANGE_INVALID') {
-          await file.truncate(0);
-          parts = split(size, 1);
-          tag = null;
-          task.resumedBytes = 0;
-          task.fallback = 'range';
-          lanes = 1;
+          await resetToSerial();
         } else if (!isTransientDownload(error)) throw error;
         const attempt = budget.attempt;
         const wait = backoff(error, budget.nextDelay(received(parts), retryDelayMs), attempt, retryDelayMs);
@@ -349,22 +394,27 @@ export async function downloadRanges(url, options, task) {
         pathInfo.ctimeMs !== before.ctimeMs || pathInfo.mtimeMs !== before.mtimeMs) throw failure('PARTIAL_INVALID');
     await mkdir(dirname(dest), { recursive: true });
     await slot.validate();
+    publishing = true;
     await file.chmod(mode);
     await file.sync();
     throwIfSourceAborted(signal);
     await rename(slot.path, dest);
-    published = true;
     return { ok: true, url, ...receipt, dest, size, hashes: observed, attempts: budget.attempt,
       resumedFrom: task.resumedBytes, verifiedAt: new Date().toISOString() };
+  } catch (error) {
+    failureCause = error;
+    throw error;
   } finally {
     await writing;
     try {
-      if (!published && parts && received(parts) > 0 && (preserve || signal.aborted)) {
-        await checkpoint();
-        // A positioned write already in flight when paused can outlive the
-        // progress callback. Only acknowledge it once the checkpoint is durable.
-        if (signal.aborted) task.bytes = received(parts);
-      } else if (!slot.checkResume) await slot.clear();
-    } finally { await file.close(); }
+      await finish(failureCause);
+    } catch (error) {
+      // A failed rescue (including a second quota error) must not replace
+      // the original write or sync error reported to the operation.
+      if (!diskFull(failureCause)) throw error;
+    } finally {
+      releaseSpace?.();
+      await file.close().catch(error => { if (!failureCause) throw error; });
+    }
   }
 }
