@@ -980,6 +980,12 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (current.sessionId !== sessionId || current.instanceIds !== null) throw ERRORS.FORBIDDEN();
       for (const scope of ['read', 'operate', 'admin']) requireScope(current, scope);
     }
+    function recheckSettings() {
+      authorize();
+      if (services.operations?.transfers !== center || center.closing || services.isClosing?.()) {
+        throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
+      }
+    }
     function partialsAvailable() {
       return services.operations?.transfers === center && center.available &&
         typeof center.listPartials === 'function' && typeof center.removePartial === 'function';
@@ -991,12 +997,6 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const clear = req.url === base + '/clear';
       if (!clear && req.url !== base) throw ERRORS.BAD_REQUEST('不能附加路径或查询参数。');
       if (clear ? req.method !== 'POST' : !['GET', 'PUT'].includes(req.method)) throw ERRORS.METHOD_NOT_ALLOWED();
-      const recheck = () => {
-        authorize();
-        if (services.operations?.transfers !== center || center.closing || services.isClosing?.()) {
-          throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
-        }
-      };
       let enabled;
       if (req.method === 'GET') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
@@ -1009,12 +1009,12 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         }
         enabled = input.enabled;
       }
-      recheck();
+      recheckSettings();
       try {
-        const status = clear ? await center.clearPackCache(recheck)
-          : req.method === 'GET' ? await center.packCacheStatus(recheck)
-            : await center.configurePackCache(enabled, recheck);
-        recheck();
+        const status = clear ? await center.clearPackCache(recheckSettings)
+          : req.method === 'GET' ? await center.packCacheStatus(recheckSettings)
+            : await center.configurePackCache(enabled, recheckSettings);
+        recheckSettings();
         return sendJson(res, 200, status, requestId);
       } catch (error) {
         if (error instanceof ApiError) throw error;
@@ -1097,13 +1097,13 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (parts.length === 4 && parts[3] === 'preferences' && req.method === 'PUT') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
       const input = await readJson(req, config.limits.maxBodyBytes);
-      authorize();
-      await center.configure(input, authorize);
-      // A live limit may reveal activity beyond the caller's new scope if
-      // access changed while the atomic rename was completing.
-      const includeGame = Object.hasOwn(input, 'gameLimitKiBps');
-      if (includeGame) authorize();
-      return sendJson(res, 200, center.preferences(includeGame), requestId);
+      recheckSettings();
+      await center.configure(input, recheckSettings);
+      // Neither the host clock nor an effective cap may reach a session
+      // whose scope changed during the atomic rename. Keep old PUT shapes.
+      recheckSettings();
+      const daily = Object.hasOwn(input, 'dailyLimit');
+      return sendJson(res, 200, center.preferences(daily || Object.hasOwn(input, 'gameLimitKiBps'), daily), requestId);
     }
     function visible(task) {
       if (task.instanceId === null) {
@@ -1124,9 +1124,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (parts.length === 3 && req.method === 'GET') {
       const items = visibleItems();
       if (canPrioritize) numberWaitingTransfers(center, items);
+      if (canConfigure) authorize();
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
         ...(canPrioritize ? { canPrioritize: true } : {}),
-        ...center.preferences(canConfigure), ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
+        ...center.preferences(canConfigure, canConfigure),
+        ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
     }
     if (parts.length === 5 && parts[4] === 'prioritize' && req.method === 'POST') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();

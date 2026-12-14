@@ -9,7 +9,7 @@ import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
 import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
 
-test('transfer routes isolate private attempts, instances, global downloads and pause vs commit permissions', async t => {
+async function setup(t) {
   const root = await mkdtemp(join(tmpdir(), 'blockisle-transfer-acl-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const center = new TransferCenter(root);
@@ -18,6 +18,7 @@ test('transfer routes isolate private attempts, instances, global downloads and 
     owner: { scopes: ['read', 'operate', 'admin'], instanceIds: null },
     reader: { scopes: ['read'], instanceIds: ['A'] },
     viewer: { scopes: ['read', 'admin'], instanceIds: null },
+    noRead: { scopes: ['operate', 'admin'], instanceIds: null },
     globalOperator: { scopes: ['read', 'operate'], instanceIds: null },
     operator: { scopes: ['read', 'operate'], instanceIds: ['A'] },
     limited: { scopes: ['read', 'operate', 'admin'], instanceIds: ['B'] },
@@ -61,6 +62,11 @@ test('transfer routes isolate private attempts, instances, global downloads and 
     task.measure(400, 1000);
     return op;
   }
+  return { center, sessions, request, register };
+}
+
+test('transfer routes isolate private attempts, instances, global downloads and pause vs commit permissions', async t => {
+  const { center, sessions, request, register } = await setup(t);
   const a = register('first', 'A');
   register('second', 'B');
   register('private', 'A', 'components.install');
@@ -180,4 +186,73 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   assert.equal(center.bandwidth.limitKiBps, 128);
   assert.deepEqual(await center.store.read('preferences.json'), { parallelism: 2, limitKiBps: 777, gameLimitKiBps: 128 });
   assert.deepEqual(admin.items.map(i => i.id), ['global', 'java', 'second', 'first']);
+});
+
+test('daily cap, server time and effective policy are global-admin only, including before and after publication', async t => {
+  const { center, sessions, request } = await setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 10, 22, 10).getTime() });
+  const dailyLimit = { start: '22:10', end: '06:00', limitKiBps: 333 };
+  const update = body => request('owner', '/preferences', body);
+  const initial = (await request('owner')).body;
+  assert.equal(initial.dailyLimit, null);
+  assert.equal(initial.dailyLimitActive, false);
+  assert.equal(initial.serverTime, '22:10');
+  assert.ok(initial.serverTimeZone);
+  for (const key of ['serverTime', 'serverTimeZone', 'dailyLimitActive']) {
+    assert.equal((await update({ dailyLimit, [key]: true })).status, 400);
+  }
+  assert.equal((await update({ dailyLimit: { ...dailyLimit, end: dailyLimit.start } })).status, 400);
+  const applied = await update({ dailyLimit, gameLimitKiBps: 512, limitKiBps: 1024 });
+  assert.equal(applied.status, 200);
+  assert.deepEqual(applied.body, { parallelism: 2, limitKiBps: 1024, gameLimitKiBps: 512,
+    dailyLimit, dailyLimitActive: true, serverTime: '22:10', serverTimeZone: initial.serverTimeZone,
+    effectiveLimitKiBps: 333, limitReason: 'daily' });
+  const hidden = /dailyLimit|serverTime|effectiveLimitKiBps|gameLimitKiBps|limitReason/;
+  const owner = sessions.owner;
+  const list = center.list.bind(center);
+  center.list = (...args) => {
+    sessions.owner = { ...owner, instanceIds: ['A'] };
+    return list(...args);
+  };
+  const narrowed = await request('owner');
+  assert.equal(narrowed.status, 403);
+  assert.doesNotMatch(JSON.stringify(narrowed.body), hidden);
+  center.list = list;
+  sessions.owner = owner;
+  for (const role of ['reader', 'noRead', 'operator', 'limited', 'viewer', 'globalOperator']) {
+    const list = await request(role);
+    assert.equal(list.status, role === 'noRead' ? 403 : 200);
+    assert.doesNotMatch(JSON.stringify(list.body), hidden);
+    assert.equal((await request(role, '/preferences', { dailyLimit: null })).status, 403);
+  }
+  assert.deepEqual((await update({ parallelism: 1 })).body, { parallelism: 1, limitKiBps: 1024 });
+  assert.deepEqual((await request('owner')).body.dailyLimit, dailyLimit);
+  assert.equal((await request('owner', '/pack-cache', { enabled: true })).status, 200);
+  const read = () => center.store.read('preferences.json');
+  const stored = { parallelism: 1, limitKiBps: 1024, gameLimitKiBps: 512, packReuse: true, dailyLimit };
+  assert.deepEqual(await read(), stored);
+  center.closing = true;
+  assert.equal((await update({ dailyLimit: null })).status, 409);
+  center.closing = false;
+  const write = center.store.write.bind(center.store);
+  center.store.write = (name, value, authorize) => write(name, value, () => {
+    delete sessions.owner;
+    authorize();
+  });
+  const revoked = await update({ dailyLimit: null });
+  assert.equal(revoked.status, 401);
+  assert.doesNotMatch(JSON.stringify(revoked.body), hidden);
+  assert.deepEqual(await read(), stored);
+  assert.equal(center.bandwidth.limitKiBps, 333);
+  sessions.owner = owner;
+  center.store.write = async (...args) => {
+    await write(...args);
+    sessions.owner = { ...owner, instanceIds: ['A'] };
+  };
+  const scoped = await update({ dailyLimit: null });
+  assert.equal(scoped.status, 403);
+  assert.doesNotMatch(JSON.stringify(scoped.body), hidden);
+  assert.equal(center.bandwidth.limitKiBps, 1024);
+  assert.equal(Object.hasOwn(await read(), 'dailyLimit'), false);
+  assert.equal((await read()).packReuse, true);
 });

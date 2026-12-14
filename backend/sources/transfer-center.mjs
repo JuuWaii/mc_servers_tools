@@ -11,6 +11,30 @@ const terminal = new Set(['failed', 'cancelled', 'succeeded']);
 const preferences = 'preferences.json';
 export const transferFor = signal => tasks.get(signal);
 
+const clockTime = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+const localMinute = date => date.getHours() * 60 + date.getMinutes();
+const pad = n => String(n).padStart(2, '0');
+const formatMinute = minute => pad(Math.floor(minute / 60)) + ':' + pad(minute % 60);
+
+function readDailyLimit(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 ||
+      !['start', 'end', 'limitKiBps'].every(key => Object.hasOwn(value, key)) ||
+      !clockTime(value.start) || !clockTime(value.end) || value.start === value.end ||
+      !validLimit(value.limitKiBps) || !value.limitKiBps) return null;
+  return Object.freeze({ start: value.start, end: value.end, limitKiBps: value.limitKiBps });
+}
+
+function inWindow({ start, end }, time) {
+  return start < end ? start <= time && time < end : time >= start || time < end;
+}
+
+function timeZoneName(date) {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (zone) return zone;
+  const offset = -date.getTimezoneOffset();
+  return 'UTC' + (offset < 0 ? '-' : '+') + formatMinute(Math.abs(offset));
+}
+
 function waitForTurn(queue, signal) {
   return new Promise((resolve, reject) => {
     const next = () => {
@@ -293,6 +317,8 @@ export class TransferCenter {
   #gameActive = false;
   #limitKiBps = 0;
   #gameLimitKiBps = 0;
+  #dailyLimit = null;
+  #lastMinute;
   bandwidth = new Bandwidth();
   parallelism = 2;
   closing = false;
@@ -304,6 +330,7 @@ export class TransferCenter {
     if ([1, 2, 4].includes(saved?.parallelism)) this.parallelism = saved.parallelism;
     if (validLimit(saved?.limitKiBps)) this.#limitKiBps = saved.limitKiBps;
     if (validLimit(saved?.gameLimitKiBps)) this.#gameLimitKiBps = saved.gameLimitKiBps;
+    this.#dailyLimit = readDailyLimit(saved?.dailyLimit);
     this.#applyLimit();
     await this.store.sweep();
     this.available = true;
@@ -317,17 +344,17 @@ export class TransferCenter {
   // the effective cap or any information about running instances.
   get limitKiBps() { return this.#limitKiBps; }
 
-  get limitReason() {
-    if (!this.#gameLimitKiBps) return 'disabled';
-    if (!this.#gameActive) return 'idle';
-    return this.#limitKiBps && this.#limitKiBps <= this.#gameLimitKiBps ? 'normal' : 'game';
-  }
+  get limitReason() { return this.#applyLimit().limitReason; }
 
-  preferences(includeGame) {
+  preferences(includeGame, includeDaily = false) {
     const base = { parallelism: this.parallelism, limitKiBps: this.limitKiBps };
     if (!includeGame) return base;
-    return { ...base, gameLimitKiBps: this.#gameLimitKiBps,
-      effectiveLimitKiBps: this.bandwidth.limitKiBps, limitReason: this.limitReason };
+    const now = includeDaily ? new Date() : null;
+    const minute = now ? localMinute(now) : undefined;
+    const { effectiveLimitKiBps, limitReason, dailyLimitActive } = this.#applyLimit(minute);
+    return { ...base, gameLimitKiBps: this.#gameLimitKiBps, effectiveLimitKiBps, limitReason,
+      ...(includeDaily && { dailyLimit: this.#dailyLimit, dailyLimitActive,
+        serverTime: formatMinute(minute), serverTimeZone: timeZoneName(now) }) };
   }
 
   setGameActive(active) {
@@ -335,25 +362,53 @@ export class TransferCenter {
     this.#applyLimit();
   }
 
-  #applyLimit() {
-    const effective = this.limitReason === 'game' ? this.#gameLimitKiBps : this.#limitKiBps;
-    if (effective === this.bandwidth.limitKiBps) return;
-    this.bandwidth.setLimit(effective);
-    for (const task of this.#recent.values()) task.resetTiming();
+  // Sample civil time at the point of use, even after sleep or a backwards
+  // clock adjustment. Only the existing token bucket uses monotonic time.
+  #refreshDaily = () => {
+    const minute = localMinute(new Date());
+    if (minute !== this.#lastMinute) this.#applyLimit(minute);
+  };
+
+  #applyLimit(minute = this.#dailyLimit ? localMinute(new Date()) : null) {
+    this.#lastMinute = minute;
+    const daily = this.#dailyLimit;
+    const dailyLimitActive = daily !== null && inWindow(daily, formatMinute(minute));
+    let effectiveLimitKiBps = this.#limitKiBps;
+    let limitReason = !this.#gameLimitKiBps ? 'disabled' : !this.#gameActive ? 'idle' : 'normal';
+    if (this.#gameActive && this.#gameLimitKiBps && (!effectiveLimitKiBps || this.#gameLimitKiBps < effectiveLimitKiBps)) {
+      effectiveLimitKiBps = this.#gameLimitKiBps;
+      limitReason = 'game';
+    }
+    // Preserve the existing reason on a tie. Being in the window alone
+    // doesn't mean the daily rate is the one constraining traffic.
+    if (dailyLimitActive && (!effectiveLimitKiBps || daily.limitKiBps < effectiveLimitKiBps)) {
+      effectiveLimitKiBps = daily.limitKiBps;
+      limitReason = 'daily';
+    }
+    if (this.bandwidth.setLimit(effectiveLimitKiBps, daily ? this.#refreshDaily : undefined)) {
+      for (const task of this.#recent.values()) task.resetTiming();
+    }
+    return { effectiveLimitKiBps, limitReason, dailyLimitActive };
   }
 
   async configure(input, authorize) {
     if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
-        Object.keys(input).some(key => !['parallelism', 'limitKiBps', 'gameLimitKiBps'].includes(key)) ||
+        Object.keys(input).some(key => !['parallelism', 'limitKiBps', 'gameLimitKiBps', 'dailyLimit'].includes(key)) ||
         (Object.hasOwn(input, 'parallelism') && ![1, 2, 4].includes(input.parallelism)) ||
         (Object.hasOwn(input, 'limitKiBps') && !validLimit(input.limitKiBps)) ||
         (Object.hasOwn(input, 'gameLimitKiBps') && !validLimit(input.gameLimitKiBps))) {
       throw ERRORS.BAD_REQUEST('连接数可选 1、2、4。限速须为 0 至 1048576 的整数，单位 KiB/s。0 表示不启用该上限。');
     }
+    const changeDaily = Object.hasOwn(input, 'dailyLimit');
+    const daily = changeDaily ? readDailyLimit(input.dailyLimit) : this.#dailyLimit;
+    if (changeDaily && input.dailyLimit !== null && !daily) {
+      throw ERRORS.BAD_REQUEST('每日限速须指定不同的起止时间（24 小时制 HH:mm）和 1 至 1048576 的整数 KiB/s。');
+    }
     if (this.#saving) throw ERRORS.CONFLICT('正在保存下载设置，请稍后重试。');
     const next = { parallelism: input.parallelism ?? this.parallelism, limitKiBps: input.limitKiBps ?? this.limitKiBps };
     const gameLimit = input.gameLimitKiBps ?? this.#gameLimitKiBps;
     if (gameLimit) next.gameLimitKiBps = gameLimit;
+    if (daily) next.dailyLimit = daily;
     if (this.packCache?.enabled) next.packReuse = true;
     this.#saving = true;
     try {
@@ -361,8 +416,9 @@ export class TransferCenter {
       this.parallelism = next.parallelism;
       this.#limitKiBps = next.limitKiBps;
       this.#gameLimitKiBps = gameLimit;
-      // A game may have started or exited during fsync. Apply the latest
-      // activity to the committed settings, without touching paused jobs.
+      this.#dailyLimit = daily;
+      // The clock and game state may both have changed during fsync.
+      // Apply them to the committed settings without waking paused jobs.
       this.#applyLimit();
       this.available = true;
     } finally { this.#saving = false; }
@@ -385,6 +441,7 @@ export class TransferCenter {
       const cache = await this.#cache();
       const next = this.preferences(false);
       if (this.#gameLimitKiBps) next.gameLimitKiBps = this.#gameLimitKiBps;
+      if (this.#dailyLimit) next.dailyLimit = this.#dailyLimit;
       if (enabled) next.packReuse = true;
       return await cache.configure(enabled, authorize, guard => this.store.write(preferences, next, guard));
     } finally { this.#saving = false; }

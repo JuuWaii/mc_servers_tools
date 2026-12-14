@@ -17,17 +17,25 @@ export class Bandwidth {
   #refilled = this.#last;
   #tokens = 0;
   #limit = 0;
+  #refresh;
   #revision = 0;
   #window = WINDOW_MS;
   #whole = false;
 
-  get limitKiBps() { return this.#limit; }
+  get limitKiBps() {
+    this.#refresh?.();
+    return this.#limit;
+  }
   // Detect even a short-lived game or user cap between two range samples.
-  get revision() { return this.#revision; }
+  get revision() {
+    this.#refresh?.();
+    return this.#revision;
+  }
 
-  setLimit(value) {
+  setLimit(value, refresh) {
     if (!validLimit(value)) throw new RangeError('Invalid download rate');
-    if (this.#limit === value) return;
+    this.#refresh = refresh;
+    if (this.#limit === value) return false;
     this.#limit = value;
     this.#revision++;
     this.#credit.clear();
@@ -43,6 +51,7 @@ export class Bandwidth {
     this.#timer = undefined;
     if (!value) this.#distribute();
     else this.#schedule();
+    return true;
   }
 
   #schedule() {
@@ -66,7 +75,13 @@ export class Bandwidth {
     if (this.#timer && this.#due <= now + wait) return;
     clearTimeout(this.#timer);
     this.#due = now + wait;
-    this.#timer = setTimeout(() => this.#distribute(), wait);
+    this.#timer = setTimeout(() => {
+      // A wall-clock jump can happen with every lane waiting for credit.
+      // setLimit already drains or reschedules this queue on a rate change.
+      const revision = this.#revision;
+      this.#refresh?.();
+      if (revision === this.#revision) this.#distribute();
+    }, wait);
   }
 
   // File credit is a claim on these same tokens, never a second bucket.
@@ -82,6 +97,7 @@ export class Bandwidth {
   // priority supplied by a remote client can buy additional shares.
   take(file, bytes, signal) {
     signal.throwIfAborted();
+    this.#refresh?.();
     if (!this.#limit) return bytes;
     const now = performance.now();
     const available = now - this.#last < this.#window ? this.#credit.get(file) ?? 0 : 0;
