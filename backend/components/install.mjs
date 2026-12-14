@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -537,6 +537,7 @@ export async function installComponent({
   component = {},
   enable = true,
   expectedRevision,
+  newProject,
   copyFileImpl = copyFile,
   writeIndexImpl = writeIndex,
 }) {
@@ -557,9 +558,12 @@ export async function installComponent({
 
   const checked = expectedRevision !== undefined;
   const snapshot = checked ? await readVerifiedComponent(join(root, INDEX), 8 * 1024 ** 2) : null;
-  const index = checked ? JSON.parse(snapshot.buffer.toString("utf8")) : await readIndex(root);
+  const index = newProject?.index ?? (checked ? JSON.parse(snapshot.buffer.toString("utf8")) : await readIndex(root));
   const id = recordId(component);
   const prev = index.components[id];
+  if (newProject && Object.hasOwn(index.components, id)) {
+    throw new ComponentError("COMPONENT_PROJECT_EXISTS", "此项目已有安装记录，前置安装不会覆盖已有项目。");
+  }
   const changed = () => new ComponentError("COMPONENT_STATE_DRIFT", "组件已变化，请重新检查更新。");
   if (checked && (!prev?.path || prev.id !== id || prev.kind !== kind ||
       prev.enabled !== enable || removalRevision(prev) !== expectedRevision)) throw changed();
@@ -632,8 +636,24 @@ export async function installComponent({
       const current = await readVerifiedComponent(join(root, INDEX), 8 * 1024 ** 2);
       if (current.sha256 !== snapshot.sha256 || (dest !== oldPath && await lstatOrNull(dest))) throw changed();
     }
-    await rename(tmp, dest);
-    published = true;
+    if (newProject) {
+      // The checked index is the one we will extend. Refuse any receipt
+      // drift during staging and publish without rename's overwrite semantics.
+      const collision = () => new ComponentError("COMPONENT_FILENAME_COLLISION", "目标文件已存在，请核对已安装组件。");
+      if ((await readdir(dir)).some(name => targetAliases.has(managedName(name)))) throw collision();
+      await newProject.recheck();
+      newProject.reauthorize();
+      try { await link(tmp, dest); }
+      catch (error) {
+        if (error.code === "EEXIST") throw collision();
+        throw new ComponentError("COMPONENT_PUBLISH_FAILED", "无法安全写入新文件，请检查实例目录权限和磁盘格式。");
+      }
+      published = true;
+      await rm(tmp);
+    } else {
+      await rename(tmp, dest);
+      published = true;
+    }
     if (oldPath && oldPath !== dest) await rm(oldPath, { force: true });
     await fsyncDir(dir);
 

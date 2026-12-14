@@ -45,7 +45,7 @@ async function inventory(checks, dataDir, id) {
   return { root, installed: index.components };
 }
 
-function loadersFor(instance, kind) {
+export function loadersFor(instance, kind) {
   const { core, loader } = instance;
   if (kind === 'plugin') return pluginLoadersFor(core);
   if (kind === 'mod' && MOD_CORES.has(core) && (!loader || loader === core || loader === core + '-loader')) return [core];
@@ -73,7 +73,7 @@ async function verifyLocal(checks, root, entry, componentId) {
   return { projectId, versionId, actual };
 }
 
-function publication(value) {
+export function publication(value) {
   // Modrinth timestamps are ISO instants. Reject rolled dates and ambiguous local time.
   ensure(valid(/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/, value));
   const ms = Date.parse(value);
@@ -81,7 +81,7 @@ function publication(value) {
   return ms;
 }
 
-function describe(project, version, kind, instance, loaders) {
+export function describeVerifiedComponent(project, version, kind, instance, loaders) {
   ensure(valid(ID, version.id) && version.project_id === project.id && version.status === 'listed' &&
     Array.isArray(version.loaders) && version.loaders.some(l => loaders.includes(l)) &&
     Array.isArray(version.game_versions) && version.game_versions.includes(instance.mcVersion) &&
@@ -111,7 +111,7 @@ function chooseUpdate({ project, versions, proof, entry, instance, installed, lo
   const matches = versions.filter(row => row?.id === versionId);
   ensure(matches.length === 1 && ['release', 'beta', 'alpha'].includes(matches[0].version_type));
   const current = matches[0];
-  const { artifact } = describe(project, current, entry.kind, instance, loaders);
+  const { artifact } = describeVerifiedComponent(project, current, entry.kind, instance, loaders);
   ensure(artifact.hashes.sha512 === actual.sha512 && artifact.hashes.sha1 === actual.sha1 &&
     artifact.size === actual.size && (!artifact.sha256 || artifact.sha256 === actual.sha256));
   // A label is not an ordering relation. Compare only instants within the
@@ -136,7 +136,7 @@ function chooseUpdate({ project, versions, proof, entry, instance, installed, lo
   }
   if (!best) return null;
   ensure(!ambiguous && versions.filter(row => row?.id === best.id).length === 1);
-  const resolved = describe(project, best, entry.kind, instance, loaders);
+  const resolved = describeVerifiedComponent(project, best, entry.kind, instance, loaders);
   const next = resolved.artifact;
   if (next.hashes.sha512 === actual.sha512) {
     ensure(next.size === actual.size && next.hashes.sha1 === actual.sha1 && (!next.sha256 || next.sha256 === actual.sha256));

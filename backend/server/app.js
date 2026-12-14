@@ -419,13 +419,14 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (handled) return undefined;
     }
     if (parts[2] === 'instances' && parts[4] === 'components') {
-      const authorizeUpdate = () => {
+      const authorizeComponent = (requireRead = false) => {
         const current = authenticate(req);
         if (current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
-        requireScope(current, 'read');
+        if (requireRead) requireScope(current, 'read');
         requireScope(current, 'operate');
         requireInstanceAccess(current, parts[3]);
       };
+      const authorizeUpdate = () => authorizeComponent(true);
       if (parts.length === 6 && parts[5] === 'check-updates') {
         if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
         authorizeUpdate();
@@ -474,6 +475,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         }
       }
       const handled = await dispatchModule('components', {
+        authorizeComponent,
         authorizeUpdate,
         req,
         res,

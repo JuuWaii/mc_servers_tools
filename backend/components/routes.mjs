@@ -171,12 +171,28 @@ async function resolveLocalFile(config, rawPath) {
   throw new HttpError(403, "PATH_FORBIDDEN", "本地组件只允许从导入收件箱读取");
 }
 
-async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlocked = false, opts } = {}) {
+function validateNewProject(body, action) {
+  if (!Object.hasOwn(body ?? {}, "newProjectOnly")) return;
+  const allowed = ["newProjectOnly", "source", "kind", "projectIdOrSlug", "versionId"];
+  if (action === "install") allowed.push("expectedSha512", "confirm");
+  const id = value => typeof value === "string" && /^[A-Za-z0-9]{8}$/.test(value);
+  if (!action || body.newProjectOnly !== true || body.source !== "modrinth" ||
+      !["plugin", "mod"].includes(body.kind) || !id(body.projectIdOrSlug) ||
+      (body.versionId !== undefined && !id(body.versionId)) || Object.keys(body).some(k => !allowed.includes(k))) {
+    throw new HttpError(400, "COMPONENT_PREREQUISITE_INVALID",
+      "前置安装仅支持明确的 Modrinth 项目和版本，请从组件计划重新选择。");
+  }
+}
+
+async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlocked = false, opts, dataDir } = {}) {
   if (body.expectedSha512 !== undefined && body.confirm !== true) {
     throw new HttpError(400, "MARKETPLACE_CONFIRMATION_REQUIRED", "请明确确认安装已审查的组件");
   }
   const pluginLoaders = pluginLoadersFor(instance.core?.type);
-  const resolved = await resolveModrinth({
+  const prerequisite = body.newProjectOnly === true
+    ? await (await import("./prerequisite.mjs")).resolvePrerequisite(body, instance, dataDir, opts)
+    : null;
+  const resolved = prerequisite?.resolved ?? await resolveModrinth({
     projectIdOrSlug: body.projectIdOrSlug ?? body.projectId ?? body.slug,
     gameVersion: instance.mcVersion,
     loader: body.loader ?? loaderOf(instance),
@@ -231,7 +247,7 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
     },
     env: resolved.fileEnv,
   });
-  const installed = await listComponents(instanceRoot);
+  const installed = prerequisite ? (await prerequisite.read()).index.components : await listComponents(instanceRoot);
   const deps = dependencyCheck({
     dependencies: resolved.version.dependencies,
     installed,
@@ -244,7 +260,7 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
       blockers, warnings, dependencies: deps.dependencies, autoInstall: false,
     });
   }
-  return { resolved, kind, blockers, warnings, dependencies: deps.dependencies };
+  return { resolved, kind, blockers, warnings, dependencies: deps.dependencies, prerequisite };
 }
 
 async function prepareLocalInstall(body, instance, instanceRoot, config, { allowBlocked = false } = {}) {
@@ -315,7 +331,7 @@ async function prepareLocalInstall(body, instance, instanceRoot, config, { allow
 async function installFromResolved({
   services, dependencies, instanceId, instanceRoot, kind, artifact, fileName, sha256,
   component, cacheRoot, downloadsRoot, signal, progress, extraWarnings, operationId, dataDir, beginCommit,
-  updateGuard,
+  updateGuard, prerequisite, reauthorize,
 }) {
   // Unbounded download stays outside the instance mutation lock.
   progress({ phase: "downloading", done: 0, total: artifact.size || 0, bytes: 0 });
@@ -357,13 +373,15 @@ async function installFromResolved({
     if (artifactReceipt.hashes?.sha256 && artifactReceipt.hashes.sha256 !== finalSha) {
       throw new HttpError(409, "COMPONENT_SOURCE_CHANGED", "verified receipt sha256 mismatch");
     }
+    const fresh = prerequisite ? await prerequisite.read(finalSha) : null;
     const installed = updateGuard
       ? await (await import("./updates.mjs")).recheckUpgrade({ services, dataDir, instanceId, signal, guard: updateGuard })
-      : await listComponents(instanceRoot);
+      : fresh?.index.components ?? await listComponents(instanceRoot);
     const current = dependencyCheck({ dependencies, installed, selfProjectId: component.project.id });
     if (current.blockers.length) {
       throw new HttpError(409, "COMPONENT_PREFLIGHT_FAILED", "下载完成后的依赖复核未通过", current);
     }
+    reauthorize?.();
     beginCommit?.();
     const record = await installComponent({
       instanceRoot,
@@ -373,15 +391,18 @@ async function installFromResolved({
       sha256: finalSha,
       size: downloaded.size,
       component: { ...component, descriptor: inspectedDescriptor, artifact: artifactReceipt },
+      ...(fresh ? { newProject: { index: fresh.index, recheck: fresh.recheck, reauthorize } } : {}),
       ...(updateGuard ? { enable: updateGuard.enabled, expectedRevision: updateGuard.revision } : {}),
     });
     return { component: record, warnings: extraWarnings || [], restartRequired: false };
   });
 }
 
-async function handlePlan(req, res, session, services, config, instance) {
+async function handlePlan(req, res, session, services, config, instance, authorizeComponent) {
   requireScope(session, "operate");
   const body = await readJson(req);
+  validateNewProject(body, "plan");
+  if (body.newProjectOnly) authorizeComponent();
   const instanceRoot = instance.isolation?.rootDir;
   if (!instanceRoot) throw new HttpError(500, "INSTANCE_ROOT_MISSING", "实例缺少 rootDir");
   const source = body.source === "local" ? "local" : "modrinth";
@@ -421,14 +442,16 @@ async function handlePlan(req, res, session, services, config, instance) {
   let prepared;
   try {
     prepared = await prepareModrinthInstall(body, instance, instanceRoot, {
-      allowBlocked: true, opts: { ...services.marketplaceModrinthOptions, signal: abort.signal },
+      allowBlocked: true, dataDir: config.dataDir, opts: { ...services.marketplaceModrinthOptions, signal: abort.signal },
     });
   } catch (e) {
     if (abort.signal.aborted) return true;
-    if (e instanceof HttpError) {
+    if (body.newProjectOnly) authorizeComponent();
+    if (e instanceof HttpError || (body.newProjectOnly && e instanceof ApiError && e.status === 409)) {
       return send(res, 200, {
         plan: {
           source: "modrinth", installable: false,
+          ...(body.newProjectOnly ? { newProjectOnly: true } : {}),
           blockers: e.detail?.blockers ?? [{ code: e.code, message: e.message }],
           warnings: e.detail?.warnings ?? [], dependencies: e.detail?.dependencies ?? null,
           autoInstall: false,
@@ -439,10 +462,12 @@ async function handlePlan(req, res, session, services, config, instance) {
     throw e;
   } finally { res.off?.("close", disconnect); }
   if (res.destroyed) return true;
+  if (body.newProjectOnly) authorizeComponent();
   const r = prepared.resolved;
   return send(res, 200, {
     plan: {
       source: "modrinth", installable: prepared.blockers.length === 0,
+      ...(prepared.prerequisite ? { newProjectOnly: true } : {}),
       kind: prepared.kind,
       project: r.project, version: r.version, gameVersions: r.gameVersions, loaders: r.loaders,
       file: {
@@ -457,18 +482,21 @@ async function handlePlan(req, res, session, services, config, instance) {
   }), true;
 }
 
-async function handleInstall(req, res, session, services, config, instance, instanceId) {
+async function handleInstall(req, res, session, services, config, instance, instanceId, authorizeComponent) {
   requireScope(session, "operate");
   const key = req.headers?.["idempotency-key"];
   if (key === undefined) assertStopped(instance);
   const body = await readJson(req);
+  if (key === undefined && Object.hasOwn(body ?? {}, "newProjectOnly")) {
+    throw new HttpError(400, "MARKETPLACE_IDEMPOTENCY_KEY_INVALID", "前置安装需要唯一的提交标识，请重新查看安装计划。");
+  }
   const instanceRoot = instance.isolation?.rootDir;
   const cacheRoot = join(config.dataDir, "cache", "artifacts");
   const downloadsRoot = join(config.dataDir, "cache", "downloads");
   function requireRoot() {
     if (!instanceRoot) throw new HttpError(500, "INSTANCE_ROOT_MISSING", "实例缺少 rootDir");
   }
-  const runModrinth = (prepared, ctx, beginCommit) => installFromResolved({
+  const runModrinth = (prepared, ctx, beginCommit, reauthorize) => installFromResolved({
     services, dependencies: prepared.resolved.version.dependencies, instanceId, instanceRoot, kind: prepared.kind,
     artifact: prepared.resolved.artifact,
     fileName: prepared.resolved.artifact.fileName,
@@ -480,11 +508,14 @@ async function handleInstall(req, res, session, services, config, instance, inst
     },
     cacheRoot, downloadsRoot, signal: ctx.signal, progress: ctx.progress, operationId: ctx.operationId,
     dataDir: config.dataDir, extraWarnings: prepared.warnings, beginCommit,
+    prerequisite: prepared.prerequisite, reauthorize,
   });
   if (key !== undefined) {
+    const target = body?.newProjectOnly ? JSON.stringify(instanceForPreflight(instance)) : null;
     const accepted = requireMarketplaceAttempts(services).submit({
       key, session, kind: "components.install", instanceId, body,
       validate: () => {
+        validateNewProject(body, "install");
         if (body?.source !== "modrinth" || body.confirm !== true || !["mod", "plugin"].includes(body.kind) ||
             typeof body.projectIdOrSlug !== "string" || !/^[a-z0-9]{8}$/i.test(body.projectIdOrSlug) ||
             typeof body.versionId !== "string" || !/^[a-z0-9]{8}$/i.test(body.versionId) ||
@@ -497,10 +528,20 @@ async function handleInstall(req, res, session, services, config, instance, inst
       run: async ctx => {
         const current = services.instanceService.getOrThrow(instanceId);
         assertStopped(current);
+        const reauthorize = body.newProjectOnly ? () => {
+          authorizeComponent();
+          const live = services.instanceService.getOrThrow(instanceId);
+          assertStopped(live);
+          if (live.isolation?.rootDir !== instanceRoot || JSON.stringify(instanceForPreflight(live)) !== target) {
+            throw new HttpError(409, "MARKETPLACE_PLAN_STALE", "实例或核心设置已变化，请重新查看安装计划。");
+          }
+        } : undefined;
+        reauthorize?.();
         const prepared = await prepareModrinthInstall(body, current, instanceRoot, {
-          opts: { ...services.marketplaceModrinthOptions, signal: ctx.signal },
+          dataDir: config.dataDir, opts: { ...services.marketplaceModrinthOptions, signal: ctx.signal },
         });
-        return runModrinth(prepared, ctx, ctx.beginCommit);
+        reauthorize?.();
+        return runModrinth(prepared, ctx, ctx.beginCommit, reauthorize);
       },
     });
     return send(res, 202, { ...accepted, kind: "components.install", restartRequired: false });
@@ -611,6 +652,7 @@ async function handleUpgrade(req, res, session, services, config, instance, inst
   requireScope(session, "operate");
   assertStopped(instance);
   const body = await readJson(req);
+  validateNewProject(body, null);
   const instanceRoot = instance.isolation?.rootDir;
   const { checkedUpgrade, checkComponentUpdates } = await import("./updates.mjs");
   if (checkedUpgrade(body)) {
@@ -812,7 +854,7 @@ async function handleAction(req, res, session, services, config, instance, insta
   });
 }
 
-export async function handle({ req, res, url, session, parts, services, config, requestId, authorizeUpdate }) {
+export async function handle({ req, res, url, session, parts, services, config, requestId, authorizeUpdate, authorizeComponent }) {
   try {
     if (parts[2] !== "instances" || parts[4] !== "components") return false;
     const instanceId = parts[3];
@@ -841,11 +883,11 @@ export async function handle({ req, res, url, session, parts, services, config, 
       return true;
     }
     if (req.method === "POST" && tail.length === 1 && tail[0] === "plan") {
-      await handlePlan(req, res, session, services, config, instance);
+      await handlePlan(req, res, session, services, config, instance, authorizeComponent);
       return true;
     }
     if (req.method === "POST" && tail.length === 0) {
-      await handleInstall(req, res, session, services, config, instance, instanceId);
+      await handleInstall(req, res, session, services, config, instance, instanceId, authorizeComponent);
       return true;
     }
     if (req.method === "GET" && tail.length === 1) {
@@ -887,7 +929,7 @@ export async function handle({ req, res, url, session, parts, services, config, 
     }
     return false;
   } catch (e) {
-    if (e instanceof PluginSettingsError || (["settings", "upgrade"].includes(parts[6]) && e instanceof ApiError)) {
+    if (e instanceof PluginSettingsError || ((parts[5] === "plan" || ["settings", "upgrade"].includes(parts[6])) && e instanceof ApiError)) {
       send(res, e.status, { error: { code: e.code, message: e.message, requestId } });
       return true;
     }

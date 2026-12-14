@@ -154,13 +154,341 @@ async function fixture(t, core = 'paper') {
     calls.length = 0;
     return { ...rows, entry, path: join(root, entry.path) };
   }
-  return { root, id, calls, control, files, kind, release, roles, instance, instances, operations, transfers,
-    request, check, install, settled };
+  return { dataDir, provider, root, id, calls, control, files, kind, release, roles, instance, instances, operations, transfers,
+    request, check, project, install, settled };
 }
 
 function confirmation(item) {
   return { confirm: true, expectedCurrentSha256: item.currentSha256,
     versionId: item.candidate.versionId, expectedSha512: item.candidate.sha512 };
+}
+
+function prerequisite(f, version) {
+  return { source: 'modrinth', kind: f.kind, projectIdOrSlug: pid, newProjectOnly: true,
+    ...(version && { versionId: version.id }) };
+}
+
+function confirmed(f, version) {
+  return { ...prerequisite(f, version), confirm: true, expectedSha512: version.files[0].hashes.sha512 };
+}
+
+for (const core of ['fabric', 'paper']) {
+  test(core + ': plan a missing prerequisite, install exactly one reviewed artifact, then refresh the original plan', async t => {
+    const f = await fixture(t, core);
+    const { next } = f.project(pid);
+    const parent = f.project('other789').current;
+    const original = { source: 'modrinth', kind: f.kind, projectIdOrSlug: parent.project_id, versionId: parent.id };
+    parent.dependencies = [{ project_id: pid, version_id: next.id, dependency_type: 'required' },
+      { version_id: 'Only1234', dependency_type: 'required', file_name: 'manual.jar' }];
+    const first = (await f.request('/plan', original)).body.plan;
+    assert.equal(first.installable, false);
+    assert.equal(first.newProjectOnly, undefined);
+    assert.deepEqual(first.dependencies.missing, [
+      { projectId: pid, versionId: next.id, type: 'required', fileName: null, installed: false },
+      { projectId: null, versionId: 'Only1234', type: 'required', fileName: 'manual.jar', installed: false },
+    ]);
+    const latest = (await f.request('/plan', prerequisite(f))).body.plan;
+    assert.equal(latest.version.id, next.id);
+    const { plan } = (await f.request('/plan', prerequisite(f, next))).body;
+    assert.equal(plan.newProjectOnly, true);
+    assert.equal(plan.project.id, pid);
+    assert.equal(plan.version.id, next.id);
+    assert.equal(plan.installable, true);
+    assert.equal(plan.autoInstall, false);
+    assert.equal(plan.file.sha512, next.files[0].hashes.sha512);
+    assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+    const options = { key: randomUUID() };
+    const body = confirmed(f, next);
+    const accepted = await f.request('', body, options);
+    const op = await f.settled(accepted);
+    assert.equal((await f.request('', body, options)).body.operation.id, op.id);
+    const { newProjectOnly, ...ordinary } = body;
+    assert.equal((await f.request('', ordinary, options)).status, 409);
+    assert.deepEqual(f.calls.filter(c => f.files.has(c.url)).map(c => c.url), [next.files[0].url]);
+    const record = (await listComponents(f.root))[componentId(pid)];
+    assert.equal(record.artifact.upstream.versionId, next.id);
+    assert.deepEqual(record.history.map(e => e.action), ['install']);
+    assert.deepEqual(await readFile(join(f.root, record.path)), f.files.get(next.files[0].url));
+    const revisited = (await f.request('/plan', original)).body.plan;
+    assert.deepEqual(revisited.dependencies.missing, first.dependencies.missing.slice(1));
+    parent.dependencies.pop();
+    assert.equal((await f.request('/plan', original)).body.plan.installable, true);
+    assert.deepEqual(Object.keys(await listComponents(f.root)), [componentId(pid)]);
+  });
+}
+
+test('an unpinned prerequisite selects the latest listed compatible release by date, never a preview or array position', async t => {
+  const f = await fixture(t);
+  const { current, next, versions } = f.project(pid);
+  const snapshot = { ...f.release(pid, 12, 'SNAPSHOT'), version_type: 'alpha' };
+  const beta = { ...f.release(pid, 10, '999.0'), version_type: 'beta' };
+  const other = { ...f.release(pid, 9), loaders: ['velocity'] };
+  const incompatible = { ...f.release(pid, 8), game_versions: ['1.20.1'] };
+  const hidden = { ...f.release(pid, 7), status: 'unlisted' };
+  const client = f.release(pid, 6);
+  client.files[0].env = { server: 'unsupported' };
+  current.version_number = '888';
+  versions.splice(0, versions.length, snapshot, current, beta, other, incompatible, hidden, client, next);
+  const plan = async version => (await f.request('/plan', prerequisite(f, version))).body.plan;
+  assert.equal((await plan()).version.id, next.id);
+  versions.reverse();
+  assert.equal((await plan()).version.id, next.id);
+  assert.equal((await plan(current)).version.id, current.id);
+  assert.equal((await plan(beta)).version.id, beta.id);
+  const tied = { ...f.release(pid, 15), date_published: next.date_published };
+  versions.push(tied);
+  assert.equal((await plan()).installable, false);
+  tied.date_published = 'not a date';
+  assert.equal((await plan()).installable, false);
+  versions.splice(0, versions.length, snapshot, beta, other, incompatible, hidden, client);
+  const unavailable = await plan();
+  assert.equal(unavailable.installable, false);
+  assert.equal(unavailable.blockers[0].code, 'COMPONENT_RELEASE_NOT_FOUND');
+  assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+  const exact = await f.settled(await f.request('', confirmed(f, snapshot), { key: randomUUID() }));
+  assert.equal(exact.state, 'succeeded');
+  assert.equal((await listComponents(f.root))[componentId(pid)].artifact.upstream.versionId, snapshot.id);
+});
+
+test('prerequisites require strict project, kind, pinned confirmation, permission, stop and idempotency', async t => {
+  const f = await fixture(t);
+  const { next } = f.project(pid);
+  const plan = prerequisite(f, next);
+  const body = confirmed(f, next);
+  const attempt = (request, token) => f.request('', request, { key: randomUUID(), token });
+  for (const patch of [{ source: 'local' }, { source: 'custom' }, { source: undefined }, { loader: 'paper' },
+    { kind: 'datapack' }, { kind: undefined }, { newProjectOnly: false }, { newProjectOnly: 'true' },
+    { projectIdOrSlug: 'some-slug' }, { projectIdOrSlug: [pid] }, { versionId: null }, { versionId: 'abc' },
+    { url: 'https://example.invalid/a.jar' }, { projectId: 'Other123' }, { path: '/user/data' }]) {
+    assert.equal((await f.request('/plan', { ...plan, ...patch })).status, 400, JSON.stringify(patch));
+    assert.equal((await attempt({ ...body, ...patch })).status, 400, JSON.stringify(patch));
+  }
+  for (const patch of [{ confirm: false }, { expectedSha512: undefined }, { versionId: undefined }, { expectedSha512: 'a' }]) {
+    assert.equal((await attempt({ ...body, ...patch })).status, 400);
+  }
+  assert.equal((await f.request('', body)).status, 400);
+  assert.equal((await f.request(action(pid, 'upgrade'), body)).status, 400);
+  for (const token of ['reader', 'peer']) {
+    assert.equal((await f.request('/plan', plan, { token })).status, 403);
+    assert.equal((await attempt(body, token)).status, 403);
+  }
+  f.instance.state = 'running';
+  assert.equal((await attempt(body)).status, 409);
+  assert.deepEqual(f.calls, []);
+});
+
+test('pinned prerequisites cannot map to a slug, another release, a different file, or a missing dependency', async t => {
+  const f = await fixture(t);
+  const rows = f.project(pid);
+  const body = confirmed(f, rows.next);
+  for (const change of [
+    ({ info }) => Object.assign(info, { id: 'other123', slug: pid }),
+    ({ next }) => { next.id = 'other123'; },
+    ({ next }) => { next.project_id = 'other123'; },
+    ({ next }) => { next.loaders = ['fabric']; },
+    ({ next }) => { next.files[0].url = next.files[0].url.replace(pid, 'other123'); },
+    ({ next }) => { next.files[0].url = next.files[0].url.replace(next.id, 'other123'); },
+    ({ next }) => { next.files[0].url += '?secret=1'; },
+    ({ next, versions }) => { versions.push(next); },
+  ]) {
+    change(f.project(pid));
+    const { plan } = (await f.request('/plan', prerequisite(f, rows.next))).body;
+    assert.equal(plan.installable, false);
+    assert.equal(plan.blockers[0].code, 'MARKETPLACE_PLAN_STALE');
+    const failed = await f.settled(await f.request('', body, { key: randomUUID() }), 'failed');
+    assert.equal(failed.error.code, 'MARKETPLACE_PLAN_STALE');
+  }
+  const { next } = f.project(pid);
+  const failed = await f.settled(await f.request('', { ...body, expectedSha512: '0'.repeat(128) }, { key: randomUUID() }), 'failed');
+  assert.equal(failed.error.code, 'MARKETPLACE_PLAN_STALE');
+  next.dependencies = [{ project_id: 'other123', dependency_type: 'required' }];
+  const blocked = (await f.request('/plan', prerequisite(f, next))).body.plan;
+  assert.equal(blocked.installable, false);
+  assert.equal(blocked.newProjectOnly, true);
+  assert.equal(blocked.dependencies.missing[0].projectId, 'other123');
+  assert.equal((await f.settled(await f.request('', body, { key: randomUUID() }), 'failed')).error.code,
+    'COMPONENT_PREFLIGHT_FAILED');
+  assert.ok(f.calls.every(c => c.url.startsWith('https://api.modrinth.com/v2/project/' + pid)));
+  assert.deepEqual(await listComponents(f.root), {});
+});
+
+test('guarded installs reject older and disabled projects without upgrading, including legacy receipt identities', async t => {
+  const f = await fixture(t, 'fabric');
+  const { entry, current, next } = await f.install();
+  const request = prerequisite(f, next);
+  const index = join(f.root, '.mc-components/index.json');
+  const blocked = async () => {
+    const { plan } = (await f.request('/plan', request)).body;
+    assert.equal(plan.newProjectOnly, true);
+    assert.equal(plan.installable, false);
+    assert.equal(plan.blockers[0].code, 'COMPONENT_PROJECT_EXISTS');
+    assert.match(plan.blockers[0].message, /已有安装记录/);
+  };
+  await blocked();
+  assert.equal((await f.request(action(pid, 'disable'), {})).status, 200);
+  await blocked();
+  const before = await readFile(index);
+  const op = await f.settled(await f.request('', confirmed(f, next), { key: randomUUID() }), 'failed');
+  assert.equal(op.error.code, 'COMPONENT_PROJECT_EXISTS');
+  assert.deepEqual(await readFile(index), before);
+  assert.deepEqual(await readFile(join(f.root, entry.path + '.disabled')), f.files.get(current.files[0].url));
+  assert.deepEqual(f.calls, []);
+  const { newProjectOnly, ...normal } = request;
+  const regular = (await f.request('/plan', normal)).body.plan;
+  assert.equal(regular.installable, true);
+  assert.equal(regular.newProjectOnly, undefined);
+  for (const legacy of [{ projectId: pid }, { project: { id: pid } }, { source: 'modrinth', project: { slug: entry.project.slug } },
+    { artifact: { upstream: { projectId: pid } } }, { artifact: { url: current.files[0].url } }]) {
+    await replace(index, JSON.stringify({ schemaVersion: 1, components: { legacy: { ...legacy, enabled: false } } }));
+    await blocked();
+  }
+  assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+});
+
+test('imported overrides and older incompatible releases are recognized by receipt, without uploading private information', async t => {
+  const f = await fixture(t, 'fabric');
+  const { current, next } = f.project(pid);
+  current.game_versions = ['1.20.1'];
+  const previous = f.files.get(current.files[0].url);
+  const info = join(f.root, '.mc-import.json');
+  const imported = { path: 'mods/private-name.jar.disabled', size: previous.length,
+    sha256: sha(previous), ...current.files[0].hashes };
+  const receipt = row => JSON.stringify({ schemaVersion: 2, source: { kind: 'mrpack', path: 'private-path' }, files: [row] });
+  await writeFile(info, receipt(imported));
+  const { plan } = (await f.request('/plan', prerequisite(f, next))).body;
+  assert.equal(plan.installable, false);
+  assert.equal(plan.blockers[0].code, 'COMPONENT_PROJECT_EXISTS');
+  const op = await f.settled(await f.request('', confirmed(f, next), { key: randomUUID() }), 'failed');
+  assert.equal(op.error.code, 'COMPONENT_PROJECT_EXISTS');
+  assert.deepEqual(await listComponents(f.root), {});
+  assert.doesNotMatch(JSON.stringify([plan, op.error, f.calls]), /private|\.jar|[a-f0-9]{40}/);
+  assert.ok(f.calls.every(c => c.url.startsWith('https://api.modrinth.com/')));
+  const unrelated = { ...imported, path: 'mods/other.jar', sha512: 'c'.repeat(128), sha1: 'b'.repeat(40) };
+  await replace(info, receipt(unrelated));
+  assert.equal((await f.request('/plan', prerequisite(f, next))).body.plan.installable, true);
+  await replace(info, '{broken');
+  assert.equal((await f.request('/plan', prerequisite(f, next))).body.plan.blockers[0].code, 'COMPONENT_STATE_DRIFT');
+  await rename(info, info + '.private');
+  await symlink(info + '.private', info);
+  assert.equal((await f.request('/plan', prerequisite(f, next))).body.plan.blockers[0].code, 'COMPONENT_STATE_DRIFT');
+});
+
+test('a competing ordinary install during the download wins without being upgraded, renamed or backed up', async t => {
+  const f = await fixture(t);
+  const { current, next } = f.project(pid);
+  const key = randomUUID();
+  let winner;
+  f.control.hook = async url => {
+    if (url !== next.files[0].url) return;
+    const { newProjectOnly, ...ordinary } = confirmed(f, current);
+    await f.settled(await f.request('', ordinary, { key: randomUUID() }));
+    winner = await listComponents(f.root);
+  };
+  const body = confirmed(f, next);
+  const op = await f.settled(await f.request('', body, { key }), 'failed');
+  assert.equal(op.error.code, 'COMPONENT_PROJECT_EXISTS');
+  assert.equal((await f.request('', body, { key })).body.operation.id, op.id);
+  assert.deepEqual(await listComponents(f.root), winner);
+  assert.deepEqual(await readdir(join(f.root, 'plugins')), [current.files[0].filename]);
+  assert.deepEqual(await readdir(join(f.root, '.mc-backups/components')), []);
+  assert.equal(f.calls.filter(c => f.files.has(c.url)).length, 2);
+});
+
+test('a project registered while resolving official metadata prevents even the artifact request', async t => {
+  const f = await fixture(t);
+  const { next } = f.project(pid);
+  const winner = { components: { imported: { source: 'import', enabled: false, project: { id: pid } } } };
+  f.control.hook = async url => {
+    if (!url.includes('/version?')) return;
+    await mkdir(join(f.root, '.mc-components'));
+    await writeFile(join(f.root, '.mc-components/index.json'), JSON.stringify(winner));
+  };
+  const op = await f.settled(await f.request('', confirmed(f, next), { key: randomUUID() }), 'failed');
+  assert.equal(op.error.code, 'COMPONENT_PROJECT_EXISTS');
+  assert.deepEqual(await listComponents(f.root), winner.components);
+  assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+});
+
+test('recheck the planning session before returning official component information', async t => {
+  const f = await fixture(t);
+  const { next } = f.project(pid);
+  f.control.hook = () => { f.roles.owner.scopes = ['read']; };
+  const result = await f.request('/plan', prerequisite(f, next));
+  assert.equal(result.status, 403);
+  assert.equal(result.body.plan, undefined);
+  assert.equal(f.calls.some(c => f.files.has(c.url)), false);
+});
+
+test('a ZIP receipt with only SHA-256 is matched after download, before publication', async t => {
+  const f = await fixture(t);
+  const { next } = f.project(pid);
+  const bytes = f.files.get(next.files[0].url);
+  const saved = JSON.stringify({ source: { kind: 'zip' }, schemaVersion: 2,
+    files: [{ path: 'plugins/renamed.jar', sha256: sha(bytes), size: bytes.length }] });
+  await writeFile(join(f.root, '.mc-import.json'), saved);
+  const op = await f.settled(await f.request('', confirmed(f, next), { key: randomUUID() }), 'failed');
+  assert.equal(op.error.code, 'COMPONENT_PROJECT_EXISTS');
+  assert.equal(f.calls.filter(c => f.files.has(c.url)).length, 1);
+  assert.deepEqual(await readdir(f.root), ['.mc-import.json']);
+  assert.equal(await readFile(join(f.root, '.mc-import.json'), 'utf8'), saved);
+});
+
+test('guarded publication rejects a destination or a registration that appears while copying', async t => {
+  const f = await fixture(t);
+  const { next } = f.project(pid);
+  const file = next.files[0];
+  const bytes = f.files.get(file.url);
+  const sourcePath = join(f.root, 'staged.jar');
+  const target = join(f.root, 'plugins', file.filename);
+  const index = join(f.root, '.mc-components', 'index.json');
+  await writeFile(sourcePath, bytes);
+  const { resolvePrerequisite } = await import('../components/prerequisite.mjs');
+  const guard = await resolvePrerequisite(confirmed(f, next), f.instance, f.dataDir,
+    { ...f.provider, signal: new AbortController().signal });
+  for (const [race, code] of [['file', 'COMPONENT_FILENAME_COLLISION'], ['alias', 'COMPONENT_FILENAME_COLLISION'],
+    ['last instant', 'COMPONENT_FILENAME_COLLISION'], ['index', 'COMPONENT_STATE_DRIFT']]) {
+    const snapshot = await guard.read(sha(bytes));
+    const newProject = { ...snapshot, reauthorize() {}, async recheck() {
+      await snapshot.recheck();
+      if (race === 'last instant') await writeFile(target, 'occupied', { flag: 'wx' });
+    } };
+    await assert.rejects(installComponent({ instanceRoot: f.root, kind: f.kind, sourcePath, newProject,
+      component: { source: 'modrinth', project: guard.resolved.project }, fileName: file.filename,
+      sha256: sha(bytes), copyFileImpl: async (src, dest) => {
+        await copyFile(src, dest);
+        if (race === 'file') return writeFile(target, 'occupied', { flag: 'wx' });
+        if (race === 'alias') return writeFile(target + '.disabled', 'occupied', { flag: 'wx' });
+        if (race === 'last instant') return;
+        await mkdir(join(f.root, '.mc-components'));
+        await writeFile(index, JSON.stringify({ components: { legacy: { projectId: pid } } }), { flag: 'wx' });
+      } }), { code });
+    if (race !== 'index') {
+      const occupant = race === 'alias' ? target + '.disabled' : target;
+      assert.equal(await readFile(occupant, 'utf8'), 'occupied');
+      await rm(occupant);
+    } else assert.deepEqual(await listComponents(f.root), { legacy: { projectId: pid } });
+    assert.deepEqual(await readdir(join(f.root, 'plugins')), []);
+  }
+});
+
+for (const [drift, code] of [['revocation', 'INSTANCE_FORBIDDEN'], ['instance start', 'INSTANCE_RUNNING'],
+  ['core switch', 'MARKETPLACE_PLAN_STALE'], ['corrupt download', 'HASH_MISMATCH']]) {
+  test('no prerequisite published after ' + drift, async t => {
+    const f = await fixture(t);
+    const { next } = f.project(pid);
+    f.control.hook = url => {
+      if (url !== next.files[0].url) return;
+      if (drift === 'revocation') f.roles.owner.instanceIds = [];
+      if (drift === 'instance start') f.instance.state = 'running';
+      if (drift === 'core switch') f.instance.core.type = 'purpur';
+      if (drift === 'corrupt download') f.files.set(url, Buffer.alloc(next.files[0].size));
+    };
+    const op = await f.settled(await f.request('', confirmed(f, next), { key: randomUUID() }), 'failed');
+    assert.equal(op.error.code, code);
+    assert.equal(f.calls.filter(c => f.files.has(c.url)).length, 1);
+    assert.deepEqual(await listComponents(f.root), {});
+    assert.deepEqual(await readdir(f.root), []);
+  });
 }
 
 test('market receipt → manual check → identical plan → confirmed transfer → rollback, including disabled state', async t => {
