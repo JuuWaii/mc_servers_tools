@@ -47,6 +47,8 @@ export interface Transfer {
   eta: number | null;
   connections: number;
   resumedBytes: number;
+  /** Only present after an observed slow range was reconnected. */
+  slowRestarts?: number;
   fallback: "range" | "limit" | "network" | null;
   cancellable: boolean;
   pausable: boolean;

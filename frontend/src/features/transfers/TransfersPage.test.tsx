@@ -62,6 +62,24 @@ it("shows a distinction between a slow source and the first speed sample", async
   expect(screen.queryByText("等待来源继续传输")).not.toBeInTheDocument();
 });
 
+it("shows a slow range reconnect separately from retries and saved bytes, even after completion", async () => {
+  const view = show(client([transfer({ slowRestarts: 1, resumedBytes: 524288, attempt: 2 })]));
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText("慢速分段已重连 1 次")).toBeVisible();
+  expect(row.getByText("第 2 次连接")).toBeVisible();
+  expect(row.getByText("断点续传 512.0 KiB")).toBeVisible();
+  view.unmount();
+  show(client([transfer({ state: "succeeded", slowRestarts: 1, bytes: 2 ** 23 })]));
+  expect(await screen.findByText("慢速分段已重连 1 次")).toBeVisible();
+  expect(screen.getByText("已完成")).toBeVisible();
+});
+
+it("does not imply a slow range when a legacy server is silent or no reconnect occurred", async () => {
+  show(client([transfer({ id: "older" }), transfer({ id: "none", slowRestarts: 0 })]));
+  expect(await screen.findAllByRole("article")).toHaveLength(2);
+  expect(screen.queryByText(/慢速分段/)).not.toBeInTheDocument();
+});
+
 it("keeps seconds in short estimates", async () => {
   show(client([transfer({ speed: 2048, eta: 82 })]));
   expect(await screen.findByText("约剩 1 分钟 22 秒")).toBeVisible();

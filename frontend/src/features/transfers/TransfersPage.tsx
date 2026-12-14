@@ -202,6 +202,8 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         {!rate.whole && rate.meter === "stalled" && <span>等待来源继续传输</span>}
         {!rate.whole && rate.speed > 0 && <span>{size(rate.speed)}/s</span>}
         {!rate.whole && rate.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
+        {Number.isSafeInteger(item.slowRestarts) && (item.slowRestarts ?? 0) > 0 &&
+          <span>慢速分段已重连 {item.slowRestarts} 次</span>}
         {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
       </div>
       {pack && fileMeter}
