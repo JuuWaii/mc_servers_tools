@@ -27,6 +27,8 @@ import Darwin
         try fm.createDirectory(at: temp, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: temp) }
         let pack = temp.appendingPathComponent("玩家客户端.MRPACK")
+        let kit = temp.appendingPathComponent("上个版本.ZiP")
+        let kitLink = temp.appendingPathComponent("linked.zip")
         let backup = temp.appendingPathComponent("世界.tar.gz")
         let empty = temp.appendingPathComponent("blank.mrpack")
         let linked = temp.appendingPathComponent("linked.mrpack")
@@ -35,6 +37,8 @@ import Darwin
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         try Data().write(to: empty)
         try Data([1]).write(to: pack)
+        try Data([3]).write(to: kit)
+        try fm.createSymbolicLink(at: kitLink, withDestinationURL: kit)
         try Data([2]).write(to: backup)
         try fm.createSymbolicLink(at: linked, withDestinationURL: pack)
         precondition(mkfifo(pipe.path, 0o600) == 0)
@@ -44,16 +48,19 @@ import Darwin
             reader.selectedFile(urls, from: client, current: current, isCurrent: alive)
         }
         precondition(selection([pack]) == pack)
+        precondition(selection([kit]) == kit && selection([pack, kit]) == nil)
+        precondition(selection([kit], archives) == nil && selection([kit], client, false) == nil)
+        precondition(world.selectedFile([kit], from: archives, current: archives, isCurrent: true) == nil)
         precondition(world.selectedFile([backup], from: archives, current: archives, isCurrent: true) == backup)
         precondition(world.selectedFile([pack], from: archives, current: archives, isCurrent: true) == nil)
         precondition(selection(nil) == nil && selection([]) == nil && selection([pack, pack]) == nil)
         precondition(selection([pack], nil) == nil && selection([pack], archives) == nil && selection([pack], client, false) == nil)
         precondition(selection([pack], URL(string: client.absoluteString.replacingOccurrences(of: id, with: UUID().uuidString))) == nil)
-        for wrong in [linked, empty, folder, pipe, backup, temp.appendingPathComponent("missing.mrpack"),
+        for wrong in [linked, kitLink, empty, folder, pipe, backup, temp.appendingPathComponent("missing.mrpack"),
                       URL(string: "file://remote/dir/file.mrpack")!, URL(string: "https://example.invalid/file.mrpack")!] {
             precondition(selection([wrong]) == nil)
         }
-        for (url, purpose, size) in [(pack, reader, 4_194_304), (backup, world, 2_147_483_648)] {
+        for (url, purpose, size) in [(pack, reader, 4_194_304), (kit, reader, 8_388_608), (backup, world, 2_147_483_648)] {
             let file = try FileHandle(forWritingTo: url)
             defer { try? file.close() }
             try file.truncate(atOffset: UInt64(size))

@@ -28,12 +28,12 @@ enum ConsoleFilePurpose: Equatable {
 
     var hint: String {
         self == .previousClient
-            ? "选择之前由方屿导出的 .mrpack，最大 4 MiB。对比在本机完成。"
+            ? "选择方屿导出的 .mrpack（最大 4 MiB）或玩家套件 ZIP（最大 8 MiB）。在本机比较。"
             : "选择方屿导出的 .tar.gz，最大 2 GiB。回到存档页后，点击「导入备份」才会导入。"
     }
 
     var extensions: [String] {
-        self == .previousClient ? ["mrpack"] : ["gz", "tgz"]
+        self == .previousClient ? ["mrpack", "zip"] : ["gz", "tgz"]
     }
 
     enum InvalidFile: LocalizedError {
@@ -70,7 +70,11 @@ enum ConsoleFilePurpose: Equatable {
               info.st_ino == original.st_ino, info.st_dev == original.st_dev else { throw InvalidFile.unreadable }
         guard info.st_size > 0 else { throw InvalidFile.empty }
         switch self {
-        case .previousClient where info.st_size > 4_194_304: throw InvalidFile.tooLarge("4 MiB")
+        case .previousClient:
+            let kit = url.pathExtension.lowercased() == "zip"
+            guard info.st_size <= (kit ? 8_388_608 : 4_194_304) else {
+                throw InvalidFile.tooLarge(kit ? "8 MiB" : "4 MiB")
+            }
         case .worldBackup where info.st_size > 2_147_483_648: throw InvalidFile.tooLarge("2 GiB")
         default: break
         }
