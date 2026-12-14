@@ -503,7 +503,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 置顶仅调整等待来源操作名额的任务（`waiting`），例如核心下载、在线组件安装和市场整合包导入。隐藏任务、已暂停任务及非下载操作保留各自槽位，其余可调度任务保持相对顺序。已经释放名额并离队的暂停任务在恢复后重新排队。置顶不抢占正在执行的操作，不改变文件连接等待队列（`queued`，包括 Java 下载），也不保证下一次连接或完成的顺序。
 
-`id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
+`id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。可选的 `slowRestarts` 是慢速分段触发的重连次数，当前每项任务只允许一次，触发后才返回 `1`。它与下载轮次 `attempt`、从磁盘恢复的 `resumedBytes` 分开统计。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
 
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加所有在途文件当前有效的接收字节。重试或重新开始小文件时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 

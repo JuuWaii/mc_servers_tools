@@ -375,7 +375,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         {data.items.some(item => item.pack) && <p>整包进度包含已校验的文件和各文件已接收的未校验部分。并行时，下方进度条仅显示其中一个文件。重试时进度可能回退，剩余时间不含安装。</p>}
         <p id="transfer-parallelism-hint">全局最多同时下载 2 个文件。单连接时，整合包内的文件逐个下载。选择 2 或 4 个连接后，符合条件的小文件可利用空余名额并行下载。</p>
-        <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。遇到限流或来源不支持分段时，会降为单连接。</p>
+        <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
       <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} />
