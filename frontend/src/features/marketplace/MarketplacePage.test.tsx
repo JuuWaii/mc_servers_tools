@@ -122,6 +122,44 @@ describe("Modrinth marketplace", () => {
     }
   });
 
+  it("resets confirmation when switching channels and installs only the rechecked version", async () => {
+    const user = userEvent.setup(), api = setup("market-test-release-pick");
+    const stable = { id: VERSION, version: version.versionNumber, publishedAt: "2026-01-01T07:00:00Z", size: file.size, sha512, channel: "release" } as const;
+    const beta = { ...stable, id: "Beta0001", version: "1.1.0-test", channel: "beta", sha512: "a".repeat(128) } as const;
+    api.searchMarketplace.mockResolvedValueOnce({ kind: "plugin", source: "modrinth", target, canInstall: true,
+      incompatibility: null, results: [{ ...item, compatibleVersionId: VERSION, compatibleVersions: [stable, beta] }],
+      offset: 0, limit: 20, totalHits: 1 });
+    api.planComponent.mockImplementation(async (_, body) => {
+      const row = body.versionId === VERSION ? stable : beta;
+      return { plan: { source: "modrinth", installable: true, kind: "plugin", project,
+        version: { id: row.id, versionNumber: row.version, channel: row.channel }, file: { ...file, sha512: row.sha512 },
+        blockers: [], warnings: [] } };
+    });
+    await user.selectOptions(screen.getByLabelText("资源类型"), "plugin");
+    await user.selectOptions(screen.getByLabelText("安装目标实例"), ID);
+    await user.click(screen.getByLabelText("核对兼容发行文件"));
+    await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+    await user.click(await screen.findByRole("button", { name: /查看安装计划/ }));
+    await user.click(await screen.findByText("来源与文件校验"));
+    expect(await screen.findByText(sha512)).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: /安装到所选实例/ }));
+    const submit = screen.getByRole("button", { name: "确认下载并安装组件" });
+    expect(submit).toBeEnabled();
+    await user.selectOptions(screen.getByLabelText("安装版本"), beta.id);
+    expect(submit).toBeDisabled();
+    await user.click(await screen.findByText("来源与文件校验"));
+    expect(await screen.findByText(beta.sha512)).toBeVisible();
+    expect(screen.queryByText(sha512)).toBeNull();
+    expect(screen.getByText(/这是测试版本/)).toBeVisible();
+    expect(api.installComponent).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("checkbox", { name: /安装到所选实例/ }));
+    await user.click(submit);
+    expect(api.installComponent).toHaveBeenCalledExactlyOnceWith(ID, {
+      source: "modrinth", kind: "plugin", projectIdOrSlug: PROJECT, versionId: beta.id,
+      expectedSha512: beta.sha512, confirm: true,
+    }, expect.any(String));
+  });
+
   it("searches using a selected instance and submits the reviewed exact component after confirmation", async () => {
     const user = userEvent.setup();
     const api = setup();

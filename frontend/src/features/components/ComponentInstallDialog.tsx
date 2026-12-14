@@ -4,7 +4,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { ComponentPlan, ComponentRecord, InstanceDetail, Meta, OperationRecord } from "../../api/types";
-import type { MarketplaceSearchResponse } from "../marketplace/types";
+import { checkSelection, releaseRequest, selectRelease, type Selection } from "../marketplace/releaseSelection";
+import { ReleasePicker, UnlistedWarning } from "../marketplace/ReleasePicker";
+import type { MarketplaceHit, MarketplaceSearchResponse } from "../marketplace/types";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
@@ -58,6 +60,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const projectType = PLUGIN_CORES.has(core) ? "plugin" : MOD_CORES.has(core) && loader === core ? "mod" : null;
   const [tab, setTab] = useState<"search" | "local">("search");
   const [q, setQ] = useState(upgrading ? "" : initialDependency ?? "");
+  const [release, setRelease] = useState<Selection | null>(null);
   const [lookup, setLookup] = useState<SearchState>({ status: "idle" });
   const [plan, setPlan] = useState<ComponentPlan | null>(checkedUpgrade?.plan ?? null);
   const [prerequisite, setPrerequisite] = useState<RequiredProject | null>(null);
@@ -85,6 +88,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
 
   function clearReview() {
     ++epoch.current;
+    setRelease(null);
     setReviewedPlan(null);
     setPlan(null);
     setPlanError(null);
@@ -127,7 +131,17 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     }
   }
 
-  async function makePlan(body: Record<string, unknown>, prior?: PinnedFile) {
+  function selectComponent(item: MarketplaceHit, requested?: string) {
+    if (!projectType || !searchData?.canInstall) return;
+    clearReview();
+    try {
+      const choice = selectRelease(item, projectType, requested);
+      setRelease(choice);
+      void makePlan(releaseRequest(choice), undefined, choice);
+    } catch (error) { setPlanError(error); }
+  }
+
+  async function makePlan(body: Record<string, unknown>, prior?: PinnedFile, choice?: Selection) {
     let effective = body;
     if (!prior && upgrading && component) {
       if (component.source === "local") {
@@ -148,6 +162,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     try {
       const response = await api.planComponent(instanceIdAtStart, effective);
       if (epochAtStart !== epoch.current) return;
+      if (choice) checkSelection(response.plan, choice);
       if (prior && (!sameFile(response.plan, prior) || (checkedUpgrade && !matchesPlan({ ...checkedUpgrade, plan: response.plan })))) {
         throw new Error("原计划中的项目、版本或文件已变化。请关闭窗口并重新核对。");
       }
@@ -274,7 +289,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const canSearch = meta?.capabilities.components?.install === true;
   const canUpgrade = meta?.capabilities.components?.upgrade === true;
   const original = plan && reviewedPlan?.source === "modrinth" ? pinFile(plan) : null;
-  const reviewingSearch = !upgrading && tab === "search" && searchData && !!plan;
+  const reviewingSearch = !upgrading && tab === "search" && searchData && (!!plan || !!release?.selected);
   const prerequisites = original && original.kind === projectType && canSearch && stopped && meta?.canOperateInstances === true
     ? original : null;
   const explainMissing = !!prerequisites && !!plan && !!missingProjects(plan).length &&
@@ -286,7 +301,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       onSubmitting={onSubmitting} onClose={close} onChanged={() => { additions.current++; }}
       onBack={installed => {
         setPrerequisite(null);
-        if (installed) void makePlan(planRequest(original), original);
+        if (installed) void makePlan(planRequest(original), original, release ?? undefined);
       }} />;
   }
   return (
@@ -363,7 +378,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           </div>
 
           {reviewingSearch ? (
-            <div><Button variant="ghost" onClick={clearReview}>返回搜索结果</Button></div>
+            <>
+              <div><Button variant="ghost" onClick={clearReview}>返回搜索结果</Button></div>
+              {release && <ReleasePicker selection={release} onPick={id => selectComponent(release.item, id)} />}
+            </>
           ) : tab === "search" ? (
             <div className="form">
               {initialDependency && <p id="dependency-search-hint" className="field-hint">
@@ -396,9 +414,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                       </div>
                       <Button
                         variant="secondary"
-                        onClick={() => {
-                          void makePlan({ source: "modrinth", projectIdOrSlug: item.id, kind: projectType, ...(item.compatibleVersionId ? { versionId: item.compatibleVersionId } : {}) });
-                        }}
+                        onClick={() => selectComponent(item)}
                         disabled={planning || !searchData.canInstall}
                         disabledReason={!searchData.canInstall ? "需要操作权限和已停止的实例" : undefined}
                       >
@@ -443,6 +459,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                 <span>{plan.installable ? "可安装" : explainMissing && !blockers.length ? "需安装前置" : "暂不可安装"}</span>
               </div> : <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : (upgrading ? "暂不可升级" : "不可安装")}</p>}
               {!checkedUpgrade && typeof plan.file?.fileName === "string" ? <p className="field-hint">文件 <code>{plan.file.fileName}</code>{typeof plan.version?.versionNumber === "string" ? ` · ${plan.version.versionNumber}` : ""}</p> : null}
+              {!release?.selected && <UnlistedWarning channel={plan.version?.channel} />}
               {blockers.length > 0 ? (
                 <ul className="plan__blockers" role="alert">
                   {blockers.map((b, i) => <li key={b.code + i}>{b.message || b.code}</li>)}

@@ -22,13 +22,29 @@ export interface MarketplaceTarget {
   loader: string;
 }
 
+export interface ComponentRelease {
+  id: string;
+  version: string;
+  channel: "release" | "beta" | "alpha";
+  publishedAt: string;
+  size: number;
+  sha512: string;
+}
+
+export interface MarketplaceHit extends SourceSearchResult {
+  serverSide?: string;
+  compatibleVersionId?: string;
+  compatibleVersions?: ComponentRelease[];
+  versionsTruncated?: boolean;
+}
+
 export interface MarketplaceSearchResponse {
   source: "modrinth";
   kind: MarketplaceKind;
   target: MarketplaceTarget | null;
   canInstall: boolean;
   incompatibility: string | null;
-  results: (SourceSearchResult & { serverSide?: string; compatibleVersionId?: string })[];
+  results: MarketplaceHit[];
   nextOffset?: number | null;
   incomplete?: boolean;
   totalHits: number;

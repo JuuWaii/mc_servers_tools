@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { ApiClient } from "../../api/client";
-import type { ComponentPlan, InstanceSummary, SourceSearchResult } from "../../api/types";
+import type { ComponentPlan, InstanceSummary } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
 import { MarketArt, ServerIsland } from "../../components/WorldArt";
 import { IconSearch, IconStore, IconX } from "../../components/icons";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
-import type { MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
+import { ReleasePicker, UnlistedWarning } from "./ReleasePicker";
+import { checkSelection, releaseRequest, selectRelease, type Selection } from "./releaseSelection";
+import type { MarketplaceHit, MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
 import { canRetry, installedInstance, matchingAttempt, useMarketplaceInstalls } from "./useMarketplaceInstalls";
 import type { InstallAttempt, InstallIntent, MarketplaceInstalls } from "./useMarketplaceInstalls";
 import { installFailure, installProgress } from "./installProgress";
@@ -24,9 +26,9 @@ const LOADER_LABELS: Record<string, string> = {
   paper: "Paper", purpur: "Purpur", folia: "Folia", bukkit: "Bukkit", spigot: "Spigot", vanilla: "Vanilla",
 };
 
-type Choice = { item: SourceSearchResult; search: MarketplaceSearchResponse; request: MarketplaceSearch };
+type Choice = { item: MarketplaceHit; search: MarketplaceSearchResponse; request: MarketplaceSearch };
 type Review = { mode: "pack"; plan: MarketplacePackPlan } |
-  { mode: "component"; target: MarketplaceTarget; kind: "mod" | "plugin"; plan: ComponentPlan & { gameVersions?: string[]; loaders?: string[] } };
+  { mode: "component"; selection: Selection; target: MarketplaceTarget; kind: "mod" | "plugin"; plan: ComponentPlan & { gameVersions?: string[]; loaders?: string[] } };
 
 function loaderName(value: string): string {
   const key = value.toLowerCase().replace(/-loader$/, "");
@@ -249,6 +251,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
             <input type="checkbox" checked={verifyRelease} onChange={event => { setVerifyRelease(event.target.checked); clearSearch(); }} />
             核对兼容发行文件
           </label> : null}
+          {kind !== "modpack" && <p className="field-hint">勾选后可在安装计划中切换兼容版本。</p>}
         </form>
         {!search && !installs.attempts.length ? (
           <div className="marketplace-idle">
@@ -341,19 +344,26 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
   onOpen: (id: string, tab: "overview" | "components") => void;
 }) {
   const { item, search, request } = choice;
+  const [selection, setSelection] = useState<Selection | null>(() => {
+    if (search.kind === "modpack") return null;
+    try { return selectRelease(item, search.kind); } catch { return null; }
+  });
   const [review, reloadReview] = useAsync<Review>(async () => {
     if (search.kind === "modpack") {
       const { plan } = await api.planMarketplacePack(item.id, search.target?.id, request.gameVersion, request.loader);
       return { mode: "pack", plan };
     }
     if (!search.target) throw new Error("请先选择目标实例。");
-    const { plan } = await api.planComponent(search.target.id, { source: "modrinth", projectIdOrSlug: item.id, kind: search.kind });
-    return { mode: "component", kind: search.kind, target: search.target, plan };
-  }, [api, choice]);
+    if (!selection) throw new Error("无法核对兼容版本列表，请重新搜索。");
+    const { plan } = await api.planComponent(search.target.id, releaseRequest(selection));
+    checkSelection(plan, selection);
+    return { mode: "component", kind: search.kind, target: search.target, plan, selection };
+  }, [api, choice, selection]);
   const [name, setName] = useState(() => item.title.slice(0, 80));
   const [confirmed, setConfirmed] = useState(false);
   const [selectedAttempt, setSelectedAttempt] = useState<string>();
-  const details = review.data;
+  const details = review.status === "success" &&
+    (review.data?.mode !== "component" || review.data.selection === selection) ? review.data : null;
   const file = details?.mode === "pack" ? details.plan.artifact : details?.plan.file;
   const hashes = details?.mode === "pack" ? details.plan.artifact.hashes : {
     sha1: details?.plan.file?.sha1, sha512: details?.plan.file?.sha512,
@@ -394,19 +404,34 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
           {search.kind === "modpack" ? "确认下载并创建实例" : "确认下载并安装组件"}
         </Button>}
     </>}>
+      {selection && <ReleasePicker selection={selection} disabled={!!attempt} onPick={id => {
+        if (attempt) return;
+        setConfirmed(false);
+        setSelectedAttempt(undefined);
+        setSelection(selectRelease(item, selection.kind, id));
+      }} />}
       {review.status === "loading" ? <Spinner label="正在核对官方版本" /> : null}
       {review.status === "error" ? <ErrorState error={review.error} onRetry={reloadReview} compact /> : null}
       {details ? (
         <div className="form">
-          <dl className="facts-grid">
+          {details.mode === "component" && !selection?.selected && <UnlistedWarning channel={details.plan.version?.channel} />}
+          {details.mode === "component" && selection?.selected ? (
+            <div className="release-file">
+              <strong><bdi>{details.target.name}</bdi></strong>
+              <p>Minecraft {details.target.gameVersion} · {loaderName(details.target.loader)}</p>
+              <p><bdi>{asText(file?.fileName)}</bdi></p>
+              <p>许可证 {projectLicense(details.plan.project?.license ?? (file && "license" in file ? file.license : null)) || "未声明"}</p>
+            </div>
+          ) : <dl className="facts-grid">
             <div className="fact"><dt>安装目标</dt><dd>{details.mode === "pack" ? (name.trim() || "新实例") : details.target.name}</dd></div>
             <div className="fact"><dt>兼容版本</dt><dd>{publishedGameVersions.join(" · ") || (details.mode === "component" ? details.target.gameVersion : "未声明")}</dd></div>
             <div className="fact"><dt>发布版本的加载器</dt><dd>{publishedLoaders.map(loaderName).join(" · ") || "未声明"}</dd></div>
             <div className="fact"><dt>版本</dt><dd>{asText(version?.versionNumber) || "—"} {versionId ? `(${versionId})` : ""}</dd></div>
-          </dl>
-          <details open className="marketplace-source">
+          </dl>}
+          <details open={!selection?.selected} className="marketplace-source">
             <summary>来源与文件校验</summary>
           <dl className="facts-grid">
+            {selection?.selected && <div className="fact"><dt>版本 ID</dt><dd className="mono">{versionId}</dd></div>}
             <div className="fact"><dt>来源</dt><dd><a href={`https://modrinth.com/project/${encodeURIComponent(item.id)}`} rel="noreferrer" target="_blank">Modrinth · {item.slug}</a></dd></div>
             <div className="fact"><dt>许可证</dt><dd>{projectLicense(details.plan.project?.license ?? (file && "license" in file ? file.license : null)) || "未声明"}</dd></div>
             <div className="fact"><dt>下载文件</dt><dd>{asText(file?.fileName) || "—"} · {formatBytes(typeof file?.size === "number" ? file.size : null)}</dd></div>
@@ -416,7 +441,9 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
           </dl>
           </details>
           {blockers.length ? <Banner tone="warning">{blockers.map((entry, i) => <div key={i}>{entry.message}</div>)}</Banner> : null}
-          {details.plan.warnings.map((entry, i) => <p className="field-hint" key={i}>{entry.message}</p>)}
+          {details.plan.warnings.map((entry, i) => <p className="field-hint" key={i}>
+            {entry.code === "SERVER_OPTIONAL" ? "服务端可选，请确认这台服务器需要它。" : entry.message}
+          </p>)}
           {details.mode === "pack" ? (
             <>
               <label className="field"><span className="field__label">新实例名称</span>
@@ -428,6 +455,8 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
               {!details.plan.canImport ? <Banner tone="warning">创建新实例需要管理员权限。</Banner> : null}
               {filterMismatch ? <Banner tone="warning">官方计划与已选版本或加载器不一致，请重新搜索。</Banner> : null}
             </>
+          ) : selection?.selected ? (
+            !search.canInstall && <p className="field-hint">安装需要操作权限和停服实例。</p>
           ) : (
             <p className="field-hint">目标环境 Minecraft {details.target.gameVersion} · {loaderName(details.target.loader)}。{search.canInstall ? "" : "安装需要操作权限和停服实例。"}</p>
           )}
