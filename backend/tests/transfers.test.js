@@ -149,6 +149,43 @@ test('only file chunks read by the owner count, even if one read needs many gran
   assert.equal((await request('operator')).body.items[0].receivedBytes, bytes.length);
 });
 
+test('only the visible full transfer exposes its pause receipt, without a source, file or validator', async t => {
+  const { request, register, center } = await setup(t);
+  await center.configure({ parallelism: 1 });
+  const op = register('private', 'A', 'components.install');
+  const ready = Promise.withResolvers();
+  const download = downloadWithRetries('https://cdn.modrinth.com/private-file?token=secret-456', {
+    signal: op.controller.signal, dest: join(center.store.root, 'synthetic.jar'),
+    adaptive: true, size: 8 * 1024 ** 2, hashes: { sha256: 'a'.repeat(64) },
+    allowedHosts: ['cdn.modrinth.com'], resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async (_, { signal }) => ({ status: 200, headers: { etag: '"private-tag"' },
+      stream: (async function* () {
+        yield Buffer.alloc(8193);
+        ready.resolve();
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      })() }),
+  });
+  const stopped = assert.rejects(download, { code: 'CANCELED' });
+  try {
+    await Promise.race([ready.promise, download]);
+    assert.equal((await request('owner', '/private/pause')).status, 404);
+    assert.deepEqual((await request('operator', '/private/pause')).body, { ok: true });
+    for (let i = 0; i < 200 && center.list()[0].pauseCheckpoint?.state === 'saving'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const row = (await request('operator')).body.items[0];
+    assert.deepEqual(row.pauseCheckpoint, { state: 'saved', bytes: 8193 });
+    assert.doesNotMatch(JSON.stringify(row), /private-file|private-tag|private-path|secret-456|https|modrinth|synthetic/);
+    assert.deepEqual([...center.liveDownloads()], [{ state: 'paused' }]);
+    for (const role of ['owner', 'reader', 'limited']) assert.deepEqual((await request(role)).body.items, []);
+    assert.equal((await request('noRead')).status, 403);
+  } finally {
+    op.controller.abort();
+    await stopped;
+  }
+  assert.equal(Object.hasOwn((await request('operator')).body.items[0], 'pauseCheckpoint'), false);
+});
+
 test('only a visible transfer can reveal its live cooldown, without the response or source', async t => {
   const { request, register, center } = await setup(t);
   const op = register('private', 'A', 'components.install');

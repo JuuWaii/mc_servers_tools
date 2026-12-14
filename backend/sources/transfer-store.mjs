@@ -131,6 +131,24 @@ export class TransferStore {
         return this.read(name);
       },
       checkpoint: value => this.write(name, value, assertOwner),
+      // Confirm just this leased pair, without enumerating or sweeping other
+      // downloads. A sparse file's length, or a previous sidecar, is not proof.
+      confirmCheckpoint: async (value, file) => {
+        await this.ready({ create: false });
+        assertOwner();
+        const metadata = join(this.root, name);
+        const info = await lstat(metadata, { bigint: true });
+        const expiresAtMs = Number(info.mtimeNs / 1_000_000n) + TTL;
+        if (!safePart(info) || (info.mode & 0o7777n) !== 0o600n || Date.now() >= expiresAtMs) return null;
+        const saved = await readPrivateJson(metadata, info);
+        if (JSON.stringify(saved) !== JSON.stringify(value)) return null;
+        const part = await file.stat({ bigint: true });
+        if ((part.mode & 0o7777n) !== 0o600n || value.size > QUOTA || part.size + info.size > BigInt(QUOTA) ||
+            !matches(await lstat(path, { bigint: true }), part)) return null;
+        assertOwner();
+        const bytes = checkpointBytes(saved, Number(part.size), value.size);
+        return bytes ? { bytes, expiresAtMs } : null;
+      },
       clear: async () => {
         await validate();
         await Promise.all([remove(path), remove(join(this.root, name))]);

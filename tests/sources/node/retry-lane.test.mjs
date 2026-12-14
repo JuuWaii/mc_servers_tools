@@ -158,7 +158,9 @@ test('a drained range preserves its cursor and validator across throttling, canc
     await bothPermits(f.center);
     if (end === 'resume') {
       job.control('pause');
+      assert.deepEqual(job.view().pauseCheckpoint, { state: 'saved', bytes: cursor });
       job.control('resume');
+      assert.equal(Object.hasOwn(job.view(), 'pauseCheckpoint'), false);
       const result = await job.op.done;
       assert.equal(result.attempts, 3);
       assert.equal(result.hashes.sha256, f.sha256);

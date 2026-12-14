@@ -185,6 +185,7 @@ test('four lanes overlap heavy tail files and keep original indices and publicat
   assert.equal(f.center.controlQueue([job.view()], 'pause', 'session'), 1);
   await waitFor(() => f.stats.active === 0);
   assert.equal(job.view().parallelProgress, undefined);
+  assert.equal(Object.hasOwn(job.view(), 'pauseCheckpoint'), false);
   assert.equal(job.view().pack.verifiedBytes, sizes[6]);
   assert.deepEqual(f.rows(), []);
   f.stats.serve = ({ body, res }) => res.end(body);

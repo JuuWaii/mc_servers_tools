@@ -127,14 +127,20 @@ export async function downloadRanges(url, options, task) {
   const description = checkpointDescription(task.op.kind, url, options.displayName);
   const library = checkpointLibrary(slot.key, task.op, options.librarySelection);
   if (library) description.library = library;
-  const checkpoint = async () => {
+  const checkpoint = async (confirm = false) => {
     const value = { size, tag, parts: checkpointParts(parts), ...description };
     // A complete cursor is not a resumable checkpoint. After a failed
     // final sync, leave one byte to fetch and recheck the entire digest.
-    if (received(value.parts) === size) value.parts.at(-1).next--;
+    const bytes = received(value.parts);
+    if (bytes === size) value.parts.at(-1).next--;
     await file.datasync();
     await slot.checkpoint(value);
     durable = received(value.parts);
+    // Only a drained round can attest to a pause. Periodic snapshots may
+    // trail pending writes, and a failed readback must not fail the download.
+    if (confirm && bytes > 0 && bytes < size && !task.retryState.rangeRejected) {
+      task.retryState.proof = await slot.confirmCheckpoint(value, file).catch(() => null);
+    }
   };
   const report = () => {
     const bytes = received(parts);
@@ -154,6 +160,9 @@ export async function downloadRanges(url, options, task) {
     lanes = 1;
     tag = null;
     task.fallback = 'range';
+    // A later throttle can replace the visible fallback reason. Keep the
+    // original Range rejection for the lifetime of this file only.
+    task.retryState.rangeRejected = true;
     task.resumedBytes = 0;
     await file.truncate(0);
     if (checkpointError) throw checkpointError;
@@ -178,7 +187,7 @@ export async function downloadRanges(url, options, task) {
     // Do not refresh the timestamp/ID merely because admission was refused.
     if (diskFull(error) && bytes === durable) return;
     try {
-      await checkpoint();
+      await checkpoint(interrupted && task.pause && !checkpointError);
       // An in-flight write can outlive the pause progress callback.
       if (signal.aborted) task.bytes = durable;
     } catch (secondary) {
@@ -403,8 +412,11 @@ export async function downloadRanges(url, options, task) {
         task.resumedBytes = received(parts);
         task.attempt = budget.attempt;
         task.retryState.window = retryWindow(error, wait);
-        await checkpoint();
-        await task.backoff(task.retryState.window, signal);
+        // A long cooldown parks without aborting on pause. Its cursor is
+        // valid only while parked, never for a subsequent attempt.
+        await checkpoint(task.retryState.window.yieldSlot);
+        try { await task.backoff(task.retryState.window, signal); }
+        finally { task.retryState.proof = null; }
       }
     }
     await writing;

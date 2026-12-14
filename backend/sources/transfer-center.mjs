@@ -13,6 +13,12 @@ const terminal = new Set(['failed', 'cancelled', 'succeeded']);
 const preferences = 'preferences.json';
 export const transferFor = signal => tasks.get(signal);
 
+function pauseReceipt({ saving, proof }) {
+  if (saving) return { state: 'saving' };
+  return proof && Date.now() < proof.expiresAtMs
+    ? { state: 'saved', bytes: proof.bytes } : { state: 'unavailable' };
+}
+
 const clockTime = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 const localMinute = date => date.getHours() * 60 + date.getMinutes();
 const pad = n => String(n).padStart(2, '0');
@@ -67,6 +73,7 @@ class Task {
   #lastSampleAttempt = 1;
   #pausedBytes = 0;
   #pausedSegments;
+  #pauseCheckpoint;
 
   constructor(center, op) {
     this.center = center;
@@ -300,6 +307,8 @@ class Task {
       connections,
       ...(group && connections > 1 && window?.parallelProgress && { parallelProgress: window.parallelProgress }),
       ...(segments && { segments }),
+      ...(running && state === 'paused' && !window && this.#pauseCheckpoint &&
+        { pauseCheckpoint: pauseReceipt(this.#pauseCheckpoint) }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
@@ -311,9 +320,17 @@ class Task {
     }
     this.pause = action === 'pause';
     this.batchSession = this.pause ? batchSession : null;
+    this.#pauseCheckpoint = undefined;
     if (this.pause) {
       this.#pausedBytes = this.bytes;
       this.#pausedSegments = segmentSnapshot(this, this.bytes, true);
+      // Only a live writer can acknowledge this pause. A second click while
+      // an earlier round is still draining must not inherit its receipt.
+      if (this.reservation && !this.reservation.checkResume && !this.window && !this.cacheIO &&
+          this.round && !this.round.signal.aborted && !this.retryState.rangeRejected &&
+          (this.status === 'downloading' || this.status === 'retrying')) {
+        this.#pauseCheckpoint = this.#cooling ? { proof: this.retryState.proof } : { saving: true };
+      }
       if (this.window) this.pausedWindow = { ...this.window.snapshot(), group: this.#group && { ...this.#group } };
       this.resetTiming();
       // While parked for a cooldown there are no live streams. Keep the
@@ -411,6 +428,7 @@ class Task {
         if (completed) return completed;
         this.status = 'queued';
         this.round = new AbortController();
+        this.retryState.proof = null;
         const local = AbortSignal.any([signal, this.round.signal]);
         try {
           await this.acquireAfter(this.retryState.window, local);
@@ -434,6 +452,7 @@ class Task {
           throwIfSourceAborted(signal);
           if (!this.round.signal.aborted || !['CANCELED', 'ABORT_ERR', 'NETWORK_ERROR'].includes(error.code) && error.name !== 'AbortError') throw error;
         } finally {
+          if (this.#pauseCheckpoint?.saving) this.#pauseCheckpoint = { proof: this.retryState.proof };
           this.#releaseFile();
           this.round = null;
         }
@@ -441,6 +460,7 @@ class Task {
     } finally {
       this.retryState = null;
       this.#pausedSegments = undefined;
+      this.#pauseCheckpoint = undefined;
       this.status = 'processing';
       this.pause = false;
       this.batchSession = null;
