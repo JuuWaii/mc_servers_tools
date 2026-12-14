@@ -2,7 +2,8 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, real
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { auditFabricMetadata } from './fabric-audit.mjs';
-import { inspectFabricJar, scanBudget } from './fabric-audit-jar.mjs';
+import { inspectFabricJar } from './fabric-audit-jar.mjs';
+import { scanBudget } from './component-audit-jar.mjs';
 
 const MiB = 1024 ** 2;
 const changed = Symbol('changed');
@@ -24,20 +25,20 @@ function inventory(dataDir, instanceId, scan) {
   const base = realpathSync(dataDir);
   const instances = join(base, 'instances');
   const root = join(instances, instanceId);
-  const mods = join(root, 'mods');
+  const folder = join(root, scan.plugins ? 'plugins' : 'mods');
   const parents = [base, instances, root].map(path => ({ path, info: directory(path) }));
-  const before = stat(mods) && directory(mods);
+  const before = stat(folder) && directory(folder);
   function verifyRoot() {
     if (!stat(dataDir)?.isDirectory() || realpathSync(dataDir) !== base) throw changed;
     for (const { path, info } of parents) {
       const current = directory(path);
       if (info.dev !== current.dev || info.ino !== current.ino) throw changed;
     }
-    if (!same(before, stat(mods))) throw changed;
+    if (!same(before, stat(folder))) throw changed;
   }
   const files = [];
   if (before) {
-    const dir = opendirSync(mods);
+    const dir = opendirSync(folder);
     try {
       verifyRoot();
       let count = 0;
@@ -47,7 +48,7 @@ function inventory(dataDir, instanceId, scan) {
         if (name.startsWith('.') || !name.endsWith('.jar') || entry.isDirectory()) continue;
         if (files.length >= 512) { scan.complete = false; break; }
         if (name.includes('\uFFFD')) { scan.complete = false; continue; }
-        const path = join(mods, name);
+        const path = join(folder, name);
         const info = stat(path);
         if (!info) throw changed;
         files.push({ path, info });
@@ -81,7 +82,7 @@ async function inspect(file, verifyRoot, scan) {
     };
     verifyRoot();
     check();
-    const recognized = await inspectFabricJar(fd, size, scan);
+    const recognized = await scan.inspectJar(fd, size, scan);
     check();
     return recognized;
   } catch (error) {
@@ -92,18 +93,21 @@ async function inspect(file, verifyRoot, scan) {
   }
 }
 
-async function run({ dataDir, instanceId, versions }) {
-  const scan = { records: [], complete: true, remaining: 2048 * MiB, budget: scanBudget() };
+async function run({ dataDir, instanceId, versions, plugins }) {
+  const adapter = plugins ? await import('./plugin-audit.mjs') : null;
+  const scan = { records: [], complete: true, remaining: 2048 * MiB, budget: scanBudget(),
+    plugins, inspectJar: plugins ? adapter.inspectPluginJar : inspectFabricJar };
   const snapshot = inventory(dataDir, instanceId, scan);
   let recognized = 0;
   for (const file of snapshot.files) {
     if (await inspect(file, snapshot.verifyRoot, scan)) recognized++;
     else scan.complete = false;
   }
-  const result = auditFabricMetadata({ records: scan.records, ...versions, complete: scan.complete });
+  const analyze = plugins ? adapter.auditPluginMetadata : auditFabricMetadata;
+  const result = analyze({ records: scan.records, ...versions, complete: scan.complete });
   snapshot.verify();
   const scanned = snapshot.files.length;
-  return { scanned, recognized, skipped: scanned - recognized, nested: scan.records.length - recognized,
+  return { scanned, recognized, skipped: scanned - recognized, ...(!plugins && { nested: scan.records.length - recognized }),
     incomplete: !scan.complete || result.incomplete, issuesTotal: result.issuesTotal, issues: result.issues.slice(0, 100) };
 }
 

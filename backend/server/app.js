@@ -448,27 +448,28 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           return;
         } finally { res.off('close', disconnect); }
       }
-      if (parts.length === 6 && parts[5] === 'fabric-audit') {
+      if (parts.length === 6 && ['fabric-audit', 'plugin-audit'].includes(parts[5])) {
         if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
         const instanceId = parts[3];
-        const authorize = current => {
-          requireScope(current, 'operate');
-          requireInstanceAccess(current, instanceId);
-        };
-        authorize(session);
-        if (url.search || Object.keys(await readJson(req, 1024)).length) {
-          throw ERRORS.BAD_REQUEST('模组检查只接受空对象，不能指定文件或路径。');
+        const plugins = parts[5] === 'plugin-audit';
+        requireScope(session, 'operate');
+        requireInstanceAccess(session, instanceId);
+        if (url.search || (plugins && req.url !== '/api/v1/instances/' + instanceId + '/components/plugin-audit') ||
+            Object.keys(await readJson(req, 1024, plugins)).length) {
+          throw ERRORS.BAD_REQUEST((plugins ? '插件' : '模组') + '检查只接受空对象，不能指定文件或路径。');
         }
-        const { auditFabricInstance } = await import('../components/fabric-audit-service.mjs');
+        const inspect = plugins
+          ? (await import('../components/component-audit-service.mjs')).auditPluginInstance
+          : (await import('../components/fabric-audit-service.mjs')).auditFabricInstance;
         if (res.destroyed) return;
-        authorize(authenticate(req));
+        authorizeComponent();
         const abort = new AbortController();
         const disconnect = () => abort.abort();
         res.once('close', disconnect);
         try {
-          const audit = await auditFabricInstance(services, config.dataDir, instanceId, abort.signal);
+          const audit = await inspect(services, config.dataDir, instanceId, abort.signal);
           if (res.destroyed) return;
-          authorize(authenticate(req));
+          authorizeComponent();
           return sendJson(res, 200, { audit }, requestId);
         } finally {
           res.off('close', disconnect);
@@ -1704,6 +1705,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       files: true,
       backups: config.backupsEnabled,
       fabricAudit: true,
+      pluginAudit: true,
       ...(services.instances?.db && services.operations?.transfers && services.coreReceipts?.getActive && services.instanceLocks?.withLock
         ? { fabricServerPrepare: true } : {}),
       componentUpdates: true,
