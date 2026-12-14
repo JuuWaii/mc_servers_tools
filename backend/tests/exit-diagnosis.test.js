@@ -93,6 +93,69 @@ test('explicit loader conflicts and game EULA prompt are recognized, generic loa
   }
 });
 
+// Shortened JDK stack with synthetic source positions. Keep the launcher
+// frames on both sides of the cause, as printed by the Fabric installer.
+const setup = [
+  'Exception in thread "main" java.lang.RuntimeException: Failed to setup fabric server',
+  '\tat net.fabricmc.installer.ServerLauncher.main(ServerLauncher.java:60)',
+  'Caused by: java.net.SocketTimeoutException: Read timed out',
+  '\tat java.base/sun.nio.ch.NioSocketImpl.timedRead(NioSocketImpl.java:241)',
+  '\tat java.base/java.net.Socket$SocketInputStream.read(Socket.java:710)',
+  '\tat net.fabricmc.installer.util.Utils.downloadFile(Utils.java:99)',
+  '\tat net.fabricmc.installer.server.MinecraftServerDownloader.downloadMinecraftServer(MinecraftServerDownloader.java:50)',
+  '\tat net.fabricmc.installer.ServerLauncher.initialise(ServerLauncher.java:118)',
+  '\tat net.fabricmc.installer.ServerLauncher.main(ServerLauncher.java:58)',
+];
+const trace = lines => lines.map((line, i) => row(81 + i, line));
+
+test('Fabric startup points at the socket timeout only for the vanilla server download', () => {
+  expect(trace(setup), 'fabric-download-timeout', 83);
+  expect(trace(setup.with(2, 'Caused by: java.net.SocketTimeoutException: Connect timed out')),
+    'fabric-download-timeout', 83);
+  for (const [i, line] of [
+    [0, setup[0].replace('"main"', '"plugin"')],
+    [0, setup[0].replace('Failed to setup fabric server', 'Failed to download dependencies')],
+    [1, setup[1].replace('net.fabricmc', 'another.fabricmc')],
+    [2, 'java.net.SocketTimeoutException: Read timed out'],
+    [2, 'Caused by: java.io.IOException: Read timed out'],
+    [2, 'Caused by: java.net.SocketException: Connection reset'],
+    [5, setup[5].replace('downloadFile', 'downloadJson')],
+    [6, '\tat net.fabricmc.installer.server.ServerInstaller.downloadLibraries(ServerInstaller.java:60)'],
+    [6, setup[6].replace('downloadMinecraftServer', 'downloadMinecraftServerMetadata')],
+    [7, setup[7].replace('initialise', 'downloadDependencies')],
+  ]) expect(trace(setup.with(i, line)));
+  expect(trace(setup.slice(2)));
+  expect(trace(setup.slice(0, -1)));
+});
+
+test('Fabric cannot join different stacks, pipes, chat or incomplete evidence', () => {
+  const rows = trace(setup);
+  for (const entry of rows) {
+    const replace = changes => rows.map(r => r === entry ? { ...r, ...changes } : r);
+    expect(replace({ stream: 'stdout' }));
+    expect(replace({ line: '[12:00:01] [Server thread/INFO]: <Steve> ' + entry.line }));
+    expect(replace({ truncated: true }), 'unknown', null, true);
+    expect(replace({ seq: 0 }), 'unknown', null, true);
+  }
+  expect(rows.filter((_, i) => i !== 3), 'unknown', null, true);
+  for (const unrelated of ['Caused by: java.io.IOException: download failed',
+    '\tat plugin.Loader.load(Loader.java:42)', 'Exception in thread "worker" java.net.SocketTimeoutException',
+    'ordinary output', '\x1b[31m' + setup[3], setup[3] + '\n' + setup[4]]) {
+    expect(trace(setup.with(3, unrelated)));
+  }
+  const outside = [...rows, ...Array.from({ length: 492 }, (_, i) => row(90 + i, ''))];
+  expect(outside, 'unknown', null, true, 500);
+});
+
+test('a ready server clears Fabric setup failures and cannot report one from later output', () => {
+  const done = '[12:00:01] [Server thread/INFO]: Done (2.345s)! For help, type "help"';
+  const rows = trace(setup);
+  expect([...rows, row(90, done, 'stdout')]);
+  expect([row(80, done, 'stdout'), ...rows]);
+  expect([...rows, row(90, uncaught)], 'heap', 90);
+  expect(trace(setup.with(2, 'Caused by: ' + storage)), 'storage-full', 83);
+});
+
 test('no classification from shutdown, exit status, chat, commands, plugins, website text or a warning', () => {
   expect([]);
   expect([row(2, '[12:00:01] [Server thread/INFO]: Stopping server', 'stdout'),

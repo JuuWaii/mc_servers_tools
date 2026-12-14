@@ -21,6 +21,20 @@ const javaVersion = /^java\.lang\.UnsupportedClassVersionError: [^ \t]+ has been
 const worldLock = /^net\.minecraft\.(?:util\.DirectoryLock\$LockException|class_5125\$class_5126): (?:.+[/\\])?session\.lock: already locked \(possibly by other Minecraft instance\?\)$/;
 const conflict = /^net\.(?:minecraftforge|neoforged)\.fml\.ModLoadingException: Mod [\w.-]+ requires [\w.-]+ .+$/;
 
+// The installer also downloads loader dependencies. Only attribute a socket
+// timeout to the vanilla server when the same uncaught stack proves the call.
+const fabricSetup = 'Exception in thread "main" java.lang.RuntimeException: Failed to setup fabric server';
+const fabricMain = /^\tat net\.fabricmc\.installer\.ServerLauncher\.main\(ServerLauncher\.java:\d+\)$/;
+const socketTimeout = /^Caused by: java\.net\.SocketTimeoutException(?:: (?:Read timed out|[Cc]onnect timed out))?$/;
+const jdkFrame = /^\tat java\.base\/(?:java|sun|jdk)\.[\w.$]+\((?:[\w$]+\.java:\d+|Native Method|Unknown Source)\)$/;
+const downloadFile = /^\tat net\.fabricmc\.installer\.util\.Utils\.downloadFile\(Utils\.java:\d+\)$/;
+const fabricServerStack = [
+  fabricMain, socketTimeout, downloadFile,
+  /^\tat net\.fabricmc\.installer\.server\.MinecraftServerDownloader\.downloadMinecraftServer\(MinecraftServerDownloader\.java:\d+\)$/,
+  /^\tat net\.fabricmc\.installer\.ServerLauncher\.initialise\(ServerLauncher\.java:\d+\)$/,
+  fabricMain,
+];
+
 function exceptionCode(text) {
   if (bind.test(text)) return 'port';
   if (javaVersion.test(text)) return 'java-version';
@@ -87,16 +101,34 @@ export function diagnoseExit(entries) {
 
   // Track adjacent stack traces independently: stdout and stderr can interleave.
   const context = { stdout: null, stderr: null };
+  let started = false;
+  let fabric = null;
   for (let i = start; i < entries.length; i++) {
     const { line, stream, seq: at, truncated } = entries[i];
     if (i > start && (!Number.isSafeInteger(entries[i - 1].seq) || at !== entries[i - 1].seq + 1)) {
       partial = true;
       context.stdout = context.stderr = 'other';
+      fabric = null;
     }
     if (truncated || !Number.isSafeInteger(at) || at < 1) {
       partial = true;
       if (stream === 'stdout' || stream === 'stderr') context[stream] = 'other';
+      fabric = null;
       continue;
+    }
+    // Unlike general exception clues, require contiguous, unformatted stderr.
+    // Only JDK frames may intervene between the timeout and downloadFile.
+    if (stream !== 'stderr') fabric = null;
+    else if (!started && line === fabricSetup) fabric = { next: 0 };
+    else if (fabric) {
+      const expected = fabricServerStack[fabric.next];
+      if (expected.test(line)) {
+        if (expected === socketTimeout) fabric.seq = at;
+        if (++fabric.next === fabricServerStack.length) {
+          record('fabric-download-timeout', fabric.seq, 3);
+          fabric = null;
+        }
+      } else if (expected !== downloadFile || !jdkFrame.test(line)) fabric = null;
     }
     if (stream !== 'stdout' && stream !== 'stderr') continue;
     const text = line.replace(/\x1b\[[0-9;]{0,32}m/g, '');
@@ -118,6 +150,7 @@ export function diagnoseExit(entries) {
       if (level === 'INFO') {
         // Successful startup supersedes earlier, recovered startup failures.
         if (ready.test(message)) {
+          started = true;
           code = 'unknown';
           seq = null;
           strength = 0;
