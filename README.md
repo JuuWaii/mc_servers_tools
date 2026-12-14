@@ -55,7 +55,7 @@
 | --- | --- |
 | 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。可[克隆实例](docs/INSTANCE_CLONE.md)、[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
 | 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)把急用的任务移到队首，查看整合包进度和剩余时间，按开服状态限速。大文件支持 1、2 或 4 个连接和断点续传，空闲连接会分担剩余工作，最后一段持续变慢时还会[尝试重连](docs/DOWNLOADS.md#下载快结束时突然变慢)。首次导入 `.mrpack` 也能[同时下载两个小文件](docs/DOWNLOADS.md#加快整合包的首次导入)。再次导入整合包时可[复用已校验的小文件](docs/DOWNLOADS.md#再次导入整合包时复用小文件)。 |
-| Fabric 第一次启动慢 | 在实例概览里[预下载原版服务端](docs/USER_GUIDE.md#加速-fabric-首次启动)，可以看进度、暂停或续传。 |
+| Fabric 第一次启动慢 | 在「启动实例」或概览里[预下载原版服务端](docs/USER_GUIDE.md#加速-fabric-首次启动)。下载中心支持暂停和续传。遇到下载超时，按[异常退出提示](docs/USER_GUIDE.md#fabric-下载原版服务端时超时)恢复。 |
 | 开服前检查模组 | 在 Fabric 实例的「组件」里[检查前置依赖和版本](docs/USER_GUIDE.md#开服前检查-fabric-模组)，缺少前置时可把 ID 带到安装窗口。 |
 | 找模组和插件 | 从资源市场浏览，或在「组件」按当前核心与游戏版本筛选。可[检查兼容更新](docs/USER_GUIDE.md#检查模组和插件更新)，或用中文和原字段名对照编辑[插件设置](docs/PLUGIN_SETTINGS.md)。 |
 | 调整规则、管理玩家 | 在「服务器属性」编辑 `server.properties`，在「玩家与终端」看日志、管理在线玩家或按 Tab 补全命令。 |

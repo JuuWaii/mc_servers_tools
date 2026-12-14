@@ -99,7 +99,7 @@ git status --short
 
 另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
 
-在隔离环境运行上述 Fabric 脚本时，额外设置 `MC001_FABRIC_TEST_FAILURE=1` 可验证异常退出排查。脚本首次正常停服后，加入只含 `fabric.mod.json` 的临时 JAR，声明一项不存在的强依赖。脚本对比原包、加入测试模组后和移除后的三次依赖检查，再核对真实加载器报错、实例详情与定位行，确认正常保存后旧提示消失。接口隔离、截断与异常日志判别可单独运行 `node --test backend/tests/{exit-diagnosis,exit-triage}.test.js`。
+在隔离环境运行上述 Fabric 脚本时，设置 `MC001_FABRIC_TEST_PREPARE=1` 可先从方屿预下载原版包。设置 `MC001_FABRIC_TEST_FAILURE=1` 可验证异常退出排查。脚本首次正常停服后，加入只含 `fabric.mod.json` 的临时 JAR，声明一项不存在的强依赖。脚本对比原包、加入测试模组后和移除后的三次依赖检查，再核对真实加载器报错、实例详情与定位行，确认正常保存后旧提示消失。两个选项同时开启时，还会在该临时实例进入维护后模拟一个 65,537 字节的遗留文件，复测重新准备、真实 JVM 重启和停服后原文件身份、属性与内容不变。接口隔离、截断与异常日志判别可单独运行 `node --test backend/tests/{exit-diagnosis,exit-triage}.test.js`。
 
 [受管安装预取](docs/MANAGED_LOADERS.md)的联网脚本默认从空目录开始。一次选择一个加载器，运行前把 `JAVA25` 和 `JAVA17` 分别设为测试 JDK 的 `bin/java` 绝对路径。仅在已获授权同意测试 EULA 的隔离环境使用以下命令。
 
@@ -118,7 +118,9 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 - 入口位于 `frontend/src/features/instances/FabricServer.tsx`。检查 `fabricServerPrepare`、操作权限、停服状态及安装凭据，操作前重新确认。旧后台省略入口。
 - `backend/sources/fabric-server.mjs` 校验官方启动器、本地目录和 Mojang 版本文件。只发布核验无误的独立副本。下载不占用实例写锁，就位前在锁内复核快照。不能替换冲突文件、临时文件或用户链接。
 - 任务 `core.fabric.prepare` 走已有下载队列与实例作用域，应用重启会结束旧任务。重新检查，确认后才可使用仍有效的分段。预下载独立于 EULA、Java、启动和启动器信任。
-- 后端用 `node --test backend/tests/fabric-server.test.js`，前端在 `frontend` 下运行 `npm run test -- FabricServer`。接口和限制见 [API](docs/API.md#fabric-原版服务端预下载)。
+- 概览与启动确认框共用 `useFabricPreparation`。仅用户主动检查才请求元数据。相同凭据只轮询一个任务，跨实例和更换核心后应丢弃旧响应。提交结果未知时，先查原任务并重新检查，禁止自动重试写入。
+- `fabric-download-timeout` 只用于本轮 Fabric 主线程启动失败，要求原版服务端下载调用链与超时线索同时出现。维护入口仍需 `repairRevision` 和人工确认。不可因诊断放宽启动、停服维护或文件检查。
+- 后端用 `node --test backend/tests/fabric-server.test.js backend/tests/exit-diagnosis.test.js`，前端在 `frontend` 下运行 `npm run test -- FabricServer FabricLaunch ExitAdvice`。接口和限制见 [API](docs/API.md#fabric-原版服务端预下载)。
 
 ## 玩家套件和迁移就绪
 

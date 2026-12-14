@@ -102,7 +102,7 @@
 { "code": "heap", "exitedAtMs": 1723000005000, "seq": 418, "scanned": 73, "partial": false }
 ```
 
-- `code` 可取 `port`、`heap`、`native-memory`、`java-version`、`mod-conflict`、`world-lock`、`eula`、`storage-full`、`permission`、`invalid-jar` 或 `unknown`。这些是本地日志线索，不能单凭退出码确认故障。没有可靠匹配时返回 `unknown` 和 `seq: null`。
+- `code` 可取 `port`、`heap`、`native-memory`、`java-version`、`mod-conflict`、`world-lock`、`eula`、`storage-full`、`permission`、`invalid-jar`、`fabric-download-timeout` 或 `unknown`。这些是本地日志线索，不能单凭退出码确认故障。没有可靠匹配时返回 `unknown` 和 `seq: null`。
 - `exitedAtMs` 为后台记录退出的 Unix 毫秒时间。非空 `seq` 对应该实例日志中的匹配行，可能已从缓冲区淘汰。`scanned` 为检查行数，仅使用本次进程的内存日志尾部，最多 500 行、512 KiB。`partial: true` 表示仅检查了尾部，或输出可能不完整。诊断不含日志原文，不读取磁盘日志，不执行修复。
 - 每个实例只保留最近一次，后台合计最多保留 128 个实例的记录。新进程开始、实例删除或后台重启后不再显示原记录。正常停服、主动强制结束、接管遗留状态、旧版后台或记录不可用时省略该字段，客户端应沿用原有状态提示。
 
@@ -420,6 +420,10 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | POST | `/api/v1/instances/{id}/core/fabric-server/prepare` | 发送 `{confirm:true,fingerprint}`。202 返回 `{operation,kind:"core.fabric.prepare"}`，通过原有任务和下载中心接口查询。 |
 
 `ready=true` 表示原版包已存在且符合当前官方校验值，无需再提交。`fingerprint` 是绑定本次会话、实例、核心和文件状态的短期凭据，最多有效 10 分钟，提交成功排队后失效。断线后先查任务。完成以 `operation.state=succeeded` 为准。启动器依赖库、Java、EULA 和启服操作均独立处理。
+
+Fabric 启动器下载原版服务端时连接超时，详情中的 `exitDiagnosis.code` 可能为 `fabric-download-timeout`。该线索不授予写入或启动权限。只有确认[进入停服维护](#异常退出后进入停服维护)后，才能在该状态下重试预下载。
+
+停服维护下若留下可核实的同属主常规临时文件，计划会额外返回 `retainedTempBytes`，表示原样保留的字节数（可以为 0）。提交请求格式不变。计划、排队、下载与写入前均核对临时文件身份与元数据，不从它读取内容，绝不移动或清除它。`ready` 只描述正式文件。
 
 收到 `FABRIC_PLAN_STALE` 后重新检查。`FABRIC_SERVER_TEMP` 提示已有临时下载，`FABRIC_SERVER_CONFLICT` 表示目标内容不一致，`FABRIC_PATH_UNSAFE` 表示无法核验本地路径。不会自动删除冲突文件。不能确认官方信息时返回 `FABRIC_SOURCE_UNAVAILABLE`。
 
