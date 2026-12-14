@@ -46,7 +46,9 @@ export function useVisibleRead<T>(
       }
       window.clearTimeout(timer);
       reading = true;
-      setSnapshot({ key, state: { ...state, status: "loading", error: null } });
+      // A missing snapshot already renders INITIAL. Clear any previous key
+      // without scheduling another render for every newly mounted read.
+      setSnapshot(state === INITIAL ? undefined : { key, state: { ...state, status: "loading", error: null } });
       let result: AsyncState<T>;
       try {
         const data = await load(controller.signal);

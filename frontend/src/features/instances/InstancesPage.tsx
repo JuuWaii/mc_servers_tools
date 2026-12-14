@@ -1,12 +1,12 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
-import type { ApiClient } from "../../api/client";
+import type { ConsoleClient } from "../../api/console-client";
 import type { InstanceListResponse, InstanceSummary, Meta } from "../../api/types";
 import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { anticipate } from "../../app/pages";
 import { navigate } from "../../app/router";
 import { Button, ErrorState, StatusPill, Spinner } from "../../components/primitives";
-import { IconCoffee, IconCube, IconShield, IconPlay, IconChevronRight, IconImport, IconPlus, IconRefresh, IconTerminal, IconTasks, IconSliders } from "../../components/icons";
+import { IconCoffee, IconCube, IconShield, IconPlay, IconImport, IconPlus, IconRefresh, IconSliders } from "../../components/icons";
 import { ServerIsland, WorldArt } from "../../components/WorldArt";
 
 const filters = [
@@ -46,7 +46,7 @@ function selectRows(items: InstanceSummary[], filter: Filter, order: SortMode) {
   return visible.sort((a, b) => Number(matches(b, order)) - Number(matches(a, order)));
 }
 
-function SampledPlayers({ api, id }: { api: ApiClient; id: string }) {
+function SampledPlayers({ api, id }: { api: ConsoleClient; id: string }) {
   // One backend process sample per running server. Observe only rows that
   // need that fallback and warm them a few rows before they scroll into view.
   const cell = useRef<HTMLSpanElement>(null);
@@ -84,7 +84,7 @@ function Players({ ref, online, max }: { ref?: Ref<HTMLSpanElement>; online?: nu
 const FleetRow = memo(function FleetRow({
   api, onOpen, id, name, state, stateReason, core, mcVersion, port, online, max, pid, sample, showConsole, showTasks,
 }: Pick<InstanceSummary, "id" | "name" | "state" | "stateReason" | "mcVersion" | "port"> & {
-  api: ApiClient;
+  api: ConsoleClient;
   onOpen: (id: string) => void;
   core: string;
   online?: number;
@@ -104,23 +104,18 @@ const FleetRow = memo(function FleetRow({
     <span className="fleet-port"><span className="fleet-mobile-label">端口 </span>{port ?? "—"}</span>
     {sample ? <SampledPlayers key={pid} api={api} id={id} /> : <Players online={online} max={max} />}
     <div className="fleet-actions">
-      {showConsole ? <button className="icon-btn" type="button"
+      {showConsole ? <button className="icon-btn fleet-console" type="button"
         title="玩家与终端" aria-label={`打开 ${name} 的玩家与终端`}
-        onClick={() => navigate({ kind: "instance", id, tab: "console" })}>
-        <IconTerminal size={18} />
-      </button> : null}
-      {showTasks ? <button className="icon-btn" type="button"
+        onClick={() => navigate({ kind: "instance", id, tab: "console" })} /> : null}
+      {showTasks ? <button className="icon-btn fleet-tasks" type="button"
         title="任务记录" aria-label={`打开 ${name} 的任务记录`}
-        onClick={() => navigate({ kind: "instance", id, tab: "tasks" })}>
-        <IconTasks size={18} />
-      </button> : null}
-      <IconChevronRight size={15} />
+        onClick={() => navigate({ kind: "instance", id, tab: "tasks" })} /> : null}
     </div>
   </li>;
 });
 
 export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, canCreate }: {
-  api: ApiClient;
+  api: ConsoleClient;
   meta: Meta;
   instances: AsyncState<InstanceListResponse>;
   reload: () => void;

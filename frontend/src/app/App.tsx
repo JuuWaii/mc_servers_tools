@@ -8,8 +8,9 @@ import { ConfigSession, useConfigSession } from "../features/config/drafts";
 import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
 import { ConsoleMark, Harbor } from "../components/WorldArt";
 import { Dialog } from "../components/dialog";
-import { ApiClient } from "../api/client";
-import { describeApiError } from "../api/errors";
+import type { ApiClient } from "../api/client";
+import { ConsoleClient, type ApiClientOptions } from "../api/console-client";
+import { describeApiError, isRateLimited, isUnauthorized } from "../api/errors";
 import type { HealthResponse, InstanceDetail, InstanceSummary, Meta } from "../api/types";
 import { useAsync, useLiveEvents } from "./hooks";
 import { useVisibleRead } from "./useVisibleRead";
@@ -19,13 +20,15 @@ import { useTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage } from "../features/instances/InstancesPage";
-import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, anticipate } from "./pages";
+import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, anticipate, FeatureClient, usePageCode } from "./pages";
 import type { AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { CommandPalette } from "../features/settings/CommandPalette";
-import { TokenGate, isRateLimited, isUnauthorized } from "../features/auth/TokenGate";
+import { deferredPanel } from "./deferredPanel";
 import { Button, Toast, type Tone } from "../components/primitives";
 import { IconDownload, IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
 import type { SseEventPayload } from "../api/types";
+
+const TokenGate = deferredPanel(() => import("../features/auth/TokenGate").then(m => m.TokenGate));
 
 const CONNECTION_LABEL: Record<string, string> = {
   idle: "未订阅",
@@ -45,7 +48,8 @@ export function App() {
   const [authDialog, setAuthDialog] = useState(false);
   const [sessionError, setSessionError] = useState<unknown>(null);
 
-  const api = useMemo(() => new ApiClient({ tokenProvider: () => tokenRef.current }), []);
+  const options = useMemo(() => ({ tokenProvider: () => tokenRef.current }), []);
+  const api = useMemo(() => new ConsoleClient(options), [options]);
   // Bind the meta response to the same authentication revision as the request.
   const [metaState, metaReload] = useAsync(async () => ({ meta: await api.getMeta(), authRevision }), [authRevision]);
   const [healthState] = useAsync<HealthResponse>(() => api.getHealth(), []);
@@ -105,6 +109,7 @@ export function App() {
       <ConfigSession.Provider value={configSession}>
         <AppShell
           api={api}
+          options={options}
           meta={metaState.data.meta}
           token={token}
           themeChoice={theme.choice}
@@ -200,6 +205,7 @@ function openInstance(id: string) {
 
 function AppShell({
   api,
+  options,
   meta,
   token,
   themeChoice,
@@ -210,7 +216,8 @@ function AppShell({
   onAiSettingsChanged,
   health,
 }: {
-  api: ApiClient;
+  api: ConsoleClient;
+  options: ApiClientOptions;
   meta: Meta;
   token: string | null;
   themeChoice: ThemeChoice;
@@ -244,6 +251,7 @@ function AppShell({
     return page;
   }, [api]);
   const route = useRoute();
+  usePageCode(route.kind);
 
   useEffect(() => {
     if (isUnauthorized(instancesState.error)) onAuthExpired(instancesState.error);
@@ -331,9 +339,9 @@ function AppShell({
           {navigation}
           <Harbor />
         </aside>
-        <Dialog open={menuOpen} title="主导航" onClose={() => setMenuOpen(false)}>
+        {menuOpen && <Dialog open title="主导航" onClose={() => setMenuOpen(false)}>
           <div className="mobile-navigation">{navigation}</div>
-        </Dialog>
+        </Dialog>}
         <main className="main" id="main-content">
           {route.kind === "instances" ? (
             <InstancesPage
@@ -346,52 +354,54 @@ function AppShell({
               onOpen={openInstance}
             />
           ) : null}
-          {route.kind === "instance" ? (
-            <InstanceRoute
-              key={route.id}
-              api={api}
-              id={route.id}
-              tab={route.tab}
-              focus={route.focus}
-              meta={meta}
-              eventTick={eventTick}
-              onBack={() => navigate({ kind: "instances" })}
-              onTabChange={(tab, focus) => navigate({ kind: "instance", id: route.id, tab, focus })}
-              onNotify={(message) => notify(message)}
-              onRenamed={instancesReload}
-              onDeleted={(message) => {
-                configSession?.delete(route.id);
-                notify(message, "warning");
-                instancesReload();
-                navigate({ kind: "instances" });
-              }}
-            />
-          ) : null}
-          {route.kind === "transfers" && <TransfersPage api={api} packReuse={meta.capabilities.packReuse} />}
-          {route.kind === "library" ? (
-            <LibraryPage section={route.section} downloadInstanceId={route.instanceId} api={api} meta={meta} instances={instancesState} reloadInstances={instancesReload} onNotify={(message) => notify(message)} />
-          ) : null}
-          {meta.capabilities.marketplace || route.kind === "marketplace" ? (
-            <MarketplacePage key={meta.marketplaceRecoveryScope ?? "market"} api={api} active={route.kind === "marketplace"}
-              recoveryScope={meta.marketplaceRecoveryScope}
-              customTarget={route.kind === "marketplace" ? route.custom : undefined}
-              available={meta.capabilities.marketplace === true} instances={instanceItems}
-              onInstalled={instancesReload} onOpen={(id, tab) => navigate({ kind: "instance", id, tab })} />
-          ) : null}
-          {route.kind === "ai" ? (
-            <AiTranslationPanel api={api} meta={meta} instances={instanceItems} onNotify={(message) => notify(message)} receipt={aiReceipt} onReceiptChange={setAiReceipt} />
-          ) : null}
-          {route.kind === "settings" ? (
-            <SettingsPage
-              instances={instanceItems}
-              api={api}
-              meta={meta}
-              themeChoice={themeChoice}
-              onThemeChange={onThemeChange}
-              onAiSettingsChanged={onAiSettingsChanged}
-              auth={{ hasToken: Boolean(token) || api.hasToken, onOpenToken, onClearToken }}
-            />
-          ) : null}
+          <FeatureClient kind={route.kind} options={options}>{api => <>
+            {route.kind === "instance" ? (
+              <InstanceRoute
+                key={route.id}
+                api={api}
+                id={route.id}
+                tab={route.tab}
+                focus={route.focus}
+                meta={meta}
+                eventTick={eventTick}
+                onBack={() => navigate({ kind: "instances" })}
+                onTabChange={(tab, focus) => navigate({ kind: "instance", id: route.id, tab, focus })}
+                onNotify={(message) => notify(message)}
+                onRenamed={instancesReload}
+                onDeleted={(message) => {
+                  configSession?.delete(route.id);
+                  notify(message, "warning");
+                  instancesReload();
+                  navigate({ kind: "instances" });
+                }}
+              />
+            ) : null}
+            {route.kind === "transfers" && <TransfersPage api={api} packReuse={meta.capabilities.packReuse} />}
+            {route.kind === "library" ? (
+              <LibraryPage section={route.section} downloadInstanceId={route.instanceId} api={api} meta={meta} instances={instancesState} reloadInstances={instancesReload} onNotify={(message) => notify(message)} />
+            ) : null}
+            {meta.capabilities.marketplace || route.kind === "marketplace" ? (
+              <MarketplacePage key={meta.marketplaceRecoveryScope ?? "market"} api={api} active={route.kind === "marketplace"}
+                recoveryScope={meta.marketplaceRecoveryScope}
+                customTarget={route.kind === "marketplace" ? route.custom : undefined}
+                available={meta.capabilities.marketplace === true} instances={instanceItems}
+                onInstalled={instancesReload} onOpen={(id, tab) => navigate({ kind: "instance", id, tab })} />
+            ) : null}
+            {route.kind === "ai" ? (
+              <AiTranslationPanel api={api} meta={meta} instances={instanceItems} onNotify={(message) => notify(message)} receipt={aiReceipt} onReceiptChange={setAiReceipt} />
+            ) : null}
+            {route.kind === "settings" ? (
+              <SettingsPage
+                instances={instanceItems}
+                api={api}
+                meta={meta}
+                themeChoice={themeChoice}
+                onThemeChange={onThemeChange}
+                onAiSettingsChanged={onAiSettingsChanged}
+                auth={{ hasToken: Boolean(token) || api.hasToken, onOpenToken, onClearToken }}
+              />
+            ) : null}
+          </>}</FeatureClient>
         </main>
       </div>
 
@@ -414,7 +424,7 @@ function AppShell({
         </button>
       </footer>
 
-      <CommandPalette currentId={route.kind === "instance" ? route.id : undefined} meta={meta} open={paletteOpen} instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />
+      {paletteOpen && <CommandPalette currentId={route.kind === "instance" ? route.id : undefined} meta={meta} open instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />}
       <CreateInstanceDialog
         open={createOpen}
         api={api}

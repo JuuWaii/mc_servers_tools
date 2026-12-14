@@ -132,8 +132,7 @@ const STATE_LABEL: Record<InstanceState, string> = {
 export function StatusPill({ state, reason }: { state: InstanceState; reason?: string | null }) {
   return (
     <span className={`pill pill--${state}`} title={reason ?? undefined}>
-      <span className="pill__dot" aria-hidden="true" />
-      <span>{STATE_LABEL[state] ?? "未知"}</span>
+      {STATE_LABEL[state] ?? "未知"}
     </span>
   );
 }

@@ -1,7 +1,7 @@
 // 新建实例对话框：真实 POST /api/v1/instances；错误按 code 显示（不把 409 当成功）。
 import { useEffect, useId, useState } from "react";
 import { ApiError } from "../../api/errors";
-import type { ApiClient } from "../../api/client";
+import type { ConsoleClient } from "../../api/console-client";
 import type { CoreType } from "../../api/types";
 import { Button } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
@@ -31,7 +31,7 @@ export function CreateInstanceDialog({
   onCreated,
 }: {
   open: boolean;
-  api: ApiClient;
+  api: ConsoleClient;
   onClose: () => void;
   onCreated: (instance: CreatedInstance) => void;
 }) {
@@ -52,6 +52,9 @@ export function CreateInstanceDialog({
       setSubmitting(false);
     }
   }, [open]);
+
+  // Keep the chosen core/version, but skip constructing the closed form.
+  if (!open) return null;
 
   async function submit() {
     if (submitting) return;

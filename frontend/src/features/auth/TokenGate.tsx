@@ -213,14 +213,3 @@ export function TokenGate({
     </div>
   );
 }
-
-export function isUnauthorized(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    (error.status === 401 || error.status === 403 || error.code === "UNAUTHORIZED" || error.code === "FORBIDDEN")
-  );
-}
-
-export function isRateLimited(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 429 || error.code === "AUTH_RATE_LIMITED");
-}

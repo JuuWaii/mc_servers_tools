@@ -486,7 +486,8 @@ ol {
   color: var(--color-status-unknown);
 }
 
-.pill__dot {
+.pill::before {
+  content: "";
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -497,7 +498,7 @@ ol {
   background: var(--color-success-subtle);
   color: var(--color-status-running);
 }
-.pill--running .pill__dot { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent); }
+.pill--running::before { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent); }
 .pill--starting,
 .pill--installing,
 .pill--restoring, .pill--stopping {
@@ -726,7 +727,26 @@ ol {
 .fleet-core span, .fleet-port, .fleet-players { color: var(--color-text-secondary); }
 .fleet-core span { display: block; font-size: var(--text-sm); }
 .fleet-core { font-weight: 500; }
-.fleet-actions { display: flex; align-items: center; gap: 4px; color: var(--color-text-muted); justify-content: end; }
+/* One shared mask for the repeated terminal, task and disclosure glyphs. */
+.fleet-actions {
+  --fleet-mask: url("../components/fleet-actions.svg?inline");
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-text-muted);
+  justify-content: end;
+}
+.fleet-actions button::before, .fleet-actions::after {
+  content: "";
+  width: 18px;
+  height: 18px;
+  background: currentColor;
+  forced-color-adjust: none;
+  -webkit-mask: var(--fleet-mask) var(--glyph, 0%) center / 300% 100% no-repeat;
+  mask: var(--fleet-mask) var(--glyph, 0%) center / 300% 100% no-repeat;
+}
+.fleet-tasks::before { --glyph: 50%; }
+.fleet-actions::after { --glyph: 100%; width: 15px; height: 15px; }
 .fleet-actions button { position: relative; width: 32px; height: 32px; background: var(--color-surface-subtle); }
 .fleet-actions button:hover { color: var(--color-accent); background: var(--color-accent-subtle); }
 .fleet-mobile-label { display: none; }
@@ -766,7 +786,7 @@ ol {
   .fleet-sort { margin-inline-start: auto; }
   .fleet-filters:has(button:nth-child(5)) { justify-content: space-between; width: 100%; }
   .fleet-row { padding-inline: 10px; }
-  .fleet-actions > svg { display: none; }
+  .fleet-actions::after { display: none; }
   .fleet-actions button { width: 30px; height: 30px; }
   .server-island { width: 34px; }
   .fleet-players, .fleet-port { white-space: nowrap; }

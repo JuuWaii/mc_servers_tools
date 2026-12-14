@@ -90,3 +90,19 @@ it("aborts on query change and cannot publish a late result from a prior instanc
   view.unmount();
   expect(load.mock.calls[1]?.[1].aborted).toBe(true);
 });
+
+it("commits just one loading view before the first result and retains the result during refresh", async () => {
+  const render = vi.fn();
+  let finish!: (value: string) => void;
+  const view = renderHook(() => {
+    render();
+    return useVisibleRead(() => new Promise<string>(resolve => { finish = resolve; }), []);
+  });
+  expect(render).toHaveBeenCalledOnce();
+  expect(view.result.current[0].status).toBe("loading");
+  await act(async () => finish("first"));
+  act(() => view.result.current[1]());
+  expect(view.result.current[0]).toMatchObject({ status: "loading", data: "first" });
+  await act(async () => finish("fresh"));
+  expect(view.result.current[0]).toMatchObject({ status: "success", data: "fresh" });
+});

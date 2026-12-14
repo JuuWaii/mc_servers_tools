@@ -1,4 +1,5 @@
-import type { ApiClient } from "../api/client";
+import { useEffect, useMemo, type ReactNode } from "react";
+import type { ApiClient, ApiClientOptions } from "../api/client";
 import { deferredPanel } from "./deferredPanel";
 import type { Route } from "./router";
 
@@ -14,10 +15,38 @@ export const SettingsPage = deferredPanel(() => import("../features/settings/Set
 export const TransfersPage = deferredPanel<{ api: ApiClient; packReuse?: boolean }>(() => import("../features/transfers/TransfersPage").then(m => m.TransfersPage));
 export const AiTranslationPanel = deferredPanel(() => import("../features/ai/AiTranslationPanel").then(m => m.AiTranslationPanel));
 
-const pages = { instance: InstancePage, library: LibraryPage, settings: SettingsPage, transfers: TransfersPage,
-  ai: AiTranslationPanel, instances: null, marketplace: MarketplacePage };
+// Load the management API alongside the first destination. Only code is
+// shared across logins. The live client belongs to the authenticated shell.
+type FeatureProps = {
+  kind: Route["kind"];
+  options: ApiClientOptions;
+  children: (api: ApiClient) => ReactNode;
+};
+export const FeatureClient = deferredPanel<FeatureProps>(async () => {
+  const { ApiClient } = await import("../api/client");
+  return function Ready({ options, children }) {
+    const api = useMemo(() => new ApiClient(options), [options]);
+    return children(api);
+  };
+}, props => props.kind !== "instances");
+
+function prepare(page: { preload: () => Promise<void> }) {
+  return () => { void FeatureClient.preload(); void page.preload(); };
+}
+
+// Stable handlers for repeated fleet rows. Direct links and keyboard
+// navigation also start both chunks together, even without a hover.
+const preparePage = {
+  instance: prepare(InstancePage), library: prepare(LibraryPage), settings: prepare(SettingsPage),
+  transfers: prepare(TransfersPage), ai: prepare(AiTranslationPanel), instances: undefined,
+  marketplace: prepare(MarketplacePage),
+};
+
+export function usePageCode(kind: Route["kind"]) {
+  useEffect(() => { preparePage[kind]?.(); }, [kind]);
+}
 
 export function anticipate(kind: Route["kind"]) {
-  const preload = pages[kind]?.preload;
+  const preload = preparePage[kind];
   return { onFocus: preload, onPointerEnter: preload };
 }

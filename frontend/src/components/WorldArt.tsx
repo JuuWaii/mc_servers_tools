@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 // 方块地景与各实例标记共用等距投影。
 type Palette = readonly [string, string, string];
 const stone: Palette = ["#a6b6c3", "#8095aa", "#526883"];
@@ -36,7 +38,9 @@ export function ServerIsland({ id }: { id: string }) {
 }
 
 export function WorldArt() {
+  const pineId = useId();
   return <svg className="world-art" viewBox="0 0 340 230" aria-hidden="true">
+    <defs><g id={pineId}><Tree x={0} y={0} /></g></defs>
     <g fill="currentColor">
       <path d="M19 84h20v-8h10V64h25v8h12v9h12v9H19zM242 44h12V33h16V22h21v9h13v8h16v9h-78z" />
       <path d="M274 102h14V91h18v7h12v9h-44zM80 34h12v-6h17v8h10v5H80z" opacity=".6" />
@@ -56,9 +60,9 @@ export function WorldArt() {
     <path d="M189 195l10-5 5 2-10 5z" fill="#d1f8fc" />
     <Block x={140} y={91} radius={47} height={13} colors={grass} />
     <Block x={140} y={84} radius={39} height={10} colors={grass} />
-    <Tree x={111} y={93} scale={1.15} />
-    <Tree x={138} y={78} scale={1.35} />
-    <Tree x={151} y={95} scale={0.76} />
+    <use href={`#${pineId}`} transform="translate(111 93) scale(1.15)" />
+    <use href={`#${pineId}`} transform="translate(138 78) scale(1.35)" />
+    <use href={`#${pineId}`} transform="translate(151 95) scale(0.76)" />
     <Block x={201} y={87} radius={31} height={17} colors={grass} />
     <Block x={201} y={64} radius={22} height={24} colors={["#fff0c7","#ffe1a8","#dfa873"]} />
     <path d="M176 66l25 12 26-13-25-12z" fill="#a34d42" />
@@ -68,13 +72,13 @@ export function WorldArt() {
     <path d="M186 86v-12l8 4v12m15-4v-8l8-4v8z" fill="#74544a" />
     <path d="M196 39V12" fill="none" stroke="#6a6f81" strokeWidth="3" />
     <path d="M197 11h20l-5 5 5 5h-20z" fill="#ea6448" />
-    <Tree x={239} y={108} scale={0.76} />
-    <Tree x={105} y={116} scale={0.6} />
+    <use href={`#${pineId}`} transform="translate(239 108) scale(0.76)" />
+    <use href={`#${pineId}`} transform="translate(105 116) scale(0.6)" />
     <Block x={152} y={133} radius={6} height={5} colors={stone} />
     <Block x={226} y={121} radius={7} height={5} colors={stone} />
     <Block x={58} y={137} radius={16} height={10} colors={earth} />
     <Block x={58} y={132} radius={16} height={6} colors={grass} />
-    <Tree x={57} y={131} scale={0.53} />
+    <use href={`#${pineId}`} transform="translate(57 131) scale(0.53)" />
     <Block x={282} y={146} radius={12} height={9} colors={stone} />
     <Block x={282} y={142} radius={12} height={4} colors={grass} />
     <Block x={79} y={171} radius={7} height={6} colors={stone} />
@@ -85,6 +89,7 @@ export function WorldArt() {
 
 // 导航底部的滨水小屋在空间不足时自然收起。
 export function Harbor() {
+  const treeId = useId();
   return <svg className="harbor" viewBox="0 0 240 112" aria-hidden="true">
     <circle cx="170" cy="24" r="13" fill="#f8d48c" />
     <path fill="#91d3c5" opacity=".54" d="M40 14h3v3h-3zm46 7h2v2h-2zm44-16h2v2h-2zm84 15h2v2h-2zM116 35h22v-3h-12v-3h-5v3h-5z" />
@@ -102,11 +107,14 @@ export function Harbor() {
     <path fill="#0c3334" d="M38 49l13-14 19 6 12 12-22 6-10-12-6 6z" />
     <path fill="#438578" d="M38 49l13-14 19 6-12 13z" />
     <path fill="#ffe297" d="M64 59l5-2v6l-5 2zm7-3 4-1v6l-4 1zm-22 0 5 2v6l-5-2z" />
-    {[ [14, 75, 1.1], [31, 72, .74], [84, 63, .47], [206, 75, .5], [225, 74, .87], [178, 113, .55], [202, 113, .82], [233, 111, 1.3], [5, 114, .81] ].map(([x, y, scale], i) =>
-      <g key={i} transform={`translate(${x} ${y}) scale(${scale})`}>
-        <path fill={i < 5 ? "#103937" : "#092f30"} d="M-3 0v-8h-14l9-16h-6l9-15h-5L0-59l10 20H5l9 15H8l9 16H3v8z" />
+    <defs>
+      <g id={treeId}>
+        <path d="M-3 0v-8h-14l9-16h-6l9-15h-5L0-59l10 20H5l9 15H8l9 16H3v8z" />
         <path fill="#317a69" d="M0-59v12l-10 8zm0 19v8l-14 8zm0 13v10l-17 9z" />
-      </g>)}
+      </g>
+    </defs>
+    {[ [14, 75, 1.1], [31, 72, .74], [84, 63, .47], [206, 75, .5], [225, 74, .87], [178, 113, .55], [202, 113, .82], [233, 111, 1.3], [5, 114, .81] ].map(([x, y, scale], i) =>
+      <use key={i} href={`#${treeId}`} transform={`translate(${x} ${y}) scale(${scale})`} fill={i < 5 ? "#103937" : "#092f30"} />)}
     <path fill="#0a3031" d="M0 105l22-3 38 10H0zm122 7 67-11 51-10v21z" />
   </svg>;
 }

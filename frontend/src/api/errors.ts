@@ -133,3 +133,14 @@ function parseRetryAfter(header: string | null, status: number): number | null {
   if (status === 429) return 60_000;
   return null;
 }
+
+export function isUnauthorized(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 401 || error.status === 403 || error.code === "UNAUTHORIZED" || error.code === "FORBIDDEN")
+  );
+}
+
+export function isRateLimited(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 429 || error.code === "AUTH_RATE_LIMITED");
+}

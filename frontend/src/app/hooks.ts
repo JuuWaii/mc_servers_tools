@@ -22,7 +22,7 @@ export function useAsync<T>(loader: () => Promise<T>, deps: DependencyList): [As
 
   useEffect(() => {
     let cancelled = false;
-    setState((current) => ({ ...current, status: "loading", error: null }));
+    setState(current => current.status === "loading" ? current : { ...current, status: "loading", error: null });
     loaderRef
       .current()
       .then((data) => {

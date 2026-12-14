@@ -25,6 +25,9 @@ function Entry() {
 const container = document.getElementById("root");
 if (!container) throw new Error("缺少 #root 挂载点");
 
+// Start fetching only the selected entry while React mounts. Guest links
+// never warm the authenticated console.
+void entryPage().preload();
 createRoot(container).render(
   <StrictMode>
     <Entry />
