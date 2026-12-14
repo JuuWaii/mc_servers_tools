@@ -13,6 +13,7 @@ import type { PackProgress, Transfer, TransferList, TransferState } from "./type
 import "./transfers.css";
 
 const names: Record<string, string> = {
+  "core.fabric.prepare": "Fabric · 原版服务端",
   "core.install": "安装服务端核心", "core.library.download": "下载服务端核心",
   "core.installer.install": "安装加载器", "core.installer.download": "下载加载器",
   "runtime.library.install": "下载 Java", "runtime.provision": "配置 Java",

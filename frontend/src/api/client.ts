@@ -62,6 +62,7 @@ import type {
   MigrationRecord,
   MigrationPublicationStatus,
   CorePlan,
+  FabricServerPlan,
   CoreLibrarySelection,
   CoreLibraryPlan,
   CoreLibraryEntry,
@@ -429,6 +430,16 @@ export class ApiClient extends ConsoleClient {
   /** R5 核心安装计划：展示来源/许可/hash/大小后再由用户确认；不自动下载。 */
   planCore(instanceId: string, body: { source: string; gameVersion: string; build?: string }): Promise<{ plan: CorePlan }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/core/plan`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  planFabricServer(instanceId: string): Promise<{ plan: FabricServerPlan }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/core/fabric-server/plan`, { method: "POST", body: "{}" });
+  }
+
+  prepareFabricServer(instanceId: string, fingerprint: string): Promise<{ operation: OperationRecord }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/core/fabric-server/prepare`, {
+      method: "POST", body: JSON.stringify({ confirm: true, fingerprint }),
+    });
   }
 
   /** R5 核心安装或官方安装器准备（停止实例）→ 202 operation。 */

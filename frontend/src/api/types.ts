@@ -161,6 +161,7 @@ export interface Capabilities {
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
+  fabricServerPrepare?: boolean;
   componentUpdates?: true;
   packReuse?: true;
   marketplace?: boolean;
@@ -390,6 +391,15 @@ export interface StartupEligibilityCheck {
   code: string;
   ok: boolean;
   reasonCode?: string | null;
+}
+
+export interface FabricServerPlan {
+  gameVersion: string;
+  receiptId: string;
+  sha1: string;
+  size: number;
+  ready: boolean;
+  fingerprint: string;
 }
 
 export interface StartupReceipt {

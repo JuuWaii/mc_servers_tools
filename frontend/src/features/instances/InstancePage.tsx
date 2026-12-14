@@ -5,6 +5,7 @@ import { javaRebindMessage } from "../library/javaRebind";
 import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
+import { FabricServer, fabricReceipt } from "./FabricServer";
 import { PrepareRepair } from "./PrepareRepair";
 import { ExitAdvice } from "./ExitAdvice";
 import { repairFor, useStartupCheck, type Repair, type Repairs } from "./useStartupCheck";
@@ -180,6 +181,7 @@ export function InstancePage({
   const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
   const rebind = javaRebindMessage(instance.javaBinding, check.loading ? undefined : check.data?.checks);
   const operate = canOperate(meta);
+  const fabric = !restoreBlocked && !check.error && operate && fabricReceipt(instance, meta, check.data);
   const running = instance.state === "running";
   const launchable = instance.state === "stopped" || instance.state === "crashed";
   const refresh = () => { reload(); void check.refresh(); };
@@ -290,6 +292,8 @@ export function InstancePage({
             <LaunchChecklist instance={instance} meta={meta} repairs={repairs}
               check={{ ...check, refresh: () => { focusPreparation(); return check.refresh(); } }}
               onReview={() => { focusPreparation(); reviewStart.current?.(); }} />
+            {fabric && <FabricServer key={[instance.id, fabric.id, fabric.fingerprint].join(":")} api={api}
+              instanceId={instance.id} receipt={fabric} onTask={task => setTaskRevision(task.id + task.state)} />}
           </div>}
           {running && meta && <ConnectionLine key={`port-${instance.id}-${instance.isolation.pid}-${instance.port}`} api={api} logs={repairs.logs} instance={instance} meta={meta}
             copy={text => void copy(text, "本机连接地址")} />}

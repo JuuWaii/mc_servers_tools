@@ -18,6 +18,7 @@ const TASKS: Record<string, { name: string; success: string }> = {
   "instance.clone": { name: "克隆实例", success: "副本已创建" },
   "runtime.provision": { name: "配置 Java", success: "此实例的 Java 绑定已保存" },
   "sources.core": { name: "安装核心", success: "服务端核心已安装" },
+  "core.fabric.prepare": { name: "预下载 Fabric 所需的原版包", success: "原版服务端已校验并就位" },
   "core.install": { name: "安装核心", success: "服务端核心已安装" },
   "core.installer.download": { name: "下载核心安装器", success: "核心安装器已下载" },
   "core.installer.install": { name: "运行核心安装器", success: "服务端核心已安装" },

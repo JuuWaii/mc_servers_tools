@@ -16,6 +16,7 @@ const date = new Intl.DateTimeFormat("zh-CN", {
 const instances = { name: "去实例列表", href: routeToHash({ kind: "instances" }) };
 const cores = { name: "去核心库", href: routeToHash({ kind: "library", section: "cores" }) };
 const destinations = new Map([
+  ["core.fabric.prepare", { kind: "Fabric 原版服务端", ...instances }],
   ["core.install", { kind: "实例核心", ...instances }],
   ["core.library.download", { kind: "服务端核心", ...cores }],
   ["core.installer.install", { kind: "实例加载器", ...instances }],
