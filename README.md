@@ -57,7 +57,7 @@
 | --- | --- |
 | 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。可[克隆实例](docs/INSTANCE_CLONE.md)、[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
 | 一起开几台服 | 在「实例概览 → [内存预演](docs/USER_GUIDE.md#多服内存预演)」排好开服顺序，看看哪台还差多少内存，比较均衡分配建议。 |
-| 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)调整顺序、[分段续传](docs/DOWNLOADS.md#哪些文件会分段)，按开服状态或[每天的固定时段](docs/DOWNLOADS.md#每天定时限速)限速。遇到限流会[让其他文件先下载](docs/DOWNLOADS.md#等待重连时会发生什么)。 |
+| 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)调整顺序、[分段续传](docs/DOWNLOADS.md#哪些文件会分段)。[四连接](docs/DOWNLOADS.md#加快整合包的首次导入)可并行下载小模组和加载器依赖，开服后或[每天固定时段](docs/DOWNLOADS.md#每天定时限速)可自动限速。 |
 | 下载快结束时变慢 | 大文件可以用 1、2 或 4 个连接。空闲连接会分担剩余工作，速度持续过低时会[尝试重连](docs/DOWNLOADS.md#下载快结束时突然变慢)。导入整合包支持[并行下载](docs/DOWNLOADS.md#加快整合包的首次导入)和[复用已校验的小文件](docs/DOWNLOADS.md#再次导入整合包时复用小文件)。 |
 | Fabric 第一次启动慢 | 在「启动实例」或概览里[预下载原版服务端](docs/USER_GUIDE.md#加速-fabric-首次启动)。下载中心支持暂停和续传。遇到下载超时，按[异常退出提示](docs/USER_GUIDE.md#fabric-下载原版服务端时超时)恢复。 |
 | 开服前检查模组 | 在 Fabric 实例的「组件」里[检查前置依赖和版本](docs/USER_GUIDE.md#开服前检查-fabric-模组)，缺少前置时可把 ID 带到安装窗口。 |
