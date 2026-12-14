@@ -254,6 +254,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
 | GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
 | POST | `/api/v1/instances/{id}/components/plugin-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查服务端插件](#服务端插件检查) |
+| POST | `/api/v1/instances/{id}/components/forge-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Forge 与 NeoForge 模组](#forge-与-neoforge-模组检查) |
 | POST | `/api/v1/instances/{id}/components/fabric-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Fabric 模组](#fabric-模组检查) |
 | POST | `/api/v1/instances/{id}/components/check-updates` | read + operate + 实例 ACL | 用户主动[检查已安装组件更新](#检查已安装组件更新)，允许实例运行中检查 |
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
@@ -321,6 +322,27 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 - `missing` 表示必需的前置未找到，`duplicate` 表示声明名称重复，`cycle` 表示参与加载顺序循环，`folia` 表示未声明支持 Folia，`uncertain` 表示无法核实。只有名称通过校验时才会提供 `plugin` 或 `dependency`。响应不含文件路径、插件代码或配置内容。
 - 共享组件检查线程，同一时间只检查一个实例，最久 8 秒。最多遍历 4,096 个顶层目录项，检查 512 个候选文件，最多返回 100 项并用 `issuesTotal` 给出本次发现的总数。跳过文件、超出扫描范围或有不确定项时 `incomplete` 为真，没有报告问题也不能据此推断兼容。
 - 运行中、停止或崩溃状态可检查。权限和实例访问范围在检查前后重新确认。目标不合适、实例繁忙或检查期间变化时返回 409，已有检查时返回 429，超时或无法完成时返回 503。检查不拦截启动。
+
+#### Forge 与 NeoForge 模组检查
+
+`capabilities.forgeAudit === true` 时，Forge 和 NeoForge 实例可用 `POST /api/v1/instances/{id}/components/forge-audit`。服务端按实例选择加载器，只接受空对象 `{}`，权限、时限和实例变化处理与[插件检查](#服务端插件检查)一致。后台不会自动安装文件或请求模组源。
+
+```json
+{
+  "audit": {
+    "scanned": 1, "recognized": 1, "skipped": 0, "declared": 1,
+    "incomplete": true, "issuesTotal": 2,
+    "issues": [
+      { "kind": "missing", "modId": "waystones", "dependency": "balm", "required": "[21.0.59,)" },
+      { "kind": "uncertain", "modId": "waystones", "dependency": "neoforge" }
+    ]
+  }
+}
+```
+
+- 示例来自 NeoForge 1.21.1 的隔离实例。前三个计数按 JAR 文件统计，`declared` 统计识别的模组条目。只读对应加载器的顶层声明，必要时从清单读取版本。原始 TOML、配置和本地路径不会包含在检查结果中。
+- 按 [Forge 的依赖字段](https://docs.minecraftforge.net/en/latest/gettingstarted/modfiles/)或 [NeoForge 的依赖类型](https://docs.neoforged.net/docs/1.21.4/gettingstarted/modfiles/)处理服务端相关要求。只在明确需要时报告 `missing`。其他类型包括 `duplicate`、`version`、`breaks`、`cycle`、`uncertain`。客户端专用或缺失的可选项不会报告为必需前置。
+- `required` 和 `found` 为可选的范围及实际版本。只比较可确定的数字版本和受支持的 [Maven 版本范围](https://maven.apache.org/pom.html#dependency-version-requirement-specification)。加载器未知、预览后缀、嵌套供应者或未识别的文件可能使结论不完整。遇到 `incomplete` 应保留提示。检查最多返回 100 项，筛选与复制限于已返回的项目。
 
 #### Fabric 模组检查
 
