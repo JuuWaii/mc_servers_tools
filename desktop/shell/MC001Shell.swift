@@ -2705,17 +2705,33 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             Task { @MainActor in
                 let instance = UUID(uuidString: expected)
                 let target = instance.map(IslandDestination.instance) ?? .downloads
-                let ready = try? await webView.callAsyncJavaScript("""
-                    for (let n = 0; n < 130; n++) {
+                // WebKit throttles JS timers in an occluded window. Check on
+                // the native clock without changing document visibility.
+                var state = "pending"
+                let until = ProcessInfo.processInfo.systemUptime + 18
+                while self.webView === webView && ProcessInfo.processInfo.systemUptime < until {
+                    let value = try? await webView.callAsyncJavaScript("""
+                        if (location.hash !== route) return "route";
                         const title = document.getElementById(heading);
-                        if (location.hash === route && title?.textContent.trim()) return true;
-                        await new Promise(r => setTimeout(r, 100));
-                    }
-                    return false;
-                    """, arguments: ["route": target.fragment, "heading": instance == nil ? "transfers-title" : "instance-title"],
-                    in: nil, contentWorld: .page)
-                let ok = ready as? Bool == true && self.webView === webView
-                emit(["stage": "island-destination", "ok": ok])
+                        if (title?.textContent.trim()) return "rendered";
+                        if (instance && document.hidden &&
+                            document.querySelector('#main-content [role=status][aria-label="正在加载实例详情"]')) {
+                            // Instance reads intentionally pause while hidden.
+                            // Verify the authenticated destination independently.
+                            const response = await fetch("/api/v1/instances/" + instance, {cache:"no-store"});
+                            if (response.ok && (await response.json()).instance?.id === instance &&
+                                location.hash === route && document.hidden) return "deferred";
+                        }
+                        return document.hidden ? "hidden" : "pending";
+                        """, arguments: ["route": target.fragment, "heading": instance == nil ? "transfers-title" : "instance-title",
+                                         "instance": instance?.uuidString.lowercased() ?? ""],
+                        in: nil, contentWorld: .page)
+                    state = value as? String ?? "failed"
+                    if state == "rendered" || state == "deferred" { break }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+                let ok = (state == "rendered" || state == "deferred") && self.webView === webView
+                emit(["stage": "island-destination", "ok": ok, "view": state])
                 self.finish(code: ok ? 0 : 18)
             }
             return
