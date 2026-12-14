@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { crc32 } from 'node:zlib';
+import { createTokenStore } from '../auth/token.js';
+import { listEntries, readEntryBuffer } from '../imports/zip.mjs';
+import { clientArchive } from '../runtime/client-pack/archive.js';
+import { playerKit } from '../runtime/client-pack/kit.js';
+import { createApp } from '../server/app.js';
+
+const sha = (data, format = 'hex') => createHash('sha256').update(data).digest(format);
+const htmlName = 'BlockIsle-Check.html';
+const owner = '11'.repeat(32);
+function checkerPage(script = 'const literal = "<script>";') {
+  const style = 'div{color:black}';
+  const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; " +
+    "object-src 'none'; frame-src 'none'; worker-src 'none'; img-src data:; " +
+    "script-src 'sha256-" + sha(script, 'base64') + "'; style-src 'sha256-" + sha(style, 'base64') + "'";
+  return Buffer.from([
+    '<!doctype html>',
+    '<html lang="zh-CN"><head>',
+    '<meta charset="utf-8">',
+    '<meta http-equiv="Content-Security-Policy" content="' + policy + '">',
+    '<meta name="referrer" content="no-referrer">',
+    '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="color-scheme" content="light dark">',
+    '<title>离线核对玩家模组 · 方屿 BlockIsle</title>',
+    '<link rel="icon" type="image/png" href="data:image/png;base64,QUJD">',
+    '<style>' + style + '</style>',
+    '</head><body><div id="root">检查页</div>',
+    '<details class="offline-licenses"><summary>第三方软件许可</summary><pre>许可证</pre></details>',
+    '<script>' + script + '</script>',
+    '</body></html>',
+    '',
+  ].join('\n'));
+}
+const checker = checkerPage();
+
+async function fixture(t, beforeStart) {
+  const base = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'player-kit-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const frontend = join(base, 'frontend');
+  const dist = join(frontend, 'dist');
+  const file = join(dist, htmlName);
+  const dataDir = join(base, 'data');
+  const id = randomUUID();
+  const rootDir = join(dataDir, 'instances', id);
+  const instance = { id, rootDir, name: 'PRIVATE-INSTANCE', mcVersion: '1.21.4', core: 'vanilla' };
+  fs.mkdirSync(rootDir, { recursive: true });
+  fs.writeFileSync(join(rootDir, 'server.properties'), 'server-ip=private.invalid\nrcon.password=PRIVATE-SECRET\n');
+  fs.writeFileSync(join(rootDir, htmlName), 'PRIVATE-INSTANCE-CHECKER');
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(join(dist, 'index.html'), '<html>PRIVATE-CONSOLE</html>');
+  fs.writeFileSync(file, checker);
+  beforeStart?.({ base, dist, file, frontend });
+  const viewer = '22'.repeat(32), other = '33'.repeat(32), noRead = '44'.repeat(32);
+  const tokenStore = createTokenStore([
+    { token: owner, scopes: ['read', 'operate'], instanceIds: [id] },
+    { token: viewer, scopes: ['read'] }, { token: other, instanceIds: [randomUUID()] },
+    { token: noRead, scopes: ['operate'], instanceIds: [id] },
+  ]);
+  const { server } = createApp({
+    staticDir: dist,
+    config: { dataDir, port: 0, limits: { maxBodyBytes: 4096, authFailuresPerMinute: 50 } },
+    services: { instances: { get: key => key === id ? instance : null } }, tokenStore,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const api = 'http://127.0.0.1:' + server.address().port + '/api/v1/';
+  const url = api + 'instances/' + id + '/client-pack';
+  const get = (suffix = '/kit', token = owner, headers = {}, method = 'GET') => fetch(url + suffix, {
+    method, headers: { authorization: 'Bearer ' + token, ...headers },
+  });
+  const meta = async () => (await (await fetch(api + 'meta', { headers: { authorization: 'Bearer ' + owner } })).json()).capabilities;
+  return { base, dist, file, frontend, dataDir, instance, id, url, get, tokenStore, meta, viewer, other, noRead };
+}
+
+async function entries(base, zip, versionId) {
+  const name = 'BlockIsle-client-' + versionId.slice(0, 12) + '.mrpack';
+  const path = join(base, 'result.zip');
+  fs.writeFileSync(path, zip);
+  const { entries: list, blockers } = await listEntries(path);
+  assert.deepEqual(blockers, []);
+  assert.deepEqual(list.map(row => row.path), ['README.txt', name, htmlName, 'SHA256SUMS']);
+  const data = [];
+  for (const { entry } of list) {
+    assert.equal(entry.compressionMethod, 0);
+    assert.equal(entry.generalPurposeBitFlag, 0);
+    assert.equal(entry.compressedSize, entry.uncompressedSize);
+    const bytes = await readEntryBuffer(path, entry.fileName);
+    assert.equal(crc32(bytes), entry.crc32);
+    data.push(bytes);
+  }
+  const [readme, mrpack, html, sums] = data;
+  const expected = list.slice(0, 3).map(({ path }, i) => sha(data[i]) + '  ' + path + '\n').join('');
+  assert.equal(sums.toString(), expected);
+  assert.equal(readme.toString('utf8').includes('\ufffd'), false);
+  return { readme: readme.toString('utf8'), name, mrpack, html };
+}
+
+test('kit has the reviewed version, exactly four stored files, correct hashes and no instance details', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.meta()).clientPackKit, true);
+  const preview = await (await f.get('')).json();
+  const etag = '"' + preview.versionId + '"';
+  const original = await f.get('/download', owner, { 'if-match': etag });
+  assert.equal(original.status, 200);
+  const bytes = Buffer.from(await original.arrayBuffer());
+  // Golden value captured with the pre-kit archive writer on 9cf7ea5.
+  assert.equal(sha(bytes), 'a6097516604f64ef8678efc6f01fa0a2d8e998dbd84399c720237e865236a538');
+  const response = await f.get('/kit', owner, { 'if-match': etag });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/zip');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('etag'), original.headers.get('etag'));
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="blockisle-kit-' + f.id + '.zip"');
+  const zip = Buffer.from(await response.arrayBuffer());
+  assert.equal(Number(response.headers.get('content-length')), zip.length);
+  assert.ok(zip.length < 8 * 1024 ** 2);
+  assert.equal(sha(zip), response.headers.get('x-blockisle-sha256'));
+  assert.equal(sha(Buffer.from(await (await f.get()).arrayBuffer())), sha(zip));
+  for (const text of [f.id, owner, f.base, 'PRIVATE', 'private.invalid', 'server.properties']) {
+    assert.ok(!zip.includes(text));
+  }
+  const { name, readme, mrpack, html } = await entries(f.base, zip, preview.versionId);
+  assert.deepEqual(mrpack, bytes);
+  assert.deepEqual(html, checker);
+  for (const text of [name, htmlName, '1.21.4', '原版', '必需模组 0 个，可选模组 0 个', '解压', '正版账号',
+    '联网下载', 'SHA256SUMS', '不能证明来源', '地址请另向服主索取']) assert.ok(readme.includes(text), text);
+});
+
+test('kit reads no instance, mod title or upstream version text into the guide', async t => {
+  const f = await fixture(t);
+  const dependencies = { minecraft: '1.21.4', 'fabric-loader': '0.16.10' };
+  const mods = ['required', 'optional', 'required'].map(client => ({ client, title: 'PRIVATE', number: '<img src=x>' }));
+  const files = mods.map(({ client }, n) => ({
+    path: 'mods/Project' + n + '-Version' + n + '.jar',
+    hashes: { sha1: '1'.repeat(40), sha512: '2'.repeat(128) },
+    env: { client, server: 'optional' },
+    downloads: ['https://cdn.modrinth.com/data/Project' + n + '/versions/Version' + n + '/public.jar'],
+    fileSize: 42,
+  }));
+  const { versionId, archive } = clientArchive(dependencies, files);
+  const preview = { ready: true, versionId, dependencies, mods };
+  const kit = playerKit(preview, archive, checker);
+  const { readme, mrpack } = await entries(f.base, kit, versionId);
+  assert.deepEqual(mrpack, archive);
+  assert.ok(!kit.includes('PRIVATE'));
+  assert.match(readme, /Fabric Loader 0\.16\.10/);
+  assert.match(readme, /必需模组 2 个，可选模组 1 个/);
+  assert.doesNotMatch(readme, /PRIVATE|<img/);
+  for (const input of [{ versionId: '../escape' }, { dependencies: { minecraft: '1.21.4\nserver-ip' } },
+    { dependencies: { ...dependencies, 'fabric-loader': '0.16.10+PRIVATE' } },
+    { dependencies: { ...dependencies, forge: '54.0.1' } }, { mods: [{ client: 'unknown' }] }]) {
+    assert.throws(() => playerKit({ ...preview, ...input }, archive, checker), { code: 'CONFLICT' });
+  }
+  assert.throws(() => playerKit(preview, Buffer.alloc(8 * 1024 ** 2), checker), { code: 'PAYLOAD_TOO_LARGE' });
+});
+
+test('kit uses the management API only, the exact URL and a current quoted If-Match', async t => {
+  const f = await fixture(t);
+  assert.equal((await fetch(f.url + '/kit')).status, 401);
+  for (const token of [f.viewer, f.other, f.noRead]) assert.equal((await f.get('/kit', token)).status, 403);
+  for (const suffix of ['/kit/', '/kit?path=test', '/kit?version=1.21.4', '//kit']) {
+    assert.equal((await f.get(suffix)).status, 400);
+  }
+  assert.equal((await f.get('/kit/download')).status, 404);
+  for (const method of ['HEAD', 'POST', 'PUT', 'DELETE']) assert.equal((await f.get('/kit', owner, {}, method)).status, 405);
+  const req = request(f.url + '/kit', { method: 'GET', headers: {
+    authorization: 'Bearer ' + owner, 'content-length': 2,
+  } });
+  req.end('{}');
+  const [res] = await once(req, 'response');
+  res.resume();
+  assert.equal(res.statusCode, 400);
+  const { versionId } = await (await f.get('')).json();
+  const tag = '"' + versionId + '"';
+  for (const invalid of [versionId, 'W/' + tag, '*', tag + ', ' + tag]) {
+    assert.equal((await f.get('/kit', owner, { 'if-match': invalid })).status, 409);
+  }
+  f.instance.mcVersion = '1.20.1';
+  const stale = await f.get('/kit', owner, { 'if-match': tag });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error.details.code, 'CHANGED');
+  f.instance.core = 'fabric';
+  assert.equal((await f.get()).status, 409);
+  assert.equal((await f.get('/download')).status, 409);
+});
+
+test('revocation, a narrower scope or a different session after the inventory check prevents delivery', async t => {
+  const f = await fixture(t);
+  const verify = f.tokenStore.verify;
+  for (const [override, status] of [[null, 401], [{ scopes: ['read'] }, 403], [{ instanceIds: [] }, 403],
+    [{ sessionId: 'another-session' }, 403]]) {
+    let calls = 0;
+    f.tokenStore.verify = header => ++calls === 1 ? verify(header) : override && { ...verify(header), ...override };
+    const response = await f.get();
+    assert.equal(response.status, status);
+    assert.equal(response.headers.has('content-disposition'), false);
+    assert.equal(calls, 2);
+  }
+});
+
+async function unavailable(f) {
+  const res = await f.get();
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.has('content-disposition'), false);
+  assert.equal(res.headers.has('x-blockisle-sha256'), false);
+  const { error } = await res.json();
+  assert.equal(error.code, 'CLIENT_PACK_KIT_UNAVAILABLE');
+  assert.ok(!JSON.stringify(error).includes(f.base));
+  assert.doesNotMatch(JSON.stringify(error), /PRIVATE/);
+  assert.equal((await f.get('/download')).status, 200);
+}
+
+test('absent, oversized, linked or incomplete static assets fail closed without breaking the old download', async t => {
+  for (const [label, alter] of [
+    ['missing', ({ file }) => fs.unlinkSync(file)],
+    ['empty', ({ file }) => fs.truncateSync(file, 0)],
+    ['no console', ({ dist }) => fs.unlinkSync(join(dist, 'index.html'))],
+    ['over 1 MiB', ({ file }) => fs.truncateSync(file, 1024 ** 2 + 1)],
+    ['hard link', ({ base, file }) => fs.linkSync(file, join(base, 'linked'))],
+    ...['file', 'frontend', 'dist'].map(key => ['symlink to ' + key, paths => {
+      const original = paths[key];
+      fs.renameSync(original, original + '.moved');
+      fs.symlinkSync(original + '.moved', original);
+    }]),
+  ]) {
+    await t.test(label, async t => {
+      const f = await fixture(t, alter);
+      assert.equal((await f.meta()).clientPackKit, undefined);
+      await unavailable(f);
+    });
+  }
+});
+
+test('truncated, corrupted or unrelated HTML is not sent as the offline checker', async t => {
+  for (const [from, to] of [
+    ['</body></html>', ''], ['color:black', 'color:white'], ['const literal', 'const changed'],
+    ["connect-src 'none'", 'connect-src *'], ['</head>', '<img src="https://private.invalid"></head>'],
+    ['<details class="offline-licenses">', '<details>'],
+  ]) {
+    const f = await fixture(t, ({ file }) => fs.writeFileSync(file, checker.toString().replace(from, to)));
+    await unavailable(f);
+  }
+  const networked = await fixture(t, ({ file }) => fs.writeFileSync(file, checkerPage('fetch("/api/v1/meta")')));
+  await unavailable(networked);
+});
+
+test('replacement of a pinned file or parent while reviewing the pack prevents the response', async t => {
+  for (const key of ['file', 'dist', 'frontend']) {
+    const f = await fixture(t);
+    const verify = f.tokenStore.verify;
+    let calls = 0;
+    f.tokenStore.verify = header => {
+      if (++calls === 2) {
+        fs.renameSync(f[key], f[key] + '.old');
+        fs.cpSync(f[key] + '.old', f[key], { recursive: true });
+      }
+      return verify(header);
+    };
+    await unavailable(f);
+    assert.deepEqual(fs.readFileSync(f.file), checker);
+  }
+});
+
+test('the descriptor must keep its identity and size through short reads and concurrent truncation', async t => {
+  const f = await fixture(t);
+  let truncate = false;
+  const read = fs.readSync;
+  t.mock.method(fs, 'readSync', (fd, buffer, offset, length, position) => {
+    if (buffer.length !== checker.length) return read(fd, buffer, offset, length, position);
+    const count = read(fd, buffer, offset, Math.min(length, 100), position);
+    if (truncate && position === 0) fs.truncateSync(f.file, count);
+    return count;
+  });
+  assert.equal((await f.get()).status, 200);
+  truncate = true;
+  await unavailable(f);
+});

@@ -1,0 +1,46 @@
+import { createHash } from 'node:crypto';
+import { ERRORS } from '../../core/errors.js';
+import { storedArchive } from './archive.js';
+
+const loaders = { 'fabric-loader': 'Fabric Loader', forge: 'Forge', neoforge: 'NeoForge' };
+const changed = () => ERRORS.CONFLICT('客户端包信息无法核对，请重新检查。', { code: 'CHANGED' });
+
+// Only the already reviewed archive, numeric versions and aggregate counts
+// cross the boundary. Never interpolate instance names or upstream mod text.
+export function playerKit(preview, archive, checker) {
+  const { versionId, dependencies, mods } = preview;
+  if (!preview.ready || typeof versionId !== 'string' || !/^[0-9a-f]{64}$/.test(versionId) ||
+      !Buffer.isBuffer(archive) || !archive.length || !Buffer.isBuffer(checker) || !checker.length ||
+      !dependencies || typeof dependencies.minecraft !== 'string' ||
+      !/^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/.test(dependencies.minecraft) ||
+      !Array.isArray(mods) || mods.length > 512) throw changed();
+  const keys = Object.keys(dependencies).filter(key => key !== 'minecraft');
+  let loader = '使用原版客户端，无需安装模组加载器';
+  if (keys.length) {
+    const key = keys[0];
+    const version = dependencies[key];
+    if (keys.length !== 1 || !Object.hasOwn(loaders, key) || typeof version !== 'string' ||
+        !/^\d{1,4}(?:\.\d{1,5}){1,4}(?:-(?:alpha|beta|rc)\d*)?$/.test(version) || version.length > 40) throw changed();
+    loader = '加载器 ' + loaders[key] + ' ' + version;
+  }
+  if (mods.some(mod => !['required', 'optional'].includes(mod.client))) throw changed();
+  const required = mods.filter(mod => mod.client === 'required').length;
+  const name = 'BlockIsle-client-' + versionId.slice(0, 12) + '.mrpack';
+  const readme = [
+    '方屿 BlockIsle · 玩家安装指南',
+    '',
+    'Minecraft Java 版 ' + dependencies.minecraft + ' · ' + loader,
+    '必需模组 ' + required + ' 个，可选模组 ' + (mods.length - required) + ' 个。',
+    '',
+    '1. 先向服主确认来源，再解压整个 ZIP。用 SHA-256 校验工具逐项比对 SHA256SUMS 中的文件摘要。校验一致只能说明文件与清单相符，不能证明来源可信。',
+    '2. 从官方渠道获取支持 .mrpack 的正版启动器，用已购买 Minecraft Java 版的正版账号登录。新建独立的游戏实例，只导入 ' + name + '，不要导入整个 ZIP。',
+    '3. 启动器会按清单联网下载所需文件。核对游戏版本和加载器，保留必需模组，可选模组按需安装。',
+    '4. 如需核对模组，用浏览器打开 BlockIsle-Check.html，先选择解压出的 .mrpack，再选择游戏实例 mods 文件夹中已启用的 .jar 文件。核对在本机完成。',
+    '5. 启动游戏，在多人游戏中加入服务器。连接地址请另向服主索取。',
+    '',
+  ].join('\n');
+  const entries = [['README.txt', Buffer.from(readme)], [name, archive], ['BlockIsle-Check.html', checker]];
+  const checksums = entries.map(([file, data]) => createHash('sha256').update(data).digest('hex') + '  ' + file + '\n');
+  entries.push(['SHA256SUMS', Buffer.from(checksums.join(''))]);
+  return storedArchive(entries, 8 * 1024 ** 2);
+}

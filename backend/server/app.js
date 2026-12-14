@@ -3,6 +3,7 @@
 // failure rate limiting, per-session instance ACL and bounded SSE are baseline.
 import { createHash } from 'node:crypto';
 import { staticEncoding } from './static-encoding.js';
+import { pinKitChecker, checkKitBuild, kitCheckerBytes } from './kit-checker.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,16 +44,17 @@ const MIME = {
   '.map': 'application/json; charset=utf-8',
 };
 
-export function createApp({ config, bus, services, tokenStore, logger = console }) {
+export function createApp({ config, bus, services, tokenStore, logger = console, staticDir = STATIC_DIR }) {
   const limits = config.limits;
   if (limits === null || typeof limits !== 'object' || Array.isArray(limits)) {
     throw new TypeError('HTTP app requires a limits configuration object');
   }
   const state = { port: config.port || null };
   const { instances } = services;
-  const staticIndex = path.join(STATIC_DIR, 'index.html');
+  const staticIndex = path.join(staticDir, 'index.html');
   const hasAiRoutes = fs.existsSync(fileURLToPath(new URL('../ai/routes.mjs', import.meta.url)));
   const hasStatic = fs.existsSync(staticIndex);
+  const kitChecker = hasStatic ? pinKitChecker(staticDir) : null;
   const authFailures = new Map();
   let coreVersions;
   let fabricServer;
@@ -187,7 +189,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     }
 
     if (hasStatic && (url.pathname === '/app' || url.pathname.startsWith('/app/'))) {
-      return serveStatic(req, res, url);
+      return serveStatic(req, res, url, staticDir);
     }
 
     if (!url.pathname.startsWith('/api/v1/')) throw ERRORS.NOT_FOUND('未知资源');
@@ -224,6 +226,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (req.method === 'GET' && url.pathname === '/api/v1/meta') {
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
+      if (kitChecker) meta.capabilities.clientPackKit = true;
       meta.capabilities.instances.create = session.instanceIds === null && tokenStore.hasScope(session, 'operate');
       const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
@@ -534,13 +537,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireInstanceAccess(session, instanceId);
       if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
       const download = parts.length === 6 && parts[5] === 'download';
-      if ((!download && parts.length !== 5) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
+      const kit = parts.length === 6 && parts[5] === 'kit';
+      if ((!download && !kit && parts.length !== 5) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
         throw ERRORS.NOT_FOUND('未知客户端包');
+      }
+      if (kit) {
+        if (req.url !== '/api/v1/instances/' + instanceId + '/client-pack/kit' ||
+            req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
+          throw ERRORS.BAD_REQUEST('下载玩家安装包时请勿附加参数或请求正文。');
+        }
+        checkKitBuild(kitChecker);
       }
       const abort = new AbortController();
       const disconnect = () => abort.abort();
       res.once('close', disconnect);
       const prepare = await loadClientPacks();
+      const buildKit = kit ? (await import('../runtime/client-pack/kit.js')).playerKit : null;
       const { preview, archive } = await prepare(instanceId, abort.signal);
       res.off('close', disconnect);
       if (res.destroyed) return;
@@ -548,19 +560,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
       requireScope(current, 'read');
       requireScope(current, 'operate');
       requireInstanceAccess(current, instanceId);
-      if (!download) return sendJson(res, 200, preview, requestId);
+      if (kit && current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
+      if (!download && !kit) return sendJson(res, 200, preview, requestId);
       if (!preview.ready) throw ERRORS.CONFLICT(preview.message, { code: preview.code });
       const etag = '"' + preview.versionId + '"';
       if (req.headers['if-match'] !== undefined && req.headers['if-match'] !== etag) {
         throw ERRORS.CONFLICT('客户端包已变更，请重新检查。', { code: 'CHANGED' });
       }
+      const payload = kit ? buildKit(preview, archive, kitCheckerBytes(kitChecker)) : archive;
+      const filename = kit ? 'blockisle-kit-' + instanceId + '.zip' : 'blockisle-' + instanceId + '.mrpack';
       res.writeHead(200, {
-        ...securityHeaderValues(), 'content-type': 'application/zip', 'content-length': archive.length,
-        'content-disposition': 'attachment; filename="blockisle-' + instanceId + '.mrpack"',
-        'x-blockisle-sha256': createHash('sha256').update(archive).digest('hex'),
+        ...securityHeaderValues(), 'content-type': 'application/zip', 'content-length': payload.length,
+        'content-disposition': 'attachment; filename="' + filename + '"',
+        'x-blockisle-sha256': createHash('sha256').update(payload).digest('hex'),
         'cache-control': 'no-store', etag, 'x-request-id': requestId,
       });
-      return res.end(archive);
+      return res.end(payload);
     }
 
     if (parts.length === 5 && parts[4] === 'preflight') {
@@ -1708,29 +1723,29 @@ async function readJson(req, maxBytes, requireBody = false) {
   }
 }
 
-function serveStatic(req, res, url) {
+function serveStatic(req, res, url, staticDir) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw ERRORS.METHOD_NOT_ALLOWED();
   let relative = decodeURIComponent(url.pathname.slice('/app'.length));
   if (!relative || relative === '/') relative = '/index.html';
   let file;
   try {
-    file = resolveInside(STATIC_DIR, relative.replace(/^\/+/, ''));
+    file = resolveInside(staticDir, relative.replace(/^\/+/, ''));
   } catch {
     throw ERRORS.PATH_ESCAPE({ path: relative });
   }
-  const key = path.relative(STATIC_DIR, file).split(path.sep).join('/');
+  const key = path.relative(staticDir, file).split(path.sep).join('/');
   if (/^encoded(?:\/|$)/i.test(key) || /\.gz$/i.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
   if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
   if (!fs.existsSync(file)) {
     // SPA fallback for client-side routes (never for asset-like paths).
     if (path.extname(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
-    file = path.join(STATIC_DIR, 'index.html');
+    file = path.join(staticDir, 'index.html');
   }
   const ext = path.extname(file).toLowerCase();
   const immutable = ext !== '.html' && (key.startsWith('assets/') || /-[A-Za-z0-9_-]{8,}\./.test(path.basename(file)));
   if (/^assets\/[\w.-]+\.(?:js|css)$/.test(key) && (ext === '.js' || ext === '.css')) {
     res.setHeader('vary', 'Accept-Encoding, Origin');
-    const compressed = resolveInside(STATIC_DIR, 'encoded/' + key + '.gz');
+    const compressed = resolveInside(staticDir, 'encoded/' + key + '.gz');
     const available = fs.statSync(compressed, { throwIfNoEntry: false })?.isFile() === true;
     const encoding = staticEncoding(req.headers['accept-encoding'], available);
     if (encoding === null) {
