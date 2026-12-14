@@ -40,13 +40,13 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 function display(fetchImpl: typeof fetch, initial = ids, list = all) {
   const api = new ConsoleClient({ fetchImpl, tokenProvider: () => "preview-test" });
   const reload = vi.fn();
-  function Planner({ items }: { items: InstanceSummary[] }) {
+  function Planner({ items, refreshing = false }: { items: InstanceSummary[]; refreshing?: boolean }) {
     const [selection, select] = useState<string[] | null>(initial);
     return selection && <MemoryPlanner api={api} selection={selection} select={select} items={items}
-      reload={reload} refreshing={false} />;
+      reload={reload} refreshing={refreshing} />;
   }
   const ui = render(<Planner items={list} />);
-  return { ...ui, update: (items: InstanceSummary[]) => ui.rerender(<Planner items={items} />),
+  return { ...ui, update: (items: InstanceSummary[], refreshing = false) => ui.rerender(<Planner items={items} refreshing={refreshing} />),
     user: userEvent.setup(), reload };
 }
 
@@ -119,6 +119,29 @@ function pending() {
   const finish = () => act(async () => { resolve(new Response(JSON.stringify(result()))); });
   return { fetcher, finish, signal: () => fetcher.mock.calls[0]![1]!.signal! };
 }
+
+it.each([false, true])("keeps Enter available during background refresh and checks the new revision (changed %s)", async changed => {
+  const request = pending();
+  const { user, update } = display(request.fetcher);
+  const trigger = button("预演内存");
+  trigger.focus();
+  update([...all], true);
+  expect(button("刷新列表")).toBeDisabled();
+  expect(trigger).toHaveFocus();
+  expect(trigger).toBeEnabled();
+  await user.keyboard("{Enter}");
+  expect(request.fetcher).toHaveBeenCalledTimes(1);
+  update(changed ? all.map(item => ({ ...item, updatedAtMs: 2 })) : [...all]);
+  expect(request.signal().aborted).toBe(changed);
+  await request.finish();
+  if (changed) {
+    expect(screen.queryByLabelText("预演结果")).toBeNull();
+    expect(screen.getByText(/实例信息已变化/)).toBeVisible();
+  } else {
+    expect(screen.getByText("1 台符合当前预算，1 台不足")).toBeVisible();
+  }
+  expect(request.fetcher).toHaveBeenCalledTimes(1);
+});
 
 it("cancels a pending sample when order changes and ignores late replies", async () => {
   const request = pending();

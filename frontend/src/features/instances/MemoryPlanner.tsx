@@ -50,9 +50,11 @@ export function MemoryPlanner({ api, items, selection, select, reload, refreshin
   const removable = matches.every(it => selection.includes(it.id));
   const eligible = matches.filter(item => !selection.includes(item.id));
   const room = MAX_SERVERS - chosen.length;
-  const signature = useMemo(() => JSON.stringify([selection, items.map(it => [
+  const revision = useMemo(() => JSON.stringify(items.map(it => [
     it.id, it.name, it.state, label(it), it.updatedAtMs, it.javaBindingId, it.isolation?.pid,
-  ])]), [selection, items]);
+  ])), [items]);
+  const previousRevision = useRef(revision);
+  const order = JSON.stringify(selection);
 
   useLayoutEffect(() => { heading.current?.focus(); }, []);
   useLayoutEffect(() => {
@@ -63,12 +65,15 @@ export function MemoryPlanner({ api, items, selection, select, reload, refreshin
     if (selection.length !== chosen.length) {
       setNotice("已从队列移除状态变化或不再可见的实例，请核对顺序。");
       select(chosen.map(it => it.id));
+    } else if (revision !== previousRevision.current && (loading || data)) {
+      setNotice("实例信息已变化，请核对开服顺序并重新预演。");
     }
+    previousRevision.current = revision;
     return () => {
       active.current?.abort();
       active.current = null;
     };
-  }, [api, signature]);
+  }, [api, order, revision]);
 
   // The summary grows after the response. Scroll only after it has laid out,
   // and don't steal focus if someone is already editing the queue or search.
@@ -114,7 +119,9 @@ export function MemoryPlanner({ api, items, selection, select, reload, refreshin
   }
 
   async function sample() {
-    if (active.current || !chosen.length || chosen.length !== selection.length || refreshing) return;
+    // A background list refresh can coincide with Enter. The preview endpoint
+    // reads live state. A changed list or order invalidates the sample above.
+    if (active.current || !chosen.length || chosen.length !== selection.length) return;
     const current = active.current = new AbortController();
     setLoading(true);
     setNotice("");
@@ -189,7 +196,7 @@ export function MemoryPlanner({ api, items, selection, select, reload, refreshin
         <div className="mp-row" ref={controls}>
           <h2 id="mp-order-title">开服顺序 <span>{chosen.length} 台</span></h2>
           {loading ? <Button onClick={cancel}>取消预演</Button> :
-            <Button variant="primary" onClick={() => void sample()} disabled={!chosen.length || refreshing}>
+            <Button variant="primary" onClick={() => void sample()} disabled={!chosen.length}>
               <IconSliders size={16} /> {data ? "重新预演" : "预演内存"}
             </Button>}
         </div>
