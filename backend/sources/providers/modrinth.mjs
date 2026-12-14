@@ -91,13 +91,24 @@ export function pluginLoadersFor(core) {
   }
 }
 
-function componentKind(projectType, loaders) {
+const pluginTargets = new Set(["bukkit", "spigot", "paper", "purpur", "folia"]);
+const proxyTargets = new Set(["velocity", "bungeecord", "waterfall"]);
+
+function componentKind(projectType, loaders, version) {
+  // ViaVersion and similar projects ship one JAR for both Paper and proxies.
+  // A proxy tag alone cannot identify an installable server plugin. If the
+  // release contains multiple JARs, the primary one may be proxy-only.
+  if ((projectType === "mod" || projectType === "plugin") && loaders.some(l => proxyTargets.has(l))) {
+    return loaders.some(l => pluginTargets.has(l)) &&
+      loaders.every(l => pluginTargets.has(l) || proxyTargets.has(l)) &&
+      version.files.filter(f => f.filename?.toLowerCase().endsWith(".jar")).length === 1 ? "plugin" : null;
+  }
   if (projectType === "plugin" || projectType === "datapack") return projectType;
   if (projectType !== "mod") return null;
   // The v2 project category "mod" can contain version-specific Bukkit/Paper
   // distributions (including LuckPerms). Classify the selected version.
   const kinds = new Set(loaders.map((loader) => {
-    if (["bukkit", "spigot", "paper", "purpur", "folia"].includes(loader)) return "plugin";
+    if (pluginTargets.has(loader)) return "plugin";
     if (loader === "datapack") return "datapack";
     return "mod";
   }));
@@ -178,7 +189,7 @@ export function describeComponent(project, version, { side = "server", fileExten
   const versionLoaders = Array.isArray(version.loaders) ? version.loaders : [];
   return {
     source: "modrinth",
-    kind: componentKind(project.project_type, versionLoaders),
+    kind: componentKind(project.project_type, versionLoaders, version),
     project: {
       id: project.id,
       slug: project.slug,
