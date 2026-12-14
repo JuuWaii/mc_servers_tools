@@ -47,7 +47,8 @@
   font-weight: 550;
 }
 .client-pack button:hover { border-color: var(--pack-sea); }
-.client-pack button:disabled { opacity: .6; cursor: wait; }
+.client-pack button:disabled { opacity: .6; cursor: not-allowed; }
+.client-pack[aria-busy="true"] button:disabled { cursor: wait; }
 .client-pack .client-pack__download {
   color: var(--color-on-accent);
   border-color: var(--pack-sea);
@@ -102,3 +103,36 @@
 .client-pack__inventory summary { padding-block: 5px; cursor: pointer; color: var(--pack-sea); font-weight: 550; }
 .client-pack__inventory nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .client-pack__inventory button:disabled { cursor: default; }
+
+.pack-reference {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+}
+.pack-reference[data-drop-active] { outline: var(--focus-ring); background: var(--color-accent-subtle); }
+.pack-reference strong { color: var(--pack-sea); }
+.pack-reference label { display: grid; gap: 6px; font-size: var(--text-sm); font-weight: 500; }
+.pack-reference textarea { width: 100%; min-height: 68px; resize: vertical; font: 14px/1.5 var(--font-mono); }
+.pack-reference .client-pack__buttons span { font-size: 13px; color: var(--color-text-secondary); }
+.pack-reference > details { min-width: 0; font-size: 14px; }
+.pack-reference summary { cursor: pointer; }
+.pack-reference code { display: block; max-height: 8rem; overflow: auto; margin-top: 6px; font-size: 13px; }
+.pack-reference p[role="alert"] { color: var(--color-danger); }
+.client-pack .client-pack__buttons button[aria-expanded] {
+  padding: 3px 0;
+  color: var(--pack-sea);
+  font-weight: 500;
+  border: 0;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.client-pack .client-pack__buttons button[aria-expanded]:hover { text-decoration-thickness: 2px; }
+@media (max-width: 520px) {
+  .pack-reference { padding: 12px; }
+  .pack-reference textarea { font-size: 16px; }
+}

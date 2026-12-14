@@ -69,6 +69,21 @@ import Darwin
             do { try purpose.validate(url); preconditionFailure("oversized file accepted") }
             catch ConsoleFilePurpose.InvalidFile.tooLarge { }
         }
+        let ids = (0..<512).map { String(format: "A%07d", $0) }
+        let joined = ids.joined(separator: ",")
+        let versions = ClientVersionReference(joined)!
+        var message = URLRequest(url: URL(string: "http://127.0.0.1:13131/")!)
+        message.setValue("\"ready\"", forHTTPHeaderField: "If-Match")
+        versions.apply(to: &message)
+        let payload = try JSONSerialization.jsonObject(with: message.httpBody!) as! [String: [String]]
+        precondition(payload == ["versions": ids])
+        precondition(message.httpMethod == "POST")
+        precondition(message.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        precondition(message.value(forHTTPHeaderField: "If-Match") == "\"ready\"")
+        for bad in ["", "bCdef012,", "bCdef012,,zZ000001", "Abc12345,Abc12345", "x/y?token",
+                    "0123456+", "中文ab", "1234567\n", joined + ",X0000000"] {
+            precondition(ClientVersionReference(bad) == nil)
+        }
         print("Native file selection checks passed")
     }
 }

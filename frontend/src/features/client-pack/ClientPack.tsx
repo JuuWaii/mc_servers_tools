@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { checkClientPack, saveClientKit, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
+import { checkClientPack, MissingModSource, saveClientKit, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
 import type { ApiClient } from "../../api/client";
 import { deferredPanel } from "../../app/deferredPanel";
 import type { InstanceDetail } from "../../api/types";
@@ -9,7 +9,8 @@ import { PackComparison } from "./PackComparison";
 import "./client-pack.css";
 
 const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
-type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean };
+const ReferenceVersions = deferredPanel(() => import("./ReferenceVersions").then(module => module.ReferenceVersions));
+type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean; reference?: boolean };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
@@ -91,15 +92,17 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
   </details>;
 }
 
-export function ClientPack({ instance, shareApi, kit }: Props) {
+export function ClientPack({ instance, shareApi, kit, reference }: Props) {
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key} instance={instance} shareApi={shareApi} kit={kit} />;
+  return <ClientTools key={key + String(!!reference)} instance={instance} shareApi={shareApi} kit={kit} reference={reference} />;
 }
 
-function ClientTools({ instance, shareApi, kit }: Props) {
+function ClientTools({ instance, shareApi, kit, reference }: Props) {
   const [sharing, setSharing] = useState<ApiClient>();
   useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
+  const [adding, setAdding] = useState(false);
+  const [reviewed, setReviewed] = useState<readonly string[]>();
   const [busy, setBusy] = useState<Action>();
   const [stage, setStage] = useState<Stage>();
   const [notice, setNotice] = useState("");
@@ -115,6 +118,18 @@ function ClientTools({ instance, shareApi, kit }: Props) {
   }, []);
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
+  const canReference = reference && !plain;
+  const blocked = !!busy || (adding && !reviewed);
+  function editReferences(open: boolean) {
+    if (active.current) return;
+    setAdding(open);
+    setReviewed(undefined);
+    setSharing(undefined);
+    setError(undefined);
+    setPlan(undefined);
+    setNotice("");
+  }
+
   function cancel() {
     const task = active.current;
     if (!task || task.stage === "native" || task.stage === "copying") return;
@@ -127,8 +142,8 @@ function ClientTools({ instance, shareApi, kit }: Props) {
     requestAnimationFrame(() => { if (document.activeElement === document.body) target?.focus(); });
   }
 
-  async function run(action: Action) {
-    if (active.current) return;
+  async function run(action: Action, versions = reviewed) {
+    if (active.current || (adding && !versions)) return;
     const controller = new AbortController();
     const { signal } = controller;
     const task: Task = { controller, stage: action === "copy" ? "copying" : "checking" };
@@ -156,18 +171,24 @@ function ClientTools({ instance, shareApi, kit }: Props) {
         // A fresh check invalidates the previous snapshot and any local comparison,
         // even if the user stops the check or the new version ID is unchanged.
         setPlan(undefined);
-        checked = await checkClientPack(instance, signal);
+        setReviewed(undefined);
+        checked = await checkClientPack(instance, signal, versions);
         if (signal.aborted) return;
         setPlan(checked);
+        setReviewed(versions);
       }
       if (action === "download" || action === "kit") {
         const save = action === "kit" ? saveClientKit : saveClientPack;
-        const result = await save(instance, signal, checked?.versionId, advance);
+        const result = await save(instance, signal, checked?.versionId, advance, versions);
         if (!signal.aborted) setNotice(result);
       }
     } catch (err) {
       if (signal.aborted) return;
-      if (action !== "copy") setPlan(undefined);
+      if (action !== "copy") {
+        setReviewed(undefined);
+        setPlan(undefined);
+      }
+      if (canReference && err instanceof MissingModSource) setAdding(true);
       const message = action === "copy" ? "无法访问剪贴板，请手动复制下方指引。"
         : err instanceof TypeError ? "连接中断，请检查网络和管理器连接后重试。"
         : err instanceof SyntaxError ? "收到的清单不完整，请重新检查。"
@@ -183,16 +204,16 @@ function ClientTools({ instance, shareApi, kit }: Props) {
     }
   }
 
-  return <section className="client-pack" aria-label="玩家客户端">
+  return <section className="client-pack" aria-label="玩家客户端" aria-busy={!!busy}>
     <div className="client-pack__row">
       <div>
         <h3>玩家客户端</h3>
         <p>Minecraft {instance.mcVersion} · {plain ? "原版客户端，不含服务端插件" : "核对加载器与 Modrinth 公开模组"}</p>
       </div>
       <div className="client-pack__buttons">
-        <button type="button" ref={checkButton} disabled={!!busy} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
-        {shareApi && <button type="button" disabled={!!busy} onClick={() => setSharing(shareApi)}>分享给玩家</button>}
-        <button type="button" ref={downloadButton} className="client-pack__download" disabled={!!busy} onClick={() => run("download")}>
+        <button type="button" ref={checkButton} disabled={blocked} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
+        {shareApi && !adding && <button type="button" disabled={!!busy} onClick={() => setSharing(shareApi)}>分享给玩家</button>}
+        <button type="button" ref={downloadButton} className="client-pack__download" disabled={blocked} onClick={() => run("download")}>
           下载客户端包
         </button>
       </div>
@@ -205,11 +226,11 @@ function ClientTools({ instance, shareApi, kit }: Props) {
       <IconArchive size={20} />
       <p id="player-kit-note"><strong>发给初次加入的玩家</strong>
         <span>把客户端包、安装说明、离线核对工具和校验值一起保存为 ZIP。解压后只导入 .mrpack。</span></p>
-      <button ref={kitButton} type="button" disabled={!!busy} aria-describedby="player-kit-note" onClick={() => run("kit")}>
+      <button ref={kitButton} type="button" disabled={blocked} aria-describedby="player-kit-note" onClick={() => run("kit")}>
         导出玩家套件
       </button>
     </div>}
-    {shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
+    {!adding && shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
       planLabel={plan ? summary(plan) : undefined} onPlan={setPlan} onClose={() => setSharing(undefined)} />}
     {stage && <Progress stage={stage} kit={busy === "kit"} plain={plain} cancel={cancel} />}
     {error && <div className="client-pack__feedback">
@@ -218,10 +239,26 @@ function ClientTools({ instance, shareApi, kit }: Props) {
           native: "未确认保存成功", copying: "未能复制" })[error.stage]}</strong>
         <p role="alert">{error.message}</p>
       </div>
-      <button type="button" onClick={() => run(error.action)}>
+      {(!adding || reviewed) && <button type="button" onClick={() => run(error.action)}>
         {error.action === "check" ? "重试核对" : error.action === "copy" ? "重试复制" : error.action === "kit" ? "重试导出套件" : "重试下载"}
-      </button>
+      </button>}
     </div>}
+    {canReference && <>
+      <div className="client-pack__buttons">
+        <button type="button" disabled={!!busy} aria-expanded={adding} onClick={() => editReferences(!adding)}>
+          {adding ? "清除补充来源" : "手动放入过模组？补充来源"}
+        </button>
+        {reviewed && <button type="button" disabled={!!busy} onClick={() => editReferences(true)}>更换来源</button>}
+      </div>
+      {adding && <div hidden={!!reviewed}>
+        <ReferenceVersions busy={!!busy || !!reviewed} onReview={ids => void run("check", ids)} />
+      </div>}
+      {reviewed && plan && <div className="pack-reference" role="status">
+        <strong>已匹配 {plan.referenceMatches} 个手动放入的模组</strong>
+        <p>已用 {reviewed.length} 个公开版本编号核对。现在可下载客户端包{kit ? "或导出玩家套件" : ""}。
+          切换页面后需重新选择来源。补充来源不用于领取码。</p>
+      </div>}
+    </>}
     {notice && <p role="status">{notice}</p>}
     <details className="client-pack__guide">
       <summary>朋友如何安装并加入游戏？</summary>

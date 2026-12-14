@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Only the two single-file controls on the local console need a file URL.
+/// Only the console’s client pack and backup readers need a file URL.
 /// The page never supplies a path. The two readers validate the bytes again.
 enum ConsoleFilePurpose: Equatable {
     case previousClient
@@ -28,7 +28,7 @@ enum ConsoleFilePurpose: Equatable {
 
     var hint: String {
         self == .previousClient
-            ? "选择方屿导出的 .mrpack（最大 4 MiB）或玩家套件 ZIP（最大 8 MiB）。在本机比较。"
+            ? "选择方屿导出的 .mrpack（最大 4 MiB）或玩家套件 ZIP（最大 8 MiB）。在本机读取。"
             : "选择方屿导出的 .tar.gz，最大 2 GiB。回到存档页后，点击「导入备份」才会导入。"
     }
 
@@ -78,5 +78,29 @@ enum ConsoleFilePurpose: Equatable {
         case .worldBackup where info.st_size > 2_147_483_648: throw InvalidFile.tooLarge("2 GiB")
         default: break
         }
+    }
+}
+
+/// Only public version IDs may accompany a checked client export. The shell
+/// constructs the request itself and never receives an old archive or its path.
+struct ClientVersionReference {
+    let body: Data
+
+    init?(_ value: String) {
+        guard (8 ... 512 * 9 - 1).contains(value.utf8.count) else { return nil }
+        let ids = value.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard ids.count <= 512, ids.allSatisfy({ id in
+            id.utf8.count == 8 && id.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+            }
+        }), Set(ids).count == ids.count,
+        let json = try? JSONSerialization.data(withJSONObject: ["versions": ids]) else { return nil }
+        body = json
+    }
+
+    func apply(to request: inout URLRequest) {
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
 }

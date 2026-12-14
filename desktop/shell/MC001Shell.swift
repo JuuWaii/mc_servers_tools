@@ -48,6 +48,7 @@ private struct ArchiveExport {
     }
     let instanceId: UUID
     let kind: Kind
+    private(set) var reference: ClientVersionReference?
 
     init?(action: String, body: Any) {
         guard let ids = body as? [String: String],
@@ -59,9 +60,13 @@ private struct ArchiveExport {
                   let identifier = UUID(uuidString: backup) else { return nil }
             kind = .world(identifier)
         case "saveClientPack", "saveClientKit":
-            guard Set(ids.keys).isSubset(of: ["instanceId", "versionId"]) else { return nil }
+            guard Set(ids.keys).isSubset(of: ["instanceId", "versionId", "referenceVersions"]) else { return nil }
             let version = ids["versionId"]
             if let version, !Self.isDigest(version) { return nil }
+            if let value = ids["referenceVersions"] {
+                guard version != nil, let checked = ClientVersionReference(value) else { return nil }
+                reference = checked
+            }
             kind = .client(version, kit: action == "saveClientKit")
         default: return nil
         }
@@ -83,7 +88,9 @@ private struct ArchiveExport {
         let root = "/api/v1/instances/\(instance)"
         switch kind {
         case .world(let id): return "\(root)/backups/\(id.uuidString.lowercased())/download"
-        case .client: return isKit ? "\(root)/client-pack/kit" : "\(root)/client-pack/download"
+        case .client:
+            let route = root + "/client-pack" + (reference != nil ? "/reference" : "")
+            return route + (isKit ? "/kit" : "/download")
         }
     }
     var mimeType: String { isClient ? "application/zip" : "application/gzip" }
@@ -1677,6 +1684,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 request.setValue("Bearer " + self.token, forHTTPHeaderField: "Authorization")
                 request.setValue(archive.mimeType, forHTTPHeaderField: "Accept")
                 if let tag = archive.etag { request.setValue(tag, forHTTPHeaderField: "If-Match") }
+                archive.reference?.apply(to: &request)
                 request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
                 let download = NativeArchiveDownload(request: request, archive: archive, destination: destination) { result in
                     DispatchQueue.main.async {

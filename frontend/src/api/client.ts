@@ -141,7 +141,15 @@ export class ApiClient extends ConsoleClient {
         });
       bindClientPack(result.instance,
         (download, signal, version) => send(download ? "/download" : "", signal, version),
-        (signal, version) => send("/kit", signal, version));
+        (signal, version) => send("/kit", signal, version),
+        (action, versions, signal, version) => {
+          const suffix = action === "plan" ? "" : action === "kit" ? "/kit" : "/download";
+          return this.fetchImpl(this.baseUrl + path + "/client-pack/reference" + suffix, {
+            method: "POST", cache: "no-store", redirect: "error", signal, body: JSON.stringify({ versions }),
+            headers: { ...this.authHeadersInternal(), "Content-Type": "application/json",
+              ...(version ? { "If-Match": '"' + version + '"' } : {}) },
+          });
+        });
     }
     return result;
   }

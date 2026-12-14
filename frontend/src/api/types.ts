@@ -177,6 +177,7 @@ export interface Capabilities {
   componentUpdates?: true;
   packReuse?: true;
   clientPackKit?: boolean;
+  clientPackReference?: boolean;
   marketplace?: boolean;
   downloadSources?: boolean;
   logs: boolean;

@@ -8,6 +8,7 @@ export interface ClientPlan {
   dependencies: Record<string, string>;
   versionId: string;
   configuredOnly: boolean;
+  referenceMatches?: number;
   imported: boolean;
   mods: {
     title: string; version: string; number?: string | null; client: "required" | "optional";
@@ -21,19 +22,31 @@ export interface ClientPlan {
 
 type RequestPack = (download: boolean, signal: AbortSignal, version?: string) => Promise<Response>;
 type RequestKit = (signal: AbortSignal, version?: string) => Promise<Response>;
+type RequestReference = (action: "plan" | "pack" | "kit", versions: readonly string[], signal: AbortSignal, version?: string) => Promise<Response>;
 class SaveError extends Error {}
+export class MissingModSource extends Error {}
+
+function checkedVersions(versions: readonly string[]) {
+  if (!Array.isArray(versions) || !versions.length || versions.length > 512 ||
+      versions.some(v => typeof v !== "string" || !/^[A-Za-z0-9]{8}$/.test(v)) || new Set(versions).size !== versions.length) {
+    throw new SaveError("请核对 Modrinth 版本编号。");
+  }
+  return versions;
+}
 
 // Associate each fetched detail with its originating session, without storing
 // tokens on the instance, adding serializable fields or sharing across panels.
-const requests = new WeakMap<InstanceDetail, { pack: RequestPack; kit?: RequestKit }>();
-export function bindClientPack(instance: InstanceDetail, pack: RequestPack, kit?: RequestKit) {
-  requests.set(instance, { pack, kit });
+const requests = new WeakMap<InstanceDetail, { pack: RequestPack; kit?: RequestKit; reference?: RequestReference }>();
+export function bindClientPack(instance: InstanceDetail, pack: RequestPack, kit?: RequestKit, reference?: RequestReference) {
+  requests.set(instance, { pack, kit, reference });
 }
 
-async function request(instance: InstanceDetail, action: "plan" | "pack" | "kit", signal: AbortSignal, version?: string) {
+async function request(instance: InstanceDetail, action: "plan" | "pack" | "kit", signal: AbortSignal, version?: string, versions?: readonly string[]) {
   const send = requests.get(instance);
   if (!send) throw new SaveError("请刷新实例详情，再检查客户端包。");
-  const response = action === "kit" ? await send.kit?.(signal, version) : await send.pack(action === "pack", signal, version);
+  const response = versions !== undefined
+    ? await send.reference?.(action, checkedVersions(versions), signal, version)
+    : action === "kit" ? await send.kit?.(signal, version) : await send.pack(action === "pack", signal, version);
   if (!response) throw new SaveError("请更新管理器并重新打开实例。");
   if (response.status === 200) return response;
   if (action === "kit") {
@@ -47,10 +60,13 @@ async function request(instance: InstanceDetail, action: "plan" | "pack" | "kit"
   throw await apiErrorFromResponse(response);
 }
 
-export async function checkClientPack(instance: InstanceDetail, signal: AbortSignal): Promise<ClientPlan> {
-  const response = await request(instance, "plan", signal);
+export async function checkClientPack(instance: InstanceDetail, signal: AbortSignal, versions?: readonly string[]): Promise<ClientPlan> {
+  const response = await request(instance, "plan", signal, undefined, versions);
   const plan = await response.json();
+  if (!plan.ready && plan.code === "SOURCE") throw new MissingModSource(plan.message || "模组缺少可信来源。");
   if (!plan.ready) throw new Error(plan.message || "无法确定客户端版本，请检查实例配置。");
+  if (versions && (!Number.isSafeInteger(plan.referenceMatches) || plan.referenceMatches < 0 ||
+      plan.referenceMatches > versions.length)) throw new SaveError("未能确认补充来源，请更新管理器并重新核对。");
   if (typeof plan.versionId !== "string" || !digestPattern.test(plan.versionId) ||
       !Array.isArray(plan.mods) || typeof plan.dependencies?.minecraft !== "string") {
     throw new Error("清单无效，请重新检查。");
@@ -59,7 +75,7 @@ export async function checkClientPack(instance: InstanceDetail, signal: AbortSig
 }
 
 interface SaveBridge {
-  postMessage(input: { instanceId: string; versionId?: string }): Promise<{ state: string; reason?: string }>;
+  postMessage(input: { instanceId: string; versionId?: string; referenceVersions?: string }): Promise<{ state: string; reason?: string }>;
 }
 type Desktop = Window & { webkit?: { messageHandlers?: {
   saveBackupArchive?: unknown;
@@ -76,11 +92,12 @@ const formats = {
 type Format = typeof formats[keyof typeof formats];
 const uncertain = "无法确认保存结果，请先检查所选文件夹，再决定是否重试。";
 
-async function saveNative(bridge: SaveBridge, format: Format, instanceId: string, version?: string) {
+async function saveNative(bridge: SaveBridge, format: Format, instanceId: string, version?: string, versions?: readonly string[]) {
   // Once the sheet opens, cancellation belongs to macOS, not AbortController.
   let reply;
   try {
-    reply = await bridge.postMessage({ instanceId, ...(version ? { versionId: version } : {}) });
+    reply = await bridge.postMessage({ instanceId, ...(version ? { versionId: version } : {}),
+      ...(versions ? { referenceVersions: versions.join(",") } : {}) });
   } catch {
     throw new SaveError(uncertain);
   }
@@ -128,10 +145,14 @@ async function readArchive(body: ReadableStream<Uint8Array>, size: number, signa
 }
 
 async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail, signal: AbortSignal, version?: string,
-  onStage?: StageListener) {
+  onStage?: StageListener, versions?: readonly string[]) {
   signal.throwIfAborted();
   if (version !== undefined && (typeof version !== "string" || !digestPattern.test(version))) {
     throw new SaveError("清单版本无效，请重新检查。");
+  }
+  if (versions !== undefined) {
+    if (!version) throw new SaveError("请先核对补充来源。");
+    checkedVersions(versions);
   }
   const format = formats[kind];
   const handlers = (window as Desktop).webkit?.messageHandlers;
@@ -139,7 +160,7 @@ async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail,
   if (typeof bridge?.postMessage === "function") {
     onStage?.("native");
     signal.throwIfAborted();
-    return saveNative(bridge, format, instance.id, version);
+    return saveNative(bridge, format, instance.id, version, versions);
   }
   if (handlers && (kind === "kit" || handlers.saveBackupArchive || bridge)) {
     throw new SaveError("请更新桌面应用或在浏览器中下载。");
@@ -148,7 +169,7 @@ async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail,
   if (!globalThis.crypto?.subtle?.digest) throw new SaveError("浏览器无法校验文件，请通过本机、HTTPS 或桌面应用下载。");
   onStage?.("receiving");
   signal.throwIfAborted();
-  const response = await request(instance, kind, signal, version);
+  const response = await request(instance, kind, signal, version, versions);
   if (signal.aborted) {
     void response.body?.cancel().catch(() => {});
     signal.throwIfAborted();
@@ -192,13 +213,13 @@ async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail,
   return "已发起下载，请在浏览器下载记录中查看。";
 }
 
-export function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener) {
-  return saveArchive("pack", instance, signal, version, onStage);
+export function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener, versions?: readonly string[]) {
+  return saveArchive("pack", instance, signal, version, onStage, versions);
 }
 
-export async function saveClientKit(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener) {
+export async function saveClientKit(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener, versions?: readonly string[]) {
   try {
-    return await saveArchive("kit", instance, signal, version, onStage);
+    return await saveArchive("kit", instance, signal, version, onStage, versions);
   } catch (error) {
     if (error instanceof SaveError) throw error;
     if (signal.aborted) throw new DOMException("已取消下载。", "AbortError");
