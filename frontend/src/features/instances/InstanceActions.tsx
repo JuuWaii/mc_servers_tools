@@ -12,6 +12,7 @@ import { Banner, Button, ErrorState, Spinner } from "../../components/primitives
 import { IconPlay, IconRefresh, IconStop } from "../../components/icons";
 import { LocalEulaInstructions } from "./LocalEulaInstructions";
 
+import { FabricServer, type FabricPreparation } from "./FabricServer";
 import { useStartupCheck, repairFor, repairLabel, type Repairs, type StartupCheck } from "./useStartupCheck";
 
 const CHECK_LABEL: Record<string, string> = {
@@ -85,6 +86,7 @@ export function InstanceActions({
   check,
   repairs,
   reviewStart,
+  fabric,
   children,
 }: {
   api: ApiClient;
@@ -98,6 +100,7 @@ export function InstanceActions({
   check?: StartupCheck;
   repairs?: Repairs;
   reviewStart?: Ref<() => void>;
+  fabric?: FabricPreparation | null;
   children?: ReactNode;
 }) {
   const [dialog, setDialog] = useState<"start" | "stop" | "restart" | null>(null);
@@ -253,7 +256,7 @@ export function InstanceActions({
   const generationBlock = blockedChecks.find((check) => check.code === "GENERATION_NOT_PENDING") ?? null;
   const canStart = operate && eligibility?.instanceId === instance.id && (restarting ? running && restartEnabled : startEnabled && canOpenStart && eligibility.eligibility === "ready")
     && blockedChecks.length === 0 && Boolean(eligibility.receipt) && receiptConfirmed && !busy
-    && !eligibilityLoading && !eligibilityError && !componentError;
+    && !eligibilityLoading && !eligibilityError && !componentError && !(fabric?.blocksLaunch && !restarting);
 
   const allowStartReview = canOpenStart && startEnabled && startupCapability && !restoreBlocked && !generationBlock && !busy;
   // Both entry points open the same review. Only start() can submit, after
@@ -398,11 +401,15 @@ export function InstanceActions({
                 <p className="section-hint">没有可用的核心安装凭证。请先准备核心。</p>
               )}
 
+              {!restarting && fabric && !restoreBlocked && eligibility.receipt === fabric.receipt &&
+                <FabricServer preparation={fabric} launch disabled={busy || eligibilityLoading} />}
+
               {blockedChecks.length === 0 && eligibility.receipt ? (
                 <label className="checkline">
                   <input
                     type="checkbox"
                     checked={receiptConfirmed}
+                    disabled={busy || (!restarting && fabric?.blocksLaunch)}
                     onChange={(event) => setConfirmedReceipt(event.target.checked ? receiptKey : null)}
                   />
                   <span>

@@ -5,7 +5,7 @@ import { javaRebindMessage } from "../library/javaRebind";
 import { ClientPack } from "../client-pack/ClientPack";
 import { BindingDialog } from "./BindingDialog";
 import { ConnectionLine, LaunchChecklist, RecentPreparation, canOperate } from "./InstanceOverview";
-import { FabricServer, fabricReceipt } from "./FabricServer";
+import { FabricServer, fabricReceipt, useFabricPreparation } from "./FabricServer";
 import { PrepareRepair } from "./PrepareRepair";
 import { ExitAdvice } from "./ExitAdvice";
 import { repairFor, useStartupCheck, type Repair, type Repairs } from "./useStartupCheck";
@@ -99,6 +99,22 @@ export function InstancePage({
   const focusPreparation = () => preparation.current?.focus({ preventScroll: true });
   const check = useStartupCheck(api, instance, meta);
   const [taskRevision, setTaskRevision] = useState("");
+  const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
+  const operate = canOperate(meta);
+  const receipt = instance && !restoreBlocked && !check.error && operate && state.status !== "error"
+    ? fabricReceipt(instance, meta, check.data) : null;
+  const fabric = useFabricPreparation(api, instance?.id, receipt, task => setTaskRevision(task.id + task.state));
+  const returnToFabric = useRef<string | null>(null);
+  useEffect(() => {
+    if (!returnToFabric.current) return;
+    if (returnToFabric.current !== instance?.id || tab !== "overview" || check.error || !operate || restoreBlocked) {
+      returnToFabric.current = null;
+      return;
+    }
+    if (instance.state === "crashed" || check.loading) return;
+    returnToFabric.current = null;
+    if (instance.stateReason === "repair-after-crash" && receipt) reveal("fabric-preparation");
+  }, [instance?.id, instance?.state, instance?.stateReason, tab, check.loading, check.error, operate, restoreBlocked, receipt]);
   const section = focus?.kind;
   useEffect(() => {
     if (!section || section === "log" || section === "task" || !instance) return;
@@ -178,10 +194,7 @@ export function InstancePage({
     return <ErrorState error={new Error("实例不存在")} onRetry={reload} />;
   }
 
-  const restoreBlocked = check.data?.checks.some(item => item.code === "STORAGE_RESTORE_CLEAR" && !item.ok) === true;
   const rebind = javaRebindMessage(instance.javaBinding, check.loading ? undefined : check.data?.checks);
-  const operate = canOperate(meta);
-  const fabric = !restoreBlocked && !check.error && operate && fabricReceipt(instance, meta, check.data);
   const running = instance.state === "running";
   const launchable = instance.state === "stopped" || instance.state === "crashed";
   const refresh = () => { reload(); void check.refresh(); };
@@ -239,6 +252,7 @@ export function InstancePage({
         </div>
         <InstanceActions key={instance.id}
           reviewStart={reviewStart}
+          fabric={fabric}
           check={check}
           repairs={repairs}
           onOpenCore={repairs.core}
@@ -262,7 +276,9 @@ export function InstancePage({
       {instance.state === "crashed" && !restoreBlocked && operate && instance.repairRevision &&
         /^[a-f0-9]{32}$/.test(instance.repairRevision) && tab !== "console" && tab !== "tasks" &&
         <PrepareRepair key={instance.id + ":" + instance.repairRevision}
-          api={api} instanceId={instance.id} name={instance.name} revision={instance.repairRevision} refresh={refresh} />}
+          api={api} instanceId={instance.id} name={instance.name} revision={instance.repairRevision} refresh={refresh}
+          onPrepared={tab === "overview" && instance.exitDiagnosis?.code === "fabric-download-timeout"
+            ? () => { returnToFabric.current = instance.id; } : undefined} />}
 
       {tab === "overview" ? (
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" className="tab-panel">
@@ -292,8 +308,8 @@ export function InstancePage({
             <LaunchChecklist instance={instance} meta={meta} repairs={repairs}
               check={{ ...check, refresh: () => { focusPreparation(); return check.refresh(); } }}
               onReview={() => { focusPreparation(); reviewStart.current?.(); }} />
-            {fabric && <FabricServer key={[instance.id, fabric.id, fabric.fingerprint].join(":")} api={api}
-              instanceId={instance.id} receipt={fabric} onTask={task => setTaskRevision(task.id + task.state)} />}
+            {fabric && <FabricServer key={[instance.id, fabric.receipt.id, fabric.receipt.fingerprint].join(":")}
+              preparation={fabric} disabled={check.loading} />}
           </div>}
           {running && meta && <ConnectionLine key={`port-${instance.id}-${instance.isolation.pid}-${instance.port}`} api={api} logs={repairs.logs} instance={instance} meta={meta}
             copy={text => void copy(text, "本机连接地址")} />}

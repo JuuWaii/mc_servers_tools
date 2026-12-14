@@ -10,11 +10,12 @@ type Props = {
   revision: string;
   name: string;
   refresh: () => void;
+  onPrepared?: () => void;
 };
 
 // Mount for one instance and one observation only. The server verifies both
 // again after obtaining the instance lock. No automatic retry is safe here.
-export function PrepareRepair({ api, instanceId, revision, name, refresh }: Props) {
+export function PrepareRepair({ api, instanceId, revision, name, refresh, onPrepared }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -33,6 +34,7 @@ export function PrepareRepair({ api, instanceId, revision, name, refresh }: Prop
       const reply = await api.prepareRepair(instanceId, revision);
       if (reply?.state !== "stopped" || reply.save !== "unconfirmed") throw Error("请刷新实例状态后再操作。");
       setOpen(false);
+      onPrepared?.();
       refresh();
     } catch (reason) {
       setError(reason instanceof ApiError ? reason : Error("未确认实例状态，请关闭后刷新。"));

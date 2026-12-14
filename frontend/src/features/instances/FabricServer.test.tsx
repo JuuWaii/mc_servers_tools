@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta, StartupEligibility, StartupReceipt } from "../../api/types";
-import { FabricServer, fabricReceipt } from "./FabricServer";
+import { FabricServer, fabricReceipt, useFabricPreparation } from "./FabricServer";
 
 const receipt: StartupReceipt = { id: "r1", gameVersion: "1.21.4", provider: "fabric",
   artifactSha256: "b".repeat(64), artifactSize: 50, fingerprint: "c".repeat(64) };
@@ -21,7 +21,11 @@ function fixture(mocks: object = {}) {
   };
   const onTask = vi.fn();
   const user = userEvent.setup();
-  const view = render(<FabricServer api={api as unknown as ApiClient} instanceId="abc" receipt={receipt} onTask={onTask} />);
+  function Overview() {
+    const preparation = useFabricPreparation(api as unknown as ApiClient, "abc", receipt, onTask);
+    return preparation && <FabricServer preparation={preparation} />;
+  }
+  const view = render(<Overview />);
   const click = (name: RegExp) => user.click(screen.getByRole("button", { name }));
   const open = () => user.click(screen.getByText(/加速 Fabric 首次启动/));
   return { api, onTask, view, open, click };
@@ -77,12 +81,22 @@ describe("Fabric 预下载", () => {
   });
 
   it.each([{ receiptId: "r2" }, { gameVersion: "1.21" }, { size: -1 }, { sha1: "wrong" },
-    { fingerprint: null }, { ready: "false" }])("计划异常时不允许下载 %j", async mismatch => {
+    { fingerprint: null }, { ready: "false" }, { retainedTempBytes: -1 }, { retainedTempBytes: "1" }])("计划异常时不允许下载 %j", async mismatch => {
     const { open, click } = fixture({ planFabricServer: async () => ({ plan: { ...plan, ...mismatch } }) });
     await open();
     await click(/检查官方服务端/);
     expect(screen.getByText(/检查结果与当前核心或版本不符/)).toBeInTheDocument();
     expect(screen.queryByText(/确认预下载/)).toBeNull();
+  });
+
+  it("说明保留未完成的外部文件，确认时只提交绑定文件状态的指纹", async () => {
+    const { api, open, click } = fixture({ planFabricServer: async () => ({ plan: { ...plan, retainedTempBytes: 1024 } }) });
+    await open();
+    await click(/检查官方服务端/);
+    expect(screen.getByText(/1024 字节/)).toHaveTextContent("不从这个临时文件续传");
+    expect(api.prepareFabricServer).not.toHaveBeenCalled();
+    await click(/确认预下载/);
+    expect(api.prepareFabricServer).toHaveBeenCalledExactlyOnceWith("abc", plan.fingerprint);
   });
 
   it("已核验过的包无需再下", async () => {

@@ -80,6 +80,13 @@ const hints: Record<ExitDiagnosis["code"], Hint> = {
       "请管理员按实际需要核对访问权限，避免放宽整个目录的权限。",
     ],
   },
+  "fabric-download-timeout": {
+    reason: "Fabric 下载原版服务端时超时", next: "可进入停服维护，用方屿预下载原版服务端，再确认启动。",
+    steps: [
+      "先检查服务器的网络连接。进入停服维护后，展开「加速 Fabric 首次启动」，检查 Mojang 的文件和版本。",
+      "确认预下载，在下载中心查看进度。校验完成后重新启动，Fabric 可能还需联网获取依赖库。",
+    ],
+  },
   "invalid-jar": {
     reason: "Java 可能无法打开服务端文件", next: "先核对核心的来源、版本和文件完整性。", target: "core",
     steps: [

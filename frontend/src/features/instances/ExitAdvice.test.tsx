@@ -18,7 +18,7 @@ describe("local exit advice", () => {
     ["mod-conflict", "components", "核对组件"], ["eula", "prepare", "查看开服准备"],
     ["storage-full", "disk", "查看磁盘剩余空间"], ["invalid-jar", "core", "查看核心安装"],
     ["world-lock", "logs", "查看启动日志"], ["permission", "logs", "查看启动日志"],
-    ["unknown", "logs", "查看启动日志"],
+    ["fabric-download-timeout", "logs", "查看启动日志"], ["unknown", "logs", "查看启动日志"],
   ] as const)("offers one scoped shortcut for %s and keeps log navigation", (code, target, name) => {
     const run = vi.fn(), logs = vi.fn();
     const seq = code === "unknown" ? null : sample.seq;

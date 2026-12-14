@@ -73,7 +73,7 @@ export interface PlayersInfo {
 /** 仅限最近一次异常退出的本地排查线索，不含日志正文。 */
 export interface ExitDiagnosis {
   code: "port" | "heap" | "native-memory" | "java-version" | "mod-conflict" | "world-lock" |
-    "eula" | "storage-full" | "permission" | "invalid-jar" | "unknown";
+    "eula" | "storage-full" | "permission" | "invalid-jar" | "fabric-download-timeout" | "unknown";
   exitedAtMs: number;
   seq: number | null;
   scanned: number;
@@ -395,6 +395,7 @@ export interface StartupEligibilityCheck {
 }
 
 export interface FabricServerPlan {
+  retainedTempBytes?: number;
   gameVersion: string;
   receiptId: string;
   sha1: string;
