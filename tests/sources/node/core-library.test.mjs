@@ -38,6 +38,11 @@ test('library cache verifies actual bytes, reuses checked content, and keeps can
   assert.equal(record.sha256, sha256);
   assert.deepEqual((await listCoreLibrary(cacheRoot)).map(item => [item.build, item.available]), [['1.20.4', true]]);
   assert.equal((await verifyCoreLibraryEntry(cacheRoot, key)).verified, true);
+  const cancelCache = new AbortController();
+  const checking = downloadCoreArtifact({ artifact, cacheRoot, downloadsRoot, signal: cancelCache.signal,
+    downloadImpl: () => assert.fail('cancelled cache check contacted upstream') });
+  cancelCache.abort();
+  await assert.rejects(checking, { name: 'AbortError' });
   const cached = await downloadCoreArtifact({
     artifact, cacheRoot, downloadsRoot, downloadImpl: () => assert.fail('cache hit contacted upstream'),
   });

@@ -84,18 +84,22 @@ export async function copyFileDurable(src, dest, {
   writeChunk = undefined,
   signal = undefined,
 } = {}) {
+  signal?.throwIfAborted();
   const srcFh = await open(src, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  const srcStat = await srcFh.stat();
   let dstFh;
   const sha256 = createHash("sha256");
   let size = 0;
   const writeOne = writeChunk || ((fh, buf, offset, length) => fh.write(buf, offset, length));
   try {
+    const srcStat = await srcFh.stat();
     dstFh = await open(
       dest,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       mode
     );
+    // Node can emit an unhandled error during stream construction if the
+    // signal was aborted while the two file handles were being opened.
+    signal?.throwIfAborted();
     for await (const chunk of srcFh.createReadStream({ autoClose: false, signal })) {
       let offset = 0;
       while (offset < chunk.length) {

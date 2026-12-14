@@ -133,6 +133,7 @@ async function verifyBlob(cacheRoot, sha256, size, hashes = {}, signal) {
     const st = await handle.stat();
     if (!st.isFile() || st.nlink !== 1 || st.size !== size || (st.mode & 0o222)) throw Error('unsafe cache blob');
     const digests = new Map(Object.entries({ ...hashes, sha256 }).map(([name, expected]) => [name, { hash: createHash(name), expected }]));
+    signal?.throwIfAborted();
     for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
       for (const { hash } of digests.values()) hash.update(chunk);
     }

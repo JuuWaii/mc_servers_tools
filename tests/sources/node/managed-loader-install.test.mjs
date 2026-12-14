@@ -708,13 +708,104 @@ test('cancelling a later dependency preserves only the verified prefix of the pl
     ? response(first) : network.requestImpl(url, args));
   const running = assert.rejects(installManagedLoader({ ...options, signal: task.options.signal,
     prepareLibraries: preparation }), error => publicInstallerError(error).code === 'CANCELLED');
-  await waitFor(() => network.requests.length);
+  // The second GET can now start before the first cache publication.
+  await waitFor(async () => network.requests.length && await lstat(dependency(options, first)).catch(() => false));
   task.op.controller.abort();
   await running;
   assert.deepEqual(await readFile(dependency(options, first)), first);
   await assert.rejects(lstat(dependency(options, second)), { code: 'ENOENT' });
   await destEmpty();
   assert.ok(!calls.includes('execute'));
+});
+
+test('a bad borrowed dependency drains the first stream before cleanup, re-confirmation installs once', async t => {
+  const network = await transferFixture(t);
+  const { options, destEmpty, calls, receipts, root } = await fixture(t, 'forge');
+  const bodies = ['a', 'b', 'c'].map(id => Buffer.from(id + ' in isolation'));
+  const rows = bodies.map((bytes, i) => pin('parallel' + i, bytes));
+  const entries = planFor('forge', rows);
+  const requested = [];
+  const reading = Promise.withResolvers();
+  let drained = false;
+  const initial = network.task(network.center, 'core.installer.install', instanceId);
+  const prepare = syntheticLibraries(rows, async url => {
+    const index = entries.findIndex(entry => entry.url === url);
+    requested.push(index);
+    if (index === 0) {
+      const stream = new Readable({
+        read() { reading.resolve(); },
+        destroy(error, done) { setTimeout(() => { drained = true; done(error); }, 40); },
+      });
+      return { status: 200, headers: {}, stream };
+    }
+    assert.equal(index, 1);
+    await reading.promise;
+    return response(Buffer.alloc(bodies[1].length));
+  });
+  await assert.rejects(installManagedLoader({ ...options, signal: initial.options.signal, prepareLibraries: prepare }),
+    { code: 'INSTALLER_INTEGRITY_FAILED' });
+  assert.equal(drained, true);
+  assert.deepEqual(requested.sort(), [0, 1]);
+  assert.deepEqual(calls, ['download', 'server']);
+  assert.equal(receipts.length, 0);
+  await destEmpty();
+  for (const body of bodies) await assert.rejects(lstat(dependency(options, body)), { code: 'ENOENT' });
+
+  const next = network.task(network.center, 'core.installer.install', instanceId);
+  const retried = syntheticLibraries(rows, async url => {
+    const index = entries.findIndex(entry => entry.url === url);
+    if (!index) await delay(30);
+    return response(bodies[index]);
+  });
+  const phases = [];
+  await installManagedLoader({ ...options, signal: next.options.signal, prepareLibraries: retried,
+    progress: p => { phases.push(p); next.op.progress = p; },
+    runInstaller: async args => {
+      assert.equal(phases.at(-1).phase, 'installing');
+      assert.equal(phases.at(-2).phase, 'checking-libraries');
+      const last = phases.at(-3);
+      assert.equal(last.libraryIndex, entries.length);
+      assert.equal(last.done, last.total);
+      for (const [i, entry] of entries.entries()) assert.deepEqual(await readFile(join(args.work, entry.path)), bodies[i]);
+      return options.runInstaller(args);
+    },
+  });
+  assert.equal(calls.filter(c => c === 'execute').length, 1);
+  assert.equal(receipts.length, 1);
+  const manifest = await readFile(join(root, MANAGED_LOADER_MANIFEST));
+  assert.equal(sha(manifest), receipts[0].artifactSha256);
+  const files = JSON.parse(manifest).files;
+  for (const [i, entry] of entries.entries()) {
+    assert.equal(files.find(item => item.path === entry.path).sha256, entry.sha256);
+    const file = join(root, entry.path);
+    assert.deepEqual(await readFile(file), bodies[i]);
+    assert.notEqual((await lstat(file)).ino, (await lstat(dependency(options, bodies[i]))).ino);
+  }
+  const serial = await fixture(t, 'forge');
+  await installManagedLoader({ ...serial.options, prepareLibraries: retried });
+  assert.deepEqual(await readFile(join(serial.root, MANAGED_LOADER_MANIFEST)), manifest);
+  assert.equal(serial.receipts[0].artifactSha256, receipts[0].artifactSha256);
+});
+
+test('cancellation at the ordered digest pass keeps verified caches and cannot run the installer', async t => {
+  const { options, calls, destEmpty } = await fixture(t, 'neoforge');
+  const network = await transferFixture(t);
+  const task = network.task(network.center, 'core.installer.install', instanceId);
+  const a = Buffer.from('first'), b = Buffer.from('second');
+  const prepareLibraries = syntheticLibraries([pin('a', a), pin('b', b)],
+    async url => response(url.endsWith('/a-1.jar') ? a : b));
+  let staged = false;
+  await assert.rejects(installManagedLoader({ ...options, prepareLibraries, signal: task.options.signal,
+    progress(p) {
+      task.op.progress = p;
+      if (p.libraryIndex && p.done === p.total) staged = true;
+      if (staged && p.phase === 'checking-libraries') task.op.controller.abort();
+    },
+  }), error => publicInstallerError(error).code === 'CANCELLED');
+  assert.ok(staged);
+  assert.deepEqual(calls, ['download', 'server']);
+  for (const body of [a, b]) assert.deepEqual(await readFile(dependency(options, body)), body);
+  await destEmpty();
 });
 
 test('concurrent cold installs verify the same cache winner but receive separate work files', async t => {

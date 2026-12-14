@@ -6,6 +6,8 @@ import { pinnedHttpsRequest, SourcePolicyError } from './http.mjs';
 import { downloadWithRetries } from './verified-transfer.mjs';
 import { LoaderConnections } from './loader-connections.mjs';
 import { loaderLibraries } from './loader-library-pins.mjs';
+import { transferFor } from './transfer-center.mjs';
+import { MIN_RANGE_BYTES } from './transfer-checkpoint.mjs';
 
 function check(ok, code = 'HASH_MISMATCH') {
   if (!ok) throw new SourcePolicyError(code, '加载器依赖校验失败');
@@ -20,39 +22,54 @@ async function directory(path, create = false) {
   check(info.isDirectory() && !(info.mode & 0o022) && await realpath(path) === path);
 }
 
-async function download(entry, dest, { signal, resolver, requestImpl }, displayName, onProgress) {
+async function download(entry, dest, { signal, resolver, requestFor }, displayName, onProgress, lane) {
   const { url, size, sha1, sha256 } = entry;
+  const send = requestFor(lane?.lane ?? 0);
   const result = await downloadWithRetries(url, {
     dest, size, maxBytes: size, mode: 0o400, hashes: { sha1, sha256 },
-    adaptive: true, signal, displayName, onProgress, resolver,
+    adaptive: true, signal: lane?.local ?? signal, displayName, onProgress, resolver,
     allowedHosts: [new URL(url).hostname],
     requestImpl: async (current, options) => {
       check(current === url, 'REDIRECT_BLOCKED');
-      const response = await requestImpl(current, options);
+      const response = await (lane ? lane.request(send, current, options) : send(current, options));
       if (response.status >= 300 && response.status < 400) {
         response.stream?.destroy();
         check(false, 'REDIRECT_BLOCKED');
       }
       return response;
     },
-  });
+  }, lane);
   check(result.finalUrl === url && result.size === size && result.hashes.sha1 === sha1 && result.hashes.sha256 === sha256);
+}
+
+async function present(dir) {
+  try { await lstat(dir); return true; }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  }
 }
 
 // Publish one fully verified directory at a time. rename cannot replace a
 // nonempty winner of a concurrent install. Losing temps stay under this job.
-async function cachedLibrary(entry, cache, options, displayName, onProgress) {
+async function cachedLibrary(entry, cache, options, displayName, onProgress, lane) {
   const { job, signal } = options;
   const dir = join(cache, entry.sha256);
   const blob = join(dir, 'blob');
-  const hit = await lstat(dir).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-    return null;
-  });
-  if (!hit) {
+  if (!await present(dir)) {
     onProgress(0);
     const temp = await mkdtemp(join(job, 'dependency-'));
-    await download(entry, join(temp, 'blob'), options, displayName, onProgress);
+    try {
+      await download(entry, join(temp, 'blob'), options, displayName, onProgress, lane);
+    } catch (error) {
+      // A displaced spare discards its private partial. The other stream
+      // may be stalled, so don't wait for its next write to fix the total.
+      if (lane?.interrupt.signal.aborted && !signal.aborted && !lane.pause) {
+        lane.bytes = 0;
+        onProgress(0);
+      }
+      throw error;
+    }
     signal?.throwIfAborted();
     await fsyncDir(temp);
     await directory(cache);
@@ -60,6 +77,7 @@ async function cachedLibrary(entry, cache, options, displayName, onProgress) {
     catch (error) { if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error; }
     await fsyncDir(cache);
   }
+  if (lane) lane.status = 'verifying';
   await directory(dir);
   const info = await lstat(blob);
   check(info.isFile() && info.nlink === 1 && !(info.mode & 0o7222) && await realpath(blob) === blob);
@@ -69,13 +87,15 @@ async function cachedLibrary(entry, cache, options, displayName, onProgress) {
 
 export async function prepareLoaderLibraries(options, rows) {
   const entries = loaderLibraries(options.spec, rows);
-  const pool = new LoaderConnections(entries);
-  const requestImpl = options.requestImpl ?? ((url, request) =>
-    pinnedHttpsRequest(url, { ...request, connectionPool: pool }));
+  // Each serial lane rechecks its own DNS pin and TLS peer. Sharing an
+  // Agent here could destroy a sibling's live socket on the next lookup.
+  const pools = [];
+  const requestFor = lane => options.requestImpl ?? ((url, request) =>
+    pinnedHttpsRequest(url, { ...request, connectionPool: pools[lane] ??= new LoaderConnections(entries) }));
   try {
-    return await stageLibraries({ ...options, requestImpl }, entries);
+    return await stageLibraries({ ...options, requestFor }, entries);
   } finally {
-    pool.close();
+    for (const pool of pools) pool?.close();
   }
 }
 
@@ -85,20 +105,27 @@ async function stageLibraries(options, entries) {
   await directory(dirname(cache), true);
   await directory(cache, true);
   const total = entries.reduce((n, item) => n + item.size, 0);
+  const task = transferFor(signal);
   let done = 0;
-  // One registered operation owns one transfer slot at a time. Keep the
-  // original signal for scheduling, pause, cancellation and retry accounting.
-  for (const [index, entry] of entries.entries()) {
+  let furthest = 0;
+  let last;
+  const report = (index, bytes, attempt = 1) => {
+    // Count completed private copies exactly once. A retry, 200 restart or
+    // displaced spare owns only its current offset, never cumulative traffic.
+    const window = task?.window?.snapshot();
+    const current = done + (window?.received ?? bytes);
+    const libraryIndex = (window?.index ?? index) + 1;
+    attempt = window?.attempt ?? attempt;
+    // Both lanes can announce the same combined offset. Avoid redundant DB writes.
+    if (last?.done === current && last.libraryIndex === libraryIndex && last.attempt === attempt) return;
+    last = { phase: 'downloading', done: current, bytes: current, total, attempt, libraryIndex, libraryCount: entries.length };
+    progress?.(last);
+  };
+  const visit = async (index, lane) => {
     signal?.throwIfAborted();
+    const entry = entries[index];
+    furthest = Math.max(furthest, index);
     const label = '[' + (index + 1) + ' of ' + entries.length + '] ' + basename(entry.path);
-    let reported = -1;
-    const report = (bytes, _, attempt = 1) => {
-      reported = bytes;
-      progress?.({
-        phase: 'downloading', done: done + bytes, bytes: done + bytes, total, attempt,
-        libraryIndex: index + 1, libraryCount: entries.length,
-      });
-    };
     let source;
     if (entry.bundled) {
       // Two exact Forge inputs already exist inside the verified Mojang JAR.
@@ -111,7 +138,9 @@ async function stageLibraries(options, entries) {
       check(extracted.size === entry.size && extracted.sha1 === entry.sha1 && extracted.sha256 === entry.sha256);
       source = extracted.path;
     } else {
-      source = await cachedLibrary(entry, cache, options, label, report);
+      source = await cachedLibrary(entry, cache, options, label,
+        (bytes, _, attempt) => report(index, bytes, attempt), lane);
+      if (task?.fallback === 'limit') task.smallFilesLimited = true;
     }
     signal?.throwIfAborted();
     // Validate the destination after the possibly long download or pause.
@@ -121,13 +150,34 @@ async function stageLibraries(options, entries) {
       parent = join(parent, part);
       await directory(parent, true);
     }
+    // A temporary pause can drain a verified copy. Keep the operation signal
+    // for this O_EXCL write so resuming never replays it in the same job.
     // Forge BUNDLER_EXTRACT may refresh the two private Mojang copies.
     const copied = await copyFileDurable(source, join(work, entry.path), {
       signal, mode: entry.bundled ? 0o600 : 0o400,
     });
     check(copied.size === entry.size && copied.sha256 === entry.sha256);
-    if (reported !== entry.size) report(entry.size);
+    if (lane) lane.verified = true;
     done += entry.size;
+    if (lane || last?.done !== done) report(furthest, 0);
+  };
+  for (let i = 0; i < entries.length;) {
+    let end = i;
+    if (task?.op.kind === 'core.installer.install' && task.center.parallelism > 1 && !task.smallFilesLimited) {
+      // Cache hits and bundled inputs need no network permits. Presence is
+      // only a scheduling hint. Each visit still validates the actual winner.
+      while (end < entries.length) {
+        signal.throwIfAborted();
+        const entry = entries[end];
+        if (entry.bundled || entry.size >= MIN_RANGE_BYTES || await present(join(cache, entry.sha256))) break;
+        end++;
+      }
+    }
+    if (end - i >= 2) {
+      report(i, 0);
+      await task.runSmallFiles(entries, i, end, visit);
+      i = end;
+    } else await visit(i++);
   }
   return entries;
 }

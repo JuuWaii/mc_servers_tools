@@ -130,13 +130,14 @@ test('a cut on a reused TLS connection resumes only the failed library and close
   assert.ok(sockets.every(s => s.destroyed));
 });
 
-test('paused and cancelled TLS dependencies release the registered transfer and all sockets', async t => {
+test('paused and cancelled serial TLS dependencies release the registered transfer and reused socket', async t => {
   const { root, requests, sockets } = await fixture(t, (_, res, n) => {
     if (n === 1) res.end('done');
     else res.flushHeaders();
   });
   const center = new TransferCenter(root);
   await center.initialize();
+  await center.configure({ parallelism: 1 });
   const op = { id: 'test', kind: 'core.installer.install', instanceId: 'A', progress: {}, state: 'running',
     controller: new AbortController(), cancellable: true };
   center.register(op);
@@ -147,6 +148,7 @@ test('paused and cancelled TLS dependencies release the registered transfer and 
     signal: op.controller.signal,
   }, [pin('first', Buffer.from('done')), pin('second', Buffer.from('paused'))]), { code: 'CANCELED' });
   await waitFor(() => requests.length === 2);
+  assert.equal(requests[0].socket, requests[1].socket);
   center.control(op.id, 'pause');
   await waitFor(() => sockets[0].destroyed);
   assert.equal(center.list()[0].state, 'paused');

@@ -2,6 +2,9 @@ import { waitForRetry } from './download-budget.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
+// Modrinth indexes and pinned loader libraries use different cache keys.
+const cacheDigest = file => file.sha512 ?? file.sha256;
+
 // A file borrows its parent's operation, never a second source worker. The
 // permit has already been acquired by the window. Only single streams may run.
 class PackFile {
@@ -114,6 +117,7 @@ export class PackWindow {
     else if (files.every(file => file.pending)) state = this.parent.status;
     else if (files.some(file => file.status === 'retrying')) state = 'retrying';
     return { state, connections: downloading.length, bytes: main?.bytes ?? 0, total: main?.total ?? null,
+      index: main?.index, label: main?.label ?? null,
       retry: files.length === 1 ? main?.retryState.window : undefined,
       attempt: main?.attempt ?? 1, fallback: main?.fallback ?? null, meter: main?.meter,
       received: files.reduce((n, file) => n + file.bytes, 0) };
@@ -153,7 +157,7 @@ export class PackWindow {
             parent.round.abort();
           }
         } finally {
-          if (file.fallback === 'limit') parent.packLimited = true;
+          if (file.fallback === 'limit') parent.smallFilesLimited = true;
           active.delete(file);
           file.release();
           this.wake?.();
@@ -204,8 +208,8 @@ export class PackWindow {
       // A displaced file only restarts as primary. Different destinations
       // with the same digest wait for their sibling's possible cache fill.
       if (active.size === 1 && !round.aborted && next !== deferred && next < end &&
-          !parent.packLimited && !first.fallback && first.status !== 'retrying' &&
-          files[first.index].sha512 !== files[next].sha512 && center.borrowFile(() => this.yieldSpare())) {
+          !parent.smallFilesLimited && !first.fallback && first.status !== 'retrying' &&
+          cacheDigest(files[first.index]) !== cacheDigest(files[next]) && center.borrowFile(() => this.yieldSpare())) {
         launch(retry.shift() ?? cursor++, 1 - first.lane);
       }
       if (active.size) await new Promise(resolve => { this.wake = resolve; });

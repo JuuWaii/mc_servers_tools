@@ -116,6 +116,7 @@ async function hashRegularFile(path, signal, maxBytes = MAX_FILE_BYTES, expected
     }
     const hash = createHash('sha256');
     const upstream = expectedSha1 && createHash('sha1');
+    signal?.throwIfAborted();
     for await (const chunk of file.createReadStream({ autoClose: false, signal })) {
       hash.update(chunk);
       upstream?.update(chunk);

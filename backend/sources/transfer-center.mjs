@@ -94,6 +94,7 @@ class Task {
   }
 
   addPackBytes(delta) {
+    if (!this.#packMeter) return;
     this.#packWritten += delta;
     this.#packMeter.write(this.#packWritten);
   }
@@ -137,6 +138,7 @@ class Task {
 
   async runSmallFiles(files, start, end, visit) {
     this.hasFile = true;
+    if (!this.#pack) this.label = null;
     this.bytes = this.resumedBytes = this.connections = 0;
     this.fallback = null;
     this.attempt = 1;
@@ -189,9 +191,15 @@ class Task {
     const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
     const pausable = cancellable && (Boolean(this.window) || this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
     const pack = this.pausedWindow?.pack ?? this.#pack;
-    const phase = window ? 'download' : /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
+    // The operation groups the vanilla input and the dependency set under
+    // "downloading". Distinguish them in the center without inventing a pack.
+    const libraries = kind === 'core.installer.install' && progress.phase === 'downloading' &&
+      Number.isSafeInteger(progress.libraryIndex) && progress.libraryIndex > 0 &&
+      Number.isSafeInteger(progress.libraryCount) && progress.libraryIndex <= progress.libraryCount;
+    const phase = libraries ? 'loader-libraries' : window && pack ? 'download'
+      : /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
     let files = null;
-    if (window) files = { completed: pack.completed, total: pack.total };
+    if (window && pack) files = { completed: pack.completed, total: pack.total };
     else if (kind === 'import.commit' && phase === 'download' && Number.isSafeInteger(progress.total)) {
       files = { completed: progress.done, total: progress.total };
     }
@@ -203,14 +211,15 @@ class Task {
     const segments = running && !window && (state === 'paused' ? this.#pausedSegments?.map(segment => ({ ...segment }))
       : state === 'downloading' ? segmentSnapshot(this, displayedBytes) : null);
     const current = !running ? 0 : window?.received ?? (this.#packFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
-    const packRate = (window || this.#packFileActive) && state === 'downloading' && running
+    const packRate = pack && (window || this.#packFileActive) && state === 'downloading' && running
       ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
       : null;
     const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
     const retry = state === 'retrying' && running
       ? this.#cooling ?? (window ? window.retry : this.retryState?.window) : null;
     const retryInMs = retryRemaining(retry);
-    return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
+    const label = this.packLabel ?? window?.label ?? this.label ?? null;
+    return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label,
       ...(retryInMs > 0 && { retryInMs, retryReason: retry.reason }),
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
       ...(packRate ? { packRate } : {}),
@@ -232,7 +241,7 @@ class Task {
     if (this.pause) {
       this.#pausedBytes = this.bytes;
       this.#pausedSegments = segmentSnapshot(this, this.bytes, true);
-      if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: { ...this.#pack } };
+      if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: this.#pack && { ...this.#pack } };
       this.resetTiming();
       // While parked for a cooldown there are no live streams. Keep the
       // original retry loop, deadline and verified prefix across a pause.

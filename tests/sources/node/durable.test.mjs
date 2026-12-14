@@ -34,6 +34,20 @@ test("copyFileDurable handles a short write and completes the chunk", async () =
   }
 });
 
+test("cancelling while opening a private copy rejects cleanly and removes the destination", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mc-durable-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const src = join(dir, "cache.bin");
+  const dst = join(dir, "private.bin");
+  await writeFile(src, "verified", { mode: 0o400 });
+  const controller = new AbortController();
+  const copying = copyFileDurable(src, dst, { signal: controller.signal });
+  controller.abort(); // the asynchronous open has started but no stream exists
+  await assert.rejects(copying, { name: "AbortError" });
+  await assert.rejects(stat(dst), { code: "ENOENT" });
+  assert.equal(await readFile(src, "utf8"), "verified");
+});
+
 test("copyFileDurable fails closed on zero write and removes destination", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mc-durable-"));
   try {
