@@ -10,6 +10,7 @@ import path from 'node:path';
 const profiles = new Map([
   ['--authorized-loader-test-eula', 'mc001-managed-loader-'],
   ['--authorized-fabric-test-eula', 'mc001-online-import-'],
+  ['--authorized-isolated-game-eula', 'mc001-join-check-'],
 ]);
 
 function readPrivateFile(file, limit) {

@@ -1,5 +1,6 @@
 // Minecraft Java Status exposes player counts without sending console commands.
-// Only return validated counts from the supplied IPv4 loopback port.
+// Metrics keep their counts-only contract. The explicit join check also
+// verifies the accepted socket before sending a byte and projects version data.
 import { createConnection } from 'node:net';
 
 const MAX_PACKET = 65535;
@@ -28,25 +29,49 @@ function statusRequest(port) {
   return Buffer.concat([Buffer.from([body.length]), body, Buffer.from([1, 0])]);
 }
 
-function readCounts(packet) {
+export function isReleaseVersion(name) {
+  return typeof name === 'string' && /^(?:1|[2-9]\d)\.(?:0|[1-9]\d?)(?:\.[1-9]\d?)?$/.test(name);
+}
+
+function readStatus(packet, join) {
   const type = readVarInt(packet, 0);
   const text = type && readVarInt(packet, type.offset);
   if (!text || type.value !== 0 || text.offset + text.value !== packet.length) throw new Error('invalid status packet');
   const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(packet.subarray(text.offset)));
   const online = json?.players?.online;
   const max = json?.players?.max;
-  if (![online, max].every(n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff)) {
-    throw new Error('status player counts unavailable');
-  }
-  return { online, max, reason: null };
+  const counts = [online, max].every(n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff);
+  if (!join) return counts ? { online, max, reason: null } : null;
+  // Status names may be arbitrary plugin text. Only extract a whole release
+  // number, never a substring of a decorated version range, URL or MOTD.
+  const name = json?.version?.name;
+  const release = typeof name === 'string' && name.length <= 32
+    ? name.replace(/^(?:Paper|Purpur|Folia|Fabric|Vanilla) /, '') : null;
+  const reportedVersion = isReleaseVersion(release) ? release : null;
+  const id = json?.version?.protocol;
+  const protocol = Number.isInteger(id) && id > 0 && id <= 0x7fffffff ? id : null;
+  // A server may hide the entire player list. A well formed version block
+  // still supplies status evidence in that case, without fabricating zeroes.
+  if (!counts && !(reportedVersion && protocol)) return null;
+  return { online: counts ? online : null, max: counts ? max : null, reportedVersion, protocol };
 }
 
 export function queryMinecraftPlayerStatus(port) {
+  return query(port);
+}
+
+export function queryMinecraftJoinStatus(port, ownsPeer) {
+  if (typeof ownsPeer !== 'function') return Promise.resolve(null);
+  return query(port, ownsPeer);
+}
+
+function query(port, ownsPeer) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(null);
   return new Promise(resolve => {
     const socket = createConnection({ host: HOST, port });
     const data = Buffer.alloc(MAX_PACKET + 5);
     let used = 0;
+    let sent = false;
     const timer = setTimeout(() => finish(null), STATUS_QUERY_TIMEOUT_MS);
     function finish(result) {
       clearTimeout(timer);
@@ -55,10 +80,18 @@ export function queryMinecraftPlayerStatus(port) {
     }
     socket.on('error', () => finish(null));
     socket.on('close', () => finish(null));
-    socket.once('connect', () => socket.write(statusRequest(port)));
+    socket.once('connect', async () => {
+      try {
+        if (ownsPeer && (socket.remoteAddress !== HOST || socket.remotePort !== port ||
+            socket.localAddress !== HOST || !await ownsPeer(socket.localPort))) return finish(null);
+        if (socket.destroyed) return;
+        sent = true;
+        socket.write(statusRequest(port));
+      } catch { finish(null); }
+    });
     socket.on('data', chunk => {
       try {
-        if (used + chunk.length > data.length) return finish(null);
+        if (!sent || used + chunk.length > data.length) return finish(null);
         chunk.copy(data, used);
         used += chunk.length;
         const length = readVarInt(data.subarray(0, used), 0);
@@ -66,7 +99,8 @@ export function queryMinecraftPlayerStatus(port) {
         if (length.value < 2 || length.value > MAX_PACKET) return finish(null);
         const end = length.offset + length.value;
         if (used < end) return;
-        return finish(readCounts(data.subarray(length.offset, end)));
+        if (ownsPeer && used !== end) return finish(null);
+        return finish(readStatus(data.subarray(length.offset, end), Boolean(ownsPeer)));
       } catch {
         return finish(null);
       }

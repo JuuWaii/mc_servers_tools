@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERRORS, ApiError, errorBody } from '../core/errors.js';
 import { startClone, lookupClone } from '../runtime/instance-clone.js';
-import { uuidv4 } from '../core/ids.js';
+import { isUuid, uuidv4 } from '../core/ids.js';
 import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
 import { isPortAvailable, resolveInside, resolveWorldRoot } from '../runtime/isolation.js';
 import { dispatchModule } from './modules.js';
@@ -218,6 +218,28 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
     const session = authenticate(req, res);
     const parts = url.pathname.split('/').filter(Boolean); // api, v1, ...
+    if (parts[2] === 'instances' && parts[4] === 'join-check') {
+      // Reject other transports and credentials before looking up an instance.
+      const manager = services.processManager;
+      const id = parts[3];
+      if (!isLocalStaticAdmin(req, session, tokenStore)) throw ERRORS.FORBIDDEN('仅本机管理员可检查游戏连接。');
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (!isUuid(id) || req.url !== '/api/v1/instances/' + id + '/join-check' ||
+          req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0 ||
+          req.headers['content-encoding'] !== undefined || req.headers.range !== undefined) {
+        throw ERRORS.BAD_REQUEST('连接检查不接受附加路径、参数或正文。');
+      }
+      if (typeof manager?.joinCheck !== 'function') throw ERRORS.NOT_FOUND();
+      const authorized = () => {
+        const current = tokenStore.verify(req.headers.authorization);
+        return server.listening && !services.isClosing?.() && services.processManager === manager &&
+          current?.sessionId === session.sessionId && isLocalStaticAdmin(req, current, tokenStore);
+      };
+      const check = await manager.joinCheck(id, authorized);
+      if (res.destroyed) return;
+      if (!authorized()) throw ERRORS.FORBIDDEN();
+      return sendJson(res, 200, check, requestId);
+    }
     if (parts[2] === 'instances' && parts[3]) {
       const raw = services.instances.get(parts[3]);
       if (!raw || raw.deletedAtMs) throw ERRORS.INSTANCE_NOT_FOUND();
@@ -227,6 +249,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       if (kitChecker) meta.capabilities.clientPackKit = true;
+      if (typeof services.processManager?.joinCheck === 'function' && isLocalStaticAdmin(req, session, tokenStore)) {
+        meta.capabilities.joinCheck = true;
+      }
       meta.capabilities.instances.create = session.instanceIds === null && tokenStore.hasScope(session, 'operate');
       const scope = services.marketplaceAttempts ? marketplaceRecoveryScope(session) : null;
       return sendJson(res, 200, { ...meta, canPrepareCore: tokenStore.hasScope(session, 'operate'),
@@ -1789,7 +1814,7 @@ function sendJson(res, status, body, requestId) {
     'x-request-id': requestId,
     ...securityHeaderValues(),
   };
-  if (status === 429) headers['retry-after'] = '60';
+  if (status === 429) headers['retry-after'] = body?.error?.code === 'JOIN_CHECK_BUSY' ? '1' : '60';
   res.writeHead(status, headers);
   res.end(payload);
 }

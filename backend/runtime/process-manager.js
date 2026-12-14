@@ -53,14 +53,20 @@ const EXIT_LOG_LINES = 500;
 const unavailableRoster = (reason) => ({ sampledAtMs: Date.now(), online: null, max: null, players: null, reason });
 const unavailablePlayers = (reason) => ({ online: null, max: null, reason });
 
-async function ownedLoopbackListener({ child, procStartText, listenPort }) {
-  if (!procStartText || !Number.isInteger(listenPort) || child.exitCode !== null || child.signalCode !== null) return false;
+async function ownedLoopbackListener({ child, procStartText, listenPort }, peerPort = null) {
+  if (!procStartText || !Number.isSafeInteger(child.pid) || child.pid < 1 ||
+      !Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535 ||
+      child.exitCode !== null || child.signalCode !== null) return false;
+  if (peerPort !== null && (!Number.isInteger(peerPort) || peerPort < 1 || peerPort > 65535)) return false;
   if (readProcStartText(child.pid) !== procStartText) return false;
   try {
     const { stdout } = await execFileAsync('/usr/sbin/lsof', [
-      '-nP', '-a', '-p', String(child.pid), `-iTCP:${listenPort}`, '-sTCP:LISTEN', '-Fn',
+      '-nP', '-a', '-p', String(child.pid), `-iTCP:${listenPort}`, peerPort === null ? '-sTCP:LISTEN' : '-sTCP:ESTABLISHED', '-Fn',
     ], { encoding: 'utf8', timeout: 800, maxBuffer: 16384 });
-    return stdout.split('\n').includes(`n127.0.0.1:${listenPort}`);
+    const suffix = peerPort === null ? '' : `->127.0.0.1:${peerPort}`;
+    const lines = stdout.split('\n');
+    return lines[0] === 'p' + child.pid && lines.includes(`n127.0.0.1:${listenPort}${suffix}`) &&
+      child.exitCode === null && child.signalCode === null;
   } catch {
     return false;
   }
@@ -340,7 +346,11 @@ function readEffectiveLaunchConfig(instance) {
   }
   const rel = container === '.' || container === './' ? level : path.join(container, level);
   resolveInside(instance.rootDir, rel);
-  return { ip, port, level, container, propsPath };
+  // A launch-time hint only. Do not change startup eligibility or read
+  // properties edited on disk after this game process started.
+  const status = blocks.filter(b => b.kind === 'prop' && b.keyCanon === 'enable-status');
+  const statusDisabled = status.length === 1 && /^false$/i.test(status[0].value);
+  return { ip, port, level, container, propsPath, statusDisabled };
 }
 
 
@@ -377,6 +387,7 @@ function resolveInstanceLogsDir(instance) {
 }
 
 export class ProcessManager {
+  #joinChecks;
   #liveGames = new Set();
   #onGameActivity;
   #exitDiagnoses = new Map();
@@ -650,6 +661,14 @@ export class ProcessManager {
         finish(unavailableRoster(reason));
       }
     });
+  }
+
+  async joinCheck(instanceId, authorized) {
+    if (!this.#joinChecks) {
+      const { JoinChecks } = await import('./join-check.js');
+      this.#joinChecks ??= new JoinChecks(this, ownedLoopbackListener);
+    }
+    return this.#joinChecks.check(instanceId, authorized);
   }
 
   async portStatus(instanceId) {
@@ -979,6 +998,7 @@ export class ProcessManager {
     this.memory.release(instanceId, heap);
     const processRecord = {
       child, args, jarSha256, stopping: false, startedAtMs: startedAt, runId, startToken, procStartText, listenPort: instance.port,
+      gameVersion: verified.receipt.gameVersion, statusDisabled: effective.statusDisabled, spawnedAt: performance.now(),
       rootDir: instance.rootDir,
       saveFormat: saveFormatFor(instance, verified),
       hotBackupEligible: this.hotBackupsEnabled() && instance.core === 'vanilla' && jarSha256 === HOT_VANILLA_SHA256
@@ -1461,7 +1481,11 @@ export class ProcessManager {
     this.bus.publish('log.line', entry, { instanceId });
     if (!entry.truncated && READY_PATTERN.test(line)) {
       const rec = this.children.get(instanceId);
-      if (stream === 'stdout' && rec?.runId && rec.procStartText && classifyMigrationTrialStdout(line + '\n') === 'mc-ready') {
+      const ready = stream === 'stdout' && rec && classifyMigrationTrialStdout(line + '\n') === 'mc-ready';
+      if (stream === 'stdout' && rec && !rec.joinReady && (ready || isSaveReady('vanilla', line) || isSaveReady('loader', line))) {
+        rec.joinReady = true;
+      }
+      if (ready && rec.runId && rec.procStartText) {
         try { markGenerationReady(this.db, rec.runId, rec.child.pid, rec.startToken); }
         catch { this.bus.publish('process.recovery_required', { instanceId, reason: 'readiness_bookkeeping' }, { instanceId }); }
       }
