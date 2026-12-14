@@ -1069,7 +1069,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       try {
         if (list) {
-          const { items, sampledAtMs } = await center.listPartials();
+          const { items, sampledAtMs, availableBytes } = await center.listPartials();
           // The center validates public labels. Never spread storage records
           // into the response, even if more internal fields are added later.
           const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs, resumeKind }) => {
@@ -1081,7 +1081,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
             return row;
           });
           recheck();
-          return sendJson(res, 200, { items: rows, sampledAtMs }, requestId);
+          const result = { items: rows, sampledAtMs };
+          if (Number.isSafeInteger(availableBytes) && availableBytes >= 0) result.availableBytes = availableBytes;
+          return sendJson(res, 200, result, requestId);
         }
         const result = await center.removePartial(id, recheck);
         if (result?.removed !== true) throw ERRORS.CONFLICT('断点已变更或正在使用，请刷新列表');

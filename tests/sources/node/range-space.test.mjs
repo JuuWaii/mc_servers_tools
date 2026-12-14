@@ -81,7 +81,14 @@ test('preflight uses the partial volume and available blocks before HTTP; unknow
   assert.equal(f.requests.length, 0);
   assert.equal(await fs.readFile(a.dest, 'utf8'), 'untouched');
   assert.deepEqual(await f.leftovers(), []);
+  space.bytes = 0;
+  assert.equal((await f.center.listPartials()).availableBytes, 0);
+  space.bytes = -1;
+  assert.equal((await f.center.listPartials()).availableBytes, undefined);
+  space.bytes = 2 ** 54;
+  assert.equal((await f.center.listPartials()).availableBytes, undefined);
   space.bytes = null;
+  assert.equal((await f.center.listPartials()).availableBytes, undefined);
   assert.equal((await f.task().start()).hashes.sha256, f.sha256);
 });
 
@@ -111,6 +118,7 @@ test('two jobs cannot spend the same available space; cancellation releases the 
   const active = assert.rejects(a.start(), { code: 'CANCELED' });
   try {
     await waitFor(() => f.requests.length === 1);
+    assert.equal((await f.center.listPartials()).availableBytes, f.size - 1);
     await rejectsSpace(b.start());
     assert.equal(f.requests.length, 1);
   } finally {
@@ -119,6 +127,7 @@ test('two jobs cannot spend the same available space; cancellation releases the 
   }
   assert.deepEqual(await f.leftovers(), []);
   stall = false;
+  assert.equal((await f.center.listPartials()).availableBytes, f.size * 2 - 1);
   assert.equal((await f.task().start()).hashes.sha256, f.sha256);
 });
 
@@ -131,6 +140,7 @@ test('bytes already written by another job are not charged twice', async t => {
   try {
     await waitFor(() => a.view().bytes === MiB);
     space.bytes -= MiB;
+    assert.equal((await f.center.listPartials()).availableBytes, f.size);
     assert.equal((await b.start()).hashes.sha256, f.sha256);
   } finally {
     a.op.controller.abort();

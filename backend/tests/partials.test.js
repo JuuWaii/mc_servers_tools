@@ -104,6 +104,8 @@ test('HTTP cleanup respects real transfer leases, a changed checkpoint and a fre
   const latest = async () => (await call(admin, list)).body.items;
   await save(await first.store.reserve(key), 4096);
   const [before] = await latest();
+  const { availableBytes } = (await call(admin, list)).body;
+  assert.ok(Number.isSafeInteger(availableBytes) && availableBytes >= 0);
   assert.equal(before.bytes, 4096);
   assert.notEqual(before.id, key);
   const current = await open();
@@ -179,6 +181,18 @@ test('no request body, query, noncanonical ID or replay action reaches storage',
   assert.deepEqual(calls, []);
 });
 
+test('the administrator sees zero valid bytes but never invalid or private space estimates', async t => {
+  const { admin, call, center } = await fixture(t);
+  const read = center.listPartials;
+  for (const n of [0, 123, -1, 1.25, NaN, '1234', {}, 2 ** 54, null]) {
+    center.listPartials = async () => ({ ...await read(), availableBytes: n });
+    const { body, status } = await call(admin, list);
+    assert.equal(status, 200);
+    assert.deepEqual(body, { items: [item, legacy], sampledAtMs,
+      ...([0, 123].includes(n) && { availableBytes: n }) });
+  }
+});
+
 test('list publication and each synchronous commit check the current identity, roles and scope', async t => {
   const { pair, call, db, center, tokenStore } = await fixture(t);
   const originalList = center.listPartials;
@@ -194,12 +208,13 @@ test('list publication and each synchronous commit check the current identity, r
     const reader = pair();
     center.listPartials = async () => {
       const result = await originalList();
+      result.availableBytes = 1024;
       change(reader.sessionId);
       return result;
     };
     const response = await call(reader.token, list);
     assert.equal(response.status, expected);
-    assert.doesNotMatch(JSON.stringify(response.body), /items|sampledAtMs|Minecraft/);
+    assert.doesNotMatch(JSON.stringify(response.body), /items|sampledAtMs|availableBytes|Minecraft/);
     const writer = pair();
     let committed = false;
     center.removePartial = async (key, authorize) => {

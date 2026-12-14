@@ -2,6 +2,7 @@ import { constants as C, lstatSync, realpathSync, unlinkSync } from 'node:fs';
 import { open, lstat, mkdir, readdir, rename, unlink, realpath } from 'node:fs/promises';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { availableRangeBytes } from './range-space.mjs';
 import { ERRORS } from '../core/errors.js';
 import { SourcePolicyError } from './http.mjs';
 import { checkpointBytes, publicDescription, readLibrarySelection } from './transfer-checkpoint.mjs';
@@ -186,7 +187,8 @@ export class TransferStore {
     return kept;
   }
 
-  async #inventory() {
+  async #inventory(sampleSpace = false) {
+    let availableBytes;
     const entries = [];
     try {
       if (this.#sweep) await this.#sweep;
@@ -210,18 +212,19 @@ export class TransferStore {
         if (choice) item.resumeKind = choice.source ? 'core' : 'java';
         entries.push({ group, item, choice });
       }
+      if (sampleSpace) availableBytes = await availableRangeBytes(this.resolved, this.dev);
       await this.ready({ create: false });
     } catch { throw stale(); }
     const sampledAtMs = Date.now();
     const current = entries.filter(({ group, item }) => !this.#held.has(group.key) &&
       Math.floor(group.latest) <= sampledAtMs && sampledAtMs < item.expiresAtMs);
-    return { entries: current, sampledAtMs };
+    return { entries: current, sampledAtMs, availableBytes };
   }
 
   async listPartials() {
-    const { entries, sampledAtMs } = await this.#inventory();
+    const { entries, sampledAtMs, availableBytes } = await this.#inventory(true);
     const items = entries.map(({ item }) => item).sort((a, b) => b.lastWriteMs - a.lastWriteMs);
-    return { items, sampledAtMs };
+    return { items, sampledAtMs, availableBytes };
   }
 
   // A preview holds no lease. Submit reopens the inventory after metadata
