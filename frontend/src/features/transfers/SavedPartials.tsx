@@ -115,8 +115,8 @@ function resumeFailure(item: PartialItem, error: unknown, submitted: boolean): F
 }
 type Props = { client: ApiClient; activeJobs: string; reloadQueue: () => void };
 
-// The queue polls every second. Only a change in occupied jobs, not bytes,
-// speed or progress, should invalidate this separate snapshot.
+// A job may be listed before it claims a saved prefix. Refresh on that
+// transition as well as arrival/departure, never on every byte or speed tick.
 export const SavedPartials = memo(function SavedPartials({ client, activeJobs, reloadQueue }: Props) {
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);

@@ -56,6 +56,12 @@ export interface Transfer {
   resumable: boolean;
 }
 
+export interface DailyLimit {
+  start: string;
+  end: string;
+  limitKiBps: number;
+}
+
 export interface TransferList {
   items: Transfer[];
   canConfigure: boolean;
@@ -64,7 +70,12 @@ export interface TransferList {
   // Only global administrators receive the game policy and its live effect.
   gameLimitKiBps?: number;
   effectiveLimitKiBps?: number;
-  limitReason?: "disabled" | "idle" | "normal" | "game";
+  limitReason?: "disabled" | "idle" | "normal" | "game" | "daily";
+  // Times belong to the server managing this queue. null = explicitly off.
+  dailyLimit?: DailyLimit | null;
+  dailyLimitActive?: boolean;
+  serverTime?: string;
+  serverTimeZone?: string;
   canControlQueue?: boolean;
   canManagePartials?: boolean;
   canPrioritize?: true;

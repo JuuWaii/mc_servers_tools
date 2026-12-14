@@ -125,6 +125,22 @@ it("展开时显示分段已写量、保留期限和安全目标，不暴露内�
   expect(client.removeTransferPartial).not.toHaveBeenCalled();
 });
 
+it("任务先入队再占用旧断点时，移除已接手的断点，后续进度不重复查", async () => {
+  vi.useFakeTimers();
+  const client = api(queue({ items: [{ ...active, state: "preparing", resumedBytes: 0 }] }));
+  render(page(client));
+  await advance();
+  fireEvent.click(btn("查看断点"));
+  expect(btn("删除断点")).toBeVisible();
+  client.getTransfers.mockResolvedValue(queue({ items: [{ ...active, resumedBytes: 1024 }] }));
+  client.getTransferPartials.mockResolvedValue(list());
+  await advance(1000);
+  expect(screen.queryByText("删除断点")).toBeNull();
+  client.getTransfers.mockResolvedValue(queue({ items: [{ ...active, resumedBytes: 2048, bytes: 8000 }] }));
+  await advance(1000);
+  expect(client.getTransferPartials).toHaveBeenCalledTimes(2);
+});
+
 it("任务采样不重读或打断键盘操作，任务进入或离开占用时才更新", async () => {
   vi.useFakeTimers();
   const client = api(queue({ items: [active] }));

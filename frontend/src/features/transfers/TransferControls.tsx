@@ -3,17 +3,8 @@ import type { ApiClient } from "../../api/client";
 import { Button } from "../../components/primitives";
 import type { Parallelism, TransferList } from "./types";
 
-const presets = [0, 512, 1024, 2048, 5120, 10240];
-function rate(value: number) {
-  if (!value) return "不限速";
-  return value % 1024 === 0 ? value / 1024 + " MiB/s" : value + " KiB/s";
-}
-
-function customRate(text: string, unit: string) {
-  if (!/^\d{1,7}(?:\.\d{1,10})?$/.test(text)) return null;
-  const value = Number(text) * (unit === "MiB/s" ? 1024 : 1);
-  return Number.isSafeInteger(value) && value >= 1 && value <= 1048576 ? value : null;
-}
+import { customRate, presets, rate } from "./transferLimit";
+import { DailyLimitSettings } from "./DailyLimitSettings";
 
 type Props = { data: TransferList; client: ApiClient; reload: () => void };
 
@@ -22,6 +13,7 @@ const reasons = {
   idle: "当前后台没有正在运行的服务器",
   game: "本机开服中，已启用开服限速",
   normal: "本机开服中，普通限速更低或相同",
+  daily: "正在使用时段限速",
 };
 
 type Policy = "normal" | "game";
@@ -47,14 +39,15 @@ export function TransferSettings({ data, client, reload }: Props) {
   }, [custom, saving]);
 
   async function save(change: () => Promise<unknown>, closeEditor = false) {
-    if (pending.current || !editable) return;
+    if (pending.current || !editable) return false;
     pending.current = true;
     setSaving(true);
     setError(false);
     try {
       await change();
       if (closeEditor) setCustom(null);
-    } catch { setError(true); }
+      return true;
+    } catch { setError(true); return false; }
     finally {
       pending.current = false;
       setSaving(false);
@@ -107,11 +100,15 @@ export function TransferSettings({ data, client, reload }: Props) {
           <option value="4">四连接 · 加速</option>
         </select>
       </label> : <span>每个大文件最多 {data.parallelism} 个连接</span>)}
+      {editable && data.dailyLimit !== undefined &&
+        <DailyLimitSettings data={data} disabled={saving}
+          save={next => save(() => client.setDailyTransferLimit(next))} />}
     </div>
     {gameLimit !== undefined && data.effectiveLimitKiBps !== undefined && data.limitReason &&
       <div className="transfer-effective" role="status">
         <strong>当前总上限 · {rate(data.effectiveLimitKiBps)}</strong>
         <span>{reasons[data.limitReason]}</span>
+        {data.dailyLimitActive && data.limitReason !== "daily" && <span>当前在限速时段内，已按较低的上限执行</span>}
       </div>}
     {current !== undefined && editable && custom && <form key={custom.policy} className="transfer-custom" onSubmit={event => {
       event.preventDefault();

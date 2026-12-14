@@ -492,12 +492,16 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | GET | `/api/v1/transfers/pack-cache` | 不限实例的 read + operate + admin。无正文，按需读取整合包小文件缓存设置、用量和上限。 |
 | PUT | `/api/v1/transfers/pack-cache` | 同上。只接受 `{"enabled":true}` 或 `{"enabled":false}`，成功返回更新后的设置和用量。 |
 | POST | `/api/v1/transfers/pack-cache/clear` | 同上。只接受 `{"confirm":true}`，清理后返回设置和剩余用量。不会改动实例文件、原包、下载断点或其他缓存。 |
-| PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`。未传的设置保留。只写旧字段时保持旧响应，含开服限速时增加下述三项。 |
+| PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`、`dailyLimit`。未传的设置保留。写入响应只扩展到请求包含的最新一组字段。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
 | POST | `/api/v1/transfers/{id}/prioritize` | 不限实例的 read + operate + admin。无正文和查询参数。将等待中的下载移到当前会话可调度的首位，成功返回 200 和 `{"ok":true}`。 |
 
-有全局 read、operate 和 admin 权限且未限定实例的会话，在列表和含开服限速的设置响应中可见 `gameLimitKiBps`（0 关闭）、`effectiveLimitKiBps`（当前有效总上限）和 `limitReason`（`disabled`、`idle`、`normal` 或 `game`）。后两项只读，实际游戏进程启停时自动更新。开服限速单位与范围同普通上限，两项都启用时取较低值。[用法和兼容性](DOWNLOADS.md)
+有全局 read、operate 和 admin 权限且未限定实例的会话，可在列表中读取以下额外字段。
+
+- 含 `gameLimitKiBps` 的设置响应也返回 `gameLimitKiBps`（0 关闭）、`effectiveLimitKiBps`（当前总上限）和 `limitReason`。原因值为 `disabled`、`idle`、`normal`、`game` 或 `daily`。开服限速与普通限速的单位和范围相同。
+- 含 `dailyLimit` 的设置响应包含上述三项，另有 `dailyLimit`、`dailyLimitActive`、`serverTime`（后台本地 HH:mm）和 `serverTimeZone`。例如提交 `{"dailyLimit":{"start":"19:30","end":"01:00","limitKiBps":512}}`，每日从 19:30（含）到次日 01:00（不含）生效。时间按 24 小时制写为 HH:mm，起止不能相同，上限为 1 至 1048576 的整数。提交 `{"dailyLimit":null}` 关闭。
+- 只有配置字段可写。三个上限取当前有效的最低值。时段内可能有更低的普通或开服上限，所以 `dailyLimitActive` 为 true 时，`limitReason` 未必是 `daily`。[用法和兼容性](DOWNLOADS.md)
 
 `limitKiBps` 为整数，0 表示不限速，1 至 1048576 表示所有受管文件共享的 KiB/s 上限。设置成功后对正在传输的文件也生效。`parallelism` 可选 1、2、4，影响后续文件。空对象、未知字段、非整数和越界值返回 400。同时有其他设置正在保存时返回 409。旧后台未提供限速和队列字段时不显示这些控制。
 
@@ -511,7 +515,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加所有在途文件当前有效的接收字节。重试或重新开始小文件时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
-`parallelism` 选 2 或 4 时，连续的 Modrinth 官方 CDN 小文件可借用空闲的第二个全局文件名额。仅适用于无查询参数或片段、明确大小小于 8 MiB 且具备 SHA-1 和 SHA-512 的直接下载。选 1 时逐个下载。大文件仍按原分段策略处理。所有传输共用普通限速和开服限速。其他任务等待时优先交还空位，必要时中止借用名额的未完成小文件，稍后从头下载该文件。暂停、继续和取消仍作用于整个导入任务。
+`parallelism` 选 2 或 4 时，连续的 Modrinth 官方 CDN 小文件可借用空闲的第二个全局文件名额。仅适用于无查询参数或片段、明确大小小于 8 MiB 且具备 SHA-1 和 SHA-512 的直接下载。选 1 时逐个下载。大文件仍按原分段策略处理。所有传输共用当前生效的总上限。其他任务等待时优先交还空位，必要时中止借用名额的未完成小文件，稍后从头下载该文件。暂停、继续和取消仍作用于整个导入任务。
 
 仅在两个小文件同时联网下载时返回 `pack.parallelFiles: 2`。其余情形省略此字段，包括单个大文件分段下载。`connections` 为活动请求数。`bytes`、`total`、`attempt` 和文件速度始终对应同一个文件，当前文件完成或等待重试时可以切换。跨文件统计使用 `pack` 和 `packRate`，不相加各次请求的字节数。
 

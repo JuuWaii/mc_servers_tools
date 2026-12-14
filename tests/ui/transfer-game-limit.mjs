@@ -42,7 +42,8 @@ try {
     headless: true, env: { HOME: root, TMPDIR: root, PATH: process.env.PATH },
     args: ['--disable-sync', '--disable-background-networking', '--no-first-run'],
   });
-  const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1024, height: 768 } });
+  const serverZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const page = await browser.newPage({ locale: 'zh-CN', timezoneId: serverZone === 'Asia/Tokyo' ? 'Pacific/Honolulu' : 'Asia/Tokyo', viewport: { width: 1024, height: 768 } });
   page.setDefaultTimeout(8000);
   const writes = [];
   const errors = [];
@@ -93,6 +94,35 @@ try {
   // Existing page refresh cadence must surface the switch without a write.
   await cap('1536 KiB/s');
   await checkFit(375, 'dark');
+  await button('时段限速 · 关闭').click();
+  const editor = page.getByRole('form', { name: '每日限速时段' });
+  assert.ok((await editor.innerText()).includes(serverZone));
+  const begin = editor.getByLabel('开始', { exact: true });
+  const end = editor.getByLabel('结束', { exact: true });
+  await begin.fill('21:00');
+  await end.fill('21:00');
+  assert.ok(await button('保存时段').isDisabled());
+  await end.fill('07:30');
+  await editor.getByText(/至次日 07:30/).waitFor();
+  for (const [width, scheme] of [[320, 'light'], [390, 'dark'], [768, 'light'], [1280, 'dark']]) {
+    await checkFit(width, scheme);
+  }
+  // Leave a one-minute gap half a day away. The test never changes the
+  // machine's clock or depends on the browser and host sharing a time zone.
+  const clock = new Date();
+  const minutes = clock.getHours() * 60 + clock.getMinutes() + 720;
+  const hhmm = minute => String(Math.floor(minute / 60) % 24).padStart(2, '0') + ':' +
+    String(minute % 60).padStart(2, '0');
+  await begin.fill(hhmm(minutes));
+  await end.fill(hhmm(minutes - 1));
+  await editor.getByLabel('合计上限', { exact: true }).fill('1');
+  await button('保存时段').click();
+  await cap('1 MiB/s');
+  await checkFit(320, 'light');
+  await button('时段限速 · 时段内').click();
+  await editor.getByLabel('合计上限', { exact: true }).fill('2');
+  await button('保存时段').click();
+  await cap('1536 KiB/s');
   await field('普通限速').selectOption('512');
   await page.getByText(/普通限速更低或相同/).waitFor();
   await cap('512 KiB/s');
@@ -101,12 +131,15 @@ try {
   child.stdin.end('exit');
   await exited;
   await button('刷新').click();
+  await cap('2 MiB/s');
+  await button('时段限速 · 时段内').click();
+  await button('关闭时段限速').click();
   await cap('不限速');
   await field('开服限速').selectOption('0');
   await page.getByText('开服限速已关闭').waitFor();
-  assert.deepEqual(writes, Array.from({ length: 5 }, () => ['PUT', '/api/v1/transfers/preferences']));
+  assert.deepEqual(writes, Array.from({ length: 8 }, () => ['PUT', '/api/v1/transfers/preferences']));
   assert.deepEqual(errors, []);
-  console.log('PASS: keyboard, live cap, stricter normal cap, abnormal exit, disabled, five explicit writes');
+  console.log('PASS: keyboard, live cap, stricter normal cap, abnormal exit, daily window, cross-zone display, disabled, eight explicit writes');
 } finally {
   if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
   if (exited) await exited;
