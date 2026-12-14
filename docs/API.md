@@ -253,6 +253,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | GET | `/api/v1/instances` | read | 分页；`?state=`；返回摘要 |
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
 | GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
+| POST | `/api/v1/instances/{id}/components/plugin-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查服务端插件](#服务端插件检查) |
 | POST | `/api/v1/instances/{id}/components/fabric-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Fabric 模组](#fabric-模组检查) |
 | POST | `/api/v1/instances/{id}/components/check-updates` | read + operate + 实例 ACL | 用户主动[检查已安装组件更新](#检查已安装组件更新)，允许实例运行中检查 |
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
@@ -298,6 +299,28 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 1. 用 `POST /api/v1/instances/{id}/components/plan` 提交 `{source:"modrinth",projectIdOrSlug:projectId,kind,versionId}`，向用户展示安装计划。要求 `plan.installable` 且 `plan.project.id`、`plan.version.id`、`plan.file.sha512` 都与本次候选一致。
 2. 用户明确确认并停服后，向 `POST /api/v1/instances/{id}/components/{componentId}/upgrade` 提交 `{versionId,expectedSha512,expectedCurrentSha256,confirm:true}`。两个摘要分别取自候选 `sha512` 和本次检查的 `currentSha256`。任一确认字段出现就必须提交完整四项，缺项返回 400。旧客户端仅用 `versionId` 选择版本和本地升级的接口继续可用。
 3. 后台重新核对权限、本地文件和官方候选。依据变化返回 409，无法查询官方时返回 502。202 表示已受理，按返回的 `operation.id` 查询结果。同一组件已有确认升级在排队、暂停或执行时，再次提交返回 409 `COMPONENT_UPDATE_PENDING`，请查看原任务。下载沿用共享限速和校验，取得实例锁后复核停服状态、原文件、记录和依赖。发生冲突请重新检查。成功后保留原启用状态和逐项回退入口。全过程不会自动启停或补装依赖。
+
+#### 服务端插件检查
+
+`GET /api/v1/meta` 的 `capabilities.pluginAudit === true` 表示后台支持此接口。只接受标准路径上的 POST 请求和空 JSON 对象 `{}`，拒绝指定文件、附加字段或查询参数。用户手动发起，客户端不自动重试。以下为在 Paper 测试实例中禁用一个前置插件后的 HTTP 200 响应。
+
+```json
+{
+  "audit": {
+    "scanned": 2, "recognized": 2, "skipped": 0,
+    "incomplete": false, "issuesTotal": 1,
+    "issues": [
+      { "kind": "missing", "plugin": "ViaRewind", "dependency": "ViaBackwards" }
+    ]
+  }
+}
+```
+
+- 仅支持 Paper、Purpur、Folia，检查 `plugins` 顶层非隐藏、以 `.jar` 结尾的文件。每个文件优先读根目录的 `paper-plugin.yml`，缺少时读 `plugin.yml`。不运行 JAR，不读取插件配置，不主动访问外网。已禁用的文件不计入扫描，手动放入的文件也能参与。
+- 对应的声明包括 [Bukkit 插件依赖及别名](https://docs.papermc.io/paper/dev/plugin-yml/)、[Paper 的 bootstrap 和 server 依赖](https://docs.papermc.io/paper/dev/getting-started/paper-plugins/)及 [Folia 支持标记](https://docs.papermc.io/paper/dev/folia-support/)。不会把可选依赖当成必需前置。按加载阶段分开检查明确的必需加载顺序。
+- `missing` 表示必需的前置未找到，`duplicate` 表示声明名称重复，`cycle` 表示参与加载顺序循环，`folia` 表示未声明支持 Folia，`uncertain` 表示无法核实。只有名称通过校验时才会提供 `plugin` 或 `dependency`。响应不含文件路径、插件代码或配置内容。
+- 共享组件检查线程，同一时间只检查一个实例，最久 8 秒。最多遍历 4,096 个顶层目录项，检查 512 个候选文件，最多返回 100 项并用 `issuesTotal` 给出本次发现的总数。跳过文件、超出扫描范围或有不确定项时 `incomplete` 为真，没有报告问题也不能据此推断兼容。
+- 运行中、停止或崩溃状态可检查。权限和实例访问范围在检查前后重新确认。目标不合适、实例繁忙或检查期间变化时返回 409，已有检查时返回 429，超时或无法完成时返回 503。检查不拦截启动。
 
 #### Fabric 模组检查
 
