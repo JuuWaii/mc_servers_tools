@@ -28,6 +28,18 @@ test('native installer transfer, cancellation, quarantine and exclusive publicat
   for (const stage of ['checkpoint', 'resume']) {
     await exec(bin, [stage], { cwd: recovery, env, timeout: 10_000 });
   }
+  const points = ['headers', 'early', 'timer', 'boundary', 'tail', 'end'];
+  const modes = [...points, 'newSource', 'interruptedReplay', 'wrongPrefix', 'wrongTail', 'moved',
+    'metadata', 'oversize', 'quarantine', 'conflict'];
+  for (const mode of modes) {
+    const cwd = await mkdtemp(join(dir, 'crash-'));
+    const point = points.includes(mode) ? mode : 'tail';
+    // The fixture kills only itself, once the requested on-disk state is observable.
+    await assert.rejects(exec(bin, ['kill-' + point], { cwd, env, timeout: 12_000 }),
+      { signal: 'SIGKILL' }, 'crash point for ' + mode);
+    await exec(bin, ['recover-' + mode], { cwd, env, timeout: 8_000 });
+  }
+  t.diagnostic('Verified ' + modes.length + ' independent SIGKILL/relaunch scenarios');
   const { stdout } = await exec(bin, [], { cwd: dir, env, timeout: 15_000 });
   assert.match(stdout, /Installer offline checks passed/);
 });

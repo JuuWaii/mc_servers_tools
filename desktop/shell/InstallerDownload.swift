@@ -20,7 +20,7 @@ enum InstallerDownload {
             case .exists: return "已有同名文件，未覆盖。请选择其他文件夹，或校验本地 DMG。"
             case .destination: return "请保留安装包原文件名，选择可写且不含链接的本机文件夹。"
             case .space: return "可用磁盘空间不足。请腾出空间再试。"
-            case .changed: return "临时下载或保存位置已变化。请另选文件夹，或清除本次临时下载后重试。"
+            case .changed: return "临时下载或保存位置已变化。已保留文件，请检查后另选文件夹重试。"
             case .mismatch: return "安装包的 SHA-256 与发行版不符，未交付文件。请重新检查更新。"
             case .quarantine: return "无法确认 macOS 下载隔离标记，未交付文件。请选择其他本机文件夹。"
             }
@@ -45,6 +45,7 @@ enum InstallerDownload {
         try Task.checkCancellation()
         let folder = try InstallerFolder(release, destination)
         guard let partial = try InstallerPartial(folder, create: false) else { return }
+        try partial.restore()
         try Task.checkCancellation()
         try partial.remove()
     }
@@ -82,10 +83,12 @@ enum InstallerDownload {
         } catch {
             // Never persist an asset URL, headers or a URLSession error. The
             // saved prefix is re-hashed on the next explicit user request.
-            if part.count == 0 || error as? Failure == .mismatch || (part.complete && error as? Failure == .invalid) {
-                try? part.remove()
-            } else {
-                try part.checkpoint()
+            if error as? Failure != .changed && error as? Failure != .quarantine {
+                if part.empty || error as? Failure == .mismatch || (part.complete && error as? Failure == .invalid) {
+                    try part.remove()
+                } else {
+                    try part.checkpoint()
+                }
             }
             try Task.checkCancellation()
             throw error as? Failure ?? Failure.network
@@ -162,24 +165,39 @@ private final class InstallerFolder {
 private final class InstallerPartial {
     private static let marker = "local.blockisle.installer"
     private static let quarantine = "com.apple.quarantine"
+    private static let interval: Int64 = 1024 * 1024
 
     // An inode-bound record on the private partial itself. File length alone
     // is never accepted as evidence of a resumable prefix.
-    private struct Record: Codable {
-        let binding: String
+    private struct Record: Codable, Equatable {
+        var binding: String
         let quarantine: String
         var origin = ""
         var validator = ""
         var total: Int64 = 0
         var length: Int64 = 0
         var digest = ""
+        // Only an interrupted write may leave a bounded unconfirmed suffix.
+        // An older closed record must still have exactly its original length.
+        var inFlight: Bool?
+
+        func stamp(_ scope: String) -> String {
+            fingerprint([scope, quarantine, origin, validator, String(total), String(length),
+                         digest, inFlight == true ? "active" : "closed"].joined(separator: "|"))
+        }
     }
     let folder: InstallerFolder
+    private let scope: String
     private var fd: Int32
     private var record: Record
     private var hasher = SHA256()
+    private lazy var replayBuffer = [UInt8](repeating: 0, count: 64 * 1024)
+    private var response: (total: Int64, origin: String, validator: String)?
+    private var observed = stat()
+    private var lastCheckpoint = ProcessInfo.processInfo.systemUptime
     private(set) var count: Int64 = 0
-    var total: Int64 { record.total }
+    var total: Int64 { response?.total ?? record.total }
+    var empty: Bool { observed.st_size == 0 }
     var complete: Bool { count > 0 && count == total }
 
     private static func safe(_ st: stat) -> Bool {
@@ -220,18 +238,23 @@ private final class InstallerPartial {
             if !create { return nil }
         }
         // Acquire the advisory lock in openat itself, including on creation.
-        let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK
+        // Even a writer ignoring the advisory lock cannot make our next
+        // write overwrite an unexpected suffix between stat and write.
+        let flags = O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK
         let file = openat(folder.fd, name, existing ? flags : flags | O_CREAT | O_EXCL, 0o600)
         guard file >= 0 else { throw errno == EEXIST ? Failure.busy : Failure.disk(errno) }
         do {
             let st = try Self.check(folder, file)
             let born = st.st_birthtimespec
             let binding = fingerprint("\(name):\(st.st_dev):\(st.st_ino):\(born.tv_sec):\(born.tv_nsec)")
+            var dir = stat()
+            guard fstat(folder.fd, &dir) == 0 else { throw Failure.destination }
+            scope = fingerprint("\(binding):\(dir.st_dev):\(dir.st_ino):\(folder.parent)")
             if existing {
                 guard st.st_dev == prior.st_dev, st.st_ino == prior.st_ino,
                       let data = Self.attribute(file, Self.marker),
                       let saved = try? JSONDecoder().decode(Record.self, from: data),
-                      saved.binding == binding else { throw Failure.changed }
+                      saved.binding == (saved.inFlight == nil ? binding : saved.stamp(scope)) else { throw Failure.changed }
                 record = saved
             } else {
                 // Mark even the unfinished bytes as downloaded. Set the
@@ -243,7 +266,8 @@ private final class InstallerPartial {
                     fsetxattr(file, Self.quarantine, $0.baseAddress, $0.count, 0, XATTR_CREATE)
                 }
                 guard result == 0, Self.attribute(file, Self.quarantine) == data else { throw Failure.quarantine }
-                let initial = Record(binding: binding, quarantine: mark)
+                var initial = Record(binding: "", quarantine: mark, inFlight: false)
+                initial.binding = initial.stamp(scope)
                 try Self.save(file, initial, create: true)
                 record = initial
             }
@@ -274,9 +298,9 @@ private final class InstallerPartial {
             before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
     }
 
-    private func diskHash(_ length: Int64) throws -> (hasher: SHA256, stamp: stat) {
+    private func diskHash(_ length: Int64, fileSize: Int64) throws -> (hasher: SHA256, stamp: stat) {
         let before = try Self.check(folder, fd)
-        guard before.st_size == length else { throw Failure.changed }
+        guard before.st_size == fileSize, length >= 0, length <= fileSize else { throw Failure.changed }
         var hash = SHA256(), offset: Int64 = 0
         var bytes = [UInt8](repeating: 0, count: 256 * 1024)
         while offset < length {
@@ -295,14 +319,32 @@ private final class InstallerPartial {
     }
 
     func restore() throws {
-        try validateQuarantine()
-        guard try Self.check(folder, fd).st_size == record.length else { throw Failure.changed }
-        if record.length == 0 { return }
+        observed = try Self.check(folder, fd)
+        try validate()
+        if record.total == 0 {
+            guard empty, record.length == 0, record.origin.isEmpty, record.validator.isEmpty,
+                  record.digest.isEmpty, record.inFlight != true else { throw Failure.changed }
+            return
+        }
         guard sizeLimit.contains(total), folder.release.size.map({ $0 == total }) ?? true,
-              record.length <= total else { throw Failure.changed }
-        hasher = try diskHash(record.length).hasher
+              record.origin.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              record.validator.isEmpty || Self.strong(record.validator) != nil,
+              (0...total).contains(record.length), observed.st_size <= total,
+              observed.st_size == record.length ||
+              (record.inFlight == true && observed.st_size > record.length &&
+               observed.st_size - record.length <= Self.interval) else { throw Failure.changed }
+        hasher = try diskHash(record.length, fileSize: observed.st_size).hasher
         guard hex(hasher) == record.digest else { throw Failure.changed }
+        try validate()
         count = record.length
+    }
+
+    private func validate() throws {
+        try folder.validate()
+        try validateQuarantine()
+        guard let data = Self.attribute(fd, Self.marker),
+              (try? JSONDecoder().decode(Record.self, from: data)) == record,
+              try unchanged(observed, Self.check(folder, fd)) else { throw Failure.changed }
     }
 
     static func strong(_ tag: String?) -> String? {
@@ -317,57 +359,97 @@ private final class InstallerPartial {
         count > 0 && record.origin == origin ? Self.strong(record.validator) : nil
     }
 
-    func reset(total: Int64, origin: String, tag: String?) throws {
-        try folder.validate()
+    func begin(total: Int64, origin: String, tag: String?, fresh: Bool) throws {
+        try validate()
         try folder.requireVacant()
-        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
-        if count > 0, ftruncate(fd, 0) != 0 { throw Failure.disk(errno) }
-        count = 0
-        hasher = SHA256()
-        record.total = total
-        record.origin = origin
-        record.validator = Self.strong(tag) ?? ""
+        guard total >= observed.st_size else { throw Failure.changed }
+        // A different object, weak validator or ignored Range starts at zero.
+        // Keep the old bytes and receipt until their replacements match.
+        if fresh {
+            count = 0
+            hasher = SHA256()
+        }
+        response = (total, origin, Self.strong(tag) ?? "")
+        if count == observed.st_size { try checkpoint(inFlight: true) }
+    }
+
+    // A crash can interrupt a write or the checkpoint that follows it.
+    // The extra bytes are NOT a resume offset. Replay from the checked prefix,
+    // comparing the response against them without truncating or overwriting.
+    private func replay(_ bytes: UnsafeRawBufferPointer) throws -> Int {
+        let length = min(bytes.count, Int(observed.st_size - count))
+        guard length > 0 else { return 0 }
+        try replayBuffer.withUnsafeMutableBytes { scratch in
+            var offset = 0
+            while offset < length {
+                let n = pread(fd, scratch.baseAddress, min(length - offset, scratch.count), count + Int64(offset))
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0, memcmp(scratch.baseAddress!, bytes.baseAddress!.advanced(by: offset), n) == 0 else {
+                    throw Failure.changed
+                }
+                offset += n
+            }
+        }
+        hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes[..<length]))
+        count += Int64(length)
+        if count == observed.st_size { try checkpoint(inFlight: true) }
+        return length
     }
 
     func append(_ data: Data) throws {
         guard data.count <= total - count else { throw Failure.invalid }
-        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
+        guard try unchanged(observed, Self.check(folder, fd)) else { throw Failure.changed }
         try data.withUnsafeBytes { bytes in
-            var written = 0
+            var written = try replay(bytes)
             while written < bytes.count {
                 let start = bytes.baseAddress!.advanced(by: written)
-                let n = pwrite(fd, start, bytes.count - written, count)
+                let budget = Int(Self.interval - (count - record.length))
+                let n = Darwin.write(fd, start, min(budget, bytes.count - written))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw Failure.disk(errno) }
                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: start, count: n))
                 count += Int64(n)
                 written += n
+                observed = try Self.check(folder, fd)
+                guard observed.st_size == count else { throw Failure.changed }
+                if !complete && (count - record.length == Self.interval ||
+                    ProcessInfo.processInfo.systemUptime - lastCheckpoint >= 5) {
+                    try checkpoint(inFlight: true)
+                }
             }
         }
     }
 
-    func checkpoint() throws {
-        guard try Self.check(folder, fd).st_size == count else { throw Failure.changed }
-        record.length = count
-        record.digest = hex(hasher)
-        try Self.save(fd, record, create: false)
+    func checkpoint(inFlight: Bool = false) throws {
+        // Do not replace a previous receipt if a retry failed during replay.
+        guard let response, count == observed.st_size else { return }
+        try validate()
+        var next = Record(binding: "", quarantine: record.quarantine, origin: response.origin,
+                          validator: response.validator, total: response.total,
+                          length: count, digest: hex(hasher), inFlight: inFlight)
+        next.binding = next.stamp(scope)
+        if next == record { return }
+        try Self.save(fd, next, create: false)
+        record = next
+        observed = try Self.check(folder, fd)
+        guard observed.st_size == count else { throw Failure.changed }
         guard fsync(fd) == 0 else { throw Failure.disk(errno) }
+        lastCheckpoint = ProcessInfo.processInfo.systemUptime
     }
 
     func remove() throws {
-        try folder.validate()
-        _ = try Self.check(folder, fd)
+        try validate()
+        guard count == observed.st_size else { throw Failure.changed }
         guard unlinkat(folder.fd, folder.partialName, 0) == 0 else { throw Failure.disk(errno) }
     }
 
     func publish() throws {
         guard complete, hex(hasher) == folder.release.sha256 else { throw Failure.mismatch }
         guard fsync(fd) == 0 else { throw Failure.disk(errno) }
-        let checked = try diskHash(total)
+        let checked = try diskHash(total, fileSize: total)
         guard hex(checked.hasher) == folder.release.sha256 else { throw Failure.changed }
-        try folder.validate()
+        try validate()
         try folder.requireVacant()
-        try validateQuarantine()
         guard try unchanged(checked.stamp, Self.check(folder, fd)) else { throw Failure.changed }
         try Task.checkCancellation()
         guard renameatx_np(folder.fd, folder.partialName, folder.fd, folder.release.fileName, UInt32(RENAME_EXCL)) == 0 else {
@@ -494,10 +576,11 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
                 throw Failure.invalid
             }
             if validator != tag { return .restart }
+            try part.begin(total: part.total, origin: origin, tag: tag, fresh: false)
         } else {
             guard header("Content-Range") == nil, sizeLimit.contains(length),
                   part.folder.release.size.map({ $0 == length }) ?? true else { throw Failure.invalid }
-            try part.reset(total: length, origin: origin, tag: tag)
+            try part.begin(total: length, origin: origin, tag: tag, fresh: true)
         }
         progress(part.count, part.total)
         return .finished

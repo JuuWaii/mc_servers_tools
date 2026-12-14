@@ -3,7 +3,8 @@ import CryptoKit
 import Darwin
 
 private typealias Failure = InstallerDownload.Failure
-private let bytes = Data((0..<(1_048_576 + 313)).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+private let mib = 1024 * 1024
+private let bytes = Data((0..<(3 * mib + 313)).map { UInt8(truncatingIfNeeded: $0 &* 17) })
 private let cut = 311_123
 private let tag = "\"0x8ABCDEF\""
 private let asset = "https://release-assets.githubusercontent.com/github-production-release-asset/1477976427/1c0ffbee-1551-4bed-939e-23ecfaaf2403"
@@ -47,17 +48,17 @@ private final class MockGitHub: URLProtocol {
         else if !hang { client!.urlProtocolDidFinishLoading(self) }
     }
 
-    func body(_ data: Data = bytes, status: Int = 200, fields: [String: String] = [:],
+    func body(_ data: Data = bytes, status: Int = 200, offset: Int = cut, fields: [String: String] = [:],
               hang: Bool = false, failure: Bool = false) {
         var headers = ["Content-Type": "application/octet-stream", "ETag": tag,
-                       "Content-Length": String(status == 200 ? bytes.count : bytes.count - cut)]
-        if status == 206 { headers["Content-Range"] = "bytes \(cut)-\(bytes.count - 1)/\(bytes.count)" }
+                       "Content-Length": String(status == 200 ? bytes.count : bytes.count - offset)]
+        if status == 206 { headers["Content-Range"] = "bytes \(offset)-\(bytes.count - 1)/\(bytes.count)" }
         headers.merge(fields, uniquingKeysWith: { _, new in new })
         reply(status, fields: headers, data: data, hang: hang, failure: failure)
     }
 
-    func expectRange(_ resume: Bool) {
-        precondition(request.value(forHTTPHeaderField: "Range") == (resume ? "bytes=\(cut)-" : nil))
+    func expectRange(_ resume: Bool, offset: Int = cut) {
+        precondition(request.value(forHTTPHeaderField: "Range") == (resume ? "bytes=\(offset)-" : nil))
         precondition(request.value(forHTTPHeaderField: "If-Range") == (resume ? tag : nil))
     }
 }
@@ -314,6 +315,181 @@ private func diskTests() async throws {
     }
 }
 
+private func marker(_ file: URL) throws -> Data {
+    var data = [UInt8](repeating: 0, count: 2048)
+    let n = getxattr(file.path, "local.blockisle.installer", &data, data.count, 0, 0)
+    guard n > 0 else { throw Failure.changed }
+    return Data(data.prefix(n))
+}
+
+private func replaceMarker(_ path: URL, _ fields: [String: Any]) throws {
+    let raw = try JSONSerialization.data(withJSONObject: fields)
+    let rc = raw.withUnsafeBytes {
+        setxattr(path.path, "local.blockisle.installer", $0.baseAddress, $0.count, 0, XATTR_REPLACE)
+    }
+    precondition(rc == 0)
+}
+
+private func closedTests() async throws {
+    // A clean stop has an exact length, including records from the previous
+    // installer. Never treat bytes appended later as an interrupted write.
+    for legacy in [false, true] {
+        let file = try target()
+        try await interrupted(file)
+        let path = try partial(file)
+        if legacy {
+            var meta = try JSONSerialization.jsonObject(with: marker(path)) as! [String: Any]
+            var st = stat()
+            precondition(lstat(path.path, &st) == 0)
+            let born = st.st_birthtimespec
+            let id = "\(path.lastPathComponent):\(st.st_dev):\(st.st_ino):\(born.tv_sec):\(born.tv_nsec)"
+            meta["inFlight"] = nil
+            meta["binding"] = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+            try replaceMarker(path, meta)
+        }
+        let edit = try FileHandle(forWritingTo: path)
+        try edit.seekToEnd()
+        try edit.write(contentsOf: bytes[cut..<(cut + 1)])
+        await expect(.changed) { try await download(file) }
+        await expect(.changed) { try await InstallerDownload.discard(source, at: file) }
+        let kept = try Data(contentsOf: path)
+        precondition(kept == bytes.prefix(cut + 1))
+        try edit.truncate(atOffset: UInt64(cut))
+        try edit.close()
+        MockGitHub.script([redirect(), { $0.expectRange(true); $0.body(bytes.dropFirst(cut), status: 206) }])
+        try await download(file)
+        try await verified(file)
+    }
+}
+
+// Run only in a child of installer-download.test.mjs. Keep the response
+// open and kill this process after the observed bytes reach disk. There is
+// no cancellation handler, successful HTTP completion or defer cleanup.
+private func crash(_ file: URL, point: String) async throws {
+    let length: Int
+    switch point {
+    case "headers": length = 0
+    case "early": length = cut
+    case "timer": length = cut + 73
+    case "boundary": length = 2 * mib
+    case "tail": length = 2 * mib + cut
+    case "end": length = bytes.count
+    default: fatalError("unknown crash point")
+    }
+    let progress = Progress()
+    MockGitHub.script([redirect(asset + "?sig=PRIVATE"), { server in
+        server.body(bytes.prefix(point == "timer" ? cut : length), hang: true)
+        if point == "timer" {
+            Task {
+                while progress.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 10_000_000) }
+                try await Task.sleep(nanoseconds: 5_100_000_000)
+                server.client?.urlProtocol(server, didLoad: bytes[cut..<length])
+            }
+        }
+    }])
+    let job = Task { try await download(file, log: progress) }
+    let committed = point == "timer" ? length : min(length, bytes.count - 1) / mib * mib
+    for _ in 0..<(point == "timer" ? 1600 : 500) {
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let items = try fs.contentsOfDirectory(at: file.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+        guard let tmp = items.first(where: { $0.pathExtension == "partial" }),
+              (try tmp.resourceValues(forKeys: [.fileSizeKey])).fileSize == length,
+              let raw = try? marker(tmp), let meta = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              meta["inFlight"] as? Bool == true, meta["length"] as? Int == committed else { continue }
+        precondition(!String(decoding: raw, as: UTF8.self).contains("PRIVATE"))
+        kill(getpid(), SIGKILL)
+    }
+    job.cancel()
+    fatalError("missing durable checkpoint")
+}
+
+private func recover(_ file: URL, mode: String) async throws {
+    let path = try partial(file)
+    let checkpoint: Int
+    switch mode {
+    case "headers", "early": checkpoint = 0
+    case "timer": checkpoint = cut + 73
+    case "end": checkpoint = 3 * mib
+    default: checkpoint = 2 * mib
+    }
+    let raw = try marker(path)
+    let meta = try JSONSerialization.jsonObject(with: raw) as! [String: Any]
+    let prefix = SHA256.hash(data: bytes.prefix(checkpoint)).map { String(format: "%02x", $0) }.joined()
+    precondition(meta["length"] as? Int == checkpoint && meta["digest"] as? String == prefix)
+    let old = try Data(contentsOf: path)
+    precondition(old == bytes.prefix(old.count))
+    let moved = asset.replacingOccurrences(of: "1c0ffbee", with: "1c0ffabc")
+    let continuation: (MockGitHub) -> Void = { server in
+        server.expectRange(checkpoint > 0, offset: checkpoint)
+        server.body(bytes.dropFirst(checkpoint), status: checkpoint == 0 ? 200 : 206, offset: checkpoint)
+    }
+    if ["wrongPrefix", "wrongTail", "moved", "metadata", "oversize", "quarantine", "conflict"].contains(mode) {
+        var location = file
+        if mode == "moved" {
+            location = try target()
+            try fs.moveItem(at: path, to: location.deletingLastPathComponent().appendingPathComponent(path.lastPathComponent))
+        } else if mode == "metadata" {
+            var edited = meta
+            edited["origin"] = String(repeating: "0", count: 64)
+            try replaceMarker(path, edited)
+        } else if mode == "quarantine" {
+            precondition(removexattr(path.path, "com.apple.quarantine", 0) == 0)
+        } else if mode != "conflict" {
+            let edit = try FileHandle(forWritingTo: path)
+            if mode == "oversize" {
+                try edit.truncate(atOffset: UInt64(checkpoint + mib + 1))
+            } else {
+                try edit.seek(toOffset: UInt64(mode == "wrongPrefix" ? 0 : checkpoint + 5))
+                try edit.write(contentsOf: Data([17]))
+            }
+            try edit.close()
+        }
+        let item = location.deletingLastPathComponent().appendingPathComponent(path.lastPathComponent)
+        let content = try Data(contentsOf: item)
+        let stamp = try marker(item)
+        if mode == "wrongTail" { MockGitHub.script([redirect(), continuation]) }
+        if mode == "conflict" {
+            MockGitHub.script([redirect(moved), { server in
+                server.expectRange(false)
+                var different = bytes
+                different[checkpoint - 1] ^= 1
+                server.body(different)
+            }])
+        }
+        let error: Failure = mode == "quarantine" ? .quarantine : .changed
+        await expect(error) { try await download(location) }
+        await expect(error) { try await InstallerDownload.discard(source, at: location) }
+        let retained = try Data(contentsOf: item)
+        let retainedStamp = try marker(item)
+        precondition(retained == content && retainedStamp == stamp && !fs.fileExists(atPath: location.path))
+        return
+    }
+    if mode == "interruptedReplay" {
+        // A new object gets no Range. A failed full replay and a short
+        // 206 both leave the original prefix and the unconfirmed tail alone.
+        MockGitHub.script([redirect(moved), { $0.expectRange(false); $0.body(bytes.prefix(cut)) }])
+        await expect(.network) { try await download(file) }
+        MockGitHub.script([redirect(), {
+            $0.expectRange(true, offset: checkpoint)
+            $0.body(bytes[checkpoint..<(checkpoint + 42)], status: 206, offset: checkpoint)
+        }])
+        await expect(.network) { try await download(file) }
+        let retained = try Data(contentsOf: path)
+        let receipt = try marker(path)
+        precondition(retained == old && receipt == raw)
+    }
+    let log = Progress()
+    if mode == "newSource" {
+        MockGitHub.script([redirect(moved), { $0.expectRange(false); $0.body() }])
+    } else {
+        MockGitHub.script([redirect(asset + "?sig=new"), continuation])
+    }
+    try await download(file, log: log)
+    precondition(log.values.first == Int64(mode == "newSource" ? 0 : checkpoint))
+    precondition(log.values.last == Int64(bytes.count))
+    try await verified(file)
+}
+
 @main
 private struct InstallerTests {
     static func main() async throws {
@@ -329,7 +505,10 @@ private struct InstallerTests {
                 }])
                 try await download(file, release: release(size: nil))
                 try await verified(file)
-            default: fatalError("unexpected step")
+            default:
+                if stage.hasPrefix("kill-") { try await crash(file, point: String(stage.dropFirst(5))) }
+                else if stage.hasPrefix("recover-") { try await recover(file, mode: String(stage.dropFirst(8))) }
+                else { fatalError("unexpected step") }
             }
             precondition(MockGitHub.steps.isEmpty)
             return
@@ -367,6 +546,7 @@ private struct InstallerTests {
         try await policyTests()
         print("Source and payload policy passed")
         try await diskTests()
+        try await closedTests()
         precondition(MockGitHub.steps.isEmpty)
         print("Installer offline checks passed")
     }
