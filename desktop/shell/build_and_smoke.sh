@@ -66,7 +66,7 @@ fi
 SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
 CMD=(swiftc -O -swift-version 5 -target arm64-apple-macosx13.0 -framework AppKit -framework WebKit)
 [ -d "$SDK" ] && CMD+=(-sdk "$SDK")
-CMD+=("$SHELL_DIR/MC001Shell.swift" "$SHELL_DIR/ReleaseUpdate.swift" "$SHELL_DIR/UpdatePanel.swift" "$SHELL_DIR/GlanceView.swift" "$SHELL_DIR/ConsoleFilePurpose.swift" -o "$BUILD_DIR/mc001-shell")
+CMD+=("$SHELL_DIR/MC001Shell.swift" "$SHELL_DIR/ReleaseUpdate.swift" "$SHELL_DIR/InstallerDownload.swift" "$SHELL_DIR/InstallerTransfer.swift" "$SHELL_DIR/UpdatePanel.swift" "$SHELL_DIR/GlanceView.swift" "$SHELL_DIR/ConsoleFilePurpose.swift" -o "$BUILD_DIR/mc001-shell")
 "${CMD[@]}" || { echo "RESULT: COMPILE_FAILED"; exit 1; }
 
 BACKEND_VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT/backend/package.json")"

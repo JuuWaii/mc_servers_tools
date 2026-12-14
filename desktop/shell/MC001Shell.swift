@@ -472,6 +472,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var archiveSaveInProgress = false
     private var archiveDownload: NativeArchiveDownload?
     private var archiveQuitPending = false
+    private var installerQuitPending = false
     private var archiveSaveSmokeChoice: ArchiveSaveSmokeChoice?
     private var lockFD: Int32 = -1
     private var window: NSWindow?
@@ -1624,17 +1625,25 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         reply(result, nil)
         if archiveQuitPending {
             archiveQuitPending = false
-            NSApp.reply(toApplicationShouldTerminate: true)
+            if !installerQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
         }
     }
 
-    func finishTransferBeforeQuitting() -> NSApplication.TerminateReply {
+    func finishTransferBeforeQuitting(installer: Task<Void, Never>?) -> NSApplication.TerminateReply {
+        guard !quitting else { return archiveQuitPending || installerQuitPending ? .terminateLater : .terminateNow }
         quitting = true
         suspendRecovery()
-        let transfer = archiveDownload
-        archiveQuitPending = transfer != nil
+        archiveQuitPending = archiveDownload != nil
+        installerQuitPending = installer != nil
         invalidatePageOperations()
-        return transfer == nil ? .terminateNow : .terminateLater
+        if let installer {
+            Task { @MainActor in
+                await installer.value
+                self.installerQuitPending = false
+                if !self.archiveQuitPending { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+        }
+        return archiveQuitPending || installerQuitPending ? .terminateLater : .terminateNow
     }
 
     private func chooseImportDirectory(_ identity: DaemonIdentity, replyHandler: @escaping (Any?, String?) -> Void) {
@@ -2767,7 +2776,7 @@ func authInjectionJS(token: String, port: Int) -> String {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
-    @MainActor private lazy var updates = UpdatePanel()
+    @MainActor private var updates: UpdatePanel?
     func applicationDidFinishLaunching(_ notification: Notification) {
         shell.applicationDidFinishLaunching(notification)
         buildMenu()
@@ -2777,7 +2786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        shell.finishTransferBeforeQuitting()
+        shell.finishTransferBeforeQuitting(installer: updates?.prepareToQuit())
     }
 
     private func buildMenu() {
@@ -2841,7 +2850,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func showGuide() { visitProject("#readme") }
     @objc private func showIssues() { visitProject("/issues") }
-    @MainActor @objc private func checkForUpdates() { updates.show() }
+    @MainActor @objc private func checkForUpdates() {
+        if updates == nil { updates = UpdatePanel() }
+        updates?.show()
+    }
 
     @objc private func stopServiceAndQuit() {
         shell.requestStopAndQuit()

@@ -16,6 +16,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     }
 
     let installed: AppReleaseVersion?
+    let transfer = InstallerTransfer()
     @Published private(set) var stage = Stage.loading
     @Published private(set) var check = Check.idle
     @Published private(set) var browserUnavailable = false
@@ -35,25 +36,32 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let frame = NSRect(x: 0, y: 0, width: 478, height: 378)
+        let frame = NSRect(x: 0, y: 0, width: 540, height: 378)
         let panel = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable],
                              backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.title = "方屿更新"
         panel.collectionBehavior = [.moveToActiveSpace]
         panel.delegate = self
-        panel.contentView = NSHostingView(rootView: UpdateView(model: self))
+        panel.contentView = NSHostingView(rootView: UpdateView(model: self, transfer: transfer))
         panel.center()
         window = panel
         panel.makeKeyAndOrderFront(nil)
         refresh()
     }
 
+    func prepareToQuit() -> Task<Void, Never>? {
+        window?.close()
+        return transfer.prepareToQuit()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        transfer.pause()
         task?.cancel()
         task = nil
-        selection?.cancel(nil)
+        let previous = selection
         selection = nil
+        previous?.cancel(nil)
         window?.contentView = nil
         window = nil
     }
@@ -78,8 +86,54 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
         browserUnavailable = !NSWorkspace.shared.open(url)
     }
 
+    func chooseFolder(for release: MacRelease) {
+        guard let window, task == nil, selection == nil, !transfer.phase.active,
+              stage == .available(release), let installed, installed <= release.version else { return }
+        let picker = NSOpenPanel()
+        picker.message = "选择保存文件夹。已有同名文件时不会覆盖。"
+        picker.title = release.fileName
+        picker.prompt = "下载并校验"
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.resolvesAliases = false
+        picker.directoryURL = transfer.matches(release) ? transfer.target?.deletingLastPathComponent()
+            : FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        selection = picker
+        picker.beginSheetModal(for: window) { [weak self, weak picker] response in
+            guard let self, let picker, self.selection === picker else { return }
+            self.selection = nil
+            guard response == .OK, let url = picker.url, self.window != nil,
+                  self.stage == .available(release), self.task == nil else { return }
+            self.check = .idle
+            self.browserUnavailable = false
+            self.transfer.start(release, in: url)
+        }
+    }
+
+    func resume(_ item: MacRelease) {
+        guard window != nil, stage == .available(item), selection == nil,
+              task == nil, let installed, installed <= item.version else { return }
+        check = .idle
+        browserUnavailable = false
+        transfer.retry(item)
+    }
+
+    func returnToDownload() {
+        guard task == nil else { return }
+        check = .idle
+        browserUnavailable = false
+    }
+
+    func reveal(_ item: MacRelease) {
+        guard stage == .available(item), transfer.matches(item), transfer.phase == .saved,
+              let target = transfer.target else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
     func chooseFile(for release: MacRelease) {
-        guard let window, task == nil, selection == nil, stage == .available(release) else { return }
+        guard let window, task == nil, selection == nil, !transfer.phase.active, stage == .available(release) else { return }
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [UTType(filenameExtension: "dmg") ?? .diskImage]
         picker.canChooseDirectories = false
@@ -93,6 +147,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
             guard let self, let picker, self.selection === picker else { return }
             self.selection = nil
             guard response == .OK, let url = picker.url, self.window != nil else { return }
+            self.browserUnavailable = false
             self.check = .reading
             self.task = Task { [weak self] in
                 let result: Check
@@ -112,6 +167,8 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
 
 private struct UpdateView: View {
     @ObservedObject var model: UpdatePanel
+    @ObservedObject var transfer: InstallerTransfer
+    @State private var confirmRemoval = false
     @State private var copied = false
     private var release: MacRelease? {
         if case let .available(item) = model.stage { return item }
@@ -133,7 +190,7 @@ private struct UpdateView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 13) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable().frame(width: 62, height: 62)
@@ -152,7 +209,7 @@ private struct UpdateView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Image(systemName: "externaldrive").foregroundStyle(.secondary)
-                        Text(verbatim: item.fileName).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.82)
+                        Text(verbatim: item.fileName).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.82)
                         Spacer()
                         Text(item.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "发行校验表")
                             .foregroundStyle(.secondary)
@@ -178,32 +235,156 @@ private struct UpdateView: View {
                 }
                 .padding(13)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
             }
             status
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                Button("发行说明") { model.visit(release?.detailsURL ?? MacRelease.latestPage) }
+            controls
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(22)
+        .frame(width: 540, height: 378, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .alert("清除这次下载的断点？", isPresented: $confirmRemoval) {
+            Button("取消", role: .cancel) {}
+            Button("清除断点", role: .destructive) {
+                if let release, transfer.matches(release) { transfer.discardPartial(release) }
+            }
+        } message: {
+            Text("只会删除所选文件夹里与本次下载对应的临时文件。已保存的 DMG 会保留。")
+        }
+    }
+
+    private var canDownload: Bool {
+        guard let installed = model.installed, let release else { return false }
+        return installed <= release.version
+    }
+
+    private var phase: InstallerTransfer.Phase {
+        guard let release, transfer.matches(release) else { return .idle }
+        return transfer.phase
+    }
+
+    @ViewBuilder private var controls: some View {
+        HStack(spacing: 12) {
+            Button("发行说明") { model.visit(release?.detailsURL ?? MacRelease.latestPage) }
+                .buttonStyle(.link)
+            if let item = release, canDownload {
+                Button("在浏览器下载") { model.visit(item.downloadURL) }
                     .buttonStyle(.link)
-                Spacer()
-                if let item = release {
+                    .disabled(transfer.phase.active)
+            }
+            Spacer()
+            if let item = release {
+                if !transfer.phase.active {
                     Button("校验本地 DMG…") { model.chooseFile(for: item) }
                         .disabled(model.check == .reading)
-                    if model.installed == item.version || newer {
-                        Button(newer ? "在浏览器下载" : "重新下载") { model.visit(item.downloadURL) }
-                            .buttonStyle(.borderedProminent)
-                    }
-                } else if case .failed = model.stage {
-                    Button("重新检查") { model.refresh() }.buttonStyle(.borderedProminent)
                 }
+                if canDownload {
+                    Group {
+                        switch phase {
+                        case .running:
+                            Button("暂停") { transfer.pause() }
+                        case .pausing, .discarding:
+                            ProgressView().controlSize(.small)
+                        case .paused, .failed:
+                            Button("换位置…") { model.chooseFolder(for: item) }
+                            Button(phase == .paused ? "继续下载" : "重试") { model.resume(item) }
+                                .buttonStyle(.borderedProminent)
+                        case .saved:
+                            Button("另存…") { model.chooseFolder(for: item) }
+                            Button("在访达中显示") { model.reveal(item) }.buttonStyle(.borderedProminent)
+                        case .idle:
+                            Button(newer ? "下载并校验…" : "重新下载并校验…") { model.chooseFolder(for: item) }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(transfer.phase.active)
+                        }
+                    }
+                    .disabled(model.check == .reading)
+                }
+            } else if case .failed = model.stage {
+                Button("重新检查") { model.refresh() }.buttonStyle(.borderedProminent)
             }
         }
-        .padding(23)
-        .frame(width: 478, height: 378, alignment: .topLeading)
+    }
+
+    private func amount(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
+    private var meter: some View {
+        let read = transfer.reading
+        return VStack(alignment: .leading, spacing: 7) {
+            if read.total > 0 {
+                ProgressView(value: Double(read.bytes), total: Double(read.total))
+                    .tint(.teal)
+                    .accessibilityLabel("安装包下载进度")
+            } else {
+                ProgressView().progressViewStyle(.linear).accessibilityLabel("准备下载")
+            }
+            HStack {
+                if phase == .pausing {
+                    Text("正在保存断点…")
+                } else if read.complete {
+                    Text("正在核对安装包和 SHA-256…")
+                } else if read.total > 0 {
+                    Text(amount(read.bytes) + " / " + amount(read.total)).monospacedDigit()
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        if read.waiting(at: ProcessInfo.processInfo.systemUptime) {
+                            Text("等待网络响应…").foregroundStyle(.secondary)
+                        } else if let speed = read.speed, speed > 0 {
+                            Text(amount(speed) + "/s").monospacedDigit()
+                        }
+                    }
+                } else {
+                    Text("正在检查保存位置和可用断点…")
+                }
+            }
+            Text("关闭窗口会暂停。再次下载同一版时，选择原来的文件夹即可续传。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var downloadStatus: some View {
+        switch phase {
+        case .idle:
+            Text(canDownload
+                 ? "选择保存文件夹，方屿会在下载完成后自动核对 SHA-256。不会覆盖已有文件，也不会自动安装。"
+                 : "本机版本较新。可查看发行说明，或核对已下载的公开版本。")
+                .foregroundStyle(.secondary)
+        case .running, .pausing:
+            meter
+        case .discarding:
+            Label("正在清除本次临时文件…", systemImage: "trash")
+        case .paused, .failed:
+            VStack(alignment: .leading, spacing: 6) {
+                if case let .failed(issue) = phase {
+                    Label(issue.explanation, systemImage: "exclamationmark.triangle")
+                } else {
+                    let read = transfer.reading
+                    let detail = read.total > 0 ? " · " + amount(read.bytes) + " / " + amount(read.total) : ""
+                    Label("已暂停" + detail + "。继续时会核对断点。", systemImage: "pause.circle")
+                }
+                HStack {
+                    if let folder = transfer.target?.deletingLastPathComponent().lastPathComponent {
+                        Text("保存到「" + folder + "」").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("清除断点…") { confirmRemoval = true }.buttonStyle(.link)
+                }
+                .font(.caption)
+            }
+        case .saved:
+            Label {
+                Text("DMG 已保存，SHA-256 校验通过。安装前请停服、完整退出并备份数据。应用使用临时签名，未经 Apple 公证。")
+            } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+        }
     }
 
     @ViewBuilder private var status: some View {
-        if model.browserUnavailable {
+        if model.browserUnavailable && !transfer.phase.active {
             Label("无法打开默认浏览器。请在 GitHub 搜索 JuuWaii/mc_servers_tools，进入 Releases。", systemImage: "exclamationmark.triangle")
         } else {
             switch model.stage {
@@ -213,10 +394,12 @@ private struct UpdateView: View {
             case let .failed(issue):
                 Label(issue.explanation, systemImage: "exclamationmark.triangle")
             case .available:
+                if model.check != .idle && model.check != .reading && phase != .idle {
+                    Button("返回下载详情") { model.returnToDownload() }.buttonStyle(.link)
+                }
                 switch model.check {
                 case .idle:
-                    Text("下载后可在此校验安装包。更新前请先停服，选择「停止服务并退出」，备份数据后再替换应用。")
-                        .foregroundStyle(.secondary)
+                    downloadStatus
                 case .reading:
                     HStack { ProgressView().controlSize(.small); Text("正在本机计算文件的 SHA-256…") }
                 case .matches:
