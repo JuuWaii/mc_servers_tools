@@ -14,6 +14,15 @@ import { ComponentInstallDialog, PLUGIN_CORES } from "./ComponentInstallDialog";
 import { PluginSettingsPanel } from "./PluginSettingsPanel";
 import { ResourceFileActions } from "../library/ResourceFileActions";
 
+function auditTarget(core: string | undefined, meta: Meta | null) {
+  if (!core || meta?.canOperateInstances !== true) return null;
+  const { capabilities } = meta;
+  if (PLUGIN_CORES.has(core) && capabilities.pluginAudit === true) return "plugin";
+  if (core === "fabric" && capabilities.fabricAudit === true) return core;
+  if ((core === "forge" || core === "neoforge") && capabilities.forgeAudit === true) return core;
+  return null;
+}
+
 type ActionKind = "enable" | "disable" | "rollback";
 type RollbackNotice = { instanceId: string; componentId: string; artifactVersion: string | null; deployedFileName: string };
 
@@ -91,15 +100,12 @@ export function ComponentsPanel({
   const settingComponent = settingsTarget?.instanceId === instance.id && capability?.settings === true
     ? components.find(component => component.id === settingsTarget.componentId && !component.removalPending) : undefined;
   const currentRemoveTarget = removeTarget?.instanceId === instance.id ? removeTarget.component : null;
-  const plugin = PLUGIN_CORES.has(instance.core?.type);
-  const canAudit = meta?.canOperateInstances === true && (plugin
-    ? meta.capabilities.pluginAudit === true
-    : instance.core?.type === "fabric" && meta.capabilities.fabricAudit === true);
-  const auditReady = canAudit && listEnabled && state.status === "success" && response && !busyId && !pendingRemoval && !upgradeTarget;
+  const audit = auditTarget(instance.core?.type, meta);
+  const auditReady = audit && listEnabled && state.status === "success" && response && !busyId && !pendingRemoval && !upgradeTarget;
   const revision = JSON.stringify([instance.id, state.loadedAtMs, instance.state, instance.updatedAtMs,
     instance.mcVersion, instance.core?.type, instance.core?.loader, instance.core?.loaderVersion, instance.javaBinding?.runtimeId]);
-  const canFind = auditReady && stopped && capability?.install === true && meta.capabilities.marketplace === true &&
-    (plugin || (instance.core.loader ?? "fabric").replace(/-loader$/, "") === "fabric");
+  const canFind = auditReady && stopped && capability?.install === true && meta?.capabilities.marketplace === true &&
+    (audit === "plugin" || (instance.core.loader ?? audit).replace(/-loader$/, "") === audit);
   const staleLookup = !!install?.lookup && (!canFind || install.lookup.revision !== revision);
   useEffect(() => {
     if (staleLookup) setInstall(null);
@@ -183,7 +189,7 @@ export function ComponentsPanel({
 
   return (
     <div className="components instance-components">
-      <h2 className="section-title">{canAudit ? "已登记组件" : "已安装组件"}{response ? ` · ${components.length}` : ""}</h2>
+      <h2 className="section-title">{audit ? "已登记组件" : "已安装组件"}{response ? ` · ${components.length}` : ""}</h2>
       <div className="components__toolbar">
         <span className="section-hint">
           {!operate ? "当前会话仅可查看组件。" : !stopped ? "停服后可安装或更改组件。" : "组件变更将在下次开服时生效。"}
@@ -210,8 +216,8 @@ export function ComponentsPanel({
           api={api} instance={instance} meta={meta} components={components}
           onInstalled={message => { setRollbackNotice(null); onNotify(message); reload(); }} />}
       {/* Discard the snapshot and abort pending reads when the installation changes or the list is refreshed. */}
-      {auditReady && (!install || install.lookup) &&
-        <ComponentAuditPanel review={inventory.review} key={revision} plugin={plugin} api={api} instanceId={instance.id}
+      {audit && auditReady && (!install || install.lookup) &&
+        <ComponentAuditPanel review={inventory.review} key={revision} target={audit} api={api} instanceId={instance.id}
           onFind={canFind ? dependency => setInstall({ instanceId: instance.id, lookup: { dependency, revision } }) : undefined} />}
       {state.status === "loading" && !response ? <Spinner label="正在读取组件" /> : null}
       {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
@@ -226,7 +232,7 @@ export function ComponentsPanel({
       {pendingRemoval ? <Banner tone="warning">组件 {deployedFileNameOf(pendingRemoval)} 的移除尚未完成，请继续移除。</Banner> : null}
       {state.status === "success" && response && components.length === 0 ? (
         <EmptyState
-          title={canAudit ? "暂无登记的组件" : "尚未安装组件"}
+          title={audit ? "暂无登记的组件" : "尚未安装组件"}
           description={instance.core?.type === "vanilla" ? "原版核心不支持模组或插件。" : operate ? "选择「安装组件」查找兼容版本，或使用可信的本地文件。" : undefined}
         />
       ) : null}
