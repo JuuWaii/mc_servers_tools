@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { ERRORS } from '../core/errors.js';
 import { uuidv7 } from '../core/ids.js';
@@ -86,7 +85,7 @@ function sanitizeMode(mode) {
 async function preflight(source, limits, signal) {
   const extract = require('tar-stream').extract();
   const sourceStream = fs.createReadStream(source);
-  const gunzip = zlib.createGunzip();
+  const gunzip = process.getBuiltinModule('node:zlib').createGunzip();
   let failure = null;
   sourceStream.on('error', (error) => { failure ??= error; });
   gunzip.on('error', (error) => { failure ??= error; });
@@ -140,7 +139,7 @@ async function preflight(source, limits, signal) {
 async function extractSafe(source, destRoot, limits, signal) {
   const extract = require('tar-stream').extract();
   const sourceStream = fs.createReadStream(source);
-  const gunzip = zlib.createGunzip();
+  const gunzip = process.getBuiltinModule('node:zlib').createGunzip();
   let failure = null;
   sourceStream.on('error', (error) => { failure ??= error; });
   gunzip.on('error', (error) => { failure ??= error; });

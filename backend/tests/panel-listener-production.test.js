@@ -40,8 +40,8 @@ function makeTls(dir) {
 function baseEnv(dataDir) {
   return { ...process.env, MC001_DATA_DIR: dataDir, MC001_TOKEN: ADMIN, MC001_PORT: '0', MC001_REMOTE: '0', MC001_BACKUPS_ENABLED: '0' };
 }
-function spawnMain(env) {
-  const child = spawn(process.execPath, ['server/main.js'], { cwd: path.join(REPO, 'backend'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+function spawnMain(env, flags = []) {
+  const child = spawn(process.execPath, [...flags, 'server/main.js'], { cwd: path.join(REPO, 'backend'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = ''; let stderr = '';
   child.stdout.on('data', (d) => { stdout += d; });
   child.stderr.on('data', (d) => { stderr += d; });
@@ -90,15 +90,26 @@ function fakeCredentials() {
   };
 }
 
-test('production default disabled: no panel listener/panel-tls read', async () => {
+test('production default disabled: no panel listener, TLS or archive stack on console boot', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-panel-prod-off-'));
-  const entry = spawnMain(baseEnv(dir));
+  const entry = spawnMain(baseEnv(dir), ['--import', './tests/fixtures/daemon-builtins.mjs']);
   try {
     const identity = await waitDaemon(dir);
     assert.equal(identity.panel, undefined);
     assert.equal(fs.existsSync(path.join(dir, 'panel-tls')), false);
     const health = await fetch(`http://127.0.0.1:${identity.port}/health`).then((r) => r.json());
     assert.equal(health.ok, true);
+    for (const route of ['meta', 'instances', 'transfers', 'runtimes/library']) {
+      const response = await fetch(`http://127.0.0.1:${identity.port}/api/v1/${route}`, {
+        headers: { authorization: 'Bearer ' + ADMIN },
+      });
+      assert.equal(response.status, 200, route);
+      await response.json();
+    }
+    const { stdout } = entry.logs();
+    assert.match(stdout, /daemon-builtin node:sqlite\b/);
+    assert.match(stdout, /daemon-builtin node:http\b/);
+    assert.doesNotMatch(stdout, /daemon-builtin node:(tls|https|zlib)\b/);
   } finally {
     await stopMain(entry);
     fs.rmSync(dir, { recursive: true, force: true });

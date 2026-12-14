@@ -4,7 +4,6 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import tls from 'node:tls';
 import { X509Certificate, createHash } from 'node:crypto';
 import { loadConfig, VERSION } from '../core/config.js';
 import { openDatabase } from '../db/database.js';
@@ -129,7 +128,10 @@ function preparePanelTls(config) {
   }
   const cert = readPanelTlsFile(path.join(dir, 'server.crt'), { key: false, ownerUid });
   const key = readPanelTlsFile(path.join(dir, 'server.key'), { key: true, ownerUid });
-  try { tls.createSecureContext({ cert, key }); } catch { throw new StartupError('PANEL_TLS_INVALID'); }
+  // Keep TLS off the default loopback HTTP path. An enabled panel must
+  // still validate the key pair before opening the database or listening.
+  try { process.getBuiltinModule('node:tls').createSecureContext({ cert, key }); }
+  catch { throw new StartupError('PANEL_TLS_INVALID'); }
   let leafSpkiSha256;
   try {
     const x509 = new X509Certificate(cert);

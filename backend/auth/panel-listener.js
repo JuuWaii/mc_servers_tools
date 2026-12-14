@@ -7,7 +7,6 @@
 // It never forwards generic admin/instance routes or browser/Origin requests.
 //
 // Wiring app/main is intentionally not done here; callers must opt in.
-import https from 'node:https';
 import { randomUUID } from 'node:crypto';
 
 export const PANEL_LISTENER_HOST = '127.0.0.1';
@@ -98,6 +97,7 @@ export function createPanelListener({ enabled = false, cert, key, panelRoutes, m
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1 || maxBodyBytes > 1024 * 1024) throw new PanelListenerError('BAD_LIMIT');
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 60000) throw new PanelListenerError('BAD_LIMIT');
 
+  const https = process.getBuiltinModule('node:https');
   const server = https.createServer({ cert, key, minVersion: 'TLSv1.2' }, (req, res) => {
     const requestId = randomUUID();
     try {

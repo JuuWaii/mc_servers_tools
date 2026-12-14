@@ -16,7 +16,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import https from "node:https";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -215,6 +214,9 @@ export async function pinnedHttpsRequest(rawUrl, {
     throwIfSourceAborted(signal);
     agent = connectionPool.agentFor(v.url, chosen.address, method, headers, body, userAgent);
   }
+  // The idle transfer center shares this policy module. Load Node's HTTPS
+  // stack synchronously only when a validated request needs it.
+  const https = process.getBuiltinModule("node:https");
   const { signal: combined, dispose, clearDeadline } = createTimeout(signal, timeoutMs);
   if (combined.aborted) {
     dispose();
