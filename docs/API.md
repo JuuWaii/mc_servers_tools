@@ -138,9 +138,19 @@
 | `save-unconfirmed` | 未能同时确认保存和正常退出。 |
 | `action-failed` | 其他执行失败，请检查实例状态和启动条件。 |
 
-#### 本机桌面菜单的倒计时摘要
+#### 本机桌面菜单与轻量看板的私有只读操作
 
-仅 macOS 私有控制套接字的 `desktop.glance` 在验证桌面控制密钥和本机全局静态管理员会话后，才可在成功响应顶层附加 `countdowns`。HTTP、访客看板和玩家分享均不提供此摘要。
+以下三个操作只在 macOS 私有 Unix 套接字上可用，均无 HTTP 路由。桌面端须核对后台进程和启动时的 nonce。单行 JSON 请求仅含 `action`、桌面控制密钥 `token` 和 `sessionToken`，不接收实例 ID、筛选或分页参数。后台每次核对当前静态本机管理员会话，要求不限实例且具备 read、operate 和 admin 权限。配对会话不可使用，后台关闭中拒绝请求。
+
+| action | 成功响应 |
+| --- | --- |
+| `desktop.downloads` | 仅含 `ok`、`daemonPid`、`sampledAtMs` 和 `downloads` 汇总。 |
+| `desktop.glance` | 返回 `ok`、`daemonPid`、`sampledAtMs`、未删除实例总数 `total`、最多 8 行的 `items`，可附加 `downloads` 和 `countdowns`。不含实例 ID。 |
+| `desktop.navigation` | 复用同一次看板查询和采样，另在顶层返回 `instanceIds`。数组与 `items` 等长、同序，包含 0 至 8 个互不重复的规范小写 UUID。 |
+
+仅用同一响应的 `instanceIds[i]` 定位 `items[i]`。行顺序可能变化，名称可能重复或已脱敏。ID 无效、重复或超出行数限制时整个导航请求返回 `{"ok":false,"reason":"DESKTOP_NAVIGATION_UNAVAILABLE"}`。旧后台不支持该动作或读取失败时禁用按行跳转。导航不会切换实例状态或赋予访问权限。访客看板和玩家分享不提供这些导航信息。
+
+看板和导航响应的可选 `countdowns` 摘要遵循以下规则。
 
 - 数组元素示例为 `{"index":0,"action":"restart","state":"waiting","remainingSeconds":58}`。每个 `index` 唯一，从 0 开始，仅指向同次响应 `items` 中的对应行（最多 8 行）。下次打开时行顺序可能变化，不能跨请求复用索引。
 - `action` 为 `stop` 或 `restart`。等待中（`waiting`）按服务端 `sampledAtMs` 计算剩余秒数，向上取整并限制在 0 至 1800。执行中（`executing`）固定为 0，仍需等待操作结果。

@@ -64,7 +64,7 @@ async function fixture(t) {
   return { dataDir, admin, db, instances, processManager, tokenStore, glance, read, calls };
 }
 
-for (const action of ['desktop.glance', 'desktop.downloads']) test(action +
+for (const action of ['desktop.glance', 'desktop.downloads', 'desktop.navigation']) test(action +
   ' checks both current secrets, global static scopes, closure and the exact request shape', darwin, async t => {
   const { admin, db, tokenStore, glance, read: invoke, calls } = await fixture(t);
   const read = extra => invoke({ action, ...extra });
@@ -73,7 +73,8 @@ for (const action of ['desktop.glance', 'desktop.downloads']) test(action +
   glance.maintenanceCountdown = { glance() { calls.push('countdown'); } };
   glance.transfers = { list() { calls.push('transfers'); return []; } };
   assert.deepEqual(await read({ token: secret() }), { ok: false, reason: 'unauthorized' });
-  for (const extra of [{ sessionToken: undefined }, { instanceIds: [] }, { limit: 1 }, { sessionToken: 1 },
+  for (const extra of [{ sessionToken: undefined }, { instanceIds: [] }, { instanceId: randomUUID() },
+    { nonce: randomUUID() }, { limit: 1 }, { sessionToken: 1 },
     { sessionToken: ' ' + admin }, { resource: {} }, { action: action + '.other' }]) {
     assert.deepEqual(await read(extra), { ok: false, reason: 'invalid-request' });
   }
@@ -96,8 +97,7 @@ for (const action of ['desktop.glance', 'desktop.downloads']) test(action +
   glance.isClosing = () => false;
   glance.instances = { desktopGlance() { throw new Error(admin); } };
   glance.transfers = { list() { throw new Error(admin); } };
-  assert.deepEqual(await read(), { ok: false,
-    reason: action === 'desktop.glance' ? 'DESKTOP_GLANCE_UNAVAILABLE' : 'DESKTOP_DOWNLOADS_UNAVAILABLE' });
+  assert.deepEqual(await read(), { ok: false, reason: action.replace('.', '_').toUpperCase() + '_UNAVAILABLE' });
   assert.deepEqual(calls, []);
   for (const action of ['eula.cancel', 'downloads.reveal', 'imports.inspect-directory', 'shutdown']) {
     await read({ action });
@@ -107,6 +107,70 @@ for (const action of ['desktop.glance', 'desktop.downloads']) test(action +
 
 const idleDownloads = { active: 0, waiting: 0, paused: 0, processing: 0, bytesPerSecond: null };
 const downloadsOnly = { action: 'desktop.downloads' };
+const navigation = { action: 'desktop.navigation' };
+
+test('navigation binds every row, sample and countdown to one read-only page, including identical display names', darwin, async t => {
+  const { db, instances, glance, read, calls, admin } = await fixture(t);
+  const empty = await read(navigation);
+  assert.deepEqual(empty, { ok: true, daemonPid: process.pid, sampledAtMs: empty.sampledAtMs,
+    total: 0, items: [], instanceIds: [] });
+  const rows = Array.from({ length: 10 }, (_, i) => instances.insert({
+    id: randomUUID(), name: i < 2 ? '重复' : '/private/secret', state: i < 2 ? 'running' : 'stopped',
+    core: 'paper', mcVersion: '1.21.' + i, rootDir: '/private/test', port: 31000 + i,
+    createdAtMs: 1, updatedAtMs: i + 1, deletedAtMs: i === 9 ? 42 : null,
+  }));
+  const page = t.mock.method(instances, 'desktopGlance');
+  const samples = t.mock.method(glance.processManager, 'watchSnapshot');
+  const countdown = { action: 'stop', state: 'waiting', remainingSeconds: 42 };
+  glance.maintenanceCountdown = { glance: id => id === rows[1].id ? { ...countdown, id, secret: admin } : null };
+  glance.transfers = { list: () => [] };
+  const demand = t.mock.fn();
+  glance.sampling = { noteGlance: demand };
+  db.exec('PRAGMA query_only=ON');
+  const order = [1, 0, 8, 7, 6, 5, 4, 3].map(i => rows[i]);
+  const first = await read(navigation);
+  assert.equal(first.total, 9);
+  assert.equal(page.mock.callCount(), 1);
+  assert.deepEqual(first.instanceIds, order.map(row => row.id));
+  assert.deepEqual(first.items.map(item => item.mcVersion), order.map(row => row.mcVersion));
+  assert.deepEqual(first.items.map(item => item.name), ['重复', '重复', ...Array(6).fill('服务器')]);
+  assert.deepEqual(samples.mock.calls.map(call => call.arguments), first.instanceIds.map(id => [id, first.sampledAtMs]));
+  assert.deepEqual(demand.mock.calls.map(call => call.arguments[0].map(row => row.id)), [first.instanceIds]);
+  assert.deepEqual(first.countdowns, [{ index: 0, ...countdown }]);
+  assert.deepEqual(first.downloads, idleDownloads);
+  const legacy = await read();
+  assert.deepEqual(first, { ...legacy, sampledAtMs: first.sampledAtMs, instanceIds: first.instanceIds });
+  assert.ok(!Object.hasOwn(legacy, 'instanceIds') && !Object.hasOwn(await read(downloadsOnly), 'instanceIds'));
+  assert.doesNotMatch(JSON.stringify(first), /private|secret|rootDir|token|port/i);
+  for (const item of first.items) assert.deepEqual(Object.keys(item).sort(),
+    ['core', 'mcVersion', 'name', 'playersMax', 'playersOnline', 'state', 'tps', 'uptimeSeconds']);
+  assert.ok(!JSON.stringify(first).includes(admin));
+  assert.ok(rows.every(row => !JSON.stringify(legacy).includes(row.id)));
+  db.exec('PRAGMA query_only=OFF');
+  instances.setState(rows[0].id, 'stopping', null, 100);
+  db.exec('PRAGMA query_only=ON');
+  const next = await read(navigation);
+  assert.equal(page.mock.callCount(), 3);
+  assert.deepEqual(next.instanceIds, [rows[0].id, rows[1].id, ...first.instanceIds.slice(2)]);
+  assert.deepEqual(next.countdowns, [{ index: 1, ...countdown }]);
+  assert.equal(next.items[0].state, 'stopping');
+  assert.equal(db.prepare('SELECT count(*) n FROM audit_log').get().n, 0);
+  assert.deepEqual(calls, []);
+});
+
+test('navigation rejects the entire invalid selection before sampling without exposing rows or trying other actions', darwin, async t => {
+  const { glance, read, calls, admin } = await fixture(t);
+  const id = '12345678-9abc-4def-8123-456789abcdef';
+  glance.sampling = { noteGlance: () => calls.push('sampling') };
+  glance.processManager = { watchSnapshot: () => calls.push('sample') };
+  glance.transfers = { list: () => calls.push('downloads') };
+  for (const ids of [[id, id], [id, id.toUpperCase()], [id.toUpperCase()], [id, admin], [id, id + '\n'],
+    [id, null], [id, undefined], [id, 3], [id, [id]], [id, 'not-a-uuid'], Array.from({ length: 9 }, () => randomUUID())]) {
+    glance.instances = { desktopGlance: () => ({ total: ids.length, rows: ids.map(id => ({ id, name: admin })) }) };
+    assert.deepEqual(await read(navigation), { ok: false, reason: 'DESKTOP_NAVIGATION_UNAVAILABLE' });
+  }
+  assert.deepEqual(calls, []);
+});
 
 test('downloads only reads live counters after authentication, even when all instance services are unavailable', darwin, async t => {
   const { glance, db, admin, read, calls } = await fixture(t);
@@ -430,7 +494,7 @@ async function ready(file) {
   throw new Error('isolated daemon did not start');
 }
 
-test('production daemon serves both snapshots only on the original private socket and issues no invitations', darwin, async () => {
+test('production daemon serves all three snapshots only on the original private socket and issues no invitations', darwin, async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'glance-daemon-'));
   const admin = secret();
   const origin = 'https://remote.example.test';
@@ -452,6 +516,10 @@ test('production daemon serves both snapshots only on the original private socke
     const created = await http('instances', { name: '松林', core: 'vanilla', mcVersion: '26.3' });
     assert.equal(created.status, 201);
     const summary = await ipc(control, admin);
+    const targets = await ipc(control, admin, navigation);
+    const { instance } = await created.json();
+    assert.deepEqual(targets, { ...summary, sampledAtMs: targets.sampledAtMs, instanceIds: [instance.id] });
+    assert.ok(!JSON.stringify(summary).includes(instance.id));
     const transfers = await ipc(control, admin, downloadsOnly);
     assert.deepEqual(transfers, { ok: true, daemonPid: child.pid, sampledAtMs: transfers.sampledAtMs, downloads: idleDownloads });
     assert.equal(summary.daemonPid, child.pid);
@@ -460,7 +528,7 @@ test('production daemon serves both snapshots only on the original private socke
     assert.ok(!Object.hasOwn(summary, 'countdowns'));
     assert.deepEqual(summary.items, [{ name: '松林', core: 'vanilla', mcVersion: '26.3', state: 'stopped',
       playersOnline: null, playersMax: null, uptimeSeconds: null, tps: null }]);
-    for (const name of ['glance', 'downloads']) {
+    for (const name of ['glance', 'downloads', 'navigation']) {
       for (const path of ['desktop/' + name, 'desktop.' + name, 'admin/' + name, 'watch/' + name]) {
         const action = { action: 'desktop.' + name };
         assert.equal((await http(path)).status, 404, path);

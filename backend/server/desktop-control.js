@@ -3,9 +3,15 @@ import net from 'node:net';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { projectWatchItem } from '../auth/watch.js';
+import { isUuid } from '../core/ids.js';
 
 const LIMIT = 1024;
 const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
+const SNAPSHOTS = new Map([
+  ['desktop.glance', 'DESKTOP_GLANCE_UNAVAILABLE'],
+  ['desktop.downloads', 'DESKTOP_DOWNLOADS_UNAVAILABLE'],
+  ['desktop.navigation', 'DESKTOP_NAVIGATION_UNAVAILABLE'],
+]);
 
 function downloadProgress(task) {
   // A group with unknown length cannot be represented by its current file.
@@ -95,9 +101,23 @@ function desktopSnapshot(input, glance) {
   }
   const { instances, processManager, sampling } = glance;
   const { total, rows } = instances.desktopGlance();
+  // Never fetch a second page or match by display name. IDs are private to
+  // this action, and a bad target invalidates the entire ordered selection.
+  let instanceIds;
+  if (input.action === 'desktop.navigation') {
+    if (!Array.isArray(rows) || rows.length > 8) return { ok: false, reason: SNAPSHOTS.get(input.action) };
+    instanceIds = [];
+    for (const { id } of rows) {
+      if (!isUuid(id) || id !== id.toLowerCase() || instanceIds.includes(id)) {
+        return { ok: false, reason: SNAPSHOTS.get(input.action) };
+      }
+      instanceIds.push(id);
+    }
+  }
   sampling?.noteGlance(rows);
   const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
   const result = { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
+  if (instanceIds) result.instanceIds = instanceIds;
   const countdowns = [];
   for (let index = 0; index < Math.min(rows.length, 8); index++) {
     try {
@@ -148,13 +168,10 @@ export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest
         socket.end('{"ok":false,"reason":"unauthorized"}\n');
         return;
       }
-      if ((input.action === 'desktop.glance' || input.action === 'desktop.downloads') && glance) {
+      if (SNAPSHOTS.has(input.action) && glance) {
         let result;
         try { result = desktopSnapshot(input, glance); }
-        catch {
-          result = { ok: false, reason: input.action === 'desktop.downloads'
-            ? 'DESKTOP_DOWNLOADS_UNAVAILABLE' : 'DESKTOP_GLANCE_UNAVAILABLE' };
-        }
+        catch { result = { ok: false, reason: SNAPSHOTS.get(input.action) }; }
         socket.end(JSON.stringify(result) + '\n');
         return;
       }
