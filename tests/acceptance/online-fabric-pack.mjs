@@ -121,7 +121,21 @@ try {
   const firstStart = Date.now();
   const started = await req(uri+'/actions','POST',{action:'start',trustJar:true,coreReceiptId:eligible.receipt.id});
   pid = started.result.pid;
-  await wait(() => {
+  let nextHealthCheck = firstStart;
+  await wait(async () => {
+    if (Date.now() >= nextHealthCheck) {
+      nextHealthCheck = Date.now() + 2000;
+      const current = (await req(uri)).instance;
+      if (current.state === 'crashed' || current.state === 'stopped') {
+        // A failed download can exit before latest.log ever exists. Report
+        // that failure immediately. Only skip shutdown for a proven exit.
+        try { process.kill(pid, 0); } catch (error) {
+          if (error.code === 'ESRCH') stopped = true;
+        }
+        report.startupExit = current.exitDiagnosis?.code ?? current.state;
+        throw new Error('process exited before readiness: ' + report.startupExit);
+      }
+    }
     try {
       const log = fs.readFileSync(path.join(instanceRoot,'logs','latest.log'),'utf8');
       return /Done \([^)]+\)! For help/.test(log) && log.includes('Loading Minecraft 1.21.4 with Fabric Loader 0.16.10') && log.includes('Loaded configuration file for Lithium');
