@@ -594,7 +594,7 @@ export async function hashPrefix(fh, before, digests, signal) {
 // Check each network chunk before pacing it. Limit consumption at the stream
 // boundary so socket backpressure bounds buffering. A local wait must not
 // look like a network stall, even when one chunk takes minutes to deliver.
-export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume }) {
+export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume, onReceived }) {
   let timer;
   let stalled = false;
   let received = start;
@@ -643,6 +643,9 @@ export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take,
       if (!chunk.length) continue;
       waiting = false;
       if (quick && performance.now() - since >= 3_000) quick = false;
+      // Count a file response chunk exactly once, before pacing splits it.
+      // A later rewind, discarded overlap or failed checksum still cost bytes.
+      onReceived?.(chunk.length);
       received += chunk.length;
       if (received > maxBytes) throw new SourcePolicyError("RESPONSE_TOO_LARGE", "body exceeds limit");
       if (received > size) throw new SourcePolicyError("SIZE_MISMATCH", "body exceeds expected length");
@@ -685,6 +688,7 @@ export async function downloadVerified(rawUrl, {
   resolver,
   requestImpl,
   onProgress = undefined,
+  onReceived = undefined,
   userAgent = USER_AGENT,
   idleTimeoutMs = undefined,
   take = undefined,
@@ -720,6 +724,7 @@ export async function downloadVerified(rawUrl, {
   // A managed single-stream GET may acquire a cap mid-response. Keep its
   // original total network budget when no renewable idle policy was requested.
   const deadline = take && idleTimeoutMs === undefined ? performance.now() + timeoutMs : undefined;
+  onReceived?.(0);
   const response = await safeGet(rawUrl, {
     allowedHosts, timeoutMs, signal, resolver, requestImpl, userAgent,
     headers: requestHeaders, streamingBody: idleTimeoutMs !== undefined || deadline !== undefined,
@@ -792,7 +797,7 @@ export async function downloadVerified(rawUrl, {
       await fh.truncate(0);
     }
     const ranges = append || String(headerValue(responseHeaders, "accept-ranges")).trim().toLowerCase() === "bytes";
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes,
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, onReceived,
       size: expected.size, start, earlyResume: ranges ? earlyResume : undefined })) {
       bytes += chunk.length;
       for (const d of Object.values(digests)) d.update(chunk);

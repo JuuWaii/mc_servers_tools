@@ -15,6 +15,7 @@ export async function downloadWithRetries(url, options, packFile = null) {
   const task = packFile ?? transferFor(options.signal);
   if (!task && options.resumeSlot) throw new SourcePolicyError('PARTIAL_INVALID', '原断点已失效。');
   if (!task) return singleStream(url, options);
+  const owner = packFile?.parent ?? task;
   const key = options.adaptive && options.retries === undefined &&
     (!options.downloadImpl || options.downloadImpl === downloadVerified)
     ? rangeKey(url, options, [task.op.kind, task.op.instanceId]) : null;
@@ -40,6 +41,7 @@ export async function downloadWithRetries(url, options, packFile = null) {
         }
       };
       const request = { ...options, signal, onProgress,
+        onReceived: bytes => owner.recordReceived(bytes),
         take: (bytes, streamSignal) => active.center.bandwidth.take(active, bytes, streamSignal),
         onVerifying: () => { active.status = 'verifying'; },
       };

@@ -5,6 +5,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { artifactPath, removeCached } from '../../../backend/sources/cache.mjs';
+import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { downloadCoreArtifact, listCoreLibrary, saveCoreLibraryDownload, verifyCoreLibraryEntry } from '../../../backend/sources/core-library.mjs';
 
 test('library cache verifies actual bytes, reuses checked content, and keeps cancelled downloads unlisted', async t => {
@@ -43,9 +44,14 @@ test('library cache verifies actual bytes, reuses checked content, and keeps can
     downloadImpl: () => assert.fail('cancelled cache check contacted upstream') });
   cancelCache.abort();
   await assert.rejects(checking, { name: 'AbortError' });
+  const center = new TransferCenter(root);
+  const op = { id: 'hit', controller: new AbortController(), kind: 'core.library.download', progress: {} };
+  center.register(op);
   const cached = await downloadCoreArtifact({
-    artifact, cacheRoot, downloadsRoot, downloadImpl: () => assert.fail('cache hit contacted upstream'),
+    artifact, cacheRoot, downloadsRoot, signal: op.controller.signal, downloadImpl: () => assert.fail('cache hit contacted upstream'),
   });
+  center.finish(op);
+  assert.equal(center.list()[0].receivedBytes, 0);
   assert.equal(cached.cacheHit, true);
   assert.deepEqual(await readFile(cached.cachePath), bytes);
   const file = artifactPath(cacheRoot, sha256);

@@ -215,7 +215,12 @@ test('unknown total size still measures pack throughput without inventing time r
 test('selected downloads only: no archive bytes, duplicate final file, private metadata or extra progress events', async t => {
   const f = await setup(t);
   // A marketplace import uses the same operation for the outer archive.
-  await f.task.run(420, null, async () => ({ size: 420 }));
+  await downloadWithRetries('https://cdn.modrinth.com/archive', {
+    signal: f.task.signal, dest: join(f.dataDir, 'outer.mrpack'), size: 420,
+    allowedHosts: ['cdn.modrinth.com'], resolver,
+    requestImpl: async () => ({ status: 200, headers: {}, stream: [Buffer.alloc(420)] }),
+  });
+  assert.equal(f.center.list()[0].receivedBytes, 420);
   assert.equal(Object.hasOwn(f.view(), 'pack'), false);
   const result = await f.run();
   assert.deepEqual(f.requests.map(r => r.size), [3, 7]);
@@ -237,6 +242,7 @@ test('selected downloads only: no archive bytes, duplicate final file, private m
   f.center.finish(f.op);
   const [finished] = f.center.list();
   assert.deepEqual(finished.pack, pack(2, 10, 10));
+  assert.equal(finished.receivedBytes, 430);
   finished.pack.verifiedBytes = 0;
   assert.deepEqual(f.center.list()[0].pack, pack(2, 10, 10));
   assert.doesNotMatch(JSON.stringify(f.samples), /private|https|\.jar|\.mrpack/);
@@ -279,6 +285,8 @@ test('the pack follows transfer ACLs, including private marketplace ownership an
     const { items } = await res.json();
     if (role === 'owner') {
       assert.deepEqual(items[0].pack, pack(2, 10, 10));
+      assert.equal(items[0].receivedBytes, 10);
+      assert.ok(Number.isSafeInteger(items[0].elapsedMs));
       assert.equal(items[0].files, null);
       assert.doesNotMatch(JSON.stringify(items), /private|https|\.jar|\.mrpack/);
     } else assert.deepEqual(items, []);
@@ -312,6 +320,7 @@ test('a retry resumes or discards its prefix without billing it twice', async t 
     const retry = f.samples.filter(row => row.attempt === 2 && row.state === 'downloading');
     assert.equal(retry[0].pack.receivedBytes, 7);
     assert.equal(retry.some(row => row.pack.receivedBytes === 4), !resume);
+    assert.equal(f.center.list()[0].receivedBytes, resume ? 10 : 14);
     assert.ok(f.samples.every(row => row.pack.receivedBytes <= 10));
     assert.deepEqual(f.view().pack, pack(2, 10, 10));
   }
@@ -325,6 +334,7 @@ test('a failed checksum retracts the current bytes without touching the verified
   assert.deepEqual(f.view().pack, pack(1, 3, 3));
   f.op.state = 'failed';
   f.center.finish(f.op);
+  assert.equal(f.center.list()[0].receivedBytes, 10);
   assert.deepEqual(f.center.list()[0].pack, pack(1, 3, 3));
   assert.deepEqual(await readdir(join(f.dataDir, 'instances', '.staging')), []);
 });

@@ -135,6 +135,7 @@ test('cold TLS import: 1, 2 and 4 use the selected number of pinned connections 
     assert.equal(row.pack.completed, 20);
     assert.equal(row.pack.parallelFiles, undefined);
     assert.equal(row.pack.receivedBytes, row.pack.totalBytes);
+    assert.equal(row.receivedBytes, row.pack.totalBytes);
     assert.equal(Math.max(...job.samples.map(sample => sample.pack.parallelFiles ?? 1)), expected);
     assert.equal(row.connections, 0);
     const path = join(f.root, 'instances', job.op.result.instanceId);
@@ -296,6 +297,7 @@ for (const mode of ['cancel', 'shutdown', 'mismatch']) {
     if (mode === 'mismatch') assert.equal(op.error.code, 'HASH_MISMATCH');
     assert.equal(f.events.length, 2);
     assert.equal(view().pack.receivedBytes, 0);
+    assert.equal(view().receivedBytes, mode === 'mismatch' ? KiB + f.bodies[1].length : 3 * KiB);
     assert.equal(view().pack.parallelFiles, undefined);
     await f.unpublished();
   });
@@ -529,6 +531,7 @@ for (const status of [206, 200]) {
     assert.equal(view().pack.parallelFiles, undefined);
     assert.deepEqual([view().bytes, view().total, view().attempt], [2 * KiB, f.bodies[1].length, 1]);
     await waitFor(() => view().pack.receivedBytes === 7 * KiB);
+    assert.equal(view().receivedBytes, (status === 206 ? 7 : 8) * KiB);
     assert.deepEqual([view().bytes, view().total, view().attempt], [5 * KiB, f.bodies[0].length, 2]);
     assert.equal(view().pack.parallelFiles, 2);
     assert.equal(f.events.length, 3);
@@ -538,6 +541,7 @@ for (const status of [206, 200]) {
     holds.get(1)();
     const result = await done();
     assert.equal(result.pack.verifiedBytes, result.pack.totalBytes);
+    assert.equal(result.receivedBytes, result.pack.totalBytes + (status === 206 ? 0 : KiB));
     for (const { pack } of samples) {
       assert.ok(pack.verifiedBytes <= pack.receivedBytes && pack.receivedBytes <= pack.totalBytes);
     }
@@ -555,6 +559,7 @@ test('same SHA in different targets uses independent verified copies, cold, mixe
   assert.deepEqual(f.events.map(e => e.index).sort(), [0, 1, 2]);
   assert.equal(first.pack.reusedFiles, 1);
   assert.equal(first.pack.reusedBytes, one.fileSize);
+  assert.equal(first.receivedBytes, first.pack.totalBytes - one.fileSize);
   const path = join(f.root, 'instances', cold.op.result.instanceId);
   const owned = await Promise.all([one, twin].map(file => lstat(join(path, file.path))));
   assert.notEqual(owned[0].ino, owned[1].ino);
@@ -565,6 +570,7 @@ test('same SHA in different targets uses independent verified copies, cold, mixe
   assert.equal(f.events.length, 4);
   assert.equal(second.pack.reusedFiles, 4);
   assert.equal(second.pack.reusedBytes, first.pack.totalBytes);
+  assert.equal(second.receivedBytes, four.fileSize);
   assert.ok(mixed.samples.every(s => s.connections <= 1 && !s.pack.parallelFiles));
   const hot = await f.start(f.entries);
   const third = await hot.done();
@@ -572,6 +578,7 @@ test('same SHA in different targets uses independent verified copies, cold, mixe
   assert.equal(third.pack.reusedFiles, 4);
   assert.equal(third.pack.reusedBytes, third.pack.totalBytes);
   assert.equal(third.pack.receivedBytes, third.pack.totalBytes);
+  assert.equal(third.receivedBytes, 0);
   assert.ok(hot.samples.every(s => !s.connections && !s.pack.parallelFiles && !s.speed && !s.packRate));
   assert.equal(f.rows().length, 3);
 });

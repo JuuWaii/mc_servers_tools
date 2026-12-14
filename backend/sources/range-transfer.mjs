@@ -56,7 +56,7 @@ function joinUnread(parts) {
   return joined;
 }
 
-async function consume(stream, file, part, signal, idleMs, report, lease, take, earlyResume) {
+async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived }, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
   const beforeWrite = (bytes, active) => {
@@ -66,7 +66,8 @@ async function consume(stream, file, part, signal, idleMs, report, lease, take, 
   signal.addEventListener('abort', interrupt, { once: true });
   try {
     throwIfSourceAborted(signal);
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take: beforeWrite, size: wireEnd, start: part.next, earlyResume })) {
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take: beforeWrite,
+      size: wireEnd, start: part.next, earlyResume, onReceived })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
       // Never write past an ownership boundary shortened after the response headers.
@@ -195,6 +196,7 @@ export async function downloadRanges(url, options, task) {
       headers.range = 'bytes=' + part.next + '-' + (part.end - 1);
       if (tag) headers['if-range'] = tag;
     }
+    options.onReceived?.(0);
     const response = await safeGet(url, {
       allowedHosts: options.allowedHosts, resolver: options.resolver, requestImpl: options.requestImpl,
       timeoutMs: options.timeoutMs, userAgent: options.userAgent, signal: group, headers, streamingBody: true,
@@ -231,7 +233,7 @@ export async function downloadRanges(url, options, task) {
       try {
         const earlyResume = budget.attempt === 1 && status === 206
           ? () => !task.center.bandwidth.limitKiBps : undefined;
-        await consume(stream, file, part, group, idleTimeoutMs, report, lease, options.take, earlyResume);
+        await consume(stream, file, part, group, idleTimeoutMs, report, lease, options, earlyResume);
         return lease.restart;
       } finally { owners.delete(lease); }
     } finally {

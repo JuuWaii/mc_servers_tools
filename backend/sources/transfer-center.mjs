@@ -54,6 +54,10 @@ function waitForTurn(queue, signal) {
 }
 
 class Task {
+  #registeredAt = performance.now();
+  #finishedAt;
+  #receivedBytes;
+  #freeze = () => { this.#finishedAt ??= performance.now(); };
   #held = false;
   #cooling;
   #group = null;
@@ -68,6 +72,9 @@ class Task {
     this.center = center;
     this.op = op;
     this.signal = op.controller.signal;
+    // Cancellation becomes terminal immediately. Draining open files can
+    // take longer, and a pause aborts only the separate round signal.
+    this.signal.addEventListener('abort', this.#freeze, { once: true });
     this.status = 'preparing';
     this.bytes = 0;
     this.total = null;
@@ -80,6 +87,25 @@ class Task {
     this.batchSession = null;
     this.hasFile = false;
     this.waiters = new Set();
+  }
+
+  // Lifetime counters belong to the operation, not to a file, retry or lane.
+  // Leave traffic absent until a measured GET or a verified local hit. Neither
+  // a completed size nor a progress callback proves how much was downloaded.
+  recordReceived(bytes) {
+    if (this.#finishedAt === undefined) this.#receivedBytes = (this.#receivedBytes ?? 0) + bytes;
+  }
+
+  finish() {
+    this.#freeze();
+    this.signal.removeEventListener('abort', this.#freeze);
+  }
+
+  receipt(now) {
+    return {
+      elapsedMs: Math.floor((this.#finishedAt ?? now) - this.#registeredAt),
+      ...(this.#receivedBytes !== undefined && { receivedBytes: this.#receivedBytes }),
+    };
   }
 
   resetTiming() {
@@ -194,6 +220,7 @@ class Task {
     this.#group.completed++;
     this.#group.verifiedBytes += size;
     if (reused) {
+      this.recordReceived(0);
       this.#group.reusedFiles = (this.#group.reusedFiles ?? 0) + 1;
       this.#group.reusedBytes = (this.#group.reusedBytes ?? 0) + size;
     }
@@ -597,6 +624,7 @@ export class TransferCenter {
     if (!this.#recent.has(op.id)) return;
     tasks.delete(op.controller.signal);
     const task = this.#recent.get(op.id);
+    task.finish();
     this.bandwidth.release(task);
     task.batchSession = null;
     let count = 0;
@@ -612,8 +640,9 @@ export class TransferCenter {
   }
 
   list(sessionId) {
+    const now = performance.now();
     return [...this.#recent.values()].reverse().filter(task => task.visible).map(task => ({
-      ...task.view(), batchPaused: Boolean(sessionId && task.pause && task.batchSession === sessionId),
+      ...task.view(), ...task.receipt(now), batchPaused: Boolean(sessionId && task.pause && task.batchSession === sessionId),
     }));
   }
 

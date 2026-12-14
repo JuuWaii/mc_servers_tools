@@ -17,6 +17,7 @@ import { SOURCE_CATALOG } from './catalog.mjs';
 import { cacheKey, readCoreLibraryEntry } from './core-library.mjs';
 import { DEFAULT_MAX_BYTES, fetchJson, metadataGet, pinnedHttpsRequest } from './http.mjs';
 import { OperationQueueError, runOperation } from './operations.mjs';
+import { transferFor } from './transfer-center.mjs';
 import { downloadWithRetries } from './verified-transfer.mjs';
 
 const SHA1 = /^[a-f0-9]{40}$/;
@@ -401,6 +402,8 @@ async function prepare(ctx, ticket) {
       if (id) cleanup(area, copy, id);
     }
   }
+  // A verified existing JAR or local copy can finish without a file GET.
+  transferFor(signal)?.recordReceived(0);
   progress({ phase: 'ready', done: 1, total: 1, bytes: ticket.size });
 }
 

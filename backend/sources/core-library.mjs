@@ -10,6 +10,7 @@ import { downloadArtifact } from './download.mjs';
 import { fetchJson, fetchText } from './http.mjs';
 import { PROVIDERS } from './index.mjs';
 import { runOperation } from './operations.mjs';
+import { transferFor } from './transfer-center.mjs';
 import { resolveLibraryBuild as resolveFoliaBuild } from './providers/folia.mjs';
 
 const SOURCES = new Set(['mojang', 'paper', 'purpur', 'folia', 'forge', 'neoforge']);
@@ -167,7 +168,10 @@ async function cached(options, key) {
 /** Use the same reviewed immutable blob for both the library and instance installs. */
 export async function downloadCoreArtifact(options) {
   const key = cacheKey(options.artifact);
-  return (key && await cached(options, key)) || downloadArtifact({ timeoutMs: 30_000, idleTimeoutMs: 60_000, ...options });
+  const hit = key && await cached(options, key);
+  if (!hit) return downloadArtifact({ timeoutMs: 30_000, idleTimeoutMs: 60_000, ...options });
+  transferFor(options.signal)?.recordReceived(0);
+  return hit;
 }
 
 export async function saveCoreLibraryDownload(plan, options) {

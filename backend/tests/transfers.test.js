@@ -66,6 +66,89 @@ async function setup(t) {
   return { center, sessions, request, register };
 }
 
+test('elapsed time includes the queue, pause and processing and freezes even while cancellation drains', t => {
+  let clock = 1234.5;
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.method(Date, 'now', () => 3_000_000 - clock);
+  const center = new TransferCenter('/unused');
+  for (const state of ['succeeded', 'failed', 'cancelled']) {
+    const op = { id: state, kind: 'core.install', instanceId: 'A', controller: new AbortController(),
+      createdAtMs: Date.now(), state: 'running', cancellable: true, progress: {} };
+    center.register(op);
+    const task = transferFor(op.controller.signal);
+    const view = () => center.list()[0];
+    task.status = 'waiting';
+    clock += 321.25;
+    assert.equal(view().elapsedMs, 321);
+    center.control(op.id, 'pause');
+    clock += 1500;
+    assert.equal(view().elapsedMs, 1821);
+    center.control(op.id, 'resume');
+    task.status = 'downloading';
+    task.measure(800, 1000); // An offset alone proves no measured traffic.
+    assert.ok(!Object.hasOwn(view(), 'receivedBytes'));
+    task.recordReceived(37);
+    clock += 400;
+    assert.equal(view().receivedBytes, 37);
+    const [live] = center.liveDownloads();
+    for (const snapshot of [live, task.view(), op.progress]) {
+      assert.ok(!Object.hasOwn(snapshot, 'receivedBytes') && !Object.hasOwn(snapshot, 'elapsedMs'));
+    }
+    task.status = 'processing';
+    clock += 700;
+    op.state = state;
+    if (state === 'cancelled') {
+      op.controller.abort();
+      clock += 1234;
+      assert.equal(view().elapsedMs, 2921);
+    }
+    center.finish(op);
+    clock += 5000;
+    task.recordReceived(12);
+    assert.equal(view().elapsedMs, 2921);
+    assert.equal(view().receivedBytes, 37);
+  }
+});
+
+test('only file chunks read by the owner count, even if one read needs many grants or the download is cancelled', async t => {
+  const { center, request, register } = await setup(t);
+  const op = register('private', 'A', 'components.install');
+  const task = transferFor(op.controller.signal);
+  const grant = t.mock.method(center.bandwidth, 'take', (owner, n) => {
+    assert.equal(owner, task);
+    return Math.min(n, 3);
+  });
+  const bytes = Buffer.alloc(71);
+  const gate = Promise.withResolvers();
+  const transfer = downloadWithRetries('https://cdn.modrinth.com/test', {
+    signal: op.controller.signal, dest: join(center.store.root, 'pacing'), size: 100,
+    allowedHosts: ['cdn.modrinth.com'], resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async () => ({ status: 200, headers: {}, stream: (async function* () {
+      yield bytes;
+      gate.resolve();
+      await new Promise(resolve => op.controller.signal.addEventListener('abort', resolve, { once: true }));
+      yield Buffer.alloc(29);
+    })() }),
+  });
+  try {
+    await Promise.race([gate.promise, transfer.then(() => assert.fail('expected a pending GET'))]);
+    assert.equal(grant.mock.callCount(), 24);
+    assert.equal(task.bytes, bytes.length);
+    assert.equal((await request('operator')).body.items[0].receivedBytes, bytes.length);
+    assert.deepEqual((await request('reader')).body.items, []);
+    assert.deepEqual((await request('owner')).body.items, []);
+    assert.deepEqual((await request('limited')).body.items, []);
+    const [live] = center.liveDownloads();
+    assert.ok(!Object.hasOwn(live, 'receivedBytes') && !Object.hasOwn(live, 'elapsedMs'));
+  } finally {
+    op.controller.abort();
+    await assert.rejects(transfer, { code: 'CANCELED' });
+    op.state = 'cancelled';
+    center.finish(op);
+  }
+  assert.equal((await request('operator')).body.items[0].receivedBytes, bytes.length);
+});
+
 test('only a visible transfer can reveal its live cooldown, without the response or source', async t => {
   const { request, register, center } = await setup(t);
   const op = register('private', 'A', 'components.install');
@@ -79,6 +162,8 @@ test('only a visible transfer can reveal its live cooldown, without the response
     for (let i = 0; i < 200 && !center.list()[0].retryInMs; i++) await new Promise(resolve => setTimeout(resolve, 5));
     const row = (await request('operator')).body.items[0];
     assert.equal(row.retryReason, 'unavailable');
+    assert.equal(row.receivedBytes, 0);
+    assert.ok(Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0);
     assert.ok(row.retryInMs > 0 && row.retryInMs <= 60_000);
     assert.doesNotMatch(JSON.stringify(row), /private-file|token|secret-456|https|modrinth|do-not-show|synthetic|until|deadline/);
     for (const role of ['owner', 'limited', 'reader']) assert.deepEqual((await request(role)).body.items, []);

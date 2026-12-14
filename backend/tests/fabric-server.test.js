@@ -200,6 +200,8 @@ test('explicit preview and preparation use one scoped resumable operation, indep
   assert.equal(admission.kind, 'core.fabric.prepare');
   const result = await f.finish(admission);
   assert.equal(result.progress.phase, 'ready');
+  assert.equal(f.center.list()[0].receivedBytes, body.length);
+  assert.doesNotMatch(JSON.stringify([f.events, result]), /receivedBytes|elapsedMs/);
   assert.equal(result.instanceId, a.id);
   assert.equal(f.files().length, 2);
   assert.ok(f.files().every(req => req.range));
@@ -215,9 +217,11 @@ test('explicit preview and preparation use one scoped resumable operation, indep
   assert.equal((await f.plan()).plan.ready, true);
   const previous = fs.statSync(a.dest);
   await f.finish(await f.prepare((await f.plan()).plan));
+  assert.equal(f.center.list()[0].receivedBytes, 0);
   assert.equal(fs.statSync(a.dest).ino, previous.ino);
   assert.equal((await f.prepare(plan, a, 'operator', 409)).error.code, 'FABRIC_PLAN_STALE');
   await f.finish(await f.prepare((await f.plan(b, 'other')).plan, b, 'other'));
+  assert.equal(f.center.list()[0].receivedBytes, 0);
   assert.equal(f.files().length, 2);
   assert.notEqual(fs.statSync(b.dest).ino, previous.ino);
   assert.deepEqual(fs.readdirSync(f.cache), [sha1 + '.jar']);

@@ -27,6 +27,7 @@ test('loopback performance comparison: per-connection pacing; one complete objec
     assert.equal(f.requests.length, lanes);
     assert.equal(f.peak(), lanes);
     assert.equal(f.sent(), f.size);
+    assert.equal(file.view().receivedBytes, f.sent());
     assert.equal(result.hashes.sha256, f.sha256);
     assert.equal(digest(await readFile(file.dest)), f.sha256);
     assert.ok(reports < 20);
@@ -43,6 +44,7 @@ test('large official core uses the actual artifact pipeline, recovers a cut with
     requestImpl, signal, resolver, retryDelayMs: 1 });
   assert.equal(result.sha256, f.sha256);
   assert.ok(f.requests.some(r => r.start > 0 && r.start <= MiB && r.guard === '"release1"'));
+  assert.equal(f.center.list()[0].receivedBytes, f.size);
   assert.deepEqual(await f.leftovers(), []);
 });
 
@@ -53,6 +55,7 @@ test('ignoring the probe reuses HTTP 200 exactly once; small files, missing size
     await file.start({ ...(opts.unknown && { size: undefined }), retries: opts.retries });
     assert.equal(f.requests.length, 1);
     assert.equal(Boolean(f.requests[0].range), Object.keys(opts).length === 0);
+    assert.equal(file.view().receivedBytes, f.size);
     assert.equal(digest(await readFile(file.dest)), f.sha256);
   }
 });
@@ -71,6 +74,20 @@ test('range rejected, malformed interval or validator change resets safely to a 
     assert.equal(file.view().fallback, 'range');
     assert.equal(digest(await readFile(file.dest)), f.sha256);
   }
+});
+
+test('a range retry answered with a full body counts the discarded prefix and the replacement once', async t => {
+  const f = await fixture(t, { policy: n => n === 0 ? { cut: MiB } : { full: true } });
+  await f.center.configure({ parallelism: 1 });
+  const file = f.task();
+  await file.start();
+  assert.equal(f.requests.length, 2);
+  const prefix = Number(/^bytes=(\d+)-/.exec(f.requests[1].range)[1]);
+  assert.ok(prefix > 0 && prefix <= MiB);
+  assert.equal(file.view().fallback, 'range');
+  assert.equal(file.view().bytes, f.size);
+  assert.equal(file.view().receivedBytes, f.size + prefix);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
 });
 
 test('429 backs off to one connection; excessive waits and stalled servers have finite budgets', async t => {
@@ -95,6 +112,7 @@ test('bad bytes fail once without overwriting a destination, retaining a checkpo
   await writeFile(file.dest, 'original');
   await assert.rejects(file.start(), e => e.code === 'HASH_MISMATCH' && !String(e).includes('private'));
   assert.equal(f.requests.length, 2);
+  assert.equal(file.view().receivedBytes, f.size);
   assert.equal(await readFile(file.dest, 'utf8'), 'original');
   assert.deepEqual(await f.leftovers(), []);
 });
@@ -147,6 +165,8 @@ test('a restarted daemon reuses only a matching, private checkpoint after a new 
   assert.ok(result.resumedFrom >= 65536);
   assert.equal(f.requests.at(-1).start, result.resumedFrom);
   assert.equal(f.requests.at(-1).guard, '"release1"');
+  assert.equal(other.view().receivedBytes, f.size);
+  assert.equal(b.view().receivedBytes, f.size - result.resumedFrom);
   assert.equal(digest(await readFile(b.dest)), f.sha256);
   assert.deepEqual(await f.leftovers(), []);
 });
@@ -218,12 +238,15 @@ test('a small paused file restarts only that GET, updates file counts separately
   const running = file.start();
   await waitFor(() => file.view().bytes > 0);
   file.control('pause');
+  const previous = file.view().receivedBytes;
+  assert.ok(previous > 0 && previous < f.size);
   assert.equal(file.view().resumable, false);
   assert.equal(file.view().total, f.size);
   assert.deepEqual(file.view().files, { completed: 3, total: 7 });
   file.control('resume');
   await running;
   assert.deepEqual(f.requests.map(r => r.start), [0, 0]);
+  assert.equal(file.view().receivedBytes, previous + f.size);
   assert.equal(digest(await readFile(file.dest)), f.sha256);
 });
 
@@ -261,6 +284,8 @@ test('Temurin archive staging uses ranges, revalidates the redirect on every req
   assert.equal((await stat(archive.archivePath)).mode & 0o777, 0o600);
   assert.equal(digest(await readFile(archive.archivePath)), f.sha256);
   assert.equal(updates.at(-1).bytes, f.size);
+  assert.equal(a.view().receivedBytes, f.size);
+  assert.doesNotMatch(JSON.stringify(updates), /receivedBytes|elapsedMs/);
   assert.doesNotMatch(JSON.stringify(f.center.list()), /ticket|github|https/);
   assert.deepEqual(await f.leftovers(), []);
 });
@@ -308,6 +333,8 @@ test('real operation shutdown preserves a paused download; reauthorization publi
   service.beginShutdown();
   await old.done;
   assert.equal(old.state, 'cancelled');
+  assert.ok(f.center.list()[0].receivedBytes >= 65536);
+  assert.doesNotMatch(JSON.stringify(service.get(old.id)), /receivedBytes|elapsedMs/);
   assert.equal(published, 0);
   assert.equal((await f.leftovers()).length, 2);
   const next = new TransferCenter(f.root);
@@ -320,6 +347,8 @@ test('real operation shutdown preserves a paused download; reauthorization publi
   assert.equal(fresh.state, 'succeeded', JSON.stringify(fresh.error));
   assert.equal(published, 1);
   assert.equal(next.list()[0].state, 'succeeded');
+  assert.equal(next.list()[0].receivedBytes, f.size - next.list()[0].resumedBytes);
+  assert.doesNotMatch(JSON.stringify(restarted.get(fresh.id)), /receivedBytes|elapsedMs/);
   assert.equal(digest(await readFile(join(f.root, fresh.id))), f.sha256);
   assert.deepEqual(await f.leftovers(), []);
 });
