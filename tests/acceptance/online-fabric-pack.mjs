@@ -115,6 +115,30 @@ try {
   await fixture.confirm(instance.id, daemon, token);
   const eligible = await req(uri+'/startup-eligibility');
   assert.equal(eligible.eligibility,'ready');
+  const mcJar = path.join(instanceRoot, '.fabric/server/1.21.4-server.jar');
+  const prepare = async retainedTempBytes => {
+    const url = uri + '/core/fabric-server/';
+    const { plan } = await req(url + 'plan', 'POST', {});
+    assert.equal(plan.sha1, '4707d00eb834b446575d89a61a11b5d548d8c001');
+    assert.equal(plan.size, 56880250);
+    assert.equal(plan.gameVersion, instance.mcVersion);
+    assert.equal(plan.receiptId, eligible.receipt.id);
+    assert.equal(plan.ready, false);
+    assert.equal(plan.retainedTempBytes, retainedTempBytes);
+    const { operation } = await req(url + 'prepare', 'POST', { confirm: true, fingerprint: plan.fingerprint }, 202);
+    assert.equal(operation.kind, 'core.fabric.prepare');
+    const completed = await op(operation.id);
+    assert.equal(completed.instanceId, instance.id);
+    assert.equal(fs.realpathSync(mcJar), mcJar);
+    assert.equal(digest(mcJar, 'sha1'), plan.sha1);
+    assert.equal(digest(launcher), report.launcher.sha256);
+    assert.equal((await req(uri)).instance.state, 'stopped');
+    return { sha1: plan.sha1, bytes: plan.size };
+  };
+  if (process.env.MC001_FABRIC_TEST_PREPARE === '1') {
+    phase = 'prepare official server before startup';
+    report.prepared = await prepare();
+  }
   // The official launcher may fetch the entire Mojang server plus its
   // libraries on first boot. Keep the readiness checks, allow a cold cache.
   phase = 'first start';
@@ -227,6 +251,36 @@ try {
     assert.ok(fs.existsSync(probe));
     report.repair = repair.result;
 
+    // Test recovery without relying on a real network outage. Keep the
+    // verified original and a distinct synthetic temp, both in this fixture.
+    let retained;
+    if (report.prepared) {
+      phase = 'preserve an interrupted launcher download';
+      assert.equal(fs.realpathSync(mcJar), mcJar);
+      assert.equal(digest(mcJar, 'sha1'), report.prepared.sha1);
+      const original = path.join(data, 'imports', 'before-repair.jar');
+      assert.equal(fs.existsSync(original), false);
+      fs.renameSync(mcJar, original);
+      const tmp = mcJar + '.tmp';
+      const marker = randomBytes(65537);
+      fs.writeFileSync(tmp, marker, { flag: 'wx', mode: 0o600 });
+      const stamp = () => {
+        const { dev, ino, size, mode, ctimeNs, mtimeNs } = fs.lstatSync(tmp, { bigint: true });
+        assert.equal(digest(tmp), createHash('sha256').update(marker).digest('hex'));
+        return { dev, ino, size, mode, ctimeNs, mtimeNs };
+      };
+      const before = stamp();
+      retained = () => {
+        assert.deepEqual(stamp(), before);
+        assert.equal(digest(mcJar, 'sha1'), report.prepared.sha1);
+        assert.equal(digest(original), digest(mcJar));
+        assert.notEqual(fs.statSync(mcJar).ino, fs.statSync(original).ino);
+      };
+      await prepare(marker.length);
+      retained();
+      report.preserved = { syntheticTempBytes: marker.length, prepared: true };
+    }
+
     phase = 'healthy Fabric relaunch';
     fs.unlinkSync(probe);
     const repaired = await audit(serverFiles.length);
@@ -247,6 +301,10 @@ try {
     const ended = (await req(uri)).instance;
     assert.equal(ended.state, 'stopped');
     assert.equal(ended.exitDiagnosis, undefined);
+    if (retained) {
+      retained();
+      report.preserved.afterRestart = true;
+    }
     report.diagnosis = { code: clue.code, scanned: clue.scanned, logMatched: true, recovery: true };
   }
 } catch (error) {
