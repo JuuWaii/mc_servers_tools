@@ -418,7 +418,8 @@ async function main() {
       await reapDesktopImportStages(config.dataDir).catch(() => {});
       await openDesktopControl({
         dataDir: config.dataDir, nonce: config.shellNonce, shutdown: shutdownAll, exit: () => process.exit(0),
-        glance: { tokenStore, instances, processManager, sampling, transfers, isClosing: () => closing },
+        glance: { tokenStore, instances, processManager, sampling, transfers,
+          maintenanceCountdown: services.maintenanceCountdown, isClosing: () => closing },
         directoryRequest: async ({ stageId, sessionToken }, signal) => {
           const { inspectDesktopImportDirectory } = await import('../imports/routes.mjs');
           return inspectDesktopImportDirectory({

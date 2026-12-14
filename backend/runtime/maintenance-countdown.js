@@ -76,6 +76,33 @@ export class MaintenanceCountdown {
     return response(plan.view);
   }
 
+  // Unlike get(), this must never finish a plan, touch timers or probe a PID.
+  // The desktop selection already contains the current non-deleted row state.
+  glance(id, instanceState, sampledAtMs) {
+    const plan = this.#plans.get(id);
+    if (!plan || plan.id !== id) return null;
+    const { rec, view: { action, state, dueAtMs } } = plan;
+    const executing = state === 'executing';
+    if (!executing && state !== 'waiting') return null;
+    try {
+      this.#checkGrant(plan, executing);
+      if (executing && action === 'restart' && instanceState === 'stopped') {
+        // Between confirmed stop and replacement, only the original stop's
+        // proof can account for the absence of a child.
+        const proof = rec.stopAttempt?.outcome;
+        if (this.pm.children.has(id) || !proof?.stopped || !proof.graceful || proof.save !== 'confirmed') return null;
+      } else {
+        if (rec !== this.pm.children.get(id) || rec.child.exitCode !== null || rec.child.signalCode !== null ||
+            !this.#matchesProcessRecord(plan)) return null;
+        if (rec.stopping || rec.stopAttempt) {
+          if (!executing || instanceState !== 'stopping' || !rec.stopping || !rec.stopAttempt || rec.stopAttempt.forced) return null;
+        } else if (instanceState !== 'running') return null;
+      }
+      const remainingSeconds = executing ? 0 : Math.max(0, Math.min(1800, Math.ceil((dueAtMs - sampledAtMs) / 1000)));
+      return { action, state, remainingSeconds };
+    } catch { return null; }
+  }
+
   schedule(id, body, { actor, sessionId }) {
     const { action, delaySeconds } = body;
     const restart = action === 'restart';
@@ -141,6 +168,14 @@ export class MaintenanceCountdown {
     if (!this.tokenStore.canMaintain(plan.sessionId, plan.id)) throw new Rejected('access-lost');
   }
 
+  #matchesProcessRecord({ id, rec }) {
+    const row = this.pm.db.prepare(`SELECT p.pid, p.proc_start_text, p.start_token FROM instance_process p
+      JOIN instance_lock l ON l.instance_id=p.instance_id AND l.owner_boot_id=p.boot_epoch
+      WHERE p.instance_id=? AND l.owner_pid=? AND p.boot_epoch=?`).get(id, process.pid, String(this.pm.bootEpoch));
+    return rec.procStartText && rec.startToken && row?.pid === rec.child.pid &&
+      row.proc_start_text === rec.procStartText && row.start_token === rec.startToken;
+  }
+
   // Run once before dispatch and again inside the actual mutation lock, after
   // asynchronous launch checks. No lock or budget is reserved while waiting.
   #checkTarget(plan, ownerToken, starting = false) {
@@ -157,11 +192,7 @@ export class MaintenanceCountdown {
       if (pm.children.has(id) || instance?.state !== 'stopped' || instance.deletedAtMs !== null) throw new Rejected('process-changed');
     } else {
       this.#running(plan);
-      const row = pm.db.prepare(`SELECT p.pid, p.proc_start_text, p.start_token FROM instance_process p
-        JOIN instance_lock l ON l.instance_id=p.instance_id AND l.owner_boot_id=p.boot_epoch
-        WHERE p.instance_id=? AND l.owner_pid=? AND p.boot_epoch=?`).get(id, process.pid, String(pm.bootEpoch));
-      if (!rec.procStartText || !rec.startToken || row?.pid !== rec.child.pid || row.proc_start_text !== rec.procStartText ||
-          row.start_token !== rec.startToken || !rec.child.stdin?.writable || rec.child.stdin.destroyed) throw new Rejected('process-changed');
+      if (!this.#matchesProcessRecord(plan) || !rec.child.stdin?.writable || rec.child.stdin.destroyed) throw new Rejected('process-changed');
       pm.verifyIdentity(id);
     }
     if ((pm.coreReceipts.getActive(id)?.id ?? null) !== plan.receiptId ||

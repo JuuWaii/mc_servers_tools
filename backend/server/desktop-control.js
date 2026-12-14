@@ -64,6 +64,20 @@ function desktopGlance(input, glance) {
   sampling?.noteGlance(rows);
   const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
   const result = { ok: true, daemonPid: process.pid, sampledAtMs, total, items };
+  const countdowns = [];
+  for (let index = 0; index < Math.min(rows.length, 8); index++) {
+    try {
+      const row = rows[index];
+      const plan = glance.maintenanceCountdown?.glance(row.id, row.state, sampledAtMs);
+      if (!plan) continue;
+      const { action, state, remainingSeconds } = plan;
+      if ((action !== 'stop' && action !== 'restart') || (state !== 'waiting' && state !== 'executing') ||
+          !Number.isSafeInteger(remainingSeconds) || remainingSeconds < 0 || remainingSeconds > 1800 ||
+          (state === 'executing' && remainingSeconds !== 0)) continue;
+      countdowns.push({ index, action, state, remainingSeconds });
+    } catch { /* One unavailable plan must not hide other rows or downloads. */ }
+  }
+  if (countdowns.length) result.countdowns = countdowns;
   try {
     const tasks = glance.transfers?.list();
     if (Array.isArray(tasks)) result.downloads = downloadSummary(tasks);
