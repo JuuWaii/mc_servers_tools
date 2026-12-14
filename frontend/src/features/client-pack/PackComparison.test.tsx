@@ -50,11 +50,30 @@ async function mount(current = plan) {
   return { ...view, request };
 }
 
+it("supports a local drop of one earlier player kit, without multiple files or links", async () => {
+  const { request } = await mount();
+  const old = new File(["test"], "private-player.zip");
+  const target = screen.getByRole("region", { name: "客户端换版" });
+  const transfer = (files: File[]) => ({ dataTransfer: { files, types: ["Files"] } });
+  fireEvent.dragEnter(target, transfer([old]));
+  expect(target).toHaveAttribute("data-drop-active", "true");
+  fireEvent.drop(target, transfer([old, file]));
+  expect(screen.getByText(/请只拖入一份/)).toBeVisible();
+  fireEvent.drop(target, { dataTransfer: { types: ["text/uri-list"], files: [] } });
+  expect(compare).not.toHaveBeenCalled();
+  compare.mockResolvedValue(diff);
+  await act(async () => { fireEvent.drop(target, transfer([old])); });
+  expect(compare).toHaveBeenCalledExactlyOnceWith(old, plan, expect.any(AbortSignal));
+  expect(target).not.toHaveAttribute("data-drop-active");
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(target.textContent).not.toContain(old.name);
+});
+
 it("只在用户选择后本地比较，取消选择保留结果，分享不携带旧文件、实例资料或摘要", async () => {
   const user = userEvent.setup();
   const { request } = await mount();
   const input = screen.getByLabelText("选择旧客户端包");
-  expect(input).toHaveAttribute("accept", ".mrpack");
+  expect(input).toHaveAttribute("accept", ".mrpack,.zip");
   const picker = vi.spyOn(input, "click");
   button("比较旧客户端包").focus();
   await user.keyboard("{Enter}");

@@ -3,10 +3,14 @@ import { flushSync } from "react-dom";
 import { ConsoleMark, WorldArt } from "../../components/WorldArt";
 import { IconCheck, IconDownload, IconShield } from "../../components/icons";
 import { CheckError, checkPlayerMods, readPlayerManifest, type PlayerCheck, type PlayerManifest } from "../client-pack/verify";
+import { droppedPack, useFileDrop } from "../client-pack/fileDrop";
+import { droppedMods, pickedFolder } from "./folder";
 import { CheckResult } from "./CheckResult";
 import "./player-check.css";
 
-type Job = { stage: "pack" | "mods"; checked: number; total: number };
+type Stage = "pack" | "mods";
+type Selection = File[] | ((signal: AbortSignal) => File[] | Promise<File[]>);
+type Job = { stage: Stage | "folder"; checked: number; total: number };
 const loaderNames: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 
 function Versions({ plan }: { plan: PlayerManifest }) {
@@ -35,10 +39,19 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
   const active = useRef<AbortController | null>(null);
   const pack = useRef<HTMLInputElement>(null);
   const mods = useRef<HTMLInputElement>(null);
+  const folder = useRef<HTMLInputElement>(null);
+  const canPickFolder = "webkitdirectory" in HTMLInputElement.prototype;
   const outcome = useRef<HTMLHeadingElement>(null);
   const empty = useRef<HTMLDetailsElement>(null);
   const secure = typeof globalThis.crypto?.subtle?.digest === "function";
   const busy = !!job;
+  const packDrop = useFileDrop(secure && !busy, transfer => void run("pack", () => {
+    const file = droppedPack(transfer);
+    if (!file) throw new CheckError("请只拖入一个 .mrpack 或方屿玩家套件 ZIP。");
+    return [file];
+  }));
+  const modDrop = useFileDrop(secure && !busy && !!plan?.mods.length,
+    transfer => void run("mods", signal => droppedMods(transfer, signal)));
 
   function stop(message = "") {
     const operation = active.current;
@@ -55,6 +68,7 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     setResult(undefined);
     if (pack.current) pack.current.value = "";
     if (mods.current) mods.current.value = "";
+    if (folder.current) folder.current.value = "";
     if (empty.current) empty.current.open = false;
   }
 
@@ -86,7 +100,7 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     if (result) outcome.current?.focus();
   }, [result]);
 
-  async function run(stage: Job["stage"], files: File[]) {
+  async function run(stage: Stage, selection: Selection) {
     if (active.current || !secure) return;
     const ctrl = new AbortController();
     const current = () => active.current === ctrl;
@@ -94,11 +108,14 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     setFailure("");
     setNotice("");
     setResult(undefined);
-    setJob({ stage, checked: 0, total: files.length });
     if (empty.current) empty.current.open = false;
+    if (stage === "pack") setPlan(undefined);
     try {
+      if (typeof selection === "function" && stage === "mods") setJob({ stage: "folder", checked: 0, total: 0 });
+      const files = typeof selection === "function" ? await selection(ctrl.signal) : selection;
+      if (!current()) return;
+      setJob({ stage, checked: 0, total: files.length });
       if (stage === "pack") {
-        setPlan(undefined);
         const next = await readPlayerManifest(files[0]!, ctrl.signal);
         if (current()) setPlan(next);
       } else if (plan) {
@@ -127,7 +144,8 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     }
   }
 
-  return <main className="player-check" aria-labelledby="pc-title">
+  return <main className="player-check" aria-labelledby="pc-title"
+    onDragOver={event => event.preventDefault()} onDrop={event => event.preventDefault()}>
     <div className="pc-wrap">
       <header className="pc-top">
         <div className="pc-brand"><ConsoleMark /> 方屿 <span>BlockIsle</span></div>
@@ -147,13 +165,13 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
         {!secure && <p role="alert" className="pc-problem">{offline
           ? "当前浏览器不能校验本地文件。请用新版浏览器打开此文件。"
           : "当前地址无法进行文件校验。请通过受信任的 HTTPS 地址或本机打开，或保存离线版后使用。"}</p>}
-        <section aria-labelledby="pc-pack">
+        <section aria-labelledby="pc-pack" {...packDrop}>
           <span className="pc-step" aria-hidden="true">1</span>
           <div>
             <h2 id="pc-pack">选择客户端包</h2>
-            <p>使用方屿导出的 <code>.mrpack</code> 原文件，最大 4 MiB。只选择来自可信服主的包。</p>
+            <p>把服主发来的 <code>.mrpack</code>（最多 4 MiB）或方屿玩家套件 ZIP（最多 8 MiB）拖到这里，套件无需解压。</p>
             {plan && <Versions plan={plan} />}
-            <input ref={pack} type="file" accept=".mrpack" aria-label="选择客户端清单" hidden
+            <input ref={pack} type="file" accept=".mrpack,.zip" aria-label="选择客户端清单" hidden
               onChange={e => {
                 const file = e.currentTarget.files?.[0];
                 e.currentTarget.value = "";
@@ -161,19 +179,25 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
               }} />
             <div className="pc-actions">
               <button type="button" className={plan ? "" : "pc-primary"} disabled={!secure || busy}
-                onClick={() => pack.current?.click()}>{plan ? "换一个包" : "选择 .mrpack"}</button>
+                onClick={() => pack.current?.click()}>{plan ? "换一个包" : "选择 .mrpack 或 ZIP"}</button>
               {plan && <button type="button" className="pc-quiet" onClick={reset}>清除本页记录</button>}
             </div>
           </div>
         </section>
-        <section aria-labelledby="pc-mods" className={!plan ? "pc-waiting" : undefined}>
+        <section aria-labelledby="pc-mods" {...modDrop} className={!plan ? "pc-waiting" : undefined}>
           <span className="pc-step" aria-hidden="true">2</span>
           <div>
             <h2 id="pc-mods">核对已安装的模组</h2>
             {!plan ? <p>读取清单后，在启动器里打开游戏实例的 <code>mods</code> 文件夹。</p>
               : !plan.mods.length ? <p role="status">清单里没有玩家模组，无需选择文件。请确认上面的游戏和加载器版本。</p>
               : <>
-                <p>在启动器里打开游戏实例的 <code>mods</code> 文件夹，选中里面所有启用的 <code>.jar</code> 文件。漏选的文件也会显示为缺少。</p>
+                <p>把游戏实例的 <code>mods</code> 文件夹或里面的 JAR 拖到这里。只核对文件夹顶层的 <code>.jar</code>，跳过子文件夹和已停用的文件。漏选也会显示为缺少。</p>
+                {canPickFolder && <input ref={folder} hidden type="file" multiple {...{ webkitdirectory: "" }}
+                  aria-label="选择本机模组文件夹" onChange={e => {
+                    const selection = e.currentTarget.files;
+                    if (selection?.length) void run("mods", () => pickedFolder(selection));
+                    e.currentTarget.value = "";
+                  }} />}
                 <input ref={mods} hidden type="file" multiple accept=".jar" aria-label="选择本机模组文件"
                   onChange={e => {
                     const files = Array.from(e.currentTarget.files ?? []);
@@ -181,7 +205,9 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
                     if (files.length) void run("mods", files);
                   }} />
                 <div className="pc-actions">
-                  <button type="button" className="pc-primary" disabled={busy}
+                  {canPickFolder && <button type="button" className="pc-primary" disabled={busy}
+                    onClick={() => folder.current?.click()}>选择 mods 文件夹</button>}
+                  <button type="button" className={canPickFolder ? "" : "pc-primary"} disabled={busy}
                     onClick={() => mods.current?.click()}>{result ? "重新选择并核对" : "选择 JAR 文件"}</button>
                 </div>
                 <details ref={empty} className="pc-empty">
@@ -193,7 +219,7 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
           </div>
         </section>
         {job && <div className="pc-progress">
-          <p role="status">{job.stage === "pack" ? "正在校验清单…" : "正在核对 " + job.checked + " / " + job.total + " 份文件"}</p>
+          <p role="status">{job.stage === "pack" ? "正在校验清单…" : job.stage === "folder" ? "正在读取文件夹…" : "正在核对 " + job.checked + " / " + job.total + " 份文件"}</p>
           {job.stage === "mods" && <progress max={job.total || 1} value={job.checked} aria-label="核对进度" />}
           <button type="button" onClick={() => stop("已取消核对，没有保留部分结果。")}>取消</button>
         </div>}

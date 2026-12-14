@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type RefObject } from "react";
-import { IconAlert, IconCheck } from "../../components/icons";
+import { IconAlert, IconCheck, IconSearch } from "../../components/icons";
 import type { ExpectedMod, PlayerCheck, PlayerManifest } from "../client-pack/verify";
 
 const labels = {
@@ -35,12 +35,17 @@ export function CheckResult({ result, plan, heading }: {
   result: PlayerCheck; plan: PlayerManifest; heading: RefObject<HTMLHeadingElement | null>;
 }) {
   const [filter, setFilter] = useState<Category | "all">("all");
+  const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const [copied, setCopied] = useState("");
   const preview = useRef<HTMLTextAreaElement>(null);
   const groups = useMemo(() => rowsOf(result), [result]);
   const types = (Object.keys(groups) as Category[]).filter(key => groups[key].length > 0);
-  const rows = filter === "all" ? types.flatMap(key => groups[key]) : groups[filter];
+  const visible = filter === "all" ? types.flatMap(key => groups[key]) : groups[filter];
+  const needle = query.trim().toLowerCase();
+  const matches = (text: string) => text.toLowerCase().includes(needle);
+  const rows = !needle ? visible : visible.filter(row =>
+    matches(row.title) || matches(row.detail) || row.copies?.some(matches));
   const first = page * pageSize;
   const total = result.matches.filter(({ mod }) => mod.client === "required").length;
   const found = total - groups.needed.length;
@@ -92,6 +97,22 @@ export function CheckResult({ result, plan, heading }: {
           {key === "all" ? "全部" : labels[key] + " " + groups[key].length}
         </button>)}
     </div>
+    {types.length > 0 && <div className="pc-find">
+      <label>
+        <IconSearch size={17} />
+        <input type="search" aria-label="搜索核对结果" value={query}
+          placeholder="文件名、项目或版本编号" maxLength={256} autoComplete="off" spellCheck={false}
+          onChange={event => { setQuery(event.target.value); setPage(0); }}
+          onKeyDown={event => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              setQuery("");
+              setPage(0);
+            }
+          }} />
+      </label>
+      <small role="status">{needle ? `找到 ${rows.length} / ${visible.length} 项` : `共 ${visible.length} 项`}</small>
+    </div>}
+    {needle && !rows.length && <p>没有符合的结果。试试其他关键词，或切换到「全部」。</p>}
     <ul className="pc-table">
       {rows.slice(first, first + pageSize).map((row, index) => <li key={first + index} className={"is-" + row.kind}>
         <span>{labels[row.kind]}</span>
@@ -107,7 +128,7 @@ export function CheckResult({ result, plan, heading }: {
     </div>}
     <details className="pc-share">
       <summary>向服主反馈</summary>
-      <p>摘要只列版本、数量、清单编号和有关模组的公开编号。请确认内容后自行发送。</p>
+      <p>摘要涵盖全部核对结果，只列版本、数量、清单编号和有关模组的公开编号。请确认内容后自行发送。</p>
       <textarea aria-label="核对摘要" ref={preview} readOnly rows={4} value={summary} />
       <div className="pc-actions">
         <button type="button" onClick={() => void copy()}>复制核对摘要</button>

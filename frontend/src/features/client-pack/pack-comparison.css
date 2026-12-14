@@ -7,6 +7,11 @@
   font-size: var(--text-sm);
   line-height: 1.55;
 }
+.pack-diff[data-drop-active] {
+  background: var(--color-accent-subtle);
+  outline: 2px dashed var(--color-accent);
+  outline-offset: 3px;
+}
 .pack-diff h4 { font-size: 16px; margin: 4px 0 0; }
 .pack-diff__actions, .pack-diff__filters, .pack-diff__pager, .pack-diff__deps dd {
   display: flex;

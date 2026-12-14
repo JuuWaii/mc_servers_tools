@@ -1,5 +1,6 @@
 import { useLayoutEffect, useId, useRef, useState } from "react";
 import type { ClientPlan } from "../../api/client-pack";
+import { droppedPack, useFileDrop } from "./fileDrop";
 import { IconImport } from "../../components/icons";
 import { formatBytes } from "../../components/primitives";
 import { comparePlayerPack, type PackDiff, type PackChange, type PackFile } from "./compare";
@@ -159,7 +160,7 @@ function Result({ diff, plan, disabled }: { diff: PackDiff; plan: ClientPlan; di
 }
 
 function safeMessage(error: unknown, name: string) {
-  const fallback = "无法核对旧包。请重新选择方屿原样导出的 .mrpack 文件。";
+  const fallback = "无法核对旧包。请重新选择方屿原样导出的 .mrpack 或玩家套件 ZIP。";
   if (!(error instanceof Error) || error instanceof DOMException) return fallback;
   const message = error.message;
   return !message.includes(name) && /[\u4e00-\u9fff]/.test(message) && !/[\/\\:\p{Cc}\p{Cf}]/u.test(message) && message.length <= 160 ? message : fallback;
@@ -174,6 +175,16 @@ export function PackComparison({ plan, disabled }: { plan: ClientPlan; disabled:
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const [notice, setNotice] = useState("");
+  const drop = useFileDrop(!disabled && !reading, transfer => {
+    if (active.current) return;
+    const previous = droppedPack(transfer);
+    if (previous) void compare(previous);
+    else {
+      setResult(undefined);
+      setNotice("");
+      setError("请只拖入一份旧客户端包或玩家套件。");
+    }
+  });
   // Invalidate the old file read in the same commit as removal. A passive
   // cleanup can run after the parent has already shown a version conflict.
   useLayoutEffect(() => () => {
@@ -219,8 +230,8 @@ export function PackComparison({ plan, disabled }: { plan: ClientPlan; disabled:
     "size" in mod && mod.size != null))) {
     return <p>比较旧客户端包需要新版服务提供模组校验信息。请升级方屿后重新检查，仍可下载当前包。</p>;
   }
-  return <section className="pack-diff" aria-label="客户端换版">
-    <input ref={input} hidden type="file" accept=".mrpack" aria-label="选择旧客户端包" onChange={event => {
+  return <section className="pack-diff" aria-label="客户端换版" {...drop}>
+    <input ref={input} hidden type="file" accept=".mrpack,.zip" aria-label="选择旧客户端包" onChange={event => {
       const file = event.currentTarget.files?.[0];
       // Release the selection immediately, including the browser-supplied name.
       event.currentTarget.value = "";
@@ -235,7 +246,7 @@ export function PackComparison({ plan, disabled }: { plan: ClientPlan; disabled:
     </div>
     <p id={hint}>{result ? "已在本机比较，旧包未上传。" + trustNote : error
       ? "旧包未上传。仍可下载当前客户端包。"
-      : "只支持方屿原样导出的 .mrpack。旧包仅在本机内存中读取，不上传、不修改文件。"}</p>
+      : "可拖入方屿导出的 .mrpack 或玩家套件 ZIP。在本机核对旧包，不上传、不修改文件。"}</p>
     {error && <p role="alert">{error}</p>}
     {(reading || notice || result) && <h4 role="status">{reading ? "正在本机比较清单…" : result
       ? result.identical ? "清单一致，无需因本次比较换包" : result.changes.length ? result.changes.length + " 个模组有变化" : "只有游戏版本或加载器有变化"

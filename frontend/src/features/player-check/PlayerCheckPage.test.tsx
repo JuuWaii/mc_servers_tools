@@ -41,6 +41,68 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const zone = (name: string) => screen.getByRole("region", { name });
+const modZone = () => zone("核对已安装的模组");
+const data = (files: File[]) => ({ dataTransfer: { types: ["Files"], files } });
+
+it("loads one dropped manifest and verifies dropped mods; rejects ambiguous replacements", async () => {
+  render(<PlayerCheckPage offline />);
+  const target = zone("选择客户端包");
+  const file = pack();
+  fireEvent.dragEnter(target, data([file]));
+  expect(target).toHaveAttribute("data-drop-active", "true");
+  fireEvent.drop(target, data([file]));
+  expect(await screen.findByText("清单校验通过")).toBeVisible();
+  expect(target).not.toHaveAttribute("data-drop-active");
+  fireEvent.drop(modZone(), data([jar(1, "one")]));
+  expect(await screen.findByText("必需模组全部匹配")).toBeVisible();
+  fireEvent.drop(target, data([file, file]));
+  expect(await screen.findByRole("alert")).toHaveTextContent("请只拖入一个");
+  expect(screen.queryByText("清单校验通过")).toBeNull();
+  expect(screen.queryByText("必需模组全部匹配")).toBeNull();
+  expect(document.body.textContent).not.toContain(file.name);
+});
+
+it("accepts a selected directory and skips subdirectories, disabled files and names of ancestor folders", async () => {
+  const path = (f: File, prefix = "sensitive/") => Object.defineProperty(f, "webkitRelativePath", { value: prefix + f.name });
+  const original = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "webkitdirectory");
+  Object.defineProperty(HTMLInputElement.prototype, "webkitdirectory", { configurable: true, value: false });
+  try {
+    render(<PlayerCheckPage offline />);
+    await load();
+    expect(button("选择 mods 文件夹")).toBeEnabled();
+    const field = screen.getByLabelText("选择本机模组文件夹");
+    expect(field).toHaveAttribute("webkitdirectory");
+    choose("选择本机模组文件夹", path(jar(1, "one")), path(jar(2, "ignore"), "sensitive/backup/"),
+      path(new File(["2"], "optional.jar.disabled")));
+    expect(await screen.findByText("必需模组全部匹配")).toBeVisible();
+    expect(button("可选未匹配 1")).toBeVisible();
+    expect(field).toHaveValue("");
+    expect(document.body.textContent).not.toMatch(/sensitive|backup|ignore|optional.jar/);
+    choose("选择本机模组文件夹", path(jar(1, "one"), "sensitive/backup/"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("顶层没有 JAR");
+    expect(screen.queryByText("必需模组全部匹配")).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(HTMLInputElement.prototype, "webkitdirectory", original);
+    else Reflect.deleteProperty(HTMLInputElement.prototype, "webkitdirectory");
+  }
+});
+
+it("can cancel a directory read before a late batch, without showing a stale result or path", async () => {
+  render(<PlayerCheckPage offline />);
+  await load();
+  let finish!: (entries: unknown[]) => void;
+  const entry = { isDirectory: true, createReader: () => ({ readEntries: (done: typeof finish) => { finish = done; } }) };
+  const item = { kind: "file", webkitGetAsEntry: () => entry };
+  fireEvent.drop(modZone(), { dataTransfer: { types: ["Files"], files: [], items: [item] } });
+  expect(screen.getByText("正在读取文件夹…")).toBeVisible();
+  fireEvent.click(button("取消"));
+  await act(async () => finish([]));
+  expect(screen.getByText(/已取消核对/)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("必需模组全部匹配")).toBeNull();
+});
+
 it("checks the actual exported bytes and counts optional mods separately from required ones", async () => {
   render(<PlayerCheckPage />);
   expect(screen.getByRole("link", { name: "保存离线版" })).toHaveAttribute("download", "BlockIsle-Check.html");
@@ -115,6 +177,34 @@ it.each(["取消", "清除本页记录"])("does not restore a late read or raw e
   else expect(screen.queryByRole("article")).toBeNull();
 });
 
+it("searches across pages by project, version or renamed file without filtering the shared summary", async () => {
+  render(<PlayerCheckPage offline />);
+  await load(pack(Array.from({ length: 18 }, (_, i) => row(i + 1))));
+  select(jar(8, "私密-backUP"), jar(8, "本地-renamed"));
+  await screen.findByText("有必需模组未匹配");
+  const input = screen.getByRole("searchbox", { name: "搜索核对结果" });
+  const search = (value: string) => fireEvent.change(input, { target: { value } });
+  fireEvent.click(button("下一页"));
+  search(" V0000001 ");
+  expect(screen.getByText("public-1.jar")).toBeVisible();
+  expect(screen.queryByText("下一页")).toBeNull();
+  search("p0000017");
+  expect(screen.getByText("public-17.jar")).toBeVisible();
+  search("私密-backup");
+  expect(screen.getByText("本地-renamed.jar")).toBeVisible();
+  fireEvent.click(button("必需未匹配 17"));
+  expect(screen.getByText(/没有符合的结果/)).toBeVisible();
+  const summary = (screen.getByLabelText("核对摘要") as HTMLTextAreaElement).value;
+  expect(summary).toContain("p0000008");
+  expect(summary).toContain("p0000001");
+  expect(summary).not.toMatch(/私密|renamed|backup/i);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(input).toHaveValue("");
+  expect(screen.getByText("1–12 / 17")).toBeVisible();
+  fireEvent.click(button("清除本页记录"));
+  expect(screen.queryByRole("searchbox")).toBeNull();
+});
+
 it("supports an intentionally empty folder and resets filtered pagination", async () => {
   render(<PlayerCheckPage />);
   await load(pack(Array.from({ length: 19 }, (_, i) => row(i, i === 18 ? "optional" : "required"))));
@@ -147,5 +237,5 @@ it("explains secure-context requirements without accepting files", () => {
   vi.stubGlobal("crypto", {});
   render(<PlayerCheckPage />);
   expect(screen.getByRole("alert")).toHaveTextContent("HTTPS");
-  expect(button("选择 .mrpack")).toBeDisabled();
+  expect(button("选择 .mrpack 或 ZIP")).toBeDisabled();
 });
