@@ -7,15 +7,42 @@ import { projectWatchItem } from '../auth/watch.js';
 const LIMIT = 1024;
 const EULA_ACTIONS = new Set(['eula.prepare', 'eula.confirm', 'eula.cancel']);
 
+function downloadProgress(task) {
+  // A group with unknown length cannot be represented by its current file.
+  // The outer archive is a separate file before the index has been inspected.
+  const pack = task.pack !== undefined || task.packRate != null || task.files != null ||
+    (task.kind === 'import.commit' && task.phase !== 'pack-download');
+  const libraries = task.libraries !== undefined || task.libraryRate != null || task.phase === 'loader-libraries';
+  if (pack && libraries) return;
+  const scope = pack ? 'pack' : libraries ? 'libraries' : 'file';
+  const group = scope === 'file' ? null : task[scope];
+  if (!group && (pack || libraries || task.parallelProgress != null)) return;
+  // bytes/total already cover the whole file, including all range workers.
+  const receivedBytes = group ? group.receivedBytes : task.bytes;
+  const totalBytes = group ? group.totalBytes : task.total;
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0 ||
+      !Number.isSafeInteger(receivedBytes) || receivedBytes < 0 || receivedBytes > totalBytes) return;
+  if (group?.verifiedBytes !== undefined && (!Number.isSafeInteger(group.verifiedBytes) ||
+      group.verifiedBytes < 0 || group.verifiedBytes > receivedBytes)) return;
+  return { scope, receivedBytes, totalBytes };
+}
+
 // Aggregate the in-memory view only. A partial sum would understate the
 // actual rate when any transfer is still gathering its first samples.
-function downloadSummary(tasks) {
+function downloadSummary(transfers) {
+  if (!transfers) return;
+  // Keep list-only providers compatible. Never retry a failed snapshot.
+  const live = typeof transfers.liveDownloads === 'function';
+  const tasks = live ? transfers.liveDownloads() : transfers.list();
+  if (!live && !Array.isArray(tasks)) return;
   let active = 0, waiting = 0, paused = 0, processing = 0;
   let rate = 0;
+  let single;
   for (const task of tasks) {
     switch (task.state) {
       case 'downloading': {
         active++;
+        single = active === 1 ? task : undefined;
         if (rate === null) break;
         const { meter, speed } = task.packRate ?? task.libraryRate ?? task;
         if ((meter !== 'active' && !(meter === 'stalled' && speed === 0)) ||
@@ -41,17 +68,18 @@ function downloadSummary(tasks) {
         break;
     }
   }
-  return { active, waiting, paused, processing, bytesPerSecond: active ? rate : null };
+  const progress = single && downloadProgress(single);
+  return { active, waiting, paused, processing, bytesPerSecond: active ? rate : null, ...(progress && { progress }) };
 }
 
 // The enclosing socket has already checked its private key. Check the live
 // static identity separately; a paired client can choose its own clientName.
-function desktopGlance(input, glance) {
+function desktopSnapshot(input, glance) {
   if (Object.keys(input).length !== 3 || typeof input.sessionToken !== 'string' ||
       !input.sessionToken || input.sessionToken.trim() !== input.sessionToken) {
     return { ok: false, reason: 'invalid-request' };
   }
-  const { tokenStore, isClosing, instances, processManager, sampling } = glance;
+  const { tokenStore, isClosing } = glance;
   if (isClosing()) return { ok: false, reason: 'DAEMON_CLOSING' };
   const header = 'Bearer ' + input.sessionToken;
   const session = tokenStore.staticStore?.verify(header) && tokenStore.verify(header);
@@ -60,6 +88,12 @@ function desktopGlance(input, glance) {
     return { ok: false, reason: 'FORBIDDEN' };
   }
   const sampledAtMs = Date.now();
+  if (input.action === 'desktop.downloads') {
+    const downloads = downloadSummary(glance.transfers);
+    return downloads ? { ok: true, daemonPid: process.pid, sampledAtMs, downloads }
+      : { ok: false, reason: 'DESKTOP_DOWNLOADS_UNAVAILABLE' };
+  }
+  const { instances, processManager, sampling } = glance;
   const { total, rows } = instances.desktopGlance();
   sampling?.noteGlance(rows);
   const items = rows.map(row => projectWatchItem(row, processManager.watchSnapshot(row.id, sampledAtMs), sampledAtMs));
@@ -79,8 +113,8 @@ function desktopGlance(input, glance) {
   }
   if (countdowns.length) result.countdowns = countdowns;
   try {
-    const tasks = glance.transfers?.list();
-    if (Array.isArray(tasks)) result.downloads = downloadSummary(tasks);
+    const downloads = downloadSummary(glance.transfers);
+    if (downloads) result.downloads = downloads;
   } catch { /* A missing snapshot must not hide the server status. */ }
   return result;
 }
@@ -114,10 +148,13 @@ export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest
         socket.end('{"ok":false,"reason":"unauthorized"}\n');
         return;
       }
-      if (input.action === 'desktop.glance' && glance) {
+      if ((input.action === 'desktop.glance' || input.action === 'desktop.downloads') && glance) {
         let result;
-        try { result = desktopGlance(input, glance); }
-        catch { result = { ok: false, reason: 'DESKTOP_GLANCE_UNAVAILABLE' }; }
+        try { result = desktopSnapshot(input, glance); }
+        catch {
+          result = { ok: false, reason: input.action === 'desktop.downloads'
+            ? 'DESKTOP_DOWNLOADS_UNAVAILABLE' : 'DESKTOP_GLANCE_UNAVAILABLE' };
+        }
         socket.end(JSON.stringify(result) + '\n');
         return;
       }
@@ -188,6 +225,10 @@ export async function openDesktopControl({ dataDir, nonce, shutdown, eulaRequest
     fs.renameSync(temp, record);
     recordWritten = true;
     process.once('exit', cleanup);
+    server.once('close', () => {
+      process.off('exit', cleanup);
+      cleanup();
+    });
     return server;
   } catch (error) {
     server.close();

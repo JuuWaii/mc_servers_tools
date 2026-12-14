@@ -203,16 +203,19 @@ class Task {
     this.#groupFileActive = false;
   }
 
-  view() {
-    const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
+  get visible() {
+    // Hide local inputs unless they actually need a remote file. Online
+    // operations can also be paused before getting their first source slot.
+    return this.hasFile || (!this.op.kind.startsWith('components.') && this.op.kind !== 'import.commit');
+  }
+
+  view(compact = false) {
+    const { kind, progress } = this.op;
     const finished = terminal.has(this.op.state);
-    const window = this.pausedWindow ?? this.window?.snapshot({ includeFiles: true });
+    const window = this.pausedWindow ?? this.window?.snapshot({ includeFiles: !compact });
     const state = finished ? this.op.state : this.pause ? 'paused' : window?.state ?? (this.cacheIO ? 'verifying' : this.status);
+    if (compact && state !== 'downloading') return { state };
     const currentFile = window ?? this;
-    const timing = state === 'downloading' ? currentFile.meter.read(currentFile.total - currentFile.bytes)
-      : { speed: 0, eta: null, meter: null };
-    const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
-    const pausable = cancellable && (Boolean(this.window) || this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
     const group = this.pausedWindow?.group ?? this.#group;
     const pack = kind === 'import.commit' && group;
     // The operation groups the vanilla input and the dependency set under
@@ -222,22 +225,40 @@ class Task {
       Number.isSafeInteger(progress.libraryCount) && progress.libraryIndex <= progress.libraryCount;
     const phase = libraries ? 'loader-libraries' : window && pack ? 'download'
       : /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
+    // bytes is an absolute file offset including resumed data. It can shrink
+    // on retry and remains populated after verification for legacy clients.
+    const displayedBytes = window?.bytes ?? (state === 'paused' ? this.#pausedBytes : this.bytes);
+    const running = !finished && !this.signal.aborted;
+    const current = !running ? 0 : window?.received ?? (this.#groupFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
+    const groupRate = group && (window || this.#groupFileActive) && state === 'downloading' && running
+      ? this.#groupMeter.read(group.totalBytes === null ? null : group.totalBytes - group.verifiedBytes - current)
+      : null;
+    const timing = compact && groupRate ? groupRate : state === 'downloading'
+      ? currentFile.meter.read(currentFile.total - currentFile.bytes) : { speed: 0, eta: null, meter: null };
+    if (compact) {
+      // No IDs, labels, histories, control state, segment or lane arrays.
+      const row = { state, kind, phase, meter: timing.meter, speed: timing.speed };
+      if (!running) return row;
+      if (group) {
+        const { verifiedBytes, totalBytes } = group;
+        row[pack ? 'pack' : 'libraries'] = { verifiedBytes, receivedBytes: verifiedBytes + current, totalBytes };
+      } else {
+        row.bytes = displayedBytes;
+        row.total = currentFile.total;
+      }
+      return row;
+    }
+    const { id, instanceId, createdAtMs, updatedAtMs } = this.op;
+    const cancellable = running && this.op.cancellable && !this.op.committing;
+    const pausable = cancellable && (Boolean(this.window) || this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
     let files = null;
     if (window && pack) files = { completed: pack.completed, total: pack.total };
     else if (kind === 'import.commit' && phase === 'download' && Number.isSafeInteger(progress.total)) {
       files = { completed: progress.done, total: progress.total };
     }
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
-    // bytes is an absolute file offset including resumed data. It can shrink
-    // on retry and remains populated after verification for legacy clients.
-    const displayedBytes = window?.bytes ?? (state === 'paused' ? this.#pausedBytes : this.bytes);
-    const running = !finished && !this.signal.aborted;
     const segments = running && !window && (state === 'paused' ? this.#pausedSegments?.map(segment => ({ ...segment }))
       : state === 'downloading' ? segmentSnapshot(this, displayedBytes) : null);
-    const current = !running ? 0 : window?.received ?? (this.#groupFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
-    const groupRate = group && (window || this.#groupFileActive) && state === 'downloading' && running
-      ? this.#groupMeter.read(group.totalBytes === null ? null : group.totalBytes - group.verifiedBytes - current)
-      : null;
     const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
     const retry = state === 'retrying' && running
       ? this.#cooling ?? (window ? window.retry : this.retryState?.window) : null;
@@ -584,13 +605,16 @@ export class TransferCenter {
     }
   }
 
+  *liveDownloads() {
+    for (const task of this.#recent.values()) {
+      if (!terminal.has(task.op.state) && task.visible) yield task.view(true);
+    }
+  }
+
   list(sessionId) {
-    // Hide local inputs unless they actually need a remote file. Online
-    // operations can also be paused before getting their first source slot.
-    return [...this.#recent.values()].reverse().filter(task => task.hasFile ||
-      (!task.op.kind.startsWith('components.') && task.op.kind !== 'import.commit')).map(task => ({
-        ...task.view(), batchPaused: Boolean(sessionId && task.pause && task.batchSession === sessionId),
-      }));
+    return [...this.#recent.values()].reverse().filter(task => task.visible).map(task => ({
+      ...task.view(), batchPaused: Boolean(sessionId && task.pause && task.batchSession === sessionId),
+    }));
   }
 
   control(id, action) {
