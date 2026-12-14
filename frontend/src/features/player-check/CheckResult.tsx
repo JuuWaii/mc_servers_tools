@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type RefObject } from "react";
+import { MissingMods } from "./MissingMods";
 import { IconAlert, IconCheck, IconSearch } from "../../components/icons";
 import type { ExpectedMod, PlayerCheck, PlayerManifest } from "../client-pack/verify";
 
@@ -90,6 +91,7 @@ export function CheckResult({ result, plan, heading }: {
         {!review && <p>再核对游戏和加载器版本。{result.matches.length > total && "可选模组可以按需安装。"}</p>}
       </div>
     </div>
+    <MissingMods result={result} plan={plan} />
     <div className="pc-filters" role="group" aria-label="按核对结果筛选">
       {(["all", ...types] as const).map(key =>
         <button key={key} type="button" aria-pressed={key === filter}

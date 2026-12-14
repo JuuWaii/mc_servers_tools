@@ -132,6 +132,67 @@ it("focuses each new report before interaction and keeps focus in the current se
   }
 });
 
+it("offers only fixed public version pages and keeps replacement checks separate from installed files", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  render(<PlayerCheckPage offline />);
+  await load();
+  select(jar(9, "local-only"));
+  await screen.findByText("有必需模组未匹配");
+  fireEvent.click(screen.getByText(/补齐模组/));
+  expect(screen.queryByRole("link")).toBeNull();
+  const pages = screen.getByLabelText("Modrinth 版本页地址");
+  const source = "https://modrinth.com/mod/p0000001/version/v0000001";
+  expect(pages).toHaveValue(source);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "private-phrase" } });
+  fireEvent.click(button("复制版本页地址"));
+  expect(await screen.findByText(/已复制 1 个 Modrinth/)).toBeVisible();
+  expect(writeText).toHaveBeenCalledWith(source);
+  fireEvent.click(screen.getByLabelText("加上未匹配的可选模组"));
+  expect(pages).toHaveValue(source + "\nhttps://modrinth.com/mod/p0000002/version/v0000002");
+  expect(screen.queryByText(/已复制 1 个 Modrinth/)).toBeNull();
+  choose("选择刚下载的 JAR", jar(1, "copy1"), jar(1, "copy2"), jar(4, "private-extra"));
+  expect(await screen.findByText("补充文件匹配 1 / 2")).toBeVisible();
+  expect(screen.getByText(/还需核对的版本编号/)).toHaveTextContent("v0000002");
+  expect(screen.getByText(/不在本次清单/)).toHaveTextContent("重复 1");
+  choose("选择刚下载的 JAR", jar(2, "second"), jar(1, "copy1"));
+  expect(await screen.findByText("补充文件匹配 2 / 2")).toBeVisible();
+  expect(screen.getByText("有必需模组未匹配")).toBeVisible();
+  const summary = (screen.getByLabelText("核对摘要") as HTMLTextAreaElement).value;
+  expect(summary).toContain("0 / 1");
+  expect(summary).not.toMatch(/https|local-only|copy1|private|second/);
+  select(jar(1, "a"), jar(2, "b"));
+  await screen.findByText("必需模组全部匹配");
+  expect(screen.queryByText(/补齐模组|补充文件匹配/)).toBeNull();
+});
+
+it("withholds the supplemental list if the original selection could not be read", async () => {
+  render(<PlayerCheckPage offline />);
+  await load();
+  const jarFile = jar(1, "broken");
+  Object.defineProperty(jarFile, "arrayBuffer", { value: async () => { throw new Error("private"); } });
+  select(jarFile);
+  await screen.findByText("部分文件没能读取");
+  expect(screen.queryByText(/补齐模组/)).toBeNull();
+});
+
+it.each(["中止核对补充文件", "清除本页记录"])("discards a pending replacement on %s", async action => {
+  render(<PlayerCheckPage offline />);
+  await load();
+  select(jar(2, "old"));
+  fireEvent.click(await screen.findByText(/补齐模组/));
+  const delayed = jar(1, "new");
+  let done!: (b: ArrayBuffer) => void;
+  const pending = new Promise<ArrayBuffer>(resolve => { done = resolve; });
+  const read = vi.fn(() => pending);
+  Object.defineProperty(delayed, "arrayBuffer", { value: read });
+  choose("选择刚下载的 JAR", delayed);
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  fireEvent.click(button(action));
+  await act(async () => { done(Uint8Array.of(49).buffer); await pending; });
+  expect(screen.queryByText(/补充文件匹配/)).toBeNull();
+});
+
 it("an offline check surfaces files to review but never copies personal names or the pack", async () => {
   render(<PlayerCheckPage offline />);
   expect(screen.queryByRole("link")).toBeNull();

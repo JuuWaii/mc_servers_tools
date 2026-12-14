@@ -87,6 +87,15 @@
 .pc-table li.is-optional > span { color: var(--color-text-muted); }
 .pc-table small { display: block; margin-top: 3px; }
 .pc-table li div > bdi { font-weight: 550; }
+.pc-missing { padding: 12px 14px; background: var(--color-surface-subtle); border-radius: 10px; }
+.pc-missing .pc-actions { margin-top: 8px; }
+.pc-missing .pc-error { color: var(--color-danger); }
+.pc-missing label { cursor: pointer; }
+.pc-missing input[type=checkbox] { width: 16px; height: 16px; vertical-align: middle; accent-color: var(--color-accent); }
+.pc-missing.pc-share textarea { min-width: 0; background: var(--color-surface); overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .pc-missing.pc-share textarea { min-height: 9em; }
+}
 .pc-share textarea { display: block; width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--color-border); background: var(--color-surface-subtle); resize: vertical; }
 .player-check footer { align-items: start; padding: 16px var(--gutter); color: var(--color-text-secondary); }
 @media (max-width: 540px) {
