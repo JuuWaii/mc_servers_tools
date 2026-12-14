@@ -1,6 +1,7 @@
 import { ERRORS } from '../core/errors.js';
 import { Bandwidth, validLimit } from './bandwidth.mjs';
 import { TransferRate } from './transfer-rate.mjs';
+import { PackWindow } from './pack-window.mjs';
 import { TransferStore } from './transfer-store.mjs';
 import { isTransferKind } from './transfer-checkpoint.mjs';
 import { throwIfSourceAborted } from './http.mjs';
@@ -54,8 +55,18 @@ class Task {
 
   resetTiming() {
     this.meter.reset();
+    for (const file of this.window?.active ?? []) file.meter.reset();
+    this.resetPackRate();
+  }
+
+  resetPackRate() {
     this.#packMeter?.reset();
     this.#packWritten = 0;
+  }
+
+  addPackBytes(delta) {
+    this.#packWritten += delta;
+    this.#packMeter.write(this.#packWritten);
   }
 
   measure(bytes, total, attempt = 1) {
@@ -68,8 +79,7 @@ class Task {
       // The first callback of a retry announces its starting offset. Across
       // files a reused checkpoint can likewise advance progress without IO.
       if (this.#packFileActive && !rewind && !this.pause) {
-        this.#packWritten += bytes - Math.max(this.bytes, this.resumedBytes);
-        this.#packMeter.write(this.#packWritten);
+        this.addPackBytes(bytes - Math.max(this.bytes, this.resumedBytes));
       }
     }
     this.bytes = bytes;
@@ -96,14 +106,36 @@ class Task {
     this.#pack = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
   }
 
-  verifyPackFile(size, reused = false) {
+  async runSmallFiles(files, start, end, visit) {
+    this.hasFile = true;
+    this.bytes = this.resumedBytes = this.connections = 0;
+    this.fallback = null;
+    this.attempt = 1;
+    this.total = null;
+    this.window = new PackWindow(this);
+    try {
+      await this.window.run(files, start, end, visit);
+    } finally {
+      this.status = 'processing';
+      this.window = this.round = this.pausedWindow = null;
+      this.pause = false;
+      this.batchSession = null;
+    }
+  }
+
+  verifyPackFile(size, reused = false, file = null) {
     // Preserve the single-file response for ordinary downloads. A one-file
     // cache hit also needs to explain why no network traffic was measured.
     if (reused && !this.#pack && this.op.kind === 'import.commit') {
       this.#pack = { completed: 0, total: 1, verifiedBytes: 0, totalBytes: size };
       this.#packFileActive = true;
     }
-    if (!this.#packFileActive) return;
+    if (file) {
+      if (file.verified || !this.window?.active.has(file)) return;
+      file.verified = true;
+      this.bytes = this.total = size;
+      this.attempt = file.attempt;
+    } else if (!this.#packFileActive) return;
     this.#packFileActive = false;
     this.#pack.completed++;
     this.#pack.verifiedBytes += size;
@@ -120,29 +152,37 @@ class Task {
   view() {
     const { kind, id, instanceId, progress, createdAtMs, updatedAtMs } = this.op;
     const finished = terminal.has(this.op.state);
-    const state = finished ? this.op.state : this.pause ? 'paused' : this.cacheIO ? 'verifying' : this.status;
-    const timing = state === 'downloading' ? this.meter.read(this.total - this.bytes)
+    const window = this.pausedWindow ?? this.window?.snapshot();
+    const state = finished ? this.op.state : this.pause ? 'paused' : window?.state ?? (this.cacheIO ? 'verifying' : this.status);
+    const currentFile = window ?? this;
+    const timing = state === 'downloading' ? currentFile.meter.read(currentFile.total - currentFile.bytes)
       : { speed: 0, eta: null, meter: null };
     const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
-    const pausable = cancellable && (this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
-    const files = kind === 'import.commit' && progress.phase === 'download' && Number.isSafeInteger(progress.total)
-      ? { completed: progress.done, total: progress.total } : null;
-    const phase = /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
+    const pausable = cancellable && (Boolean(this.window) || this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
+    const pack = this.pausedWindow?.pack ?? this.#pack;
+    const phase = window ? 'download' : /^[a-z0-9._-]{1,64}$/i.test(progress.phase) ? progress.phase : null;
+    let files = null;
+    if (window) files = { completed: pack.completed, total: pack.total };
+    else if (kind === 'import.commit' && phase === 'download' && Number.isSafeInteger(progress.total)) {
+      files = { completed: progress.done, total: progress.total };
+    }
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
     // bytes is an absolute file offset including resumed data. It can shrink
     // on retry and remains populated after verification for legacy clients.
-    const displayedBytes = state === 'paused' ? this.#pausedBytes : this.bytes;
-    const current = this.#packFileActive && !finished && !this.signal.aborted && Number.isSafeInteger(displayedBytes)
-      ? displayedBytes : 0;
-    const packRate = this.#packFileActive && state === 'downloading' && !this.signal.aborted
+    const displayedBytes = window?.bytes ?? (state === 'paused' ? this.#pausedBytes : this.bytes);
+    const running = !finished && !this.signal.aborted;
+    const current = !running ? 0 : window?.received ?? (this.#packFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
+    const packRate = (window || this.#packFileActive) && state === 'downloading' && running
       ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
       : null;
+    const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
-      bytes: displayedBytes, total: this.total, attempt: this.attempt, files, ...timing,
+      bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
       ...(packRate ? { packRate } : {}),
-      ...(this.#pack ? { pack: { ...this.#pack, receivedBytes: this.#pack.verifiedBytes + current } } : {}),
-      connections: state === 'downloading' ? this.connections : 0,
-      resumedBytes: this.resumedBytes, fallback: this.fallback,
+      ...(pack ? { pack: { ...pack, receivedBytes: pack.verifiedBytes + current,
+        ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } } : {}),
+      connections,
+      resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
   }
 
@@ -154,9 +194,11 @@ class Task {
     this.batchSession = this.pause ? batchSession : null;
     if (this.pause) {
       this.#pausedBytes = this.bytes;
+      if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: { ...this.#pack } };
       this.resetTiming();
       this.round?.abort();
     } else {
+      this.pausedWindow = null;
       if (this.status !== 'waiting') this.status = 'queued';
       for (const wake of this.waiters) wake();
       this.waiters.clear();
@@ -244,6 +286,8 @@ export class TransferCenter {
   #recent = new Map();
   #waiting = new Set();
   #active = 0;
+  #borrower;
+  #pressure;
   #saving = false;
   #gameActive = false;
   #limitKiBps = 0;
@@ -427,10 +471,37 @@ export class TransferCenter {
 
   async acquire(signal) {
     if (this.#active < 2) this.#active++;
-    else await waitForTurn(this.#waiting, signal);
+    else {
+      if (this.#borrower && !this.#pressure) {
+        // Most mods complete within the grace period. Interrupt a stalled
+        // speculative body only if another operation is still waiting.
+        this.#pressure = setTimeout(() => {
+          if (this.#waiting.size) this.#borrower?.();
+        }, 750);
+      }
+      try {
+        await waitForTurn(this.#waiting, signal);
+      } finally {
+        if (!this.#waiting.size) {
+          clearTimeout(this.#pressure);
+          this.#pressure = null;
+        }
+      }
+    }
+  }
+
+  // Never enqueue a speculative second file. A real waiter gets the first
+  // released permit, whichever file finishes first.
+  borrowFile(onPressure) {
+    if (this.parallelism === 1 || this.closing || this.#active !== 1 || this.#waiting.size) return false;
+    this.#active++;
+    this.#borrower = onPressure;
+    return true;
   }
 
   release() {
+    clearTimeout(this.#pressure);
+    this.#pressure = this.#borrower = null;
     const next = this.#waiting.values().next().value;
     if (next) {
       this.#waiting.delete(next);

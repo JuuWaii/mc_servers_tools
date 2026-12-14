@@ -20,19 +20,20 @@ import { basename, dirname, join, resolve } from "node:path";
 import { downloadWithRetries } from "../sources/verified-transfer.mjs";
 import { transferFor } from "../sources/transfer-center.mjs";
 import { selectedPackFiles, packTitle } from "./pack-selection.mjs";
-import { PackConnections } from "../sources/loader-connections.mjs";
+import { PackConnections, smallFileUrl } from "../sources/loader-connections.mjs";
 import { managedServerProperties } from "../runtime/managed-server-properties.js";
 import {
   assertDiskSpace,
   extractEntryToFile,
   isPathInside,
   listEntries,
+  normaliseEntryPath,
   readEntryBuffer,
 } from "./zip.mjs";
 import {
   copyFileDurable, fsyncDir, fsyncTree, removeTreeReporting, writeFileDurable,
 } from "./durable.mjs";
-import { classifyReservedPath, reservedWarning } from "./reserved.mjs";
+import { classifyReservedPath, normalizeManagedPath, reservedWarning } from "./reserved.mjs";
 
 export const IMPORT_META_NAME = ".mc-import.json";
 const MODRINTH_HOSTS = ["cdn.modrinth.com"];
@@ -79,12 +80,12 @@ async function stageManagedProperties(staging, port, finalFiles) {
   return { path: name, sha256: hash.sha256, sourceSha256: original?.sha256 ?? null, port };
 }
 
-async function hashActual(path) {
+async function hashActual(path, signal) {
   const sha1 = createHash("sha1");
   const sha256 = createHash("sha256");
   const sha512 = createHash("sha512");
   let size = 0;
-  for await (const chunk of createReadStream(path)) {
+  for await (const chunk of createReadStream(path, { flags: constants.O_RDONLY | constants.O_NOFOLLOW, signal })) {
     size += chunk.length;
     sha1.update(chunk); sha256.update(chunk); sha512.update(chunk);
   }
@@ -106,6 +107,29 @@ function pickUrl(file) {
     throw new ImportError("DOWNLOAD_MISSING", `${file.path}: no download URL`);
   }
   return file.downloads[0];
+}
+
+// All writers target the same private staging tree. Reject file/file and
+// file/directory aliases before launching either writer, including on macOS.
+function checkTargets(files) {
+  const targets = new Set([".source.mrpack"]);
+  for (const { path } of files) {
+    if (normaliseEntryPath(path) !== path || classifyReservedPath(path)) {
+      throw new ImportError("ARCHIVE_UNSAFE_PATH", "整合包下载路径无效");
+    }
+    const key = normalizeManagedPath(path);
+    if (targets.has(key)) throw new ImportError("MRPACK_DUPLICATE_PATH", "整合包存在重复的下载路径");
+    targets.add(key);
+  }
+  for (const key of targets) {
+    for (let i = key.indexOf("/"); i !== -1; i = key.indexOf("/", i + 1)) {
+      if (targets.has(key.slice(0, i))) throw new ImportError("MRPACK_DUPLICATE_PATH", "整合包文件与目录重名");
+    }
+  }
+}
+
+function smallMod(file) {
+  return typeof file.sha1 === "string" && /^[0-9a-f]{40}$/.test(file.sha1) && smallFileUrl(file);
 }
 
 /**
@@ -221,11 +245,15 @@ export async function importMrpack({
   };
   try {
     const files = selectedPackFiles(plan, includeOptional);
-    const pool = downloadImpl ? null : new PackConnections(files);
+    checkTargets(files);
+    // Each lane reuses its own pinned TLS agent. Sharing a serial agent
+    // across live requests would retire a sibling's socket on DNS rotation.
+    const pools = [];
     const task = transferFor(signal);
+    let completed = 0;
     try {
       task?.beginPack(files, packTitle(plan));
-      for (let i = 0; i < files.length; i++) {
+      const visit = async (i, lane) => {
         if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
         const file = files[i];
         const dest = join(staging, file.path);
@@ -241,36 +269,52 @@ export async function importMrpack({
           last = bytes;
           lastAttempt = attempt;
           reportedAt = Date.now();
-          onProgress?.({ phase: "download", done: i, total: files.length, bytes, fileTotalBytes, attempt });
+          if (lane && task.window.primary() !== lane) return;
+          onProgress?.({ phase: "download", done: completed, total: files.length, bytes, fileTotalBytes, attempt });
         };
         report(0, 1);
         const url = pickUrl(file);
-        const reuse = task?.center.packCache?.wrap(file, task, staging, plan.estimated?.diskRequired, downloadImpl);
+        const reuse = task?.center.packCache?.wrap(file, lane ?? task, staging, plan.estimated?.diskRequired, downloadImpl);
+        const pool = downloadImpl ? null : (pools[lane?.lane ?? 0] ??= new PackConnections(files));
+        const request = pool?.requestFor(file);
         const result = await downloadWithRetries(url, {
           dest, downloadImpl: reuse ?? downloadImpl, adaptive: true, idleTimeoutMs: 60_000,
-          requestImpl: pool?.requestFor(file),
+          requestImpl: lane ? (address, options) => lane.request(request, address, options) : request,
           allowedHosts: MODRINTH_HOSTS,
           hashes: { sha1: file.sha1, sha512: file.sha512 },
-          size: fileTotalBytes, signal,
+          size: fileTotalBytes, signal: lane?.local ?? signal,
           onProgress: (bytes, _total, attempt) => {
             if (!last || attempt !== lastAttempt || bytes < last || bytes - last >= 1024 * 1024 ||
                 Date.now() - reportedAt >= 2000 || bytes === fileTotalBytes) report(bytes, attempt);
           },
-        });
-        const actual = await hashActual(dest);
+        }, lane);
+        if (lane) lane.status = "verifying";
+        const actual = await hashActual(dest, signal);
         if (signal?.aborted) throw new ImportError("CANCELED", "import canceled");
-        if (reuse && result.reused && (actual.size !== file.size || actual.sha1 !== file.sha1 ||
+        if ((lane || (reuse && result.reused)) && (actual.size !== file.size || actual.sha1 !== file.sha1 ||
             actual.sha512 !== file.sha512)) {
           throw new ImportError("HASH_MISMATCH", "整合包文件在校验后发生变化");
         }
-        installedFiles.push({ path: file.path, ...actual });
-        task?.verifyPackFile(actual.size, Boolean(reuse && result.reused));
-        onProgress?.({ phase: "download", done: i + 1, total: files.length, bytes: 0,
-          fileTotalBytes: undefined, attempt: undefined });
+        installedFiles[i] = { path: file.path, ...actual };
+        task?.verifyPackFile(actual.size, Boolean(reuse && result.reused), lane);
+        completed++;
+        const main = task?.window?.primary();
+        onProgress?.({ phase: "download", done: completed, total: files.length, bytes: main?.bytes ?? 0,
+          fileTotalBytes: main?.total, attempt: main?.attempt });
+      };
+      for (let i = 0; i < files.length;) {
+        let end = i;
+        if (!downloadImpl && task?.op.kind === "import.commit" && task.center.parallelism > 1) {
+          while (end < files.length && smallMod(files[end])) end++;
+        }
+        if (end - i >= 2) {
+          await task.runSmallFiles(files, i, end, visit);
+          i = end;
+        } else await visit(i++);
       }
     } finally {
       task?.endPack();
-      pool?.close();
+      for (const pool of pools) pool.close();
     }
 
     // Overrides: base first, then server-overrides (later wins). client-overrides is ignored.

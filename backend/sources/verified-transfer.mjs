@@ -12,8 +12,8 @@ export { DownloadBudget, isTransientDownload };
 
 // Retry just one GET. Ownership, locking, publication and cache writes stay with
 // the caller. Never resume from a path or byte count supplied by an exception.
-export async function downloadWithRetries(url, options) {
-  const task = transferFor(options.signal);
+export async function downloadWithRetries(url, options, packFile = null) {
+  const task = packFile ?? transferFor(options.signal);
   if (!task && options.resumeSlot) throw new SourcePolicyError('PARTIAL_INVALID', '原断点已失效。');
   if (!task) return singleStream(url, options);
   const key = options.adaptive && options.retries === undefined &&
@@ -103,6 +103,7 @@ async function singleStream(url, {
         if (!resumeFrom && part) await rm(partialPath, { force: true });
         if (task) {
           task.status = 'retrying';
+          task.backoff?.(wait);
           task.attempt = attempt + 1;
           if ([429, 503].includes(error.detail?.status)) task.fallback = 'limit';
         }
