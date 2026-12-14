@@ -34,7 +34,7 @@ const MAX_READ = 128 * MiB;
 const MAX_TOTAL = 4096 * MiB;
 const INVALID = "客户端清单不完整或包含重复的模组、版本或文件摘要，无法唯一核对。请重新导出客户端包。";
 
-class CheckError extends Error {}
+export class CheckError extends Error {}
 
 function requireCrypto() {
   if (typeof globalThis.crypto?.subtle?.digest !== "function") {
@@ -76,7 +76,7 @@ export async function readPlayerManifest(file: File, signal: AbortSignal): Promi
   } catch (error) {
     active(signal);
     if (error instanceof CheckError) throw error;
-    throw new Error("客户端包未通过格式或内容校验。请选择方屿原样导出、不超过 4 MiB 的 .mrpack 文件。");
+    throw new CheckError("客户端包未通过格式或内容校验。请选择方屿原样导出、不超过 4 MiB 的 .mrpack 文件。");
   }
 }
 
@@ -145,6 +145,6 @@ export async function checkPlayerMods(
   } catch (error) {
     active(signal);
     if (error instanceof CheckError) throw error;
-    throw new Error("未能完成本地模组核对，请重新选择文件。");
+    throw new CheckError("未能完成本地模组核对，请重新选择文件。");
   }
 }

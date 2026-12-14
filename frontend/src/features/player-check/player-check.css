@@ -1,0 +1,85 @@
+/* Shared with the self-contained checker, which does not need the console shell. */
+@import "../../../design/tokens.css";
+.player-check, .player-check * { box-sizing: border-box; }
+.player-check {
+  --gutter: clamp(18px, 4vw, 34px);
+  min-height: 100vh;
+  padding: clamp(12px, 3vh, 40px) 14px;
+  font: 400 var(--text-base)/1.58 var(--font-ui);
+  color: var(--color-text-primary);
+  background: radial-gradient(ellipse at 50% 0, var(--color-accent-subtle), var(--color-bg) 68%);
+  overflow-wrap: anywhere;
+}
+.player-check :is(p, h1, h2, ul, li) { margin: 0; padding: 0; }
+.player-check :is(ul, li) { list-style: none; }
+.player-check :is(p, small) { color: var(--color-text-secondary); }
+.player-check :is(small, footer) { font-size: 13px; }
+.player-check :is(button, textarea) { font: inherit; color: inherit; }
+.player-check :is(code, textarea) { font-family: var(--font-mono); font-size: 13px; }
+.player-check :is(button, summary, a) { cursor: pointer; }
+.player-check :focus-visible { outline: 3px solid var(--color-focus); outline-offset: 3px; }
+.pc-wrap { width: min(100%, 740px); margin: 0 auto; }
+.pc-top, .pc-brand, .pc-link, .pc-lock, .pc-actions, .pc-filters, .player-check footer, .pc-manifest b {
+  display: flex; align-items: center; gap: 8px;
+}
+.pc-top { justify-content: space-between; flex-wrap: wrap; padding: 0 2px 16px; }
+.pc-brand { font-weight: 700; font-size: 17px; }
+.pc-brand .brand-mark { width: 36px; height: 36px; }
+.pc-brand span { font-size: 15px; color: var(--color-accent); }
+.pc-lock, .pc-link { font-size: 13px; color: var(--color-accent); font-weight: 600; text-underline-offset: 4px; }
+.pc-sheet { border: 1px solid var(--color-divider); border-radius: 18px; background: var(--color-surface-raised); box-shadow: var(--shadow-panel); overflow: hidden; }
+.pc-intro { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px var(--gutter); background: var(--color-surface-subtle); }
+.pc-intro h1 { font-size: clamp(23px, 4vw, 28px); line-height: 1.35; margin-bottom: 6px; }
+.pc-intro .world-art { width: min(31%, 168px); height: auto; flex: none; margin: 0; }
+.player-check section { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 12px; padding: 22px var(--gutter); border-top: 1px solid var(--color-divider); }
+.pc-step { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--color-accent-subtle); color: var(--color-accent); font-weight: 700; }
+.pc-waiting .pc-step { background: var(--color-surface-subtle); color: var(--color-text-secondary); }
+.player-check h2 { font-size: 17px; line-height: 28px; margin-bottom: 4px; }
+.pc-manifest { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: var(--color-surface-subtle); }
+.pc-manifest b { color: var(--color-success); gap: 5px; }
+.pc-manifest ul { display: flex; flex-wrap: wrap; gap: 3px 15px; margin: 4px 0; font-weight: 550; }
+.pc-actions, .pc-filters { flex-wrap: wrap; margin-top: 13px; gap: 8px; }
+.player-check button {
+  display: inline-flex; justify-content: center; align-items: center; min-height: 36px;
+  background: var(--color-surface); padding: 5px 14px; border-radius: 8px;
+  border: 1px solid var(--color-border); font-weight: 550;
+}
+.player-check button:disabled { cursor: default; opacity: .55; }
+.player-check button:enabled:hover { background: var(--color-surface-hover); }
+.player-check .pc-primary, .pc-filters button[aria-pressed="true"] { background: var(--color-accent); color: var(--color-on-accent); border-color: transparent; }
+.player-check .pc-primary:enabled:hover, .pc-filters button[aria-pressed="true"]:hover { background: var(--color-accent-hover); }
+.player-check .pc-quiet { border-color: transparent; background: transparent; color: var(--color-text-secondary); }
+.player-check details { margin-top: 12px; }
+.player-check summary { color: var(--color-accent); font-weight: 550; width: fit-content; }
+.player-check details p { margin: 6px 0 10px; }
+.pc-progress, .player-check .pc-note, .player-check .pc-problem { margin: 4px var(--gutter) 20px; padding: 12px; border-radius: 8px; background: var(--color-surface-subtle); }
+.pc-progress { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.pc-progress progress { flex: 1 1 110px; accent-color: var(--color-accent); }
+.player-check .pc-problem { color: var(--color-danger); background: var(--color-danger-subtle); }
+.pc-intro + .pc-problem { margin-top: 18px; }
+.pc-outcome { padding: 0 var(--gutter) 24px; }
+.pc-verdict { display: flex; gap: 10px; padding: 16px; border-radius: 12px; background: var(--color-success-subtle); color: var(--color-success); }
+.pc-verdict.review { background: var(--color-warning-subtle); color: var(--color-warning); }
+.pc-verdict svg, .player-check footer svg { flex: none; margin-top: 3px; }
+.pc-verdict p + p { margin-top: 4px; }
+.pc-filters { margin-block: 16px 8px; }
+.pc-filters button { min-height: 32px; padding: 3px 10px; font-size: 13px; }
+.pc-table li { display: grid; grid-template-columns: minmax(6em, max-content) minmax(0, 1fr); gap: 10px; border-bottom: 1px solid var(--color-divider); padding: 11px 0; }
+.pc-table li > span { color: var(--color-warning); font-weight: 600; }
+.pc-table li.is-good > span { color: var(--color-success); }
+.pc-table li.is-optional > span { color: var(--color-text-muted); }
+.pc-table small { display: block; margin-top: 3px; }
+.pc-table li div > bdi { font-weight: 550; }
+.pc-share textarea { display: block; width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--color-border); background: var(--color-surface-subtle); resize: vertical; }
+.player-check footer { align-items: start; padding: 16px var(--gutter); color: var(--color-text-secondary); }
+@media (max-width: 540px) {
+  .player-check { padding-inline: 10px; }
+  .pc-intro .world-art { display: none; }
+  .pc-brand .brand-mark { width: 30px; height: 30px; }
+  .pc-brand { gap: 4px; }
+  .player-check section { gap: 7px; grid-template-columns: 25px minmax(0, 1fr); }
+  .pc-step { width: 24px; height: 24px; margin-top: 2px; }
+  .pc-manifest { padding: 10px; }
+  .pc-manifest ul, .pc-table li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .player-check button { min-height: 40px; }
+}

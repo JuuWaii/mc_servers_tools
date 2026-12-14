@@ -49,6 +49,14 @@ test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP
   assert.equal(index.headers['cache-control'], 'no-cache');
   assert.equal(index.headers['content-encoding'], undefined);
   assert.equal(index.headers['referrer-policy'], 'same-origin');
+  assert.equal(index.headers['content-disposition'], undefined);
+  const offline = await fetchRaw('/app/BlockIsle-Check.html', 'gzip');
+  assert.equal(offline.status, 200);
+  assert.equal(offline.headers['content-disposition'], 'attachment; filename="BlockIsle-Check.html"');
+  assert.equal(offline.headers['content-security-policy'], index.headers['content-security-policy']);
+  assert.equal(offline.headers['cache-control'], 'no-cache');
+  assert.match(offline.body.toString(), /Content-Security-Policy/i);
+  assert.equal((await fetchRaw('/app/BlockIsle-Check.html', 'gzip', 'HEAD')).body.length, 0);
   const html = index.body.toString();
   assert.doesNotMatch(html, /encoded\/|\.gz/);
   const files = [...html.matchAll(/(?:src|href)="\.\/(assets\/[\w.-]+\.(?:css|js))"/g)].map(match => match[1]);

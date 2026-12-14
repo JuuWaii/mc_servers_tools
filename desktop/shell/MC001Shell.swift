@@ -2689,7 +2689,9 @@ func authInjectionJS(token: String, port: Int) -> String {
           const watch = api + 'watch/';
           const guest = path.startsWith(watch) && path !== watch + 'invitations' &&
                         !path.startsWith(watch + 'invitations/');
-          if (url.origin === location.origin && location.hash !== '#watch' &&
+          const publicPage = location.hash === '#watch' || location.hash.startsWith('#get-pack') ||
+                             location.hash.startsWith('#check-pack');
+          if (url.origin === location.origin && !publicPage &&
               path.startsWith(api) && path !== api + 'auth/pair' && !guest) {
             const headers = new Headers(init.headers || (input && input.headers) || {});
             if (!headers.has('Authorization')) {

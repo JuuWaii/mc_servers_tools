@@ -20,6 +20,7 @@
 .client-pack__buttons { justify-content: start; }
 .client-pack h3 { font-size: 16px; margin-bottom: 4px; }
 .client-pack p { color: var(--color-text-secondary); font-size: var(--text-sm); line-height: 1.65; }
+.client-pack__check-link { color: var(--color-accent); text-underline-offset: 3px; }
 .client-pack button {
   padding: 8px 12px;
   background: var(--color-surface);

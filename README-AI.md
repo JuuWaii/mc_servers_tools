@@ -34,6 +34,7 @@
 - [整合包连接](backend/sources/loader-connections.mjs) 只在一次导入内复用校验过的连接。修改后检查断线恢复、来源限制及[公网对照方法](docs/DOWNLOADS.md#实测同一整合包的连续下载)。
 - [发放与撤销](backend/auth/pack-share-routes.js)由本机静态管理员操作。[快照](backend/auth/pack-shares.js)只保存在内存。受理前后都要复查管理权限、实例身份和清单版本。领取之前原子消耗授权，断开时释放容量。保留[并发、回放和权限测试](backend/tests/pack-shares.test.js)。
 - [玩家领取页](frontend/src/features/pack-receive/ReceivePage.tsx)不加载管理面板。领取码只通过同源 POST 正文传递，禁止写入 URL、持久化、日志、诊断和通用 API 客户端。保留 [Worker 的校验与体积上限](frontend/src/features/pack-receive/transport.ts)和 [Vite 代理例外](frontend/dev-proxy.ts)。改动同时运行领取页、签发对话框和代理测试。
+- [模组核对页](frontend/src/features/player-check/PlayerCheckPage.tsx)使用 `/app/#check-pack`，只接收用户选中的文件。不要导入控制台或登录代码。[离线构建](frontend/scripts/build-offline-player.mjs)在 `npm run build --prefix frontend` 内生成 `frontend/dist/BlockIsle-Check.html`，内嵌资源和脚本哈希，禁用外联。修改后校验 `node --test tests/release/offline-player.test.mjs backend/tests/static-encoding.test.js`，并断网验证实际下载的文件。
 - [客户端包](backend/runtime/client-pack) 使用只读检查、来源验证与条件下载。修改导出时同时覆盖服务端专用模组、加载器版本、变更冲突、权限撤销、浏览器下载与 AppKit 保存。旧包在浏览器内存中校验，不能添加文件上传、远程解析、沿用旧包 URL 下载或解压执行的路径。详见[客户端说明](docs/CLIENT_PACK.md)。
 - 界面使用「方屿 BlockIsle」。保留 `MC001` 数据路径、环境变量、旧会话协议、旧版本识别和应用标识。图标源文件为 [draw-icon.swift](desktop/shell/draw-icon.swift)。测试名含历史版本号时先确认其用途。
 - [原生组件检查](desktop/shell/native-components.mjs) 遍历所有打包文件。更换依赖后请用 [安装包验证脚本](tests/release/verify-native-package.mjs) 检查两种架构。Apple 芯片上不要用 Intel 版 Node 或 Java 运行测试。跨架构静态检查无法代替目标机器上的执行测试。

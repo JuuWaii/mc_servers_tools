@@ -194,7 +194,9 @@ function ClientTools({ instance, shareApi }: Props) {
         </button>
       </div>
     </div>
-    <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。</p>
+    <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。{" "}
+      <a href="/app/#check-pack" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">在浏览器核对模组或保存离线版</a>
+    </p>
     {shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
       planLabel={plan ? summary(plan) : undefined} onPlan={setPlan} onClose={() => setSharing(undefined)} />}
     {stage && <Progress stage={stage} plain={plain} cancel={cancel} />}

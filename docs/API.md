@@ -629,6 +629,8 @@ Vite dev server 代理 `target=http://127.0.0.1:31000`，并在代理层注入 `
 
 ### 静态托管 `/app`
 
+- 玩家模组核对入口为 `/app/#check-pack`。清单和 JAR 只在浏览器内处理，没有文件上传接口。网页通过同源 `GET /app/BlockIsle-Check.html` 保存离线版，响应保持在线 CSP 并设置附件文件名。离线文档使用单独的哈希 CSP，不需要连接后台。
+
 - 后端同源托管 `frontend/dist`。`index.html` 使用 `no-cache`，带哈希的资源使用一年不可变缓存。静态页面保留 CSP 和 `nosniff`。
 - 仅 `/app/assets/` 下的 JS、CSS 根据 `Accept-Encoding` 协商预压缩 gzip 或原文件，响应带 `Vary: Accept-Encoding, Origin`。HEAD 与 GET 返回对应表示的长度，HEAD 无正文。两种表示均不可接受时返回 406。请求原资源路径，禁止直接访问压缩副本。
 - 静态壳、`/health` 和一次性配对码兑换无需现有会话。业务接口须携带相应授权，避免向其他来源转发凭据。API、会话和下载文件不参与静态压缩。

@@ -106,8 +106,10 @@ print(authInjectionJS(token: "fresh-session-token", port: port))
     "/api/v1/watch/other", "/api/v1/auth/pair", "/app/assets/chunk.js", "/health"]) {
     assert.equal(assignedHeader(app, target), null, target);
   }
-  assert.equal(assignedHeader(app + "#watch", "/api/v1/instances"), null);
-  assert.equal(assignedHeader(app, "/api/v1/instances", "#watch"), null);
+  for (const fragment of ["#watch", "#get-pack", "#check-pack", "#check-pack?invalid"]) {
+    assert.equal(assignedHeader(app + fragment, "/api/v1/instances"), null);
+    assert.equal(assignedHeader(app, "/api/v1/instances", fragment), null);
+  }
   assert.equal(assignedHeader(app, "/api/v1/watch/invitations", "#watch"), null);
   assert.equal(assignedHeader(app, "/api/v1/watch/status", "#watch", "Bearer visitor"), "Bearer visitor");
   assert.equal(assignedHeader(app, "/api/v1/instances", null, "Bearer paired"), "Bearer paired");

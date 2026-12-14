@@ -17,6 +17,7 @@
   box-shadow: var(--shadow-panel);
   overflow: hidden;
 }
+.receive-card footer a { color: var(--color-accent); text-underline-offset: 3px; }
 .receive-card header {
   display: flex;
   align-items: center;

@@ -7,12 +7,14 @@ import "./styles/app.css";
 const Console = deferredPanel(() => import("./app/App").then(m => m.App));
 const Watch = deferredPanel(() => import("./features/watch/WatchPage").then(m => m.WatchPage));
 const Receive = deferredPanel(() => import("./features/pack-receive/ReceivePage").then(m => m.ReceivePage));
+const PlayerCheck = deferredPanel(() => import("./features/player-check/PlayerCheckPage").then(m => m.PlayerCheckPage));
 function subscribe(listener: () => void) {
   window.addEventListener("hashchange", listener);
   return () => window.removeEventListener("hashchange", listener);
 }
 
 function entryPage() {
+  if (location.hash.startsWith("#check-pack")) return PlayerCheck;
   if (location.hash.startsWith("#get-pack")) return Receive;
   return location.hash === "#watch" ? Watch : Console;
 }

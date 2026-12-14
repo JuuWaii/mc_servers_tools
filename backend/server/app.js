@@ -1718,6 +1718,8 @@ function serveStatic(req, res, url) {
   const stat = fs.statSync(file);
   res.writeHead(200, {
     'content-type': MIME[ext] ?? 'application/octet-stream',
+    // Keep the online CSP intact. This document runs only as a local file.
+    ...(key === 'BlockIsle-Check.html' && { 'content-disposition': 'attachment; filename="BlockIsle-Check.html"' }),
     'content-length': stat.size,
     'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
     'content-security-policy': "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
