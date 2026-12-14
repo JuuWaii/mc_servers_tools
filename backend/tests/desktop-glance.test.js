@@ -165,10 +165,11 @@ test('glance counts unfinished tasks once and returns only global totals', darwi
   const counts = { ...idleDownloads, waiting: 2, paused: 1, processing: 4 };
   assert.deepEqual((await read()).downloads, counts);
   tasks.push({ state: 'downloading', meter: 'active', speed: 1024, connections: 4 },
+    { state: 'downloading', meter: 'active', speed: 111, libraryRate: { speed: 500, meter: 'active' } },
     { state: 'downloading', meter: 'active', speed: 999, packRate: { speed: 500, meter: 'active' } });
   const reply = await read();
   assert.deepEqual(reply, { ok: true, daemonPid: process.pid, total: 0, items: [], sampledAtMs: reply.sampledAtMs,
-    downloads: { ...counts, active: 2, bytesPerSecond: 1524 } });
+    downloads: { ...counts, active: 3, bytesPerSecond: 2024 } });
   assert.equal(list.mock.callCount(), 2);
   glance.transfers.list = () => tasks.filter(task => ['failed', 'cancelled', 'succeeded'].includes(task.state));
   assert.deepEqual((await read()).downloads, idleDownloads);

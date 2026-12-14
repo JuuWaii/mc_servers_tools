@@ -17,7 +17,7 @@ function downloadSummary(tasks) {
       case 'downloading': {
         active++;
         if (rate === null) break;
-        const { meter, speed } = task.packRate ?? task;
+        const { meter, speed } = task.packRate ?? task.libraryRate ?? task;
         if ((meter !== 'active' && !(meter === 'stalled' && speed === 0)) ||
             !Number.isSafeInteger(speed) || speed < 0 || !Number.isSafeInteger(rate + speed)) {
           rate = null;

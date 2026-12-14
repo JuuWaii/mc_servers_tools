@@ -142,6 +142,9 @@ test('warm plans need no permit, mixed plans fetch only missing entries even wit
     assert.deepEqual(f.events.map(e => e.index), [1, 2]);
     assert.equal(f.stats.peak, 1);
     assert.equal(mixed.history.at(-1).done, 18000);
+    assert.deepEqual(mixed.view().libraries, { completed: 4, total: 4, verifiedBytes: 18000, receivedBytes: 18000,
+      totalBytes: 18000, reusedFiles: 2, reusedBytes: 9000 });
+    assert.equal(mixed.view().libraryRate, undefined);
   } finally { f.center.release(); }
 });
 
@@ -164,6 +167,11 @@ test('one row covers both streams, a faster spare refills, batch pause saves the
   assert.equal(item.pack, undefined);
   assert.equal(item.packRate, undefined);
   assert.equal(item.files, null);
+  assert.deepEqual(item.libraries, { completed: 0, total: 3, verifiedBytes: 0, totalBytes: 28000,
+    receivedBytes: 3072, parallelFiles: 2 });
+  assert.ok(item.libraryRate);
+  item.libraries.receivedBytes = 99;
+  assert.equal(job.view().libraries.receivedBytes, 3072);
   finish.get(1)();
   await waitFor(() => job.history.at(-1)?.bytes === 8000 + 4096);
   assert.equal(job.history.at(-1).libraryIndex, 1);
@@ -174,6 +182,9 @@ test('one row covers both streams, a faster spare refills, batch pause saves the
   assert.equal(job.view().state, 'paused');
   assert.equal(job.view().pack, undefined);
   assert.equal(job.view().connections, 0);
+  assert.deepEqual(job.view().libraries, { completed: 1, total: 3, verifiedBytes: 8000,
+    totalBytes: 28000, receivedBytes: 12096 });
+  assert.equal(job.view().libraryRate, undefined);
   assert.equal(f.events.length, 3);
   assert.equal(f.center.controlQueue([job.view()], 'resume', 'other'), 0);
   await f.center.configure({ parallelism: 1 });
@@ -185,6 +196,8 @@ test('one row covers both streams, a faster spare refills, batch pause saves the
   assert.equal(f.stats.peak, 1);
   assert.ok(job.history.every(p => p.bytes <= 28000));
   assert.equal(job.history.at(-1).bytes, 28000);
+  assert.deepEqual(job.view().libraries, { completed: 3, total: 3, verifiedBytes: 28000,
+    totalBytes: 28000, receivedBytes: 28000 });
   assert.ok(f.sockets.every(socket => socket.destroyed));
 });
 

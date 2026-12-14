@@ -56,7 +56,8 @@ async function cachedLibrary(entry, cache, options, displayName, onProgress, lan
   const { job, signal } = options;
   const dir = join(cache, entry.sha256);
   const blob = join(dir, 'blob');
-  if (!await present(dir)) {
+  const reused = await present(dir);
+  if (!reused) {
     onProgress(0);
     const temp = await mkdtemp(join(job, 'dependency-'));
     try {
@@ -82,7 +83,7 @@ async function cachedLibrary(entry, cache, options, displayName, onProgress, lan
   const info = await lstat(blob);
   check(info.isFile() && info.nlink === 1 && !(info.mode & 0o7222) && await realpath(blob) === blob);
   check(info.size === entry.size, 'SIZE_MISMATCH');
-  return blob;
+  return { blob, reused };
 }
 
 export async function prepareLoaderLibraries(options, rows) {
@@ -106,6 +107,7 @@ async function stageLibraries(options, entries) {
   await directory(cache, true);
   const total = entries.reduce((n, item) => n + item.size, 0);
   const task = transferFor(signal);
+  task?.beginLibraries(entries);
   let done = 0;
   let furthest = 0;
   let last;
@@ -126,7 +128,7 @@ async function stageLibraries(options, entries) {
     const entry = entries[index];
     furthest = Math.max(furthest, index);
     const label = '[' + (index + 1) + ' of ' + entries.length + '] ' + basename(entry.path);
-    let source;
+    let source, reused = false;
     if (entry.bundled) {
       // Two exact Forge inputs already exist inside the verified Mojang JAR.
       const server = join(work, spec.serverJarPath);
@@ -138,8 +140,8 @@ async function stageLibraries(options, entries) {
       check(extracted.size === entry.size && extracted.sha1 === entry.sha1 && extracted.sha256 === entry.sha256);
       source = extracted.path;
     } else {
-      source = await cachedLibrary(entry, cache, options, label,
-        (bytes, _, attempt) => report(index, bytes, attempt), lane);
+      ({ blob: source, reused } = await cachedLibrary(entry, cache, options, label,
+        (bytes, _, attempt) => report(index, bytes, attempt), lane));
       if (task?.fallback === 'limit') task.smallFilesLimited = true;
     }
     signal?.throwIfAborted();
@@ -157,7 +159,7 @@ async function stageLibraries(options, entries) {
       signal, mode: entry.bundled ? 0o600 : 0o400,
     });
     check(copied.size === entry.size && copied.sha256 === entry.sha256);
-    if (lane) lane.verified = true;
+    task?.verifyLibrary(entry.size, reused, lane);
     done += entry.size;
     if (lane || last?.done !== done) report(furthest, 0);
   };

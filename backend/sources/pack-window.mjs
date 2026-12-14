@@ -75,10 +75,10 @@ class PackFile {
     if (this.local.aborted || this.verified) return;
     if (this.sample !== undefined && (attempt !== this.sample || bytes < this.bytes)) {
       this.meter.reset();
-      this.parent.resetPackRate();
+      this.parent.resetGroupRate();
     } else if (bytes > this.bytes) {
       this.meter.write(bytes);
-      this.parent.addPackBytes(bytes - this.bytes);
+      this.parent.addGroupBytes(bytes - this.bytes);
     }
     this.sample = this.attempt = attempt;
     this.bytes = bytes;

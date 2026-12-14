@@ -56,10 +56,10 @@ function waitForTurn(queue, signal) {
 class Task {
   #held = false;
   #cooling;
-  #pack = null;
-  #packFileActive = false;
-  #packMeter = null;
-  #packWritten = 0;
+  #group = null;
+  #groupFileActive = false;
+  #groupMeter = null;
+  #groupWritten = 0;
   #lastSampleAttempt = 1;
   #pausedBytes = 0;
   #pausedSegments;
@@ -85,18 +85,18 @@ class Task {
   resetTiming() {
     this.meter.reset();
     for (const file of this.window?.active ?? []) file.meter.reset();
-    this.resetPackRate();
+    this.resetGroupRate();
   }
 
-  resetPackRate() {
-    this.#packMeter?.reset();
-    this.#packWritten = 0;
+  resetGroupRate() {
+    this.#groupMeter?.reset();
+    this.#groupWritten = 0;
   }
 
-  addPackBytes(delta) {
-    if (!this.#packMeter) return;
-    this.#packWritten += delta;
-    this.#packMeter.write(this.#packWritten);
+  addGroupBytes(delta) {
+    if (!this.#groupMeter) return;
+    this.#groupWritten += delta;
+    this.#groupMeter.write(this.#groupWritten);
   }
 
   measure(bytes, total, attempt = 1) {
@@ -108,8 +108,8 @@ class Task {
       this.meter.write(bytes);
       // The first callback of a retry announces its starting offset. Across
       // files a reused checkpoint can likewise advance progress without IO.
-      if (this.#packFileActive && !rewind && !this.pause) {
-        this.addPackBytes(bytes - Math.max(this.bytes, this.resumedBytes));
+      if (this.#groupFileActive && !rewind && !this.pause) {
+        this.addGroupBytes(bytes - Math.max(this.bytes, this.resumedBytes));
       }
     }
     this.bytes = bytes;
@@ -122,7 +122,20 @@ class Task {
   beginPack(files, label = null) {
     if (this.op.kind !== 'import.commit' || !files.length) return;
     this.packLabel = label;
-    if (files.length < 2) return;
+    if (files.length >= 2) this.#beginGroup(files);
+  }
+
+  // Start after the installer and the vanilla server. Neither contributes
+  // bytes, elapsed time or a resumed offset to the dependency group.
+  beginLibraries(entries) {
+    if (this.op.kind !== 'core.installer.install' || !entries.length) return;
+    this.label = this.total = this.fallback = null;
+    this.bytes = this.resumedBytes = this.connections = 0;
+    this.attempt = 1;
+    this.#beginGroup(entries);
+  }
+
+  #beginGroup(files) {
     let totalBytes = 0;
     for (const { size } of files) {
       if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(totalBytes + size)) {
@@ -131,14 +144,14 @@ class Task {
       }
       totalBytes += size;
     }
-    this.#packMeter = new TransferRate();
-    this.#packWritten = 0;
-    this.#pack = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
+    this.#groupMeter = new TransferRate();
+    this.#groupWritten = 0;
+    this.#group = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
   }
 
   async runSmallFiles(files, start, end, visit) {
     this.hasFile = true;
-    if (!this.#pack) this.label = null;
+    if (!this.packLabel) this.label = null;
     this.bytes = this.resumedBytes = this.connections = 0;
     this.fallback = null;
     this.attempt = 1;
@@ -157,27 +170,37 @@ class Task {
   verifyPackFile(size, reused = false, file = null) {
     // Preserve the single-file response for ordinary downloads. A one-file
     // cache hit also needs to explain why no network traffic was measured.
-    if (reused && !this.#pack && this.op.kind === 'import.commit') {
-      this.#pack = { completed: 0, total: 1, verifiedBytes: 0, totalBytes: size };
-      this.#packFileActive = true;
+    if (reused && !this.#group && this.op.kind === 'import.commit') {
+      this.#group = { completed: 0, total: 1, verifiedBytes: 0, totalBytes: size };
+      this.#groupFileActive = true;
     }
+    this.#verifyFile(size, reused, file);
+  }
+
+  verifyLibrary(size, reused, file) {
+    if (this.op.kind !== 'core.installer.install' || !this.#group) return;
+    // A bundled or cached dependency never opened a network stream.
+    this.#verifyFile(size, reused, file, true);
+  }
+
+  #verifyFile(size, reused, file, localAllowed = false) {
     if (file) {
       if (file.verified || !this.window?.active.has(file)) return;
       file.verified = true;
       this.bytes = this.total = size;
       this.attempt = file.attempt;
-    } else if (!this.#packFileActive) return;
-    this.#packFileActive = false;
-    this.#pack.completed++;
-    this.#pack.verifiedBytes += size;
+    } else if (!localAllowed && !this.#groupFileActive) return;
+    this.#groupFileActive = false;
+    this.#group.completed++;
+    this.#group.verifiedBytes += size;
     if (reused) {
-      this.#pack.reusedFiles = (this.#pack.reusedFiles ?? 0) + 1;
-      this.#pack.reusedBytes = (this.#pack.reusedBytes ?? 0) + size;
+      this.#group.reusedFiles = (this.#group.reusedFiles ?? 0) + 1;
+      this.#group.reusedBytes = (this.#group.reusedBytes ?? 0) + size;
     }
   }
 
   endPack() {
-    this.#packFileActive = false;
+    this.#groupFileActive = false;
   }
 
   view() {
@@ -190,7 +213,8 @@ class Task {
       : { speed: 0, eta: null, meter: null };
     const cancellable = !finished && !this.signal.aborted && this.op.cancellable && !this.op.committing;
     const pausable = cancellable && (Boolean(this.window) || this.cacheIO === true || ['downloading', 'retrying', 'waiting', 'queued', 'paused'].includes(state));
-    const pack = this.pausedWindow?.pack ?? this.#pack;
+    const group = this.pausedWindow?.group ?? this.#group;
+    const pack = kind === 'import.commit' && group;
     // The operation groups the vanilla input and the dependency set under
     // "downloading". Distinguish them in the center without inventing a pack.
     const libraries = kind === 'core.installer.install' && progress.phase === 'downloading' &&
@@ -210,9 +234,9 @@ class Task {
     const running = !finished && !this.signal.aborted;
     const segments = running && !window && (state === 'paused' ? this.#pausedSegments?.map(segment => ({ ...segment }))
       : state === 'downloading' ? segmentSnapshot(this, displayedBytes) : null);
-    const current = !running ? 0 : window?.received ?? (this.#packFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
-    const packRate = pack && (window || this.#packFileActive) && state === 'downloading' && running
-      ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
+    const current = !running ? 0 : window?.received ?? (this.#groupFileActive && Number.isSafeInteger(displayedBytes) ? displayedBytes : 0);
+    const groupRate = group && (window || this.#groupFileActive) && state === 'downloading' && running
+      ? this.#groupMeter.read(group.totalBytes === null ? null : group.totalBytes - group.verifiedBytes - current)
       : null;
     const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
     const retry = state === 'retrying' && running
@@ -222,9 +246,9 @@ class Task {
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label,
       ...(retryInMs > 0 && { retryInMs, retryReason: retry.reason }),
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
-      ...(packRate ? { packRate } : {}),
-      ...(pack ? { pack: { ...pack, receivedBytes: pack.verifiedBytes + current,
-        ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } } : {}),
+      ...(groupRate && { [pack ? 'packRate' : 'libraryRate']: groupRate }),
+      ...(group && { [pack ? 'pack' : 'libraries']: { ...group, receivedBytes: group.verifiedBytes + current,
+        ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } }),
       connections,
       ...(segments && { segments }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
@@ -241,7 +265,7 @@ class Task {
     if (this.pause) {
       this.#pausedBytes = this.bytes;
       this.#pausedSegments = segmentSnapshot(this, this.bytes, true);
-      if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: this.#pack && { ...this.#pack } };
+      if (this.window) this.pausedWindow = { ...this.window.snapshot(), group: this.#group && { ...this.#group } };
       this.resetTiming();
       // While parked for a cooldown there are no live streams. Keep the
       // original retry loop, deadline and verified prefix across a pause.
@@ -317,7 +341,7 @@ class Task {
     this.hasFile = true;
     this.total = size ?? null;
     this.bytes = this.resumedBytes = 0;
-    this.#packFileActive = this.#pack !== null && this.#pack.completed < this.#pack.total;
+    this.#groupFileActive = this.#group !== null && this.#group.completed < this.#group.total;
     this.fallback = null;
     this.attempt = this.#lastSampleAttempt = 1;
     this.retryState = {};
