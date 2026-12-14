@@ -54,7 +54,9 @@ async function readList(client: ApiClient, signal: AbortSignal) {
     ids.add(item.id);
     return item.expiresAtMs > snapshot.sampledAtMs;
   });
-  return { sampledAtMs: snapshot.sampledAtMs, items };
+  const free = snapshot.availableBytes;
+  const availableBytes = typeof free === "number" && Number.isSafeInteger(free) && free >= 0 ? free : undefined;
+  return { sampledAtMs: snapshot.sampledAtMs, items, availableBytes };
 }
 
 function nextExpiry(snapshot: PartialList | null) {
@@ -70,10 +72,13 @@ function Times({ item }: { item: PartialItem }) {
   </div>;
 }
 
-function PartialRow({ item, onDelete, onResume, busy }: {
+function PartialRow({ item, availableBytes, onDelete, onResume, busy }: {
+  availableBytes?: number;
   item: PartialItem; onDelete: () => void; onResume: () => void; busy: boolean;
 }) {
   const { title, detail, target } = nameOf(item);
+  const remaining = item.total - item.bytes;
+  const shortfall = availableBytes === undefined ? 0 : remaining - availableBytes;
   const heading = useId();
   return <article className={resumable(item) ? "partial-row can-resume" : "partial-row"} aria-labelledby={heading}>
     <div className="partial-info">
@@ -83,6 +88,9 @@ function PartialRow({ item, onDelete, onResume, busy }: {
     <div className="partial-written">
       <span>已写 <b>{formatBytes(item.bytes)}</b> / {formatBytes(item.total)}</span>
       <progress value={item.bytes} max={item.total} aria-label="已写比例，尚未校验" />
+      {shortfall > 0 && <span className="partial-shortfall">
+        还需下载 {formatBytes(remaining)}，空间约差 {formatBytes(shortfall)}
+      </span>}
     </div>
     <div className="partial-actions">
       {resumable(item) && <button type="button" className="btn btn--primary" disabled={busy}
@@ -135,6 +143,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   const resume = selected && selection?.action === "resume" ? selection : undefined;
   const denied = state.error instanceof ApiError && [401, 403].includes(state.error.status);
   const hasResume = data?.items.some(resumable);
+  const availableBytes = !loading && state.status === "success" ? data?.availableBytes : undefined;
+  const short = availableBytes !== undefined && data?.items.some(item => item.total - item.bytes > availableBytes);
   const written = data?.items.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
 
   useLayoutEffect(() => {
@@ -296,6 +306,9 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
       <div>
         <h2><IconArchive size={16} /> 保留的断点</h2>
         {data && <span>{data.items.length ? data.items.length + " 份 · 已写约 " + formatBytes(written) : "暂无可用断点"}</span>}
+        {availableBytes !== undefined && <span className={short ? "partial-shortfall" : undefined}>
+          下载可用 {formatBytes(availableBytes)}{short ? " · 空间不足" : ""}
+        </span>}
         {!data && <span>{state.status === "error" ? "读取失败" : "正在核对…"}</span>}
       </div>
       <div>
@@ -312,13 +325,21 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
       {state.status === "error" && <p role="alert">{denied
         ? "当前会话无权查看断点，请检查管理员身份。" : "无法读取断点。请检查后台连接或版本后刷新断点。"}</p>}
       {data && !!data.items.length && <>
-        <p>{hasResume ? "点击「继续下载…」将联网核对版本，确认后才下载。其他断点请回原入口重选相同文件。" : "请回原入口重选相同文件并确认。"}若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>
-        <p>仅显示未被任务占用的断点。最后写入后最多保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
-        {data.items.map(item => <PartialRow key={item.id} item={item} busy={loading || removing || resuming}
+        {short && <p className="partial-shortfall">请先在服务器所在设备腾出空间，再点「刷新断点」。</p>}
+        <p>{hasResume ? "「继续下载…」会先核对版本。没有该按钮时，请从原入口重选相同文件。" : "请从原入口重选相同文件，确认后续传。"}</p>
+        {data.items.map(item => <PartialRow key={item.id} item={item} availableBytes={availableBytes} busy={loading || removing || resuming}
           onResume={() => void prepare(item)}
           onDelete={() => selectForRemoval(item)} />)}
       </>}
-      {data && !data.items.length && <p>这里只显示未被任务占用的断点。暂停的下载可在「暂停的任务」中继续。</p>}
+      {data && !data.items.length && <p>暂停的下载可在「暂停的任务」中继续。这里显示未被任务占用的断点。</p>}
+      {data && (availableBytes !== undefined || data.items.length > 0) && <details className="partial-policy">
+        <summary>{availableBytes !== undefined ? "可用空间与保留规则" : "断点保留规则"}</summary>
+        {availableBytes !== undefined && <p>
+          {date.format(data.sampledAtMs)} 采样，已扣除正在进行的分段下载所需空间。解压和安装还需额外空间。
+        </p>}
+        {!!data.items.length && <p>若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>}
+        <p>最后写入后最多保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
+      </details>}
     </div>
     {resume && <ResumePartialDialog plan={resume.plan} onClose={closeReview} onConfirm={() => void submit()} />}
     <Dialog open={!!review} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}

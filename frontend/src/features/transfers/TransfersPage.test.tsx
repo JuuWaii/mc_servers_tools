@@ -80,6 +80,12 @@ it("does not imply a slow range when a legacy server is silent or no reconnect o
   expect(screen.queryByText(/慢速分段/)).not.toBeInTheDocument();
 });
 
+it.each(["ENOSPC", "EDQUOT", "JAVA_DISK_FULL", "DISK_SPACE_INSUFFICIENT"])("explains disk failure %s without promising a saved checkpoint", async errorCode => {
+  show(client([transfer({ state: "failed", errorCode })]));
+  expect(await screen.findByText(/服务器所在磁盘空间不足/)).toBeVisible();
+  expect(screen.queryByText(/已保留当前进度/)).not.toBeInTheDocument();
+});
+
 it("keeps seconds in short estimates", async () => {
   show(client([transfer({ speed: 2048, eta: 82 })]));
   expect(await screen.findByText("约剩 1 分钟 22 秒")).toBeVisible();

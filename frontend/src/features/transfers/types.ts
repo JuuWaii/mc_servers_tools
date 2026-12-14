@@ -85,6 +85,8 @@ export interface PartialItem {
 }
 
 export interface PartialList {
+  /** Free on the download volume, less outstanding segmented transfers at sample time. */
+  availableBytes?: number;
   items: PartialItem[];
   sampledAtMs: number;
 }

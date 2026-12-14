@@ -13,6 +13,15 @@
   flex-wrap: wrap;
   gap: var(--space-1) var(--space-3);
 }
+.partial-policy { margin-top: var(--space-2); }
+.partial-policy summary { width: fit-content; cursor: pointer; }
+.partial-policy[open] summary { margin-bottom: var(--space-2); }
+.partial-panel .partial-shortfall {
+  color: var(--color-warning);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .partial-bar { justify-content: space-between; padding: 10px var(--space-4); }
 .partial-bar > div:last-child, .partial-actions { gap: var(--space-2); }
 .partial-panel .partial-bar h2 { font-size: var(--text-base); gap: 7px; margin: 0; }

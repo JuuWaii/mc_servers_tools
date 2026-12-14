@@ -60,6 +60,44 @@ it("独立同源读取和单次无正文删除，仅接受规范 ID，网络失�
   expect(fetchImpl.mock.calls[1]?.[1]?.body).toBeUndefined();
 });
 
+it("按缺口显示空间不足，刷新后重新计算并保留原有操作", async () => {
+  const client = api();
+  const snapshot = list(part(), part({ id: second, label: "另一份", bytes: 5 * 1024 ** 2 }));
+  client.getTransferPartials.mockResolvedValueOnce({ ...snapshot, availableBytes: 4 * 1024 ** 2 })
+    .mockResolvedValueOnce({ ...snapshot, availableBytes: 6 * 1024 ** 2 });
+  render(page(client));
+  expect(await screen.findByText("下载可用 4.0 MiB · 空间不足")).toBeVisible();
+  const panel = await open();
+  expect(panel.getByText("还需下载 6.0 MiB，空间约差 2.0 MiB")).toBeVisible();
+  expect(panel.getAllByText(/空间约差/)).toHaveLength(1);
+  expect(panel.getByText(/请先在服务器所在设备腾出空间/)).toBeVisible();
+  expect(panel.getByText(/解压和安装还需额外空间/)).not.toBeVisible();
+  fireEvent.click(panel.getByText("可用空间与保留规则"));
+  expect(panel.getByText(/解压和安装还需额外空间/)).toBeVisible();
+  expect(panel.getAllByRole("button", { name: "删除断点" })).toHaveLength(2);
+  fireEvent.click(btn("刷新断点"));
+  expect(await panel.findByText("下载可用 6.0 MiB")).toBeVisible();
+  expect(panel.queryByText(/空间约差/)).not.toBeInTheDocument();
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("空间用尽时也显示真实零值，即使没有断点", async () => {
+  const client = api();
+  client.getTransferPartials.mockResolvedValue({ ...list(), availableBytes: 0 });
+  render(page(client));
+  expect(await screen.findByText("下载可用 0 B")).toBeVisible();
+  expect(screen.getByText("暂无可用断点")).toBeVisible();
+});
+
+it.each([undefined, null, -1, 1.2, 2 ** 54, "error"])("旧后台或空间采样 %s 不可靠时保留列表，不推测容量", async free => {
+  const client = api();
+  client.getTransferPartials.mockResolvedValue({ ...list(part()), availableBytes: free } as PartialList);
+  render(page(client));
+  const panel = await open();
+  expect(await panel.findByText("Paper 1.21.4")).toBeVisible();
+  expect(panel.queryByText(/下载可用|空间约差/)).toBeNull();
+});
+
 it("展开时显示分段已写量、保留期限和安全目标，不暴露内部标识或自动发起操作", async () => {
   const client = api();
   client.getTransferPartials.mockResolvedValue(list(
@@ -72,6 +110,7 @@ it("展开时显示分段已写量、保留期限和安全目标，不暴露内�
   await screen.findByText("5 份 · 已写约 10.0 MiB");
   expect(screen.queryByRole("article")).toBeNull();
   const area = await open();
+  fireEvent.click(area.getByText("断点保留规则"));
   expect(area.getByText(/不代表实际磁盘占用/)).toHaveTextContent("最多可少传约 10.0 MiB");
   expect(area.getByText(/24 小时/)).toHaveTextContent("1 GiB 或 32 份");
   expect(area.getByText("旧版下载")).toBeVisible();

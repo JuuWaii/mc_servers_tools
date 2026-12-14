@@ -65,7 +65,7 @@ function advice(item: Transfer) {
   if (item.state === "failed") {
     const code = item.errorCode ?? "";
     if (/HASH|CHECKSUM|SIZE_MISMATCH|INTEGRITY/.test(code)) return "文件校验未通过。请核对来源和版本后重新下载。";
-    if (/DISK|SPACE|ENOSPC|EDQUOT/.test(code)) return "请先腾出磁盘空间，再从原入口重试。";
+    if (/DISK|SPACE|ENOSPC|EDQUOT/.test(code)) return "服务器所在磁盘空间不足。腾出空间后，可以从保留的断点或原入口重试。";
     if (/TIMEOUT|NETWORK|HTTP_ERROR|DOWNLOAD_FAILED/.test(code)) return "请检查网络和下载来源，稍后从原入口重试。";
     return "请回到原入口查看失败原因，确认后再试。";
   }
