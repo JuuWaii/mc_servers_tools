@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { availableRangeBytes } from './range-space.mjs';
 import { ERRORS } from '../core/errors.js';
 import { SourcePolicyError } from './http.mjs';
-import { checkpointBytes, publicDescription, readLibrarySelection } from './transfer-checkpoint.mjs';
+import { checkpointBytes, checkpointDetails } from './transfer-checkpoint.mjs';
 
 const TTL = 24 * 3600_000;
 const QUOTA = 1024 ** 3;
@@ -207,9 +207,8 @@ export class TransferStore {
             saved.parts.some(p => Object.keys(p).some(k => !['start', 'next', 'end'].includes(k)))) continue;
         const id = createHmac('sha256', this.#secret)
           .update(JSON.stringify([key, version(json.stat), version(part.stat), saved])).digest('hex');
-        const choice = readLibrarySelection(key, saved);
-        const item = { id, ...publicDescription(saved), bytes, total: saved.size, lastWriteMs, expiresAtMs };
-        if (choice) item.resumeKind = choice.source ? 'core' : 'java';
+        const { choice, description } = checkpointDetails(key, saved);
+        const item = { id, ...description, bytes, total: saved.size, lastWriteMs, expiresAtMs };
         entries.push({ group, item, choice });
       }
       if (sampleSpace) availableBytes = await availableRangeBytes(this.resolved, this.dev);

@@ -46,10 +46,19 @@ export function checkpointDescription(kind, url, displayName) {
   return { kind };
 }
 
-export function publicDescription(saved) {
+export function checkpointDetails(key, saved) {
+  const choice = readLibrarySelection(key, saved);
   const kind = isTransferKind(saved.kind) ? saved.kind : null;
   const label = javaKind(kind) && typeof saved.label === 'string' && temurin.test(saved.label) ? saved.label : null;
-  return { kind, label };
+  // A saved display name or path must never become a public core label.
+  // Only the normalized version hint is suitable for distinguishing rows.
+  if (choice?.source) {
+    const { source, gameVersion, build } = choice;
+    const title = source === 'mojang' ? 'Mojang 原版 ' + gameVersion
+      : (source === 'paper' ? 'Paper ' : 'Folia ') + gameVersion + ' · 构建 ' + build;
+    return { choice, description: { kind, label: title, resumeKind: 'core' } };
+  }
+  return { choice, description: { kind, label, ...(choice && { resumeKind: 'java' }) } };
 }
 
 // A selection is only a hint for a fresh official lookup. Never serialize a

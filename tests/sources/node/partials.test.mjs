@@ -8,7 +8,7 @@ import test from 'node:test';
 import { ERRORS } from '../../../backend/core/errors.js';
 import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
-import { checkpointDescription } from '../../../backend/sources/transfer-checkpoint.mjs';
+import { checkpointDescription, checkpointLibrary } from '../../../backend/sources/transfer-checkpoint.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
 import { fixture, waitFor, MiB, url, data, digest } from '../transfer-fixture.mjs';
 
@@ -35,6 +35,28 @@ async function pair(center, saved = legacy(), name = key(), body = 'abc') {
   return { name, part, json };
 }
 const items = async center => (await center.listPartials()).items;
+
+test('core titles distinguish builds, ignore display labels and require a matching version hint', async t => {
+  const center = await setup(t);
+  const kind = 'core.library.download';
+  const saved = { ...legacy(), kind, label: 'private/file.jar' };
+  const hint = (name, source, gameVersion, build) =>
+    checkpointLibrary(name, { kind, instanceId: null }, { source, gameVersion, build });
+  const first = key(), second = key(), third = key();
+  const library = hint(first, 'paper', '1.21.4', '232');
+  await pair(center, { ...saved, library }, first);
+  await pair(center, { ...saved, library: hint(second, 'mojang', '26.3', '26.3') }, second);
+  await pair(center, { ...saved, library: hint(third, 'folia', '1.21.4', '10') }, third);
+  await pair(center, { ...saved, library });
+  await pair(center, saved);
+  const rows = await items(center);
+  assert.deepEqual(rows.filter(row => row.resumeKind === 'core').map(row => row.label).sort(),
+    ['Folia 1.21.4 · 构建 10', 'Mojang 原版 26.3', 'Paper 1.21.4 · 构建 232']);
+  assert.equal(rows.filter(row => !row.resumeKind && row.label === null).length, 2);
+  for (const secret of ['private', 'file.jar', first, second, third, library.binding]) {
+    assert.equal(JSON.stringify(rows).includes(secret), false);
+  }
+});
 
 test('legacy sparse ranges report only written islands, with stable opaque IDs and no effect on mtime or preferences', async t => {
   const center = await setup(t);
