@@ -21,7 +21,7 @@ export function checkpointBytes(saved, length, expectedSize) {
   return end === expectedSize && bytes > 0 && bytes < expectedSize ? bytes : 0;
 }
 
-const kinds = new Set(['core.install', 'core.library.download', 'core.installer.install', 'core.installer.download',
+const kinds = new Set(['core.install', 'core.fabric.prepare', 'core.library.download', 'core.installer.install', 'core.installer.download',
   'components.install', 'components.upgrade', 'import.commit', 'runtime.provision', 'runtime.library.install']);
 export const isTransferKind = kind => kinds.has(kind);
 

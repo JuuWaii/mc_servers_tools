@@ -14,6 +14,7 @@ export function importCommitResultProjection(op) {
 
 const MANAGED_MIGRATION_OPERATIONS = new Set(['migration.publish', 'migration.rollback-published']);
 const LOADER_INSTALL = 'core.installer.install';
+export const FABRIC_PREPARE = 'core.fabric.prepare';
 export const JAVA_PROVISION_OPERATION = 'runtime.provision';
 export const JAVA_LIBRARY_OPERATION = 'runtime.library.install';
 export const CORE_LIBRARY_OPERATION = 'core.library.download';
@@ -136,7 +137,8 @@ export class OperationService {
 
   publishProgress(op, data) {
     if (op.privateProgress || op.kind === JAVA_LIBRARY_OPERATION || op.kind === CORE_LIBRARY_OPERATION) return;
-    const scoped = MANAGED_MIGRATION_OPERATIONS.has(op.kind) || op.kind === LOADER_INSTALL || op.kind === JAVA_PROVISION_OPERATION;
+    const scoped = MANAGED_MIGRATION_OPERATIONS.has(op.kind) || op.kind === LOADER_INSTALL ||
+      op.kind === FABRIC_PREPARE || op.kind === JAVA_PROVISION_OPERATION;
     this.bus.publish('operation.progress', data, scoped ? { instanceId: op.instanceId } : undefined);
   }
 
@@ -156,6 +158,13 @@ export class OperationService {
         code: 'INSTALLER_INTERRUPTED',
         message: '安装进程已中断。请核对当前核心收据，并保留尚未确认的安装目录。',
       }), Date.now(), LOADER_INSTALL);
+  }
+
+  reconcileInterruptedFabricPreparations() {
+    this.db.prepare(`UPDATE operation SET state='failed',cancellable=0,error_json=?,updated_at_ms=?
+      WHERE kind=? AND state IN ('queued','running')`).run(JSON.stringify({
+        code: 'FABRIC_PREPARE_INTERRUPTED', message: '原版服务端准备中断，请重新检查已有文件。',
+      }), Date.now(), FABRIC_PREPARE);
   }
 
   reconcileInterruptedJavaProvision() {

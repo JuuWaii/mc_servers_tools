@@ -55,6 +55,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
   const hasStatic = fs.existsSync(staticIndex);
   const authFailures = new Map();
   let coreVersions;
+  let fabricServer;
   let prepareClientPack;
   let packShares;
   async function loadClientPacks() {
@@ -284,6 +285,30 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     }
 
     if (parts[2] === 'instances' && parts[4] === 'core') {
+      if (parts[5] === 'fabric-server') {
+        if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+        const instanceId = parts[3];
+        const action = parts[6];
+        if (!['plan', 'prepare'].includes(action) ||
+            req.url !== '/api/v1/instances/' + instanceId + '/core/fabric-server/' + action) {
+          throw ERRORS.BAD_REQUEST('请使用原版服务端准备入口，不要附加路径或参数。');
+        }
+        const sessionId = session.sessionId;
+        const authorize = () => {
+          const current = authenticate(req);
+          if (current.sessionId !== sessionId) throw ERRORS.FORBIDDEN();
+          requireScope(current, 'operate');
+          requireInstanceAccess(current, instanceId);
+        };
+        authorize();
+        const body = await readJson(req, 1024, true);
+        if (!fabricServer) {
+          const { createFabricServer } = await import('../sources/fabric-server.mjs');
+          fabricServer ??= createFabricServer({ services, dataDir: config.dataDir });
+        }
+        const response = await fabricServer({ instanceId, action, sessionId, authorize, body });
+        return sendJson(res, action === 'plan' ? 200 : 202, response, requestId);
+      }
       const handled = await dispatchModule('sources', {
         req,
         res,
@@ -1559,6 +1584,8 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       files: true,
       backups: config.backupsEnabled,
       fabricAudit: true,
+      ...(services.instances?.db && services.operations?.transfers && services.coreReceipts?.getActive && services.instanceLocks?.withLock
+        ? { fabricServerPrepare: true } : {}),
       componentUpdates: true,
       ...(typeof services.operations?.transfers?.packCacheStatus === 'function' ? { packReuse: true } : {}),
       components: { list: true, install: true, lifecycle: true, upgrade: true, remove: true,

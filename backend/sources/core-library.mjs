@@ -73,7 +73,7 @@ function expectedHashes(artifact) {
   ).sort(([a], [b]) => a.localeCompare(b)));
 }
 
-function cacheKey(artifact) {
+export function cacheKey(artifact) {
   const hashes = expectedHashes(artifact);
   if (!SOURCES.has(artifact?.source) || Object.keys(hashes).length === 0) return null;
   return createHash('sha256').update(JSON.stringify([artifact.source, artifact.url, artifact.size ?? null, hashes])).digest('hex');

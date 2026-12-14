@@ -509,7 +509,7 @@ async function metadataAttempt(url, options, maxBytes, headerMs, owner, expiresA
   }
 }
 
-async function metadataGet(url, {
+export async function metadataGet(url, {
   allowedHosts, maxBytes, timeoutMs = DEFAULT_TIMEOUT_MS, headers = {}, signal, resolver, requestImpl,
   retryMetadata = true, method = "GET", body,
 }) {

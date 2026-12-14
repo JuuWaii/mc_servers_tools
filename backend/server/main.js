@@ -213,6 +213,7 @@ async function main() {
   marketplaceAttempts.reconcileInterrupted();
   operations.reconcileInterruptedMigrations();
   operations.reconcileInterruptedLoaderInstalls();
+  operations.reconcileInterruptedFabricPreparations();
   operations.reconcileInterruptedJavaProvision();
   operations.reconcileInterruptedLibraryDownloads();
   await recoverClones(db, config.dataDir);
