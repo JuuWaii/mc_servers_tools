@@ -495,7 +495,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var glanceRefresh: Timer?
     private var glanceRequest: UUID?
     private var consoleFrame: NSRect?
-    private var awaitingFirstWindow = false
+    private var awaitingWindow = false
     private var openingFrom: LaunchView?
     private var glanceSmokePending = false
     private var observedGlance = false
@@ -550,6 +550,58 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         scheduleGlance()
     }
 
+    // This command is deliberately separate from close/minimize, which keep
+    // the page (including unsaved fields) alive. The launch preference stays put.
+    @objc func foldIntoMenu(_ sender: NSMenuItem) {
+        guard supportsGlance, let window else { return }
+        if glanceView != nil {
+            leaveWindowForMenu()
+            return
+        }
+        let lifetime = pageLifetime
+        let alert = NSAlert()
+        alert.messageText = "收起到菜单栏？"
+        alert.informativeText = "控制台页面将关闭，未保存的编辑会丢失。服务器和后台下载会继续运行。\n\n点菜单栏里的方屿图标或程序坞图标可以重新打开控制台。要保留页面，请取消并最小化窗口。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "收起到菜单栏")
+        alert.beginSheetModal(for: window) { [weak self, weak window] answer in
+            guard answer == .alertSecondButtonReturn else { return }
+            DispatchQueue.main.async {
+                guard let self, let window, window === self.window, self.pageLifetime === lifetime,
+                      lifetime.isCurrent, self.glanceView == nil else { return }
+                self.leaveWindowForMenu()
+            }
+        }
+    }
+
+    private func leaveWindowForMenu() {
+        guard supportsGlance, let window else { return }
+        statusMenu.install(hidden: isSmoke)
+        if glanceView == nil { consoleFrame = window.frame }
+        cancelGlanceRefresh()
+        glanceView?.onConsole = nil
+        glanceView?.onLaunchChoice = nil
+        glanceView = nil
+        invalidatePageOperations()
+        retireWebView()
+        // Keep the verified daemon session for native status reads. A new
+        // console always revalidates and rereads the token before use.
+        window.delegate = nil
+        window.orderOut(nil)
+        window.contentView = nil
+        window.close()
+        self.window = nil
+        awaitingWindow = true
+        emit(["stage": "menu-folded"])
+    }
+
+    private func restoreConsoleFrame(_ window: NSWindow) {
+        if let frame = consoleFrame {
+            window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true)
+            consoleFrame = nil
+        }
+    }
+
     private func cancelGlanceRefresh() {
         glanceRefresh?.invalidate()
         glanceRefresh = nil
@@ -587,7 +639,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         } else {
             statusMenu.uninstall()
             // Removing the only entry point must leave an accessible window.
-            if awaitingFirstWindow { restoreMainWindow(NSApp) }
+            if awaitingWindow { restoreMainWindow(NSApp) }
         }
     }
 
@@ -665,8 +717,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         glanceView = nil
         window.title = "方屿 BlockIsle"
         window.styleMask.insert(.resizable)
-        if let frame = consoleFrame { window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true) }
-        consoleFrame = nil
+        restoreConsoleFrame(window)
         openVerifiedConsole(from: .glance)
     }
 
@@ -1750,11 +1801,15 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(chooseLaunchView(_:)) {
             menuItem.state = LaunchView.current().rawValue == menuItem.tag ? .on : .off
-            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingFirstWindow)
+            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
         }
         if menuItem.action == #selector(toggleStatusMenu(_:)) {
             menuItem.state = statusMenu.installed ? .on : .off
-            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingFirstWindow)
+            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
+        }
+        if menuItem.action == #selector(foldIntoMenu(_:)) {
+            menuItem.title = glanceView == nil ? "收起到菜单栏…" : "收起到菜单栏"
+            return supportsGlance
         }
         if menuItem.action == #selector(toggleGlance(_:)) {
             menuItem.title = glanceView == nil ? "切换到轻量看板…" : "打开控制台"
@@ -2009,7 +2064,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         let choice: LaunchView = isSmoke ? (testMenu ? .menu : smokeGlance ? .glance : .console) : LaunchView.current()
         if local && choice == .menu {
             statusMenu.install(hidden: testMenu)
-            awaitingFirstWindow = true
+            awaitingWindow = true
             emit(["stage": "menu-only-ready", "windowless": window == nil && webView == nil])
             if testMenu {
                 statusMenu.exercise { [weak self] ok in
@@ -2040,6 +2095,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.center()
         self.window = window
         if fromMenu {
+            restoreConsoleFrame(window)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: !isSmoke)
             openVerifiedConsole(from: .menu)
@@ -2062,9 +2118,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func restoreMainWindow(_ app: NSApplication) {
-        if awaitingFirstWindow {
+        if awaitingWindow {
             guard !finished, !quitting, !stopInProgress else { return }
-            awaitingFirstWindow = false
+            awaitingWindow = false
+            // A temporary item should not turn into a permanent preference.
+            if isSmoke || !UserDefaults.standard.bool(forKey: LaunchView.menuVisible) {
+                statusMenu.uninstall()
+            }
             presentWindow(glance: false, fromMenu: true)
             return
         }
@@ -2466,6 +2526,33 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         try require(kitCollision && kitUnchanged, "never overwrite existing kits")
     }
 
+    private var testedMenuFold = false
+
+    private func smokeMenuFold() {
+        guard isSmoke, !testedMenuFold, let web = webView, let owner = verifiedDaemon,
+              supportsGlance, let host = window else { finish(code: 17); return }
+        testedMenuFold = true
+        let launch = LaunchView.current()
+        let lifetime = pageLifetime
+        let frame = host.frame
+        leaveWindowForMenu()
+        guard awaitingWindow, statusMenu.installed, !lifetime.isCurrent, window == nil,
+              webView == nil, !host.isVisible, host.contentView == nil, !supportsGlance,
+              glanceView == nil, glanceRefresh == nil else { finish(code: 17); return }
+        let pause = Double(max(0, min(smokeHoldMs, 60000))) / 1000.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + pause) { [weak web] in
+            guard web == nil, self.awaitingWindow, launch == LaunchView.current(),
+                  owner == self.verifiedDaemon else { self.finish(code: 17); return }
+            self.readGlance { snapshot in
+                guard snapshot != nil else { self.finish(code: 17); return }
+                emit(["stage": "menu-fold-confirmed", "released": true])
+                self.statusMenu.restore?()
+                guard !self.awaitingWindow, self.window?.frame.size == frame.size, self.window?.isVisible == true,
+                      !self.statusMenu.installed else { self.finish(code: 17); return }
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, !quitting else { return }
         let recovered: Bool
@@ -2486,7 +2573,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
         emit(["stage": "webview-didFinish", "url": webView.url?.absoluteString ?? ""])
         guard isSmoke, !recovered || env["MC001_SHELL_SMOKE_GLANCE"] == "1" ||
-              env["MC001_SHELL_SMOKE_START_IN_MENU"] == "1" else { return }
+              env["MC001_SHELL_SMOKE_START_IN_MENU"] == "1" || testedMenuFold else { return }
         if let instance = env["MC001_SHELL_SMOKE_BACKUP_INSTANCE"], UUID(uuidString: instance) != nil,
            let backup = env["MC001_SHELL_SMOKE_BACKUP_ID"], UUID(uuidString: backup) != nil {
             Task { @MainActor in
@@ -2596,7 +2683,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                     let knownTitle = title == "方屿 BlockIsle" ||
                         (self.attachedVersionLabel != nil && title == "MC-001 服务器控制台")
                     let ok = knownTitle && text.contains("实例")
-                    if ok && smokeStopAndQuit { self.stopAndQuit() }
+                    if ok && !self.testedMenuFold && env["MC001_SHELL_SMOKE_FOLD"] == "1" {
+                        DispatchQueue.main.async { self.smokeMenuFold() }
+                    } else if ok && smokeStopAndQuit { self.stopAndQuit() }
                     else { self.finish(code: ok ? 0 : 4) }
                 } else {
                     emit(["stage": "smoke-check", "ok": false, "error": error?.localizedDescription ?? "no result"])
@@ -2830,6 +2919,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.addItem(withTitle: startup.title, action: nil, keyEquivalent: "").submenu = startup
         let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
         glance.target = shell
+        window.addItem(withTitle: "收起到菜单栏…", action: #selector(Shell.foldIntoMenu(_:)), keyEquivalent: "").target = shell
         window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
         window.addItem(.separator())
         window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

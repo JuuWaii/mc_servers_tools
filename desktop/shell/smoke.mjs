@@ -114,6 +114,22 @@ if (menuResult.code !== 0 || index("menu-only-ready") < 0 || !menuEvents[index("
 log(JSON.stringify({ stage: "desktop-menu-start", windowless: true, authenticated: true }));
 safeRemove(menuData, "blockisle-no-window-");
 
+const foldData = fs.mkdtempSync(path.join(os.tmpdir(), "blockisle-fold-"));
+const foldResult = await run(bin, foldData, { MC001_SHELL_SMOKE_FOLD: "1" });
+const fold = stages(foldResult.out);
+const folded = fold.findIndex(row => row.stage === "menu-folded");
+const released = fold.findIndex(row => row.stage === "menu-fold-confirmed" && row.released);
+const restored = fold.findIndex(row => row.stage === "menu-only-returned");
+const authenticated = row => row.stage === "smoke-check" && row.eulaBridge === true;
+if (foldResult.code !== 0 || folded < 0 || released <= folded || restored <= released ||
+    !fold.slice(0, folded).some(authenticated) || !fold.slice(restored).some(authenticated) ||
+    fold.filter(row => row.stage === "daemon-spawn" && row.ok).length !== 1 ||
+    fold.filter(row => row.stage === "webview-load").length !== 2) {
+  fail("fold and reopen failed: " + fold.map(row => row.stage).join(" "));
+}
+log(JSON.stringify({ stage: "desktop-menu-fold", released: true, restored: true }));
+safeRemove(foldData, "blockisle-fold-");
+
 // A2) Only modify our temporary copy. Even a valid environment override must
 // not allow a corrupt or symlinked bundled runtime to spawn a daemon.
 const bundled = path.join(copyApp, "Contents/Resources/runtime/node");
