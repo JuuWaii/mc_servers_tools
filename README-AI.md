@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
 | 原生轻量看板、菜单栏、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
-| 本机换包比较与文件选择 | [只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
+| 本机换包比较与文件选择 | [套件校验](frontend/src/features/client-pack/archive-reader.ts)、[目录选择](frontend/src/features/player-check/folder.ts)、[只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
 | 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[资源库续传](backend/sources/resume-library.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表、续传与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
 | 开服限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |
 | 访客临时看板与邀请 | [入口和专用 Worker](frontend/src/features/watch)、[授权](backend/auth/watch.js)、[HTTP 约定](docs/WATCH_API.md) | [接口测试](backend/tests/watch-http.test.js)、[独立浏览器](tests/ui/watch.mjs) |
@@ -125,6 +125,7 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 ## 玩家套件和迁移就绪
 
 - 玩家套件由 `backend/runtime/client-pack/kit.js` 写入四个固定条目。只打包本次验证过的 `.mrpack` 和静态离线页，使用 `backend/server/kit-checker.js` 检查静态文件。领取码、原始客户端包和套件是三个不同的请求。保留下载前后的权限复核。
+- 本地比较与玩家核对共用 `archive-reader.ts`。只读方屿原始四项 ZIP（8 MiB）或单清单包（4 MiB）。校验结构、CRC 和摘要，不执行包内脚本。目录支持分批拖入和 `webkitdirectory`，最多 4,096 项、1,024 个顶层 JAR。不要保留相对路径、上传文件或把本机文件名与搜索词写进分享摘要。运行 `npm test -- player-check client-pack` 和 `tests/release/offline-player.test.mjs`。
 - 前端在 `frontend/src/api/client-pack.ts` 校验 ZIP 的长度、类型、文件名和 SHA-256。桌面通过独立的 `saveClientKit` 消息进入系统保存窗口，拒绝路径参数和已有文件。使用 `backend/tests/player-kit.test.js`、前端 `client-kit` 与 `ClientPack` 测试，加上 `desktop/shell/backup-save-smoke.mjs` 验证。
 - 试运行先识别 Minecraft 就绪，再检查正常退出。受管迁移还要求进程身份、端口释放、候选树校验及原租约有效。强制停止不能签发证据。修改后运行 `backend/tests/migration-trial-recorded-bridge.test.js`，再串行验证实际迁移与回滚。
 
