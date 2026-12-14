@@ -78,6 +78,23 @@ test('managed trial waits for one clean slow save past the old 3s termination bo
   assert.match(evidence.generation.contentDigest, /^[0-9a-f]{64}$/);
 });
 
+test('a manual trial also waits for a slow Minecraft save without issuing managed evidence', async t => {
+  const s = await prepareTrial({ script: [
+    "trap 'echo interrupted > signal; exit 143' TERM", ready, 'read cmd', '[ "$cmd" = stop ] || exit 2',
+    'sleep 3.4', 'echo complete > saved', 'exit 0',
+  ].join('\n') });
+  t.after(() => cleanup(s));
+  const result = await s.service.trial(s.instance.id, s.mid, {
+    eulaAccepted: true, trustJar: true, holdMs: 50, readyTimeoutMs: 5000,
+  });
+  assert.equal(result.trialState, 'passed');
+  assert.equal(result.trialQuality, 'mc-ready');
+  assert.equal(result.trialPid, null);
+  assert.equal(fs.existsSync(path.join(s.candidateDir, 'signal')), false);
+  assert.equal(fs.readFileSync(path.join(s.candidateDir, 'saved'), 'utf8'), 'complete\n');
+  assert.equal(s.service.readSameProcessEvidence({ migrationId: s.mid }), null);
+});
+
 async function expectFailure(s, reason) {
   let details;
   await assert.rejects(s.run, error => {

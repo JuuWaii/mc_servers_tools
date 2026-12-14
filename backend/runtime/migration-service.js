@@ -286,7 +286,7 @@ export class MigrationService {
       // A ready server may still need to save and convert the candidate world.
       // Give it the normal graceful stop window, without extending startup or
       // retrying a failed trial. Any escalation disqualifies even a zero exit.
-      const gracefulMs = capture && outcome.ok && outcome.readyKind === 'mc-ready' ? stopTimeout() : 3000;
+      const gracefulMs = outcome.ok && outcome.readyKind === 'mc-ready' ? stopTimeout() : 3000;
       const exited = await waitExit(child, gracefulMs);
       if (!exited) {
         if (typeof startText !== 'string' || !startText) {
