@@ -481,7 +481,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
 | GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
-| GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs}`，仅列出未被任务占用的保留断点。 |
+| GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs, availableBytes?}`，仅列出未被任务占用的保留断点。 |
 | POST | `/api/v1/transfers/partials/{id}/plan` | 同上。提交 `{}`，联网核对原发行包，成功返回 `200 {plan}`。 |
 | POST | `/api/v1/transfers/partials/{id}/resume` | 同上。仅提交 `{confirm:true,fingerprint}`，再次核对并创建全局库任务，返回 `202 {operation}`。 |
 | DELETE | `/api/v1/transfers/partials/{id}` | 同上。使用列表中当前版本的标识，无正文和查询参数。清除该断点成功返回 200 和 `{"removed":true}`。 |
@@ -533,7 +533,9 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 只有 `instanceIds` 为 `null`、具备 read、operate、admin 三项权限且后台支持管理断点时，`GET /api/v1/transfers` 才包含 `canManagePartials: true`。字段缺省时不请求断点接口。管理员进入下载中心或主动刷新时按需查询，常规任务轮询不会扫描断点。
 
-每项仅含以下字段，时间均为 Unix 毫秒。列表的 `sampledAtMs` 为本次采样时间。
+列表的 `sampledAtMs` 为本次采样时间。可选的 `availableBytes` 是下载卷当前可用的字节数，已扣除同一后台中该卷上正在分段下载的剩余字节，最低为零。缺失时表示没有可靠估算。只有已通过全局管理员检查的断点列表会返回此值，读取结束时重新核验授权。它会随其他写入变化，不能作为下载或解压成功的保证。
+
+每项仅含以下字段，时间均为 Unix 毫秒。
 
 | 字段 | 含义 |
 | --- | --- |
