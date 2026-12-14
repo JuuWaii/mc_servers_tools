@@ -5,9 +5,9 @@ import { Worker } from 'node:worker_threads';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { BUKKIT_CORES } from './preflight.mjs';
 
-function errors(plugin) {
-  const name = plugin ? '插件' : '模组';
-  const error = (type, message, status) => new ApiError((plugin ? 'PLUGIN' : 'FABRIC') + '_AUDIT_' + type, message, { status });
+function errors(kind) {
+  const name = kind === 'plugin' ? '插件' : '模组';
+  const error = (type, message, status) => new ApiError(kind.toUpperCase() + '_AUDIT_' + type, message, { status });
   return {
     unavailable: () => error('UNAVAILABLE', '暂时无法安全检查' + name + '，请稍后重试。', 503),
     changed: () => error('CHANGED', '实例或' + name + '发生变化，或目录含链接。请确认目录正常、文件不再变动后重试。', 409),
@@ -75,14 +75,14 @@ function plugin(_, instance) {
 }
 
 export function auditPluginInstance(services, dataDir, instanceId, signal) {
-  return auditInstance(services, dataDir, instanceId, signal, { plugins: true, inspect: plugin });
+  return auditInstance(services, dataDir, instanceId, signal, { kind: 'plugin', inspect: plugin });
 }
 
-export async function auditInstance(services, dataDir, instanceId, signal, { plugins, inspect }) {
-  const failure = errors(plugins);
+export async function auditInstance(services, dataDir, instanceId, signal, { kind, inspect }) {
+  const failure = errors(kind);
   try {
     const start = snapshot(services, dataDir, instanceId, inspect, failure);
-    const audit = await scan({ dataDir, instanceId, plugins, versions: start.versions }, signal, failure);
+    const audit = await scan({ dataDir, instanceId, kind, versions: start.versions }, signal, failure);
     if (snapshot(services, dataDir, instanceId, inspect, failure).revision !== start.revision) throw failure.changed();
     return audit;
   } catch (error) {

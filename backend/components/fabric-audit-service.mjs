@@ -34,5 +34,5 @@ function fabric(services, instance) {
 }
 
 export function auditFabricInstance(services, dataDir, instanceId, signal) {
-  return auditInstance(services, dataDir, instanceId, signal, { plugins: false, inspect: fabric });
+  return auditInstance(services, dataDir, instanceId, signal, { kind: 'fabric', inspect: fabric });
 }

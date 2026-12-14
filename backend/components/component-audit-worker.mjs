@@ -1,8 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
-import { auditFabricMetadata } from './fabric-audit.mjs';
-import { inspectFabricJar } from './fabric-audit-jar.mjs';
 import { scanBudget } from './component-audit-jar.mjs';
 
 const MiB = 1024 ** 2;
@@ -25,7 +23,7 @@ function inventory(dataDir, instanceId, scan) {
   const base = realpathSync(dataDir);
   const instances = join(base, 'instances');
   const root = join(instances, instanceId);
-  const folder = join(root, scan.plugins ? 'plugins' : 'mods');
+  const folder = join(root, scan.kind === 'plugin' ? 'plugins' : 'mods');
   const parents = [base, instances, root].map(path => ({ path, info: directory(path) }));
   const before = stat(folder) && directory(folder);
   function verifyRoot() {
@@ -93,21 +91,38 @@ async function inspect(file, verifyRoot, scan) {
   }
 }
 
-async function run({ dataDir, instanceId, versions, plugins }) {
-  const adapter = plugins ? await import('./plugin-audit.mjs') : null;
+async function adapter(kind) {
+  if (kind === 'forge') {
+    const { inspectForgeJar } = await import('./forge-audit-jar.mjs');
+    const { auditForgeMetadata } = await import('./forge-audit.mjs');
+    return { inspectJar: inspectForgeJar, analyze: auditForgeMetadata };
+  }
+  if (kind === 'plugin') {
+    const { inspectPluginJar, auditPluginMetadata } = await import('./plugin-audit.mjs');
+    return { inspectJar: inspectPluginJar, analyze: auditPluginMetadata };
+  }
+  if (kind !== 'fabric') throw new Error();
+  const { inspectFabricJar } = await import('./fabric-audit-jar.mjs');
+  const { auditFabricMetadata } = await import('./fabric-audit.mjs');
+  return { inspectJar: inspectFabricJar, analyze: auditFabricMetadata };
+}
+
+async function run({ dataDir, instanceId, versions, kind }) {
+  const { inspectJar, analyze } = await adapter(kind);
   const scan = { records: [], complete: true, remaining: 2048 * MiB, budget: scanBudget(),
-    plugins, inspectJar: plugins ? adapter.inspectPluginJar : inspectFabricJar };
+    kind, versions, inspectJar };
   const snapshot = inventory(dataDir, instanceId, scan);
   let recognized = 0;
   for (const file of snapshot.files) {
     if (await inspect(file, snapshot.verifyRoot, scan)) recognized++;
     else scan.complete = false;
   }
-  const analyze = plugins ? adapter.auditPluginMetadata : auditFabricMetadata;
   const result = analyze({ records: scan.records, ...versions, complete: scan.complete });
   snapshot.verify();
   const scanned = snapshot.files.length;
-  return { scanned, recognized, skipped: scanned - recognized, ...(!plugins && { nested: scan.records.length - recognized }),
+  return { scanned, recognized, skipped: scanned - recognized,
+    ...(kind === 'fabric' && { nested: scan.records.length - recognized }),
+    ...(kind === 'forge' && { declared: scan.records.length }),
     incomplete: !scan.complete || result.incomplete, issuesTotal: result.issuesTotal, issues: result.issues.slice(0, 100) };
 }
 

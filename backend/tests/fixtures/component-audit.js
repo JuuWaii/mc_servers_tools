@@ -53,8 +53,8 @@ export function zip(files) {
 }
 
 export async function fixture(t, core = 'fabric', otherCore = core) {
-  const fabric = core === 'fabric';
-  const endpoint = fabric ? 'fabric-audit' : 'plugin-audit';
+  const forge = ['forge', 'neoforge'].includes(core);
+  const endpoint = forge ? 'forge-audit' : core === 'fabric' ? 'fabric-audit' : 'plugin-audit';
   const dataDir = mkdtempSync(join(tmpdir(), 'audit-fixture-'));
   const config = loadConfig({ MC001_DATA_DIR: dataDir });
   const db = openDatabase(config.dbFile, fileURLToPath(new URL('../../db/migrations/', import.meta.url)));
@@ -66,7 +66,7 @@ export async function fixture(t, core = 'fabric', otherCore = core) {
   const a = create('PRIVATE-A', core);
   const b = create('PRIVATE-B', otherCore);
   const vanilla = create('PRIVATE-V', 'vanilla');
-  const directory = id => join(instances.get(id).rootDir, fabric ? 'mods' : 'plugins');
+  const directory = id => join(instances.get(id).rootDir, endpoint === 'plugin-audit' ? 'plugins' : 'mods');
   const put = (name, data, id = a) => writeFileSync(join(directory(id), name), data);
   const admin = randomBytes(32).toString('hex');
   const tokenStore = new SessionStore({ db, staticToken: admin });

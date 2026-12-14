@@ -1,6 +1,7 @@
 // Worker only. Read one root descriptor, never plugin classes, settings or
 // bundled libraries. Only validated plugin names survive the YAML parse.
 import { isMap, isScalar, isSeq, Lexer, parseDocument } from 'yaml';
+import { cycles } from './component-audit-cycles.mjs';
 import { charge, check, inspectArchive } from './component-audit-jar.mjs';
 
 const paper = 'paper-plugin.yml';
@@ -89,33 +90,6 @@ export async function inspectPluginJar(fd, size, scan) {
     scan.records.push(describe(parse(await read(entry), scan.budget), entry.fileName === paper));
     return true;
   });
-}
-
-// A vertex lies on a load-order cycle iff its strongly connected component
-// has more than one member. Depth is bounded by the 512-JAR inventory.
-function cycles(graph, report) {
-  const order = new Map(), low = new Map(), stack = [], pending = new Set();
-  function visit(name) {
-    low.set(name, order.size);
-    order.set(name, order.size);
-    stack.push(name);
-    pending.add(name);
-    for (const next of graph.get(name) ?? []) {
-      if (!order.has(next)) {
-        visit(next);
-        low.set(name, Math.min(low.get(name), low.get(next)));
-      } else if (pending.has(next)) low.set(name, Math.min(low.get(name), order.get(next)));
-    }
-    if (low.get(name) !== order.get(name)) return;
-    const cyclic = stack.at(-1) !== name;
-    let member;
-    do {
-      member = stack.pop();
-      pending.delete(member);
-      if (cyclic) report(member);
-    } while (member !== name);
-  }
-  for (const name of graph.keys()) if (!order.has(name)) visit(name);
 }
 
 export function auditPluginMetadata({ records, folia, complete }) {

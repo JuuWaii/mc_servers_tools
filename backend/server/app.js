@@ -448,19 +448,21 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           return;
         } finally { res.off('close', disconnect); }
       }
-      if (parts.length === 6 && ['fabric-audit', 'plugin-audit'].includes(parts[5])) {
+      if (parts.length === 6 && ['fabric-audit', 'plugin-audit', 'forge-audit'].includes(parts[5])) {
         if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
         const instanceId = parts[3];
-        const plugins = parts[5] === 'plugin-audit';
+        const check = parts[5];
         requireScope(session, 'operate');
         requireInstanceAccess(session, instanceId);
-        if (url.search || (plugins && req.url !== '/api/v1/instances/' + instanceId + '/components/plugin-audit') ||
-            Object.keys(await readJson(req, 1024, plugins)).length) {
-          throw ERRORS.BAD_REQUEST((plugins ? '插件' : '模组') + '检查只接受空对象，不能指定文件或路径。');
-        }
-        const inspect = plugins
-          ? (await import('../components/component-audit-service.mjs')).auditPluginInstance
-          : (await import('../components/fabric-audit-service.mjs')).auditFabricInstance;
+        const invalid = () => ERRORS.BAD_REQUEST((check === 'plugin-audit' ? '插件' : '模组') + '检查只接受空对象，不能指定文件或路径。');
+        const canonical = '/api/v1/instances/' + instanceId + '/components/' + check;
+        if (url.search || (check !== 'fabric-audit' && req.url !== canonical)) throw invalid();
+        const body = check === 'forge-audit' ? await readGuestJson(req, 1024) : await readJson(req, 1024, check === 'plugin-audit');
+        if (Object.keys(body).length) throw invalid();
+        let inspect;
+        if (check === 'forge-audit') inspect = (await import('../components/forge-audit-service.mjs')).auditForgeInstance;
+        else if (check === 'plugin-audit') inspect = (await import('../components/component-audit-service.mjs')).auditPluginInstance;
+        else inspect = (await import('../components/fabric-audit-service.mjs')).auditFabricInstance;
         if (res.destroyed) return;
         authorizeComponent();
         const abort = new AbortController();
@@ -1705,6 +1707,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       files: true,
       backups: config.backupsEnabled,
       fabricAudit: true,
+      forgeAudit: true,
       pluginAudit: true,
       ...(services.instances?.db && services.operations?.transfers && services.coreReceipts?.getActive && services.instanceLocks?.withLock
         ? { fabricServerPrepare: true } : {}),
