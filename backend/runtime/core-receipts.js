@@ -88,7 +88,7 @@ export class CoreReceiptStore {
     }
     const loader = input.artifactPathRelative === MANAGED_LOADER_MANIFEST;
     const spec = loader && managedLoaderSpec(source, input.gameVersion, input.loaderVersion ?? null);
-    if (loader && (!spec || input.artifactSourceUrl !== spec.installerUrl || input.artifactSha1 != null)) {
+    if (loader && (!spec || input.loaderVersion !== spec.build || input.artifactSourceUrl !== spec.installerUrl || input.artifactSha1 != null)) {
       throw fail('CORE_RECEIPT_PROVENANCE_UNTRUSTED', 'loader 安装凭证不匹配已验证的官方构建');
     }
     return { sha256: sha, spec };

@@ -19,7 +19,7 @@ import { classifyMigrationTrialStdout } from './migration-service.js';
 import { classifyMigrationIntegrity } from './migration-integrity.js';
 import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
 import { spawnHotBackupWatchdog } from './hot-backup-watchdog.js';
-import { MANAGED_LOADER_MANIFEST, validCoreReceiptPath } from './managed-loader-spec.js';
+import { MANAGED_LOADER_MANIFEST, installedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
 import { assertManagedLoaderJava, recheckManagedLoaderLaunch, verifyManagedLoaderLaunch } from './managed-loader-launch.js';
 import {
   beginGenerationSpawn, cancelGenerationSpawn, generationLaunchCandidate, hasUnresolvedGenerationLaunch, markGenerationReady,
@@ -213,6 +213,8 @@ function pinSameReceipt(receipts, instance, pinned) {
     || current.artifactSize !== pinned.receipt.artifactSize
     || current.provider !== pinned.receipt.provider
     || current.gameVersion !== pinned.receipt.gameVersion
+    || (pinned.loader && (current.artifactSourceUrl !== pinned.receipt.artifactSourceUrl ||
+      !installedLoaderSpec(instance, current)))
     || current.artifactPathRelative !== pinned.receipt.artifactPathRelative) {
     throw ERRORS.CONFLICT('核心凭证在启动过程中发生变化，拒绝启动', {
       code: 'CORE_RECEIPT_PAIR_INCONSISTENT', reason: 'receipt-changed-during-start',
@@ -908,14 +910,6 @@ export class ProcessManager {
           reason: generationGate.reason, phase: generationGate.phase ?? null, db: generationGate.db ?? null,
         });
       }
-      if (verified.loader) {
-        const selected = this.bindings.activeForInstance(instanceId);
-        if (!selected || selected.id !== bindingId || selected.resolvedAbsPath !== binding.resolvedAbsPath) {
-          throw ERRORS.CONFLICT('Java binding 在启动过程中发生变化，拒绝启动', { code: 'JAVA_BINDING_CHANGED' });
-        }
-        assertManagedLoaderJava(this.db, selected, verified.loader.javaMajor);
-        pinSameReceipt(this.coreReceipts, instance, verified);
-      }
     } catch (error) {
       releaseInstanceLock(this.db, instanceId, { pid: process.pid });
       throw error;
@@ -934,6 +928,16 @@ export class ProcessManager {
       }
       effective = readEffectiveLaunchConfig(instance);
       assertNativeJavaBinding(currentBinding);
+      if (verified.loader) {
+        // The final port probe awaits the kernel. Pin the live instance,
+        // launcher tree and Java again after that last asynchronous boundary.
+        const current = this.instances.get(instanceId);
+        if (!current || current.deletedAtMs != null || current.rootDir !== instance.rootDir || current.port !== instance.port) {
+          throw ERRORS.CONFLICT('实例启动范围在校验期间发生变化', { code: 'CORE_RECEIPT_PAIR_INCONSISTENT' });
+        }
+        assertManagedLoaderJava(this.db, currentBinding, verified.loader.javaMajor);
+        pinSameReceipt(this.coreReceipts, current, verified);
+      }
       heap = this.memory.reserve(instance, currentBinding, { creditCurrentRss: false });
       countdown?.beforeStart(ownerToken);
     } catch (error) {

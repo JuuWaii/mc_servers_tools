@@ -312,18 +312,22 @@ test('Fabric uses the installed loader URL and revalidates the active receipt an
   await assert.rejects(buildClientPack(ctx), /CORE/);
 });
 
-for (const core of ['forge', 'neoforge']) {
-  test(core + ' managed receipt identifies exact installer with no guessed latest version', async t => {
+for (const [core, gameVersion] of [['forge', '26.3'], ['neoforge', '26.3'], ['forge', '1.20.1'], ['neoforge', '1.21.1']]) {
+  test(core + ' ' + gameVersion + ' managed receipt identifies exact installer with no guessed latest version', async t => {
     const ctx = await setup(t, core);
-    ctx.instance.mcVersion = '26.3';
+    ctx.instance.mcVersion = gameVersion;
     ctx.instance.loaderVersion = null;
-    const spec = managedLoaderSpec(core, '26.3');
+    const spec = managedLoaderSpec(core, gameVersion);
     const manifest = path.join(ctx.root, MANAGED_LOADER_MANIFEST);
     await mkdir(path.dirname(manifest), { recursive: true });
     await writeFile(manifest, '{}');
-    ctx.receipt = { instanceCore: core, gameVersion: '26.3', artifactSize: 2, artifactSha256: hash('{}'),
+    ctx.receipt = { instanceCore: core, gameVersion, artifactSize: 2, artifactSha256: hash('{}'),
       artifactPathRelative: MANAGED_LOADER_MANIFEST, artifactSourceUrl: spec.installerUrl };
     assert.equal((await buildClientPack(ctx)).preview.dependencies[core], spec.build);
+    ctx.instance.loaderVersion = 'latest';
+    await assert.rejects(buildClientPack(ctx), /LOADER/);
+    ctx.instance.loaderVersion = spec.build;
+    assert.deepEqual((await buildClientPack(ctx)).preview.dependencies, { minecraft: gameVersion, [core]: spec.build });
     ctx.receipt.artifactSourceUrl += '?token=secret';
     await assert.rejects(buildClientPack(ctx), /LOADER/);
   });

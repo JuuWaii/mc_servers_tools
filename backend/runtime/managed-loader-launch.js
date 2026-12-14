@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ERRORS } from '../core/errors.js';
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
-import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from './managed-loader-spec.js';
+import { MANAGED_LOADER_MANIFEST, installedLoaderSpec, managedLoaderSpec } from './managed-loader-spec.js';
 
 const MANIFEST_BYTES = 256 * 1024;
 const MAX_FILES = 1500;
@@ -61,12 +61,12 @@ function readManifest(bytes, receipt) {
       || typeof value.loaderVersion !== 'string' || value.schemaVersion !== 1
       || value.source !== receipt.provider || value.gameVersion !== receipt.gameVersion) throw fail('MANIFEST_SCHEMA');
   const spec = managedLoaderSpec(value.source, value.gameVersion, value.loaderVersion);
-  if (!spec || value.argsFile !== spec.argsFile || value.javaMajor !== spec.javaMajor
+  if (!spec || value.loaderVersion !== spec.build || value.argsFile !== spec.argsFile || value.javaMajor !== spec.javaMajor
       || !Array.isArray(value.files) || value.files.length === 0 || value.files.length > MAX_FILES) throw fail('MANIFEST_VERSION');
   const files = new Map();
   let previous = '';
   for (const item of value.files) {
-    if (!keysMatch(item, 'path,sha256,size') || (!safeLibrary(item.path) && item.path !== spec.shim?.path)
+    if (!keysMatch(item, 'path,sha256,size') || (!safeLibrary(item.path) && !(spec.shim && item.path === spec.shim.path))
         || item.path <= previous || !SHA256.test(item.sha256) || !Number.isSafeInteger(item.size) || item.size < 0) throw fail('MANIFEST_FILES');
     files.set(item.path, item);
     previous = item.path;
@@ -74,6 +74,58 @@ function readManifest(bytes, receipt) {
   if (files.get(spec.argsFile)?.sha256 !== spec.argsSha256
       || (spec.shim && files.get(spec.shim.path)?.sha256 !== spec.shim.sha256)) throw fail('UPSTREAM_LAUNCHER_MISMATCH');
   return { spec, files };
+}
+
+function modLauncherArguments(root, spec, files, fields) {
+  // The exact upstream file was pinned before parsing. Extract just the two
+  // ordered lists of library paths. No argument file or script reaches Java.
+  const forge = spec.source === 'forge';
+  const modules = fields[1].split(':');
+  const flags = [
+    '--add-modules', 'ALL-MODULE-PATH',
+    '--add-opens', 'java.base/java.util.jar=cpw.mods.securejarhandler',
+    '--add-opens', 'java.base/java.lang.invoke=cpw.mods.securejarhandler',
+    '--add-exports', 'java.base/sun.security.util=cpw.mods.securejarhandler',
+    '--add-exports', 'jdk.naming.dns/com.sun.jndi.dns=java.naming',
+    PREFER_IPV6, '-DignoreList=' + modules.map(file => path.basename(file)).join(','),
+    ...(forge ? [] : ['-Dfml.pluginLayerLibraries=', '-Dfml.gameLayerLibraries=']),
+  ];
+  const mapping = forge ? '20230612.114412' : '20240808.144430';
+  const main = [
+    'cpw.mods.bootstraplauncher.BootstrapLauncher', '--launchTarget', 'forgeserver',
+    ...(forge ? ['--fml.forgeVersion', spec.build, '--fml.mcVersion', spec.gameVersion,
+      '--fml.forgeGroup', 'net.minecraftforge', '--fml.mcpVersion', mapping]
+      : ['--fml.neoForgeVersion', spec.build, '--fml.fmlVersion', '4.0.45',
+        '--fml.mcVersion', spec.gameVersion, '--fml.neoFormVersion', mapping]),
+  ];
+  const legacy = '-DlegacyClassPath=';
+  const classPath = fields[flags.length + 3];
+  const prefix = ['-p', fields[1], ...flags, '-DlibraryDirectory=libraries'];
+  if (fields.length !== prefix.length + 1 + main.length || !classPath?.startsWith(legacy) ||
+      prefix.some((value, i) => fields[i] !== value) ||
+      main.some((value, i) => fields[prefix.length + 1 + i] !== value)) throw fail('ARGFILE_LAYOUT');
+  const entries = classPath.slice(legacy.length).split(':');
+
+  // FML resolves these additional artifacts by Maven coordinate under
+  // libraryDirectory, even though they are not listed on the module path.
+  const release = forge ? spec.gameVersion + '-' + spec.build : spec.build;
+  const base = path.dirname(spec.argsFile) + '/' + spec.source + '-' + release;
+  const mc = spec.gameVersion + '-' + mapping;
+  const implicit = [base + '-server.jar', base + '-universal.jar',
+    'libraries/net/minecraft/server/' + mc + '/server-' + mc + '-extra.jar'];
+  if (forge) {
+    for (const id of ['fmlcore', 'javafmllanguage', 'lowcodelanguage', 'mclanguage']) {
+      implicit.push('libraries/net/minecraftforge/' + id + '/' + release + '/' + id + '-' + release + '.jar');
+    }
+  }
+  if (root.includes(path.delimiter) || /[\x00-\x1f\x7f]/.test(root) ||
+      ![...modules, ...entries, ...implicit].every(file =>
+        safeLibrary(file) && file.endsWith('.jar') && files.get(file)?.size > 0)) throw fail('CLASSPATH_UNVERIFIED');
+  const absolute = files => files.map(file => path.join(root, file)).join(path.delimiter);
+  // Keep the instance as cwd for worlds, mods and EULA. The explicit JVM
+  // classpath also prevents an implicit "." lookup in that writable folder.
+  return ['-p', absolute(modules), ...flags, '-DlibraryDirectory=' + path.join(root, 'libraries'),
+    legacy + absolute(entries), '-classpath', path.join(root, modules[0]), ...main, 'nogui'];
 }
 
 function buildArguments(root, spec, files) {
@@ -84,6 +136,7 @@ function buildArguments(root, spec, files) {
   const argsFile = files.get(spec.argsFile);
   const bytes = readPinnedFile(path.join(root, spec.argsFile), argsFile.size, spec.argsSha256, 16 * 1024);
   const fields = bytes.toString('utf8').trim().split(/\s+/);
+  if (spec.bootstrap === 'modlauncher') return modLauncherArguments(root, spec, files, fields);
   if (fields.length !== 15 || fields[6] !== '-classpath') throw fail('ARGFILE_LAYOUT');
   const entries = fields[7].split(':');
   if (root.includes(path.delimiter) || !entries.every(entry => safeLibrary(entry) && files.has(entry) && entry.endsWith('.jar'))) {
@@ -114,7 +167,7 @@ export async function verifyManagedLoaderLaunch(instance, receipt) {
     if (fs.realpathSync(manifestRoot) !== manifestRoot) throw fail('ROOT_UNSAFE');
     const bytes = readPinnedFile(manifest, receipt.artifactSize, receipt.artifactSha256, MANIFEST_BYTES);
     const { spec, files } = readManifest(bytes, receipt);
-    if (instance.loader !== spec.source || instance.loaderVersion !== spec.build) throw fail('INSTANCE_LOADER_CHANGED');
+    if (installedLoaderSpec(instance, receipt) !== spec) throw fail('INSTANCE_LOADER_CHANGED');
     const manifestTree = await inspectTree(manifestRoot);
     const trees = [manifestTree];
     let shim = null;

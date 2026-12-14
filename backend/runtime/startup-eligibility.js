@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { classifyMigrationIntegrity } from './migration-integrity.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
 import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
-import { MANAGED_LOADER_MANIFEST, managedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
+import { MANAGED_LOADER_MANIFEST, installedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { javaRebindIssue } from './java.js';
@@ -100,18 +100,22 @@ export async function buildStartupEligibility({ db, instances, bindings, coreRec
 
   const receipt = coreReceipts?.getActive?.(instanceId) ?? null;
   let receiptOk = false;
+  let loaderSpec = null;
   if (receipt) {
     receiptOk = SOURCE_TO_CORE[receipt.provider] === instance.core
       && receipt.gameVersion === instance.mcVersion
       && validCoreReceiptPath(receipt.provider, receipt.artifactPathRelative)
       && /^[0-9a-f]{64}$/i.test(receipt.artifactSha256)
       && Number.isInteger(receipt.artifactSize) && receipt.artifactSize > 0;
+    if (receiptOk && receipt.artifactPathRelative === MANAGED_LOADER_MANIFEST) {
+      loaderSpec = installedLoaderSpec(instance, receipt);
+      receiptOk = Boolean(loaderSpec);
+    }
   }
   checks.push(check('CORE_RECEIPT_PRESENT', receiptOk, receiptOk ? null : (receipt ? 'CORE_RECEIPT_PAIR_INCONSISTENT' : 'CORE_RECEIPT_REQUIRED')));
-  if (receiptOk && receipt.artifactPathRelative === MANAGED_LOADER_MANIFEST) {
-    const spec = managedLoaderSpec(receipt.provider, instance.mcVersion, instance.loaderVersion ?? null);
+  if (loaderSpec) {
     const javaMajor = binding ? db.prepare("SELECT major FROM runtime_java WHERE id=? AND state='active' AND verified_at_ms>0").get(binding.runtimeId)?.major : null;
-    const matches = !!spec && javaMajor === spec.javaMajor;
+    const matches = javaMajor === loaderSpec.javaMajor;
     checks.push(check('JAVA_LOADER_COMPATIBLE', matches, matches ? null : 'JAVA_VERSION_MAJOR_MISMATCH'));
   }
 

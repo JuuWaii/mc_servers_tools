@@ -128,7 +128,7 @@ function loaderFor(instance, receipt) {
       version = match[2];
     } else {
       const spec = managedLoaderSpec(core, mcVersion, version ?? undefined);
-      check(spec && spec.installerUrl === receipt.artifactSourceUrl, 'LOADER');
+      check(spec && (version == null || version === spec.build) && spec.installerUrl === receipt.artifactSourceUrl, 'LOADER');
       version = spec.build;
     }
   }
