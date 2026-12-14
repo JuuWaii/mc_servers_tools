@@ -1,21 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { checkClientPack, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
+import { checkClientPack, saveClientKit, saveClientPack, type ClientPlan, type ClientSaveStage } from "../../api/client-pack";
 import type { ApiClient } from "../../api/client";
 import { deferredPanel } from "../../app/deferredPanel";
 import type { InstanceDetail } from "../../api/types";
+import { IconArchive } from "../../components/icons";
 import { formatBytes } from "../../components/primitives";
 import { PackComparison } from "./PackComparison";
 import "./client-pack.css";
 
 const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
-type Props = { instance: InstanceDetail; shareApi?: ApiClient };
+type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
   fabric: "Fabric 文件声明仅限服务端",
   pack: "原包标注不支持客户端",
 };
-type Action = "download" | "check" | "copy";
+type Action = "download" | "kit" | "check" | "copy";
 type Stage = ClientSaveStage | "checking" | "copying";
 type Task = { controller: AbortController; stage: Stage };
 
@@ -46,7 +47,7 @@ function guide(version: string, plan?: ClientPlan) {
     "仅含版本和公开模组清单。若整合包需要专用配置，请联系作者。"].join("\n");
 }
 
-function Progress({ stage, cancel, plain }: { stage: Stage; cancel: () => void; plain: boolean }) {
+function Progress({ stage, cancel, plain, kit }: { stage: Stage; kit: boolean; cancel: () => void; plain: boolean }) {
   const [slow, setSlow] = useState(false);
   const cancellable = stage === "checking" || stage === "receiving" || stage === "verifying";
   useEffect(() => {
@@ -60,7 +61,7 @@ function Progress({ stage, cancel, plain }: { stage: Stage; cancel: () => void; 
     : stage === "receiving" ? "服务端会重新核验文件，校验通过后交给浏览器下载。" : "";
   return <div className="client-pack__feedback">
     <div aria-live="polite">
-      <strong>{stages[stage]}…</strong>
+      <strong>{kit ? stages[stage].replace("客户端包", "玩家套件") : stages[stage]}…</strong>
       {hint && <p>{hint}</p>}
       {slow && <p>仍在等待响应，尚未保存文件。可以继续等待，或中止后检查网络再试。</p>}
     </div>
@@ -90,12 +91,12 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
   </details>;
 }
 
-export function ClientPack({ instance, shareApi }: Props) {
+export function ClientPack({ instance, shareApi, kit }: Props) {
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key} instance={instance} shareApi={shareApi} />;
+  return <ClientTools key={key} instance={instance} shareApi={shareApi} kit={kit} />;
 }
 
-function ClientTools({ instance, shareApi }: Props) {
+function ClientTools({ instance, shareApi, kit }: Props) {
   const [sharing, setSharing] = useState<ApiClient>();
   useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
@@ -105,6 +106,7 @@ function ClientTools({ instance, shareApi }: Props) {
   const [error, setError] = useState<{ message: string; action: Action; stage: Stage }>();
   const active = useRef<Task | null>(null);
   const checkButton = useRef<HTMLButtonElement>(null);
+  const kitButton = useRef<HTMLButtonElement>(null);
   const downloadButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => () => {
     const task = active.current;
@@ -121,7 +123,7 @@ function ClientTools({ instance, shareApi }: Props) {
     setBusy(undefined);
     setStage(undefined);
     setNotice("已中止，未保存文件。可以重新核对或下载。");
-    const target = busy === "check" ? checkButton.current : downloadButton.current;
+    const target = busy === "check" ? checkButton.current : busy === "kit" ? kitButton.current : downloadButton.current;
     requestAnimationFrame(() => { if (document.activeElement === document.body) target?.focus(); });
   }
 
@@ -158,8 +160,9 @@ function ClientTools({ instance, shareApi }: Props) {
         if (signal.aborted) return;
         setPlan(checked);
       }
-      if (action === "download") {
-        const result = await saveClientPack(instance, signal, checked?.versionId, advance);
+      if (action === "download" || action === "kit") {
+        const save = action === "kit" ? saveClientKit : saveClientPack;
+        const result = await save(instance, signal, checked?.versionId, advance);
         if (!signal.aborted) setNotice(result);
       }
     } catch (err) {
@@ -197,17 +200,25 @@ function ClientTools({ instance, shareApi }: Props) {
     <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。{" "}
       <a href="/app/#check-pack" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">在浏览器核对模组或保存离线版</a>
     </p>
+    {kit && <div className="client-pack__kit">
+      <IconArchive size={20} />
+      <p id="player-kit-note"><strong>发给初次加入的玩家</strong>
+        <span>把客户端包、安装说明、离线核对工具和校验值一起保存为 ZIP。解压后只导入 .mrpack。</span></p>
+      <button ref={kitButton} type="button" disabled={!!busy} aria-describedby="player-kit-note" onClick={() => run("kit")}>
+        导出玩家套件
+      </button>
+    </div>}
     {shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
       planLabel={plan ? summary(plan) : undefined} onPlan={setPlan} onClose={() => setSharing(undefined)} />}
-    {stage && <Progress stage={stage} plain={plain} cancel={cancel} />}
+    {stage && <Progress stage={stage} kit={busy === "kit"} plain={plain} cancel={cancel} />}
     {error && <div className="client-pack__feedback">
       <div>
-        <strong>{({ checking: "清单核对未完成", receiving: "未收到完整客户端包", verifying: "文件校验未通过",
+        <strong>{({ checking: "清单核对未完成", receiving: error.action === "kit" ? "未收到完整玩家套件" : "未收到完整客户端包", verifying: "文件校验未通过",
           native: "未确认保存成功", copying: "未能复制" })[error.stage]}</strong>
         <p role="alert">{error.message}</p>
       </div>
       <button type="button" onClick={() => run(error.action)}>
-        {error.action === "check" ? "重试核对" : error.action === "copy" ? "重试复制" : "重试下载"}
+        {error.action === "check" ? "重试核对" : error.action === "copy" ? "重试复制" : error.action === "kit" ? "重试导出套件" : "重试下载"}
       </button>
     </div>}
     {notice && <p role="status">{notice}</p>}

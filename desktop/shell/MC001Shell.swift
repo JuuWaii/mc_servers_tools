@@ -44,7 +44,7 @@ func emit(_ dict: [String: Any]) {
 private struct ArchiveExport {
     enum Kind {
         case world(UUID)
-        case client(String?)
+        case client(String?, kit: Bool)
     }
     let instanceId: UUID
     let kind: Kind
@@ -58,11 +58,11 @@ private struct ArchiveExport {
             guard Set(ids.keys) == ["instanceId", "backupId"], let backup = ids["backupId"],
                   let identifier = UUID(uuidString: backup) else { return nil }
             kind = .world(identifier)
-        case "saveClientPack":
+        case "saveClientPack", "saveClientKit":
             guard Set(ids.keys).isSubset(of: ["instanceId", "versionId"]) else { return nil }
             let version = ids["versionId"]
             if let version, !Self.isDigest(version) { return nil }
-            kind = .client(version)
+            kind = .client(version, kit: action == "saveClientKit")
         default: return nil
         }
     }
@@ -71,24 +71,25 @@ private struct ArchiveExport {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
     var isClient: Bool { if case .client = kind { return true }; return false }
+    var isKit: Bool { if case .client(_, true) = kind { return true }; return false }
     var instance: String { instanceId.uuidString.lowercased() }
     var filename: String {
         switch kind {
         case .world(let id): return "mc001-backup-\(id.uuidString.lowercased()).tar.gz"
-        case .client: return "blockisle-\(instance).mrpack"
+        case .client: return isKit ? "blockisle-kit-\(instance).zip" : "blockisle-\(instance).mrpack"
         }
     }
     var endpoint: String {
         let root = "/api/v1/instances/\(instance)"
         switch kind {
         case .world(let id): return "\(root)/backups/\(id.uuidString.lowercased())/download"
-        case .client: return "\(root)/client-pack/download"
+        case .client: return isKit ? "\(root)/client-pack/kit" : "\(root)/client-pack/download"
         }
     }
     var mimeType: String { isClient ? "application/zip" : "application/gzip" }
-    var maxBytes: Int64 { isClient ? 4 * 1024 * 1024 : 2_147_483_648 }
+    var maxBytes: Int64 { isClient ? (isKit ? 8 : 4) * 1024 * 1024 : 2_147_483_648 }
     var etag: String? {
-        if case .client(let version?) = kind { return "\"\(version)\"" }
+        if case .client(let version?, _) = kind { return "\"\(version)\"" }
         return nil
     }
 
@@ -101,7 +102,12 @@ private struct ArchiveExport {
             throw ExportError.invalidResponse
         }
         guard isClient else { return nil }
-        if let etag, response.value(forHTTPHeaderField: "ETag") != etag { throw ExportError.changed }
+        let receivedTag = response.value(forHTTPHeaderField: "ETag")
+        if let etag, receivedTag != etag { throw ExportError.changed }
+        if isKit {
+            guard let receivedTag, receivedTag.first == "\"", receivedTag.last == "\"",
+                  Self.isDigest(String(receivedTag.dropFirst().dropLast())) else { throw ExportError.invalidResponse }
+        }
         guard (30...maxBytes).contains(response.expectedContentLength),
               let digest = response.value(forHTTPHeaderField: "X-BlockIsle-SHA256"), Self.isDigest(digest) else {
             throw ExportError.invalidResponse
@@ -1406,7 +1412,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             replyHandler(true, nil)
             return
         }
-        if message.name == "saveBackupArchive" || message.name == "saveClientPack" {
+        if ["saveBackupArchive", "saveClientPack", "saveClientKit"].contains(message.name) {
             guard let archive = ArchiveExport(action: message.name, body: message.body) else {
                 respond("error", reason: "FORBIDDEN")
                 return
@@ -1537,14 +1543,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         let panel = NSSavePanel()
         let validator = ExportPanelDelegate()
         panel.delegate = validator
-        panel.title = archive.isClient ? "导出玩家客户端" : "保存世界备份"
-        panel.prompt = archive.isClient ? "保存客户端包" : "保存备份"
-        panel.allowedContentTypes = archive.isClient ? [UTType(filenameExtension: "mrpack") ?? .data] : [.gzip]
         panel.allowsOtherFileTypes = false
-        if case .client(let version) = archive.kind {
-            // Suggestions are safe to forward to players, even before renaming the file.
-            panel.nameFieldStringValue = version.map { "BlockIsle-client-\($0.prefix(12)).mrpack" } ?? "BlockIsle-client.mrpack"
-        } else {
+        switch archive.kind {
+        case .client(let version, let kit):
+            panel.title = kit ? "导出玩家套件" : "导出玩家客户端"
+            panel.prompt = kit ? "保存套件" : "保存客户端包"
+            panel.allowedContentTypes = kit ? [.zip] : [UTType(filenameExtension: "mrpack") ?? .data]
+            // The sheet suggests a public version prefix, never an internal ID.
+            let name = kit ? "BlockIsle-kit" : "BlockIsle-client"
+            let suffix = version.map { "-\($0.prefix(12))" } ?? ""
+            panel.nameFieldStringValue = name + suffix + (kit ? ".zip" : ".mrpack")
+        case .world:
+            panel.title = "保存世界备份"
+            panel.prompt = "保存备份"
+            panel.allowedContentTypes = [.gzip]
             panel.nameFieldStringValue = filename
         }
         panel.canCreateDirectories = true
@@ -1566,7 +1578,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 self.finishArchiveSave(["state": "cancelled"], replyHandler)
                 return
             }
-            guard !archive.isClient || destinationURL.pathExtension.lowercased() == "mrpack" else {
+            guard !archive.isClient || destinationURL.pathExtension.lowercased() == (archive.isKit ? "zip" : "mrpack") else {
                 self.finishArchiveSave(["state": "error", "reason": "CLIENT_PACK_EXTENSION"], replyHandler)
                 return
             }
@@ -1969,6 +1981,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "revealDownloadResource")
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveBackupArchive")
             config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveClientPack")
+            config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveClientKit")
         }
         config.userContentController.addUserScript(
             WKUserScript(source: authInjectionJS(token: token, port: daemonPort), injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -2396,6 +2409,52 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
         try require(!files.contains(where: { $0.hasSuffix(".partial") || $0 == rejected.lastPathComponent }),
                     "checksum failure cleans partial files")
+
+        let kit = folder.appendingPathComponent("方屿-玩家套件.zip")
+        archiveSaveSmokeChoice = .cancel
+        let kitRejected = try await js("""
+            const bridge = window.webkit.messageHandlers.saveClientKit;
+            for (const extra of [{path:'/tmp/file'}, {url:'https://invalid.example/'}, {versionId:'*'}, {backupId:instance}]) {
+              const r = await bridge.postMessage({instanceId:instance, ...extra});
+              if (r.state !== 'error' || r.reason !== 'FORBIDDEN') return false;
+            }
+            return (await bridge.postMessage({instanceId:instance})).state === 'cancelled';
+            """)
+        try require(kitRejected && !FileManager.default.fileExists(atPath: kit.path), "kit cancellation and fixed bridge")
+        archiveSaveSmokeChoice = .save(folder.appendingPathComponent("wrong.mrpack"))
+        let wrongSuffix = try await js("""
+            const r = await window.webkit.messageHandlers.saveClientKit.postMessage({instanceId:instance});
+            return r.reason === 'CLIENT_PACK_EXTENSION';
+            """)
+        try require(wrongSuffix, "kit requires zip extension")
+        archiveSaveSmokeChoice = .save(kit)
+        let kitStale = try await js("""
+            const r = await window.webkit.messageHandlers.saveClientKit.postMessage({
+              instanceId:instance, versionId:'1'.repeat(64)
+            });
+            return r.state === 'error' && r.reason === 'CLIENT_PACK_CHANGED';
+            """)
+        try require(kitStale && !FileManager.default.fileExists(atPath: kit.path), "stale kit preview")
+        let kitSaved = try await js("""
+            const button = [...document.querySelectorAll('.client-pack button')].find(b =>
+              !b.disabled && b.textContent.trim() === '导出玩家套件');
+            if (!button) throw Error('missing kit action');
+            button.click();
+            for (let i=0; i<120; i++) {
+              if (document.querySelector('.client-pack [role=status]')?.textContent.includes('玩家套件已保存')) return true;
+              if (document.querySelector('.client-pack [role=alert]')) throw Error('kit save failed');
+              await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            return false;
+            """)
+        let kitData = try Data(contentsOf: kit)
+        try require(kitSaved && kitData.starts(with: [0x50, 0x4b, 3, 4]), "save kit from instance UI")
+        let kitCollision = try await js("""
+            const r = await window.webkit.messageHandlers.saveClientKit.postMessage({instanceId:instance});
+            return r.reason === 'CLIENT_PACK_DESTINATION_EXISTS';
+            """)
+        let kitUnchanged = try Data(contentsOf: kit) == kitData
+        try require(kitCollision && kitUnchanged, "never overwrite existing kits")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

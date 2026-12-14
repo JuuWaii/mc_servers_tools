@@ -23,12 +23,12 @@ const pack = (length = 40, digest = checksum, version = plan.versionId) => new R
   "content-disposition": 'attachment; filename="blockisle-' + id + '.mrpack"',
 } });
 
-async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>, detailData = instance) {
+async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>, detailData = instance, kit = false) {
   const api = new ApiClient({ tokenProvider: () => "temporary-session", fetchImpl: async (url, init) =>
     String(url).endsWith(id) ? json({ instance: detailData }) : fetchPack(String(url), init) });
   const detail = (await api.getInstance(id)).instance;
   expect(JSON.stringify(detail)).not.toContain("temporary-session");
-  return render(<ClientPack instance={detail}/>);
+  return render(<ClientPack instance={detail} kit={kit} />);
 }
 
 function browser() {
@@ -43,6 +43,57 @@ function browser() {
 }
 
 describe("玩家客户端", () => {
+  it("旧后台不显示套件选项", async () => {
+    await mount(async () => json(plan));
+    expect(screen.queryByRole("button", { name: "导出玩家套件" })).toBeNull();
+    expect(screen.getByRole("button", { name: "下载客户端包" })).toBeEnabled();
+  });
+
+  it("套件与原始文件分开，自动检查再提交对应版本", async () => {
+    const { click } = browser();
+    const postMessage = vi.fn(async () => ({ state: "saved" }));
+    const old = vi.fn();
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientKit: { postMessage }, saveClientPack: { postMessage: old } } });
+    const calls = vi.fn(async () => json(plan));
+    await mount(calls, instance, true);
+    const kit = screen.getByRole("button", { name: "导出玩家套件" });
+    expect(kit).toHaveAccessibleDescription(/离线核对工具/);
+    fireEvent.click(kit);
+    expect(await screen.findByRole("status")).toHaveTextContent("已保存");
+    expect(calls).toHaveBeenCalledOnce();
+    expect(postMessage).toHaveBeenCalledWith({ instanceId: id, versionId: plan.versionId });
+    expect(old).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it("中止核对后不再弹出原生的套件保存窗口", async () => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientKit: { postMessage } } });
+    let finish!: (response: Response) => void;
+    await mount(() => new Promise(resolve => { finish = resolve; }), instance, true);
+    fireEvent.click(screen.getByText("导出玩家套件"));
+    expect(screen.getByText("下载客户端包")).toBeDisabled();
+    fireEvent.click(screen.getByText("中止核对"));
+    await act(async () => finish(json(plan)));
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(screen.getByText("导出玩家套件")).toBeEnabled();
+  });
+
+  it("套件失败后重试仍然导出 ZIP，重新核对已变化的清单", async () => {
+    const postMessage = vi.fn().mockResolvedValueOnce({ state: "error", reason: "CLIENT_PACK_CHANGED" })
+      .mockResolvedValueOnce({ state: "saved" });
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientKit: { postMessage } } });
+    const newVersion = "b".repeat(64);
+    let fresh = false;
+    await mount(async () => json(fresh ? { ...plan, versionId: newVersion } : plan), instance, true);
+    fireEvent.click(screen.getByText("导出玩家套件"));
+    await screen.findByRole("alert");
+    fresh = true;
+    fireEvent.click(screen.getByText("重试导出套件"));
+    expect(await screen.findByRole("status")).toHaveTextContent("已保存");
+    expect(postMessage).toHaveBeenLastCalledWith({ instanceId: id, versionId: newVersion });
+  });
+
   it("按实例与当前会话检查清单，复制不带实例资料的安装指引，按已核验的版本下载", async () => {
     const { click } = browser();
     const writeText = vi.fn(async (_text: string) => {});

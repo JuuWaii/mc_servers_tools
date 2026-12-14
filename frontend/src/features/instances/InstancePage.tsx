@@ -311,7 +311,7 @@ export function InstancePage({
           </nav>}
           {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
           {meta?.canOperateInstances && <div id={SECTION_TARGETS.client} tabIndex={-1}>
-            <ClientPack key={instance.id} instance={instance}
+            <ClientPack key={instance.id} instance={instance} kit={meta.capabilities.clientPackKit === true}
               shareApi={meta.canManagePackShares === true && meta.localSession !== false ? api : undefined} />
           </div>}
           <div className="instance-settings">

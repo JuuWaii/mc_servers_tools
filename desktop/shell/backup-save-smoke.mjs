@@ -138,7 +138,7 @@ try {
   const checks = entries.filter(record => record.stage === 'backup-save-check').map(record => record.check);
   assert.equal(checks.length, 5);
   const clientChecks = entries.filter(record => record.stage === 'client-pack-check').map(record => record.check);
-  assert.equal(clientChecks.length, 6);
+  assert.equal(clientChecks.length, 11);
   const client = path.join(data, 'save-check/方屿-客户端.mrpack');
   const unpacked = execFileSync('/usr/bin/unzip', ['-Z1', client], { encoding: 'utf8' }).trim();
   assert.equal(unpacked, 'modrinth.index.json');
@@ -147,6 +147,20 @@ try {
   assert.deepEqual(index.files, []);
   report('client', { checks: clientChecks, version: index.dependencies.minecraft, bytes: fs.statSync(client).size,
     sha256: digest(client), scriptedSaveSelection: true });
+  const kit = path.join(data, 'save-check/方屿-玩家套件.zip');
+  const mrpack = 'BlockIsle-client-' + index.versionId.slice(0, 12) + '.mrpack';
+  const kitNames = execFileSync('/usr/bin/unzip', ['-Z1', kit], { encoding: 'utf8' }).trim().split('\n');
+  assert.deepEqual(kitNames, ['README.txt', mrpack, 'BlockIsle-Check.html', 'SHA256SUMS']);
+  const readKit = entry => execFileSync('/usr/bin/unzip', ['-p', kit, entry], { maxBuffer: 8 * 1024 * 1024 });
+  assert.deepEqual(readKit(mrpack), fs.readFileSync(client));
+  assert.deepEqual(readKit('BlockIsle-Check.html'), fs.readFileSync(path.join(app, 'Contents/Resources/frontend/dist/BlockIsle-Check.html')));
+  const guide = readKit('README.txt').toString('utf8');
+  assert.ok(guide.includes('1.21.4') && guide.includes(mrpack));
+  assert.ok(!guide.includes(a.instance.id) && !guide.includes(data));
+  assert.equal(readKit('SHA256SUMS').toString('utf8'), kitNames.slice(0, 3).map(file => hash(readKit(file)) + '  ' + file + '\n').join(''));
+  assert.ok(!fs.existsSync(path.join(data, 'save-check/wrong.mrpack')));
+  report('kit', { scriptedSaveSelection: true, files: kitNames, bytes: fs.statSync(kit).size,
+    sha256: digest(kit), identicalPack: true, identicalChecker: true, checksums: true });
   const file = path.join(data, 'save-check/saved-测试.tar.gz');
   const bytes = fs.readFileSync(file);
   assert.equal(bytes.subarray(0, 3).toString('hex'), '1f8b08');
