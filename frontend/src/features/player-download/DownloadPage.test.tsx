@@ -58,8 +58,14 @@ it("only the explicit download button starts a transfer; matching is local and i
   await load();
   expect(screen.getByLabelText("public-1.jar")).toBeChecked();
   expect(screen.getByLabelText("public-2.jar")).not.toBeChecked();
+  // Exercise the mounted picker after StrictMode's initial effect replay.
+  // Reading the file and hashing it use separate host queues on macOS.
+  expect(button("选择 JAR")).toBeEnabled();
+  await act(async () => { press("选择 JAR"); });
   input("核对已有的 JAR", new File(["1"], "local-name.jar"));
-  await screen.findByText("已匹配 1 / 2 个模组");
+  expect(button("取消核对")).toBeEnabled();
+  expect(get).not.toHaveBeenCalled();
+  await screen.findByText("已匹配 1 / 2 个模组", {}, { timeout: 3000 });
   expect(screen.queryByLabelText("public-1.jar")).toBeNull();
   expect(button("下载并校验")).toBeDisabled();
   press("查看已匹配项");
