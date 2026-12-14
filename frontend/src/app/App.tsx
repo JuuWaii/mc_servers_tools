@@ -234,6 +234,9 @@ function AppShell({
   const [aiReceipt, setAiReceipt] = useState<AiFileReceipt | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
+  // Keep only the ordered IDs when navigating to an individual memory
+  // setting. A session change remounts this shell, clearing the selection.
+  const [previewIds, setPreviewIds] = useState<string[] | null>(null);
   const [eventTick, setEventTick] = useState(0);
 
   const [instancesState, instancesReload] = useVisibleRead(async signal => {
@@ -348,6 +351,7 @@ function AppShell({
               meta={meta}
               api={api}
               instances={instancesState}
+              preview={{ ids: previewIds, select: setPreviewIds }}
               reload={instancesReload}
               canCreate={canCreate}
               onCreate={() => setCreateOpen(true)}

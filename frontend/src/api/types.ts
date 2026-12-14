@@ -207,6 +207,7 @@ export interface Capabilities {
   schedules?: { save?: boolean; snapshot?: boolean; note?: string } | null;
   metrics?: boolean;
   instanceMemory?: boolean;
+  memoryPreview?: boolean;
   ai?: { overlay: boolean; planFile: boolean; applyFile: boolean; rollbackFile?: boolean; outboundStub?: boolean; paid?: boolean; providerConfigured?: boolean };
   console: boolean;
   config: boolean;
@@ -1128,6 +1129,34 @@ export interface ScheduleRun {
   retentionSkipped?: number;
 }
 
+
+export type MemoryPreviewItem = {
+  instanceId: string;
+  status: "fits" | "insufficient-memory" | "java-binding" | "not-stopped";
+  mode: "auto" | "manual";
+  budgetMiB: number;
+  initialMiB: number | null;
+  maxMiB: number | null;
+  nativeMiB: number | null;
+  requestedMiB: number | null;
+  shortfallMiB: number | null;
+  minimumRequiredMiB: number | null;
+  remainingMiB: number;
+};
+
+export interface MemoryPreview {
+  sampledAtMs: number;
+  budget: InstanceMemory["budget"];
+  remainingMiB: number;
+  items: MemoryPreviewItem[];
+  balanced: {
+    count: number;
+    minimumRequiredMiB: number;
+    shortfallMiB: number;
+    remainingMiB: number | null;
+    items: Array<Omit<InstanceHeapPlan, "mode"> & { instanceId: string; requestedMiB: number }>;
+  };
+}
 
 export type InstanceMemorySetting =
   | { mode: "auto" }

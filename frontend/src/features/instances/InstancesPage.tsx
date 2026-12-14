@@ -4,6 +4,7 @@ import type { InstanceListResponse, InstanceSummary, Meta } from "../../api/type
 import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { anticipate } from "../../app/pages";
+import { deferredPanel } from "../../app/deferredPanel";
 import { navigate } from "../../app/router";
 import { Button, ErrorState, StatusPill, Spinner } from "../../components/primitives";
 import { IconCoffee, IconCube, IconShield, IconPlay, IconImport, IconPlus, IconRefresh, IconSliders } from "../../components/icons";
@@ -114,7 +115,9 @@ const FleetRow = memo(function FleetRow({
   </li>;
 });
 
-export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, canCreate }: {
+const MemoryPlanner = deferredPanel(() => import("./MemoryPlanner").then(m => m.MemoryPlanner));
+
+export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, canCreate, preview }: {
   api: ConsoleClient;
   meta: Meta;
   instances: AsyncState<InstanceListResponse>;
@@ -122,6 +125,7 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
   onOpen: (id: string) => void;
   onCreate: () => void;
   canCreate: boolean;
+  preview?: { ids: string[] | null; select: (ids: string[] | null) => void };
 }) {
   const [filter, setFilter] = useState<Filter>("all");
   const [order, setOrder] = useState<SortMode>("default");
@@ -131,6 +135,12 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
 
   if (instances.status === "error") return <ErrorState error={instances.error} onRetry={reload} />;
   if (!instances.data) return <div className="center-block"><Spinner label="正在加载实例列表" /></div>;
+
+  const available = meta.capabilities.memoryPreview === true && preview;
+  if (available && preview.ids) {
+    return <MemoryPlanner api={api} items={items} selection={preview.ids} select={preview.select}
+      reload={reload} refreshing={instances.status === "loading"} />;
+  }
 
   if (!items.length) return (
     <section className="fleet-empty" aria-labelledby="page-title">
@@ -160,6 +170,9 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
           <Button variant="ghost" onClick={reload} disabled={instances.status === "loading"}>
             <IconRefresh size={15} /> 刷新
           </Button>
+          {available && <Button onClick={() => preview.select([])}>
+            <IconSliders size={15} /> 内存预演
+          </Button>}
           {canCreate ? <Button onClick={openImport}><IconImport size={15} /> 导入整合包</Button> : null}
         </div>
       </header>

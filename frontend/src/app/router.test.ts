@@ -25,6 +25,7 @@ describe("hash 路由", () => {
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "core" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "java" } },
       { kind: "instance", id: "abc", tab: "overview", focus: { kind: "client" } },
+      { kind: "instance", id: "abc", tab: "overview", focus: { kind: "memory" } },
       { kind: "instance", id: "abc", tab: "console", focus: { kind: "players" } },
       { kind: "instance", id: "abc", tab: "console", focus: { kind: "log", seq: 129 } },
       { kind: "instance", id: "abc", tab: "tasks", focus: { kind: "task", id: task } },

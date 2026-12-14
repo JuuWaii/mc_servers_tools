@@ -1,7 +1,7 @@
 // Same transport and authentication for the home screen and feature pages.
 // Keep the first view independent of the full catalog of management endpoints.
 import { apiErrorFromResponse, NetworkError } from "./errors";
-import type { CreateInstanceInput, HealthResponse, InstanceListResponse, InstanceMetrics, InstanceResponse, Meta, PairSession } from "./types";
+import type { CreateInstanceInput, HealthResponse, InstanceListResponse, InstanceMetrics, InstanceResponse, MemoryPreview, Meta, PairSession } from "./types";
 
 export interface ApiClientOptions {
   /** 默认相对路径（同源 /api/v1）；联调时由 Vite 代理转发到本机后端。 */
@@ -117,6 +117,12 @@ export class ConsoleClient {
     if (params.cursor) search.set("cursor", params.cursor);
     const qs = search.toString();
     return this.request<InstanceListResponse>(`/instances${qs ? `?${qs}` : ""}`, { method: "GET", signal }, true);
+  }
+
+  previewMemory(instanceIds: string[], signal: AbortSignal): Promise<MemoryPreview> {
+    return this.request("/memory/preview", {
+      method: "POST", signal, body: JSON.stringify({ instanceIds }),
+    });
   }
 
   getInstanceMetrics(instanceId: string, signal?: AbortSignal): Promise<{ metrics: InstanceMetrics }> {
