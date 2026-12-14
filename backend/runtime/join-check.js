@@ -111,7 +111,13 @@ export class JoinChecks {
       peerFailed = !ok;
       return ok;
     });
-    if (!await owned() || peerFailed) return result(instance, 'unowned');
+    if (!await owned() || peerFailed) {
+      // LISTEN can precede the JVM's first accept. During that gap the
+      // kernel can complete connect() without exposing an accepted socket
+      // in the child. No proof means no handshake and no player data.
+      // Always flag a lost listener if a response was already received.
+      return result(instance, !sample && starting() ? 'starting' : 'unowned');
+    }
     if (!sample) return result(instance, starting() ? 'starting' : 'unresponsive', true);
     rec.joinReady = true;
     return result(instance, 'ready', true, sample);

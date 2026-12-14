@@ -257,6 +257,39 @@ test('untrusted response text, hidden counts, mismatches and malformed or absent
   expectState(await checks.check(f.id, () => true), 'unresponsive', f.port, true);
 });
 
+test('a listener that has not yet accepted the exact peer stays in startup without sending a handshake', async t => {
+  const f = await fixture(t);
+  for (const phase of ['fresh', 'expired', 'previously-ready']) {
+    const closed = Promise.withResolvers();
+    f.onGameClose = closed.resolve;
+    const rec = f.attach();
+    rec.joinReady = phase === 'previously-ready';
+    if (phase === 'expired') rec.spawnedAt -= 125_000;
+    const calls = [];
+    const checks = new JoinChecks(f.manager, async (owner, peer) => {
+      assert.equal(owner, rec);
+      calls.push(peer === null ? 'listener' : 'peer');
+      return peer === null;
+    });
+    expectState(await checks.check(f.id, () => true), phase === 'fresh' ? 'starting' : 'unowned', f.port);
+    await closed.promise;
+    assert.deepEqual(calls, ['listener', 'peer', 'listener']);
+    assert.equal(f.packets, 0);
+    assert.equal(rec.joinReady, phase === 'previously-ready');
+  }
+});
+
+test('a first reply cannot establish readiness after loss of listener ownership', async t => {
+  const f = await fixture(t);
+  const rec = f.attach();
+  rec.joinReady = false;
+  let listeners = 0;
+  const checks = new JoinChecks(f.manager, async (_owner, peer) => peer !== null || ++listeners === 1);
+  expectState(await checks.check(f.id, () => true), 'unowned', f.port);
+  assert.equal(f.packets, 1);
+  assert.equal(rec.joinReady, false);
+});
+
 test('listener replacement before the handshake sends no bytes, loss after status discards the reply', { timeout: 5000 }, async t => {
   const f = await fixture(t);
   for (const phase of ['listener', 'peer', 'after']) {
