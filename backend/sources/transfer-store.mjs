@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ERRORS } from '../core/errors.js';
 import { SourcePolicyError } from './http.mjs';
-import { checkpointBytes, publicDescription } from './transfer-checkpoint.mjs';
+import { checkpointBytes, publicDescription, readLibrarySelection } from './transfer-checkpoint.mjs';
 
 const TTL = 24 * 3600_000;
 const QUOTA = 1024 ** 3;
@@ -120,6 +120,7 @@ export class TransferStore {
       assertOwner();
     };
     return {
+      key,
       path,
       validate,
       load: async () => {
@@ -200,11 +201,14 @@ export class TransferStore {
         const saved = await readPrivateJson(json.path, json.stat).catch(() => null);
         const bytes = checkpointBytes(saved, Number(part.stat.size), saved?.size);
         if (!bytes || saved.size > QUOTA ||
-            Object.keys(saved).some(k => !['size', 'parts', 'tag', 'kind', 'label'].includes(k)) ||
+            Object.keys(saved).some(k => !['size', 'parts', 'tag', 'kind', 'label', 'library'].includes(k)) ||
             saved.parts.some(p => Object.keys(p).some(k => !['start', 'next', 'end'].includes(k)))) continue;
         const id = createHmac('sha256', this.#secret)
           .update(JSON.stringify([key, version(json.stat), version(part.stat), saved])).digest('hex');
-        entries.push({ group, item: { id, ...publicDescription(saved), bytes, total: saved.size, lastWriteMs, expiresAtMs } });
+        const choice = readLibrarySelection(key, saved);
+        const item = { id, ...publicDescription(saved), bytes, total: saved.size, lastWriteMs, expiresAtMs };
+        if (choice) item.resumeKind = choice.source ? 'core' : 'java';
+        entries.push({ group, item, choice });
       }
       await this.ready({ create: false });
     } catch { throw stale(); }
@@ -220,11 +224,48 @@ export class TransferStore {
     return { items, sampledAtMs };
   }
 
+  // A preview holds no lease. Submit reopens the inventory after metadata
+  // lookup and pins this exact pair through both queues and the first open.
+  async libraryEntry(id, claim = false) {
+    const { entries } = await this.#inventory();
+    const entry = entries.find(({ item }) => item.id === id);
+    if (!entry?.choice) throw stale();
+    const { group: { key, part, json }, item, choice } = entry;
+    const slot = claim ? await this.reserve(key) : null;
+    if (claim && !slot) throw stale();
+    const owner = slot ? this.#held.get(key) : undefined;
+    const check = handleStat => {
+      try {
+        this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
+        if (this.#held.get(key) !== owner || (!slot && this.#sweep) || Date.now() >= item.expiresAtMs ||
+            !matches(lstatSync(json.path, { bigint: true }), json.stat) ||
+            !matches(lstatSync(part.path, { bigint: true }), part.stat) ||
+            (handleStat && !matches(handleStat, part.stat))) throw stale();
+      } catch { throw stale(); }
+    };
+    if (slot) {
+      slot.checkResume = check;
+      slot.finishResume = success => {
+        // A verified library hit can finish without opening the partial. Only
+        // retire this exact pair while the operation still owns both files.
+        try {
+          if (success && slot.checkResume) this.#removeFiles(entry, () => this.#held.get(key) === owner, owner);
+        } catch { /* A changed pair belongs to a later inventory. */ }
+        finally { slot.release(); }
+      };
+    }
+    return { item, choice, key, slot, check };
+  }
+
   async removePartial(id, authorize) {
     if (typeof authorize !== 'function') throw ERRORS.FORBIDDEN();
     const { entries } = await this.#inventory();
     const entry = entries.find(({ item }) => item.id === id);
     if (!entry) throw stale();
+    return this.#removeFiles(entry, authorize);
+  }
+
+  #removeFiles(entry, authorize, owner = undefined) {
     const { group: { key, part, json }, item } = entry;
     // Do not await between the final authorization, lease and version checks
     // and unlink. No other JS operation can begin a resume or a sweep here.
@@ -240,7 +281,7 @@ export class TransferStore {
       if (allowed === false) throw ERRORS.FORBIDDEN();
       try {
         this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
-        if (this.#held.has(key) || this.#sweep || !matches(lstatSync(json.path, { bigint: true }), json.stat)) throw stale();
+        if (this.#held.get(key) !== owner || this.#sweep || !matches(lstatSync(json.path, { bigint: true }), json.stat)) throw stale();
         const payload = lstatSync(part.path, { bigint: true, throwIfNoEntry: false });
         if (target === part ? !matches(payload, part.stat) : payload !== undefined) throw stale();
         if (Date.now() >= item.expiresAtMs) throw stale();

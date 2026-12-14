@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 // The downloader and the retained-checkpoint view must agree on which
 // intervals can be reused. A sparse file's length is never a byte counter.
 export const MIN_RANGE_BYTES = 8 * 1024 ** 2;
@@ -48,4 +50,44 @@ export function publicDescription(saved) {
   const kind = isTransferKind(saved.kind) ? saved.kind : null;
   const label = javaKind(kind) && typeof saved.label === 'string' && temurin.test(saved.label) ? saved.label : null;
   return { kind, label };
+}
+
+// A selection is only a hint for a fresh official lookup. Never serialize a
+// provider response, request body, filename, URL or operation into a checkpoint.
+function selection(kind, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (kind === 'runtime.library.install') {
+    const { major, architecture, version } = value;
+    if (!['arm64', 'x86_64'].includes(architecture) || typeof version !== 'string') return null;
+    const valid = major === 8 ? /^(?:1\.8\.0_|8u)\d{1,4}-b\d{1,3}$/.test(version)
+      : Number(temurin.exec('Temurin ' + version)?.[2]) === major;
+    if (!valid) return null;
+    return { major, architecture, version };
+  }
+  if (kind === 'core.library.download') {
+    const { source, gameVersion, build } = value;
+    if (typeof gameVersion !== 'string' || !/^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/.test(gameVersion) ||
+        typeof build !== 'string') return null;
+    if (source === 'mojang' ? build !== gameVersion
+      : !['paper', 'folia'].includes(source) || !/^\d{1,10}$/.test(build)) return null;
+    return { source, gameVersion, build };
+  }
+  return null;
+}
+
+// Detect accidental edits and mismatched sidecars before lookup. This is
+// not authority to download: the fresh artifact must reproduce the full key.
+function binding(key, kind, choice) {
+  return createHash('sha256').update(JSON.stringify([key, kind, choice])).digest('hex');
+}
+
+export function checkpointLibrary(key, { kind, instanceId }, input) {
+  const choice = instanceId === null && selection(kind, input);
+  return choice ? { ...choice, binding: binding(key, kind, choice) } : undefined;
+}
+
+export function readLibrarySelection(key, { kind, library }) {
+  const choice = selection(kind, library);
+  if (!choice || Object.keys(library).length !== 4 || library.binding !== binding(key, kind, choice)) return null;
+  return choice;
 }

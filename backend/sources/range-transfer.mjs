@@ -7,7 +7,7 @@ import { DEFAULT_MAX_BYTES, fileBody, hashPrefix, headerValue, retryAfter, safeG
 import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
 import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
-import { checkpointBytes, checkpointDescription, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
+import { checkpointBytes, checkpointDescription, checkpointLibrary, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
 
 const MiB = 1024 ** 2;
 const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
@@ -87,7 +87,8 @@ export async function downloadRanges(url, options, task) {
   }
   const slot = task.reservation;
   await slot.validate();
-  const file = await open(slot.path, C.O_RDWR | C.O_CREAT | C.O_NOFOLLOW | C.O_NONBLOCK, 0o600);
+  slot.checkResume?.();
+  const file = await open(slot.path, C.O_RDWR | (slot.checkResume ? 0 : C.O_CREAT) | C.O_NOFOLLOW | C.O_NONBLOCK, 0o600);
   let budget;
   let parts;
   let tag = null;
@@ -100,6 +101,8 @@ export async function downloadRanges(url, options, task) {
   let published = false;
   let preserve = false;
   const description = checkpointDescription(task.op.kind, url, options.displayName);
+  const library = checkpointLibrary(slot.key, task.op, options.librarySelection);
+  if (library) description.library = library;
   const checkpoint = async () => {
     const value = { size, tag, parts: checkpointParts(parts), ...description };
     await file.datasync();
@@ -231,6 +234,13 @@ export async function downloadRanges(url, options, task) {
     const original = await file.stat();
     if (!safePart(original)) throw failure('PARTIAL_INVALID');
     const saved = await slot.load();
+    if (slot.checkResume) {
+      slot.checkResume(await file.stat({ bigint: true }));
+      if (!checkpointBytes(saved, original.size, size)) throw failure('PARTIAL_INVALID');
+      // From here the operation owns the file. Later pause cycles read its
+      // own new checkpoint, not the version selected in the original list.
+      delete slot.checkResume;
+    }
     if (checkpointBytes(saved, original.size, size)) {
       parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
@@ -307,7 +317,7 @@ export async function downloadRanges(url, options, task) {
         // A positioned write already in flight when paused can outlive the
         // progress callback. Only acknowledge it once the checkpoint is durable.
         if (signal.aborted) task.bytes = received(parts);
-      } else await slot.clear();
+      } else if (!slot.checkResume) await slot.clear();
     } finally { await file.close(); }
   }
 }

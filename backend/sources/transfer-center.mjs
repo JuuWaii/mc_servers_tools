@@ -172,7 +172,7 @@ class Task {
     }
   }
 
-  async run(size, key, transfer) {
+  async run(size, key, transfer, claimed = null) {
     this.hasFile = true;
     this.total = size ?? null;
     this.bytes = this.resumedBytes = 0;
@@ -180,7 +180,10 @@ class Task {
     this.fallback = null;
     this.attempt = this.#lastSampleAttempt = 1;
     const { signal, center } = this;
-    this.reservation = key && center.available ? await center.store.reserve(key) : null;
+    if (claimed && (!center.available || !key || key !== claimed.key || !claimed.checkResume)) {
+      throw ERRORS.CONFLICT('下载目标与原断点不一致，请重新核对。');
+    }
+    this.reservation = claimed ?? (key && center.available ? await center.store.reserve(key) : null);
     let completed;
     try {
       for (;;) {
@@ -227,10 +230,10 @@ class Task {
         const reservation = this.reservation;
         this.reservation = null;
         try {
-          if (signal.aborted && !center.closing) await reservation.clear();
+          if (signal.aborted && !center.closing && !reservation.checkResume) await reservation.clear();
         } finally {
           reservation.release();
-          await center.store.sweep().catch(() => {});
+          if (!reservation.checkResume) await center.store.sweep().catch(() => {});
         }
       }
     }

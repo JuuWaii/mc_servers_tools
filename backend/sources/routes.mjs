@@ -13,7 +13,7 @@ import { instanceDownloadRecords } from "./download-records.mjs";
 import { isUuid } from "../core/ids.js";
 import { ApiError } from "../core/errors.js";
 import { CORE_LIBRARY_OPERATION } from "../runtime/operations.js";
-import { coreLibraryBuilds, coreLibraryPlan, downloadCoreArtifact, listCoreLibrary, saveCoreLibraryDownload, verifyCoreLibraryEntry } from "./core-library.mjs";
+import { coreLibraryBuilds, coreLibraryPlan, downloadCoreArtifact, listCoreLibrary, startCoreLibrary, verifyCoreLibraryEntry } from "./core-library.mjs";
 import { runOperation, OperationQueueError } from "./operations.mjs";
 import { stageInstaller } from "./installers.mjs";
 import {
@@ -457,38 +457,7 @@ async function handleCoreLibrary({ req, res, url, session, services, config, tai
   }
   if (req.method === "POST" && tail.length === 0) {
     const body = await readJson(req);
-    if (body?.confirm !== true || typeof body.expectedKey !== "string" || !SHA256_RE.test(body.expectedKey)) {
-      throw new HttpError(400, "CORE_LIBRARY_CONFIRM_REQUIRED", "请核对具体构建及官方校验值。");
-    }
-    if (services.operations.activeLibraryOperation(CORE_LIBRARY_OPERATION)) throw new HttpError(409, "CORE_LIBRARY_BUSY", "已有核心下载任务。");
-    const op = runOperation({ services, kind: CORE_LIBRARY_OPERATION, run: async ({ signal, progress, beginCommit }) => {
-      try {
-        progress({ phase: "resolve", done: 0, total: 0 });
-        const plan = await coreLibraryPlan(body, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
-        if (plan.key !== body.expectedKey) throw new HttpError(412, "CORE_LIBRARY_PLAN_CHANGED", "官方构建信息已变化，请重新核对。");
-        progress({ phase: "download", done: 0, total: plan.artifact.size ?? 0 });
-        let reported = 0;
-        let lastReport = 0;
-        const record = await saveCoreLibraryDownload(plan, {
-          cacheRoot, downloadsRoot: join(config.dataDir, "cache", "downloads"), signal, beginCommit,
-          onProgress: (bytes, total, attempt) => {
-            if (bytes - reported >= 1024 * 1024 || bytes === total || bytes < reported || Date.now() - lastReport >= 2000) {
-              lastReport = Date.now();
-              progress({ phase: "download", done: bytes, bytes, total: total ?? plan.artifact.size ?? 0, attempt });
-              reported = bytes;
-            }
-          },
-        });
-        services.audit?.append({ actor: session.actor, action: "core.library.download", detail: record });
-        return { sha256: record.sha256 };
-      } catch (cause) {
-        if (signal.aborted || cause instanceof ApiError || cause instanceof HttpError) throw cause;
-        if (["HASH_MISMATCH", "SIZE_MISMATCH"].includes(cause.code)) {
-          throw new HttpError(502, "CORE_LIBRARY_CHECKSUM_FAILED", "下载文件未通过官方大小或校验值检查。");
-        }
-        throw new HttpError(502, "CORE_LIBRARY_DOWNLOAD_FAILED", "无法写入可信核心缓存，请检查连接和磁盘空间后重试。");
-      }
-    } });
+    const op = startCoreLibrary(body, { services, dataDir: config.dataDir, actor: session.actor });
     return send(res, 202, { operation: services.operations.view(op) });
   }
   throw new HttpError(404, "NOT_FOUND", "未知核心缓存入口");

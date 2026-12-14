@@ -957,28 +957,62 @@ export function createApp({ config, bus, services, tokenStore, logger = console 
     if (parts[3] === 'partials') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
       if (!partialsAvailable()) throw ERRORS.NOT_FOUND('当前后台不支持管理下载断点');
+      const base = '/api/v1/transfers/partials';
+      const id = parts[4];
+      const recheck = () => {
+        authorize();
+        if (!partialsAvailable() || services.isClosing?.()) throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试');
+      };
+      const canReview = typeof center.store?.libraryEntry === 'function';
+      if (req.method === 'POST' && ['plan', 'resume'].includes(parts[5])) {
+        const submit = parts[5] === 'resume';
+        if (!canReview) throw ERRORS.NOT_FOUND('当前后台不支持直接续传');
+        if (!/^[0-9a-f]{64}$/.test(id) || req.url !== base + '/' + id + '/' + parts[5]) {
+          throw ERRORS.BAD_REQUEST('请从当前断点列表选择，不能附加其他参数。');
+        }
+        const body = await readJson(req, Math.min(config.limits.maxBodyBytes ?? 1024, 1024), true);
+        if (submit ? Object.keys(body).length !== 2 || body.confirm !== true ||
+            typeof body.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(body.fingerprint) : Object.keys(body).length) {
+          throw ERRORS.BAD_REQUEST(submit ? '请核对并确认当前续传计划。' : '核对断点只接受空对象。');
+        }
+        const { resumeLibrary } = await import('../sources/resume-library.mjs');
+        if (res.destroyed) return;
+        const abort = new AbortController();
+        const disconnect = () => abort.abort();
+        res.once('close', disconnect);
+        try {
+          const result = await resumeLibrary({ center, services, dataDir: config.dataDir, session, requestId, id,
+            fingerprint: body.fingerprint, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]), authorize: recheck });
+          if (!res.destroyed) return sendJson(res, submit ? 202 : 200, result, requestId);
+        } catch (error) {
+          if (res.destroyed) return;
+          if (error instanceof ApiError) throw error;
+          throw ERRORS.CONFLICT('无法核对续传信息，请刷新后重试。');
+        } finally { res.off('close', disconnect); }
+        return;
+      }
       if (req.method !== 'GET' && req.method !== 'DELETE') throw ERRORS.METHOD_NOT_ALLOWED();
       if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
         throw ERRORS.BAD_REQUEST('此请求不能带正文');
       }
-      const base = '/api/v1/transfers/partials';
-      const id = parts[4];
       const list = req.method === 'GET';
       if (!list && !/^[0-9a-f]{64}$/.test(id)) throw ERRORS.BAD_REQUEST('下载断点标识无效，请刷新列表');
       if (req.url !== (list ? base : base + '/' + id)) {
         throw ERRORS.BAD_REQUEST('断点请求不能附加其他路径或参数');
       }
-      const recheck = () => {
-        authorize();
-        if (!partialsAvailable() || services.isClosing?.()) throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试');
-      };
       try {
         if (list) {
           const { items, sampledAtMs } = await center.listPartials();
           // The center validates public labels. Never spread storage records
           // into the response, even if more internal fields are added later.
-          const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs }) =>
-            ({ id, kind, label, bytes, total, lastWriteMs, expiresAtMs }));
+          const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs, resumeKind }) => {
+            const row = { id, kind, label, bytes, total, lastWriteMs, expiresAtMs };
+            if (canReview && !center.closing && (
+              (kind === CORE_LIBRARY_OPERATION && resumeKind === 'core') ||
+              (kind === JAVA_LIBRARY_OPERATION && resumeKind === 'java' && services.javaProvisioner)
+            )) row.resumeKind = resumeKind;
+            return row;
+          });
           recheck();
           return sendJson(res, 200, { items: rows, sampledAtMs }, requestId);
         }
@@ -1591,7 +1625,7 @@ export function encodeCursor(cursor) {
   return Buffer.from(JSON.stringify({ c: cursor.createdAtMs, i: cursor.id }), 'utf8').toString('base64url');
 }
 
-async function readJson(req, maxBytes) {
+async function readJson(req, maxBytes, requireBody = false) {
   const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
   if (!contentType.startsWith('application/json')) throw ERRORS.BAD_REQUEST('Content-Type 必须为 application/json');
   const declared = Number(req.headers['content-length'] ?? 0);
@@ -1606,7 +1640,7 @@ async function readJson(req, maxBytes) {
     }
     chunks.push(chunk);
   }
-  if (total === 0) return {};
+  if (total === 0 && !requireBody) return {};
   try {
     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
