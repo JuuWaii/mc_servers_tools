@@ -4,21 +4,22 @@ import AppKit
     @MainActor static func main() {
         // A fresh process must observe the choice, without arguments
         // overriding it or touching the user's real preference domain.
-        if CommandLine.arguments.count == 3 {
+        if CommandLine.arguments.count == 4 {
             let key = UUID(uuidString: CommandLine.arguments[1])!
             let prefs = UserDefaults(suiteName: "island-check-" + key.uuidString)!
             precondition(LaunchView.current(in: prefs).rawValue == Int(CommandLine.arguments[2]))
+            precondition(prefs.bool(forKey: LaunchView.downloadRate) == (CommandLine.arguments[3] == "on"))
             return
         }
         let key = UUID().uuidString
         let suite = "island-check-" + key
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        func restart(_ expected: LaunchView) {
+        func restart(_ expected: LaunchView, rate: Bool = false) {
             precondition(prefs.synchronize())
             let check = Process()
             check.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-            check.arguments = [key, String(expected.rawValue)]
+            check.arguments = [key, String(expected.rawValue), rate ? "on" : "off"]
             try! check.run()
             check.waitUntilExit()
             precondition(check.terminationReason == .exit && check.terminationStatus == 0)
@@ -35,6 +36,16 @@ import AppKit
         LaunchView.setMenuVisible(false, in: prefs)
         restart(.console)
         precondition(LaunchView.current(in: reopened) == .console)
+        LaunchView.setDownloadRate(true, in: prefs)
+        restart(.console, rate: true)
+        precondition(prefs.bool(forKey: LaunchView.menuVisible))
+        LaunchView.menu.select(in: prefs)
+        restart(.menu, rate: true)
+        LaunchView.setDownloadRate(false, in: prefs)
+        restart(.menu)
+        LaunchView.setDownloadRate(true, in: prefs)
+        LaunchView.setMenuVisible(false, in: prefs)
+        restart(.console)
         LaunchView.setMenuVisible(true, in: prefs)
         precondition(LaunchView.current(in: reopened) == .console)
         LaunchView.glance.select(in: prefs)
@@ -47,6 +58,8 @@ import AppKit
         let base = menu.items.map(\.title)
         var requests: [(GlanceSnapshot?) -> Void] = []
         status.read = { requests.append($0) }
+        var polls: [(GlanceSnapshot.Downloads?) -> Void] = []
+        status.readDownloads = { polls.append($0) }
         status.install(hidden: true)
         status.install(hidden: true)
         precondition(status.installed && requests.isEmpty)
@@ -62,13 +75,15 @@ import AppKit
             "ok": true, "total": 1, "sampledAtMs": Int64(now.timeIntervalSince1970 * 1000),
             "items": [["name": "南岛", "core": "vanilla", "mcVersion": "1.21.4", "state": "running", "playersOnline": 0]],
             "countdowns": [["index": 0, "action": "restart", "state": "waiting", "remainingSeconds": 60]],
-            "downloads": ["active": 1, "waiting": 2, "processing": 0, "paused": 3, "bytesPerSecond": 2048]
+            "downloads": ["active": 1, "waiting": 2, "processing": 0, "paused": 3, "bytesPerSecond": 2048,
+                          "progress": ["scope": "file", "receivedBytes": 1024, "totalBytes": 2048]] as [String: Any]
         ]
         let snap = GlanceSnapshot.decode(data, now: now)!
         requests[1](snap)
         let titles = menu.items.map(\.title)
         precondition(titles.starts(with: base) && titles.contains(snap.menuRows[0]))
         precondition(titles.contains("合计速度  2.0 KiB/s"))
+        precondition(titles.contains("文件已接收 50%  ·  1.0 KiB / 2.0 KiB"))
         precondition(menu.items.dropFirst(base.count).allSatisfy { $0.action == nil && !$0.isEnabled })
         status.menuDidClose(menu)
         precondition(menu.items.map(\.title) == base)
@@ -80,6 +95,66 @@ import AppKit
         status.uninstall()
         requests[3](snap)
         precondition(!status.installed && menu.items.map(\.title) == base)
+        precondition(polls.isEmpty && !status.hasTimer)
+        status.install(hidden: true)
+        status.displayRate(true)
+        status.testTick()
+        precondition(polls.count == 1 && !status.hasTimer)
+        polls[0](snap.downloads)
+        precondition(status.testTitle == "2.0 KiB/s" && status.testHint?.contains("已接收 50%") == true && status.hasTimer)
+        status.testTick()
+        status.testEvent(NSWorkspace.screensDidSleepNotification)
+        status.testEvent(NSWorkspace.willSleepNotification)
+        polls[1](snap.downloads)
+        status.testEvent(NSWorkspace.didWakeNotification)
+        precondition(status.testTitle == "" && !status.hasTimer && polls.count == 2)
+        status.testEvent(NSWorkspace.screensDidWakeNotification)
+        polls[2](nil)
+        precondition(status.testTitle == "" && status.hasTimer)
+        status.testTick()
+        status.displayRate(false)
+        status.displayRate(true)
+        polls[3](snap.downloads)
+        precondition(status.testTitle == "" && !status.hasTimer)
+        polls[4](snap.downloads)
+        precondition(status.testTitle == "2.0 KiB/s")
+        status.testTick()
+        status.uninstall()
+        polls[5](snap.downloads)
+        precondition(!status.showsRate && !status.hasTimer && status.testTitle == nil)
+        precondition(requests.count == 4)
+
+        let live = IslandStatusMenu()
+        live.install(hidden: true)
+        var times: [Date] = []
+        live.readDownloads = { done in
+            times.append(Date())
+            done(snap.downloads)
+        }
+        live.displayRate(true)
+        let deadline = Date().addingTimeInterval(5)
+        while times.count < 2 && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        live.uninstall()
+        precondition(times.count == 2 && times[1].timeIntervalSince(times[0]) >= 1.9 && !live.hasTimer)
+
+        let panel = GlanceView()
+        let host = NSWindow(contentRect: panel.bounds, styleMask: [.titled], backing: .buffered, defer: true)
+        host.contentView = panel
+        let originalHeight = panel.bounds.height
+        panel.display(snap, animate: false)
+        panel.layoutSubtreeIfNeeded()
+        precondition(panel.bounds.height == originalHeight + 56)
+        func meters(_ view: NSView) -> [NSProgressIndicator] {
+            if let bar = view as? NSProgressIndicator { return [bar] }
+            return view.subviews.flatMap(meters)
+        }
+        precondition(meters(panel).first?.doubleValue == 0.5)
+        var two = data
+        two["downloads"] = ["active": 2, "waiting": 2, "processing": 0, "paused": 3, "bytesPerSecond": 2048]
+        panel.display(GlanceSnapshot.decode(two, now: now), animate: false)
+        precondition(panel.bounds.height == originalHeight + 30)
+        panel.display(nil, animate: false)
+        precondition(panel.bounds.height == originalHeight)
         print("Status menu lifetime passed")
     }
 }

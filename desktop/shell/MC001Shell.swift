@@ -576,7 +576,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
     private func leaveWindowForMenu() {
         guard supportsGlance, let window else { return }
-        statusMenu.install(hidden: isSmoke)
+        installStatusMenu()
         if glanceView == nil { consoleFrame = window.frame }
         cancelGlanceRefresh()
         glanceView?.onConsole = nil
@@ -626,16 +626,40 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             guard let self else { done(nil); return }
             self.readGlance(done)
         }
+        menu.readDownloads = { [weak self] done in
+            guard let self else { done(nil); return }
+            self.readDesktopSummary("desktop.downloads") { result in
+                done(result.flatMap { GlanceSnapshot.Downloads.decode($0) })
+            }
+        }
+        menu.mayShowRate = { [weak self] in self?.canShowRate == true }
+        menu.toggleRate = { [weak self] in self?.toggleDownloadRate() }
         menu.restore = { [weak self] in self?.restoreMainWindow(NSApp) }
         menu.remove = { [weak self] in self?.setStatusMenu(false) }
         return menu
     }()
 
+    private var canShowRate: Bool {
+        !isSmoke && !finished && !quitting && !stopInProgress && attachedVersionLabel == nil
+            && verifiedDaemon != nil && !token.isEmpty
+    }
+
+    private func installStatusMenu() {
+        statusMenu.install(hidden: isSmoke)
+        statusMenu.displayRate(canShowRate && UserDefaults.standard.bool(forKey: LaunchView.downloadRate))
+    }
+
+    @objc func toggleDownloadRate() {
+        guard !isSmoke, !finished, !quitting, !stopInProgress, statusMenu.showsRate || canShowRate else { return }
+        LaunchView.setDownloadRate(!statusMenu.showsRate)
+        installStatusMenu()
+    }
+
     private func setStatusMenu(_ enabled: Bool) {
         guard !isSmoke, !finished, !quitting, !stopInProgress else { return }
         LaunchView.setMenuVisible(enabled)
         if enabled {
-            statusMenu.install()
+            installStatusMenu()
         } else {
             statusMenu.uninstall()
             // Removing the only entry point must leave an accessible window.
@@ -646,7 +670,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private func selectLaunchView(_ choice: LaunchView) {
         guard !isSmoke, !finished, !quitting, !stopInProgress else { return }
         choice.select()
-        if choice == .menu { statusMenu.install() }
+        if choice == .menu { installStatusMenu() }
         glanceView?.reflectLaunchChoice()
     }
 
@@ -659,18 +683,22 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func readGlance(_ reply: @escaping (GlanceSnapshot?) -> Void) {
+        readDesktopSummary("desktop.glance") { result in reply(result.flatMap { GlanceSnapshot.decode($0) }) }
+    }
+
+    private func readDesktopSummary(_ action: String, _ reply: @escaping ([String: Any]?) -> Void) {
         guard !quitting, !finished, !stopInProgress, attachedVersionLabel == nil,
               let owner = verifiedDaemon, !token.isEmpty else { reply(nil); return }
         let session = token
         DispatchQueue.global(qos: .utility).async {
-            let data = self.sendDesktopRequest(["action": "desktop.glance", "sessionToken": session],
+            let data = self.sendDesktopRequest(["action": action, "sessionToken": session],
                                                identity: owner, receiveSeconds: 3)
             // AppKit runs its own event loop while the menu is tracking.
             RunLoop.main.perform(inModes: [.common, .eventTracking]) {
                 guard !self.quitting, !self.finished, !self.stopInProgress,
                       self.attachedVersionLabel == nil, self.verifiedDaemon == owner,
                       self.token == session else { reply(nil); return }
-                reply(GlanceSnapshot.decode(data))
+                reply(data)
             }
         }
     }
@@ -695,7 +723,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 emit(["stage": "glance-confirmed", "appKitOnly": true])
                 self.statusMenu.exercise { ok in
                     guard ok, self.webView == nil else { self.finish(code: 15); return }
-                    emit(["stage": "status-menu-confirmed", "cleared": true])
+                    emit(["stage": "status-menu-confirmed", "cleared": true, "downloads": true])
                     self.openConsoleFromGlance()
                 }
             }
@@ -1803,6 +1831,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             menuItem.state = LaunchView.current().rawValue == menuItem.tag ? .on : .off
             return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
         }
+        if menuItem.action == #selector(toggleDownloadRate) {
+            menuItem.state = statusMenu.showsRate ? .on : .off
+            return !isSmoke && !quitting && !finished && !stopInProgress && (statusMenu.showsRate || canShowRate)
+        }
         if menuItem.action == #selector(toggleStatusMenu(_:)) {
             menuItem.state = statusMenu.installed ? .on : .off
             return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
@@ -2063,7 +2095,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         let local = attachedVersionLabel == nil && verifiedDaemon != nil && !token.isEmpty
         let choice: LaunchView = isSmoke ? (testMenu ? .menu : smokeGlance ? .glance : .console) : LaunchView.current()
         if local && choice == .menu {
-            statusMenu.install(hidden: testMenu)
+            installStatusMenu()
             awaitingWindow = true
             emit(["stage": "menu-only-ready", "windowless": window == nil && webView == nil])
             if testMenu {
@@ -2076,7 +2108,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             }
             return
         }
-        if !isSmoke && UserDefaults.standard.bool(forKey: LaunchView.menuVisible) { statusMenu.install() }
+        if !isSmoke && UserDefaults.standard.bool(forKey: LaunchView.menuVisible) { installStatusMenu() }
         glanceSmokePending = smokeGlance
         presentWindow(glance: local && choice == .glance)
     }
@@ -2921,6 +2953,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         glance.target = shell
         window.addItem(withTitle: "收起到菜单栏…", action: #selector(Shell.foldIntoMenu(_:)), keyEquivalent: "").target = shell
         window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
+        window.addItem(withTitle: "在菜单栏显示下载速度", action: #selector(Shell.toggleDownloadRate), keyEquivalent: "").target = shell
         window.addItem(.separator())
         window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")

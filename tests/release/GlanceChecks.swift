@@ -87,6 +87,32 @@ import Foundation
         for changes: [String:Any] in [["bytesPerSecond": -1], ["bytesPerSecond": 9_007_199_254_740_992], ["active": 0]] {
             precondition(transfers(changes) == nil)
         }
+        let meter: [String: Any] = ["ok": true, "sampledAtMs": stamp, "downloads": active]
+        func read(_ changes: [String: Any]) -> GlanceSnapshot.Downloads? {
+            GlanceSnapshot.Downloads.decode(meter.merging(changes) { _, new in new }, now: now)
+        }
+        precondition(read([:]) == current && current.refreshAfter == 2)
+        precondition(read(["downloads": quiet])?.refreshAfter == 15)
+        precondition(transfers(["active": 0, "bytesPerSecond": NSNull()])?.refreshAfter == 5)
+        for change: [String: Any] in [
+            ["ok": 1], ["ok": false], ["sampledAtMs": stamp + 15_001], ["sampledAtMs": stamp - 15_001],
+            ["downloads": [:]], ["downloads": active.merging(["processing": -1]) { _, new in new }]
+        ] { precondition(read(change) == nil) }
+
+        let part: [String: Any] = ["scope": "pack", "receivedBytes": 1_024, "totalBytes": 4_096]
+        func single(_ changes: [String: Any]) -> GlanceSnapshot.Downloads.Progress? {
+            transfers(["active": 1, "progress": part.merging(changes) { _, new in new }])!.progress
+        }
+        precondition(transfers(["progress": part])?.progress == nil)
+        precondition(single([:])?.caption == "整合包已接收 25%  ·  1.0 KiB / 4.0 KiB")
+        precondition(single([:])?.fraction == 0.25)
+        precondition(single(["scope": "libraries", "receivedBytes": 1])?.caption.hasPrefix("加载器依赖已接收 <1%") == true)
+        precondition(single(["scope": "file", "receivedBytes": 4_095])?.caption.hasPrefix("文件已接收 99%") == true)
+        precondition(single(["receivedBytes": 9_007_199_254_740_991, "totalBytes": 9_007_199_254_740_991])?.fraction == 1)
+        for change: [String: Any] in [
+            ["totalBytes": 0], ["totalBytes": -1], ["totalBytes": 9_007_199_254_740_992],
+            ["receivedBytes": 4_097], ["receivedBytes": -1], ["receivedBytes": false], ["scope": "unknown"]
+        ] { precondition(single(change) == nil) }
         print("Glance bounds and formatting passed")
     }
 }

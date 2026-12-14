@@ -9,6 +9,12 @@ enum LaunchView: Int, CaseIterable {
     case console, glance, menu
 
     static let menuVisible = "BlockIsleShowStatusItem"
+    static let downloadRate = "BlockIsleShowDownloadRate"
+
+    static func setDownloadRate(_ enabled: Bool, in preferences: UserDefaults = .standard) {
+        if enabled { preferences.set(true, forKey: menuVisible) }
+        preferences.set(enabled, forKey: downloadRate)
+    }
     private static let menuOnly = "BlockIsleOpenMenuOnly"
     private static let openGlance = "BlockIsleOpenGlance"
 
@@ -32,7 +38,10 @@ enum LaunchView: Int, CaseIterable {
     }
 
     static func setMenuVisible(_ visible: Bool, in preferences: UserDefaults = .standard) {
-        if !visible { preferences.set(false, forKey: menuOnly) }
+        if !visible {
+            preferences.set(false, forKey: menuOnly)
+            setDownloadRate(false, in: preferences)
+        }
         preferences.set(visible, forKey: menuVisible)
     }
 }
@@ -105,6 +114,64 @@ struct GlanceSnapshot: Decodable, Equatable {
         let processing: Int
         let bytesPerSecond: Int?
 
+        struct Progress: Decodable, Equatable {
+            enum Scope: String, Decodable { case file, pack, libraries }
+            let scope: Scope
+            let receivedBytes: Int
+            let totalBytes: Int
+
+            var isValid: Bool {
+                (1 ... 9_007_199_254_740_991).contains(totalBytes) && (0 ... totalBytes).contains(receivedBytes)
+            }
+            var fraction: Double { Double(receivedBytes) / Double(totalBytes) }
+            var caption: String {
+                let name: String
+                switch scope {
+                case .file: name = "文件"
+                case .pack: name = "整合包"
+                case .libraries: name = "加载器依赖"
+                }
+                let percent = receivedBytes * 100 / totalBytes
+                let display = percent == 0 && receivedBytes > 0 ? "<1%" : "\(percent)%"
+                return "\(name)已接收 \(display)  ·  \(Downloads.size(receivedBytes)) / \(Downloads.size(totalBytes))"
+            }
+        }
+
+        let progress: Progress?
+
+        private enum Keys: String, CodingKey { case active, waiting, paused, processing, bytesPerSecond, progress }
+
+        init(from decoder: Decoder) throws {
+            let parts = try decoder.container(keyedBy: Keys.self)
+            active = try parts.decode(Int.self, forKey: .active)
+            waiting = try parts.decode(Int.self, forKey: .waiting)
+            paused = try parts.decode(Int.self, forKey: .paused)
+            processing = try parts.decode(Int.self, forKey: .processing)
+            bytesPerSecond = try parts.decodeIfPresent(Int.self, forKey: .bytesPerSecond)
+            let detail = try? parts.decode(Progress.self, forKey: .progress)
+            progress = active == 1 && detail?.isValid == true ? detail : nil
+        }
+
+        // Idle and unavailable snapshots should cost less than active transfers.
+        var refreshAfter: TimeInterval {
+            if active > 0 { return 2 }
+            if processing + waiting > 0 { return 5 }
+            return 15
+        }
+
+        static func decode(_ response: [String: Any], now: Date = Date()) -> Self? {
+            struct Reply: Decodable {
+                let ok: Bool
+                let sampledAtMs: Int64
+                let downloads: Downloads
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: response),
+                  let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.ok,
+                  abs(Double(reply.sampledAtMs) - now.timeIntervalSince1970 * 1000) <= 15_000,
+                  reply.downloads.isValid else { return nil }
+            return reply.downloads
+        }
+
         var isValid: Bool {
             [active, waiting, paused, processing].allSatisfy { (0 ... 999).contains($0) } &&
                 (bytesPerSecond.map { active > 0 && (0 ... 9_007_199_254_740_991).contains($0) } ?? true)
@@ -120,10 +187,14 @@ struct GlanceSnapshot: Decodable, Equatable {
         var rate: String {
             guard active > 0 else { return "" }
             guard let bytes = bytesPerSecond else { return "速度待测" }
-            if bytes < 1024 { return "\(bytes) B/s" }
+            return Self.size(bytes) + "/s"
+        }
+
+        private static func size(_ bytes: Int) -> String {
+            if bytes < 1024 { return "\(bytes) B" }
             var value = Double(bytes)
-            var unit = "B/s"
-            for next in ["KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"] where value >= 1024 {
+            var unit = "B"
+            for next in ["KiB", "MiB", "GiB", "TiB", "PiB"] where value >= 1024 {
                 value /= 1024
                 unit = next
             }
@@ -205,13 +276,18 @@ struct GlanceSnapshot: Decodable, Equatable {
 }
 
 #if canImport(AppKit) && !GLANCE_MODEL_TEST
-/// One read on open, no timer, web view, player data or server controls.
-/// The two interactive rows stay in place while the reply is in flight.
+/// One server read per opening. Optional background updates only read aggregate
+/// transfer counts. Interactive rows stay in place while a reply is in flight.
 @MainActor
 final class IslandStatusMenu: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     #if STATUS_MENU_TEST
     var testMenu: NSMenu { menu }
+    var testTitle: String? { item?.button?.title }
+    var testHint: String? { item?.button?.toolTip }
+    var hasTimer: Bool { meterTimer?.isValid == true }
+    func testTick() { sampleRate() }
+    func testEvent(_ name: Notification.Name) { workspaceChanged(Notification(name: name)) }
     #endif
     private var item: NSStatusItem?
     private var attempt: UUID?
@@ -221,10 +297,111 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
     var remove: (() -> Void)?
     var installed: Bool { item != nil }
 
+    // Speed is an explicit preference. The background reader is deliberately
+    // separate from the full menu request and never fetches server state.
+    private var meterTimer: Timer?
+    private var meterRequest: UUID?
+    private var suspended = Set<Notification.Name>()
+    private(set) var showsRate = false
+    var readDownloads: ((@escaping (GlanceSnapshot.Downloads?) -> Void) -> Void)?
+    var mayShowRate: (() -> Bool)?
+    var toggleRate: (() -> Void)?
+    private let rateRow = NSMenuItem(title: "显示下载速度", action: #selector(toggleDownloadRate), keyEquivalent: "")
+    private static let suspendEvents: [Notification.Name: Notification.Name] = [
+        NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,
+        NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
+        NSWorkspace.sessionDidResignActiveNotification: NSWorkspace.sessionDidBecomeActiveNotification
+    ]
+
+    @objc private func toggleDownloadRate() { toggleRate?() }
+
+    func displayRate(_ enabled: Bool) {
+        guard showsRate != enabled, !enabled || installed else { return }
+        showsRate = enabled
+        rateRow.state = enabled ? .on : .off
+        let notifications = NSWorkspace.shared.notificationCenter
+        if enabled {
+            for (start, end) in Self.suspendEvents {
+                for name in [start, end] {
+                    notifications.addObserver(self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+                }
+            }
+            sampleRate()
+        } else {
+            notifications.removeObserver(self)
+            suspended.removeAll()
+            resetRate()
+        }
+    }
+
+    @objc private func workspaceChanged(_ event: Notification) {
+        guard showsRate else { return }
+        if Self.suspendEvents[event.name] != nil {
+            suspended.insert(event.name)
+            resetRate()
+        } else if let pause = Self.suspendEvents.first(where: { $0.value == event.name })?.key {
+            suspended.remove(pause)
+            if suspended.isEmpty { sampleRate() }
+        }
+    }
+
+    private func resetRate() {
+        meterRequest = nil
+        meterTimer?.invalidate()
+        meterTimer = nil
+        renderRate(nil)
+    }
+
+    private func renderRate(_ downloads: GlanceSnapshot.Downloads?) {
+        guard let item, let button = item.button else { return }
+        let label = downloads?.rate ?? ""
+        if label.isEmpty {
+            button.title = ""
+            button.imagePosition = .imageOnly
+            item.length = NSStatusItem.squareLength
+            button.toolTip = "方屿 · 查看本机状态"
+            button.setAccessibilityLabel("方屿，本机服务器与下载")
+            return
+        }
+        let hint = ["方屿", downloads?.summary, "合计速度 " + label, downloads?.progress?.caption]
+            .compactMap { $0 }.joined(separator: " · ")
+        button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        button.imagePosition = .imageLeft
+        button.title = label
+        item.length = NSStatusItem.variableLength
+        button.toolTip = hint
+        button.setAccessibilityLabel(hint)
+    }
+
+    private func sampleRate() {
+        guard showsRate, installed, suspended.isEmpty, meterRequest == nil, let readDownloads else { return }
+        meterTimer?.invalidate()
+        meterTimer = nil
+        let id = UUID()
+        meterRequest = id
+        readDownloads { [weak self] downloads in
+            guard let self, self.meterRequest == id, self.showsRate, self.installed else { return }
+            self.meterRequest = nil
+            self.renderRate(downloads)
+            let delay = downloads?.refreshAfter ?? 30
+            let timer = Timer(timeInterval: delay, repeats: false) { [weak self] fired in
+                DispatchQueue.main.async {
+                    guard let self, self.meterTimer === fired else { return }
+                    self.sampleRate()
+                }
+            }
+            timer.tolerance = min(1, delay / 8)
+            self.meterTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
     override init() {
         super.init()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "打开方屿", action: #selector(openWindow), keyEquivalent: "").target = self
+        rateRow.target = self
+        menu.addItem(rateRow)
         menu.addItem(withTitle: "从菜单栏移除", action: #selector(removeItem), keyEquivalent: "").target = self
         menu.addItem(.separator())
         fixedRows = menu.numberOfItems
@@ -243,6 +420,7 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
     }
 
     func uninstall() {
+        displayRate(false)
         clear()
         guard let item else { return }
         item.menu = nil
@@ -303,6 +481,7 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
             detail(downloads.summary)
             if !downloads.rate.isEmpty { detail("合计速度  " + downloads.rate) }
+            if let amount = downloads.progress { detail(amount.caption) }
         }
     }
 
@@ -319,7 +498,10 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { present() }
+    func menuWillOpen(_ menu: NSMenu) {
+        rateRow.isEnabled = showsRate || mayShowRate?() == true
+        present()
+    }
     func menuDidClose(_ menu: NSMenu) { clear() }
 
     /// Exercise the real, hidden item with the private socket in packaging
@@ -331,7 +513,8 @@ final class IslandStatusMenu: NSObject, NSMenuDelegate {
             self.menuDidClose(self.menu)
             let clean = self.menu.numberOfItems == self.fixedRows && self.attempt == nil
             self.uninstall()
-            done(ok && clean && !self.installed)
+            guard ok, clean, !self.installed, let readDownloads = self.readDownloads else { done(false); return }
+            readDownloads { done($0 != nil) }
         }
     }
 }
@@ -352,6 +535,21 @@ final class GlanceView: NSView {
         line.heightAnchor.constraint(equalToConstant: 22).isActive = true
         speed.setContentCompressionResistancePriority(.required, for: .horizontal)
         line.toolTip = "下载中心的任务汇总。速度为所有正在下载任务的近期合计。"
+        return line
+    }()
+    private let amount = NSProgressIndicator()
+    private let amountLabel = GlanceView.label("", .monospacedDigitSystemFont(ofSize: 11, weight: .regular), .secondaryLabelColor)
+    private lazy var amountLine: NSStackView = {
+        amount.style = .bar
+        amount.isIndeterminate = false
+        amount.controlSize = .small
+        amount.minValue = 0
+        amount.maxValue = 1
+        amount.widthAnchor.constraint(equalToConstant: 125).isActive = true
+        amount.setAccessibilityLabel("已接收进度")
+        let line = Self.line([amount, amountLabel, NSView()])
+        line.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        line.toolTip = "仅在一个任务下载且总大小已确认时显示。接收完毕后还需校验文件。"
         return line
     }()
     private let freshness = NSTextField(labelWithString: "")
@@ -403,7 +601,7 @@ final class GlanceView: NSView {
         freshness.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         freshness.textColor = .secondaryLabelColor
         let footer = Self.line([toggle, NSView(), freshness])
-        let stack = NSStackView(views: [top, header, Self.rule(), list, Self.rule(), transfers, footer])
+        let stack = NSStackView(views: [top, header, Self.rule(), list, Self.rule(), transfers, amountLine, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -418,6 +616,7 @@ final class GlanceView: NSView {
             view.widthAnchor.constraint(equalToConstant: Self.width - 40).isActive = true
         }
         transfers.isHidden = true
+        amountLine.isHidden = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -514,13 +713,19 @@ final class GlanceView: NSView {
         }
         let summary = snap?.downloads
         let hide = summary?.hasWork != true
-        let resized = transfers.isHidden != hide
+        let hideAmount = summary?.progress == nil
+        let resized = transfers.isHidden != hide || amountLine.isHidden != hideAmount
         if summary != previous?.downloads {
             progress.stringValue = summary?.summary ?? ""
+            amountLabel.stringValue = summary?.progress?.caption ?? ""
+            amount.doubleValue = summary?.progress?.fraction ?? 0
             speed.stringValue = summary?.rate ?? ""
             speed.setAccessibilityLabel(speed.stringValue.isEmpty ? "" : "合计速度 \(speed.stringValue)")
         }
-        if resized { transfers.isHidden = hide }
+        if resized {
+            transfers.isHidden = hide
+            amountLine.isHidden = hideAmount
+        }
         if !resized, let snap, let previous, snap.total == previous.total, snap.plans == previous.plans,
            snap.items.elementsEqual(previous.items, by: { $0.looksLike($1) }) {
             self.previous = snap
@@ -543,7 +748,7 @@ final class GlanceView: NSView {
             list.addArrangedSubview(message("未连接到原后台，请打开控制台检查。"))
         }
         guard let window else { return }
-        let content = NSRect(x: 0, y: 0, width: Self.width, height: Self.height(snap?.items.count ?? 0) + (hide ? 0 : 30))
+        let content = NSRect(x: 0, y: 0, width: Self.width, height: Self.height(snap?.items.count ?? 0) + (hide ? 0 : 30) + (hideAmount ? 0 : 26))
         var next = window.frameRect(forContentRect: content)
         next.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - next.height)
         if let screen = window.screen { next = window.constrainFrameRect(next, to: screen) }

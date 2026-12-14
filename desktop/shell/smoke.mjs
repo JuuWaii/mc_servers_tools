@@ -94,10 +94,10 @@ const menuReady = names.indexOf("status-menu-confirmed");
 const loaded = names.indexOf("webview-load");
 const returned = names.indexOf("glance-returned");
 if (glance.code !== 0 || started < 0 || confirmed <= started || !ga[confirmed].appKitOnly ||
-    menuReady <= confirmed || !ga[menuReady].cleared || loaded <= menuReady || returned <= loaded || !ga.some(s => s.stage === "smoke-check" && s.eulaBridge === true)) {
+    menuReady <= confirmed || !ga[menuReady].cleared || !ga[menuReady].downloads || loaded <= menuReady || returned <= loaded || !ga.some(s => s.stage === "smoke-check" && s.eulaBridge === true)) {
   fail("native glance and return to authenticated console failed: " + names.join(" "));
 }
-log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, statusMenuCleared: true, returned: true }));
+log(JSON.stringify({ stage: "desktop-glance", nativeOnly: true, statusMenuCleared: true, transferSnapshot: true, returned: true }));
 safeRemove(dataGlance, "blockisle-glance-data-");
 
 const menuData = fs.mkdtempSync(path.join(os.tmpdir(), "blockisle-no-window-"));
