@@ -447,12 +447,13 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 ### 玩家客户端包
 
-两个 GET 均需要 read、operate 和该实例的访问权，结果返回前会再次检查权限。实例 ID 为小写 UUID。详情见[支持范围及隐私说明](CLIENT_PACK.md)。
+三个 GET 均需要 read、operate 和该实例的访问权，结果返回前会再次检查权限。实例 ID 为小写 UUID。详情见[支持范围及隐私说明](CLIENT_PACK.md)。
 
 | 路径 | 响应 |
 | --- | --- |
 | `/api/v1/instances/{id}/client-pack` | 读取生成计划。先判断 `ready`，不满足条件时展示 `code` 和 `message`。就绪时使用 `versionId` 关联稍后的下载。 |
 | `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
+| `/api/v1/instances/{id}/client-pack/kit` | 仅在 `meta.capabilities.clientPackKit=true` 时使用，无查询参数。返回最多 8 MiB 的 [玩家套件](CLIENT_PACK.md#一次发给玩家所需的文件)。沿用清单的 `If-Match`、`ETag`，套件字节以独立的 `X-BlockIsle-SHA256` 和长度核对。离线工具无法安全读取时返回 503。 |
 
 #### 给一名朋友分享已核对的客户端包
 

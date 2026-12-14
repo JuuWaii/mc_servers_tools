@@ -33,7 +33,7 @@ export function playerKit(preview, archive, checker) {
     '必需模组 ' + required + ' 个，可选模组 ' + (mods.length - required) + ' 个。',
     '',
     '1. 先向服主确认来源，再解压整个 ZIP。用 SHA-256 校验工具逐项比对 SHA256SUMS 中的文件摘要。校验一致只能说明文件与清单相符，不能证明来源可信。',
-    '2. 从官方渠道获取支持 .mrpack 的正版启动器，用已购买 Minecraft Java 版的正版账号登录。新建独立的游戏实例，只导入 ' + name + '，不要导入整个 ZIP。',
+    '2. 从启动器官网下载支持 .mrpack 的版本，用拥有 Minecraft Java 版的正版账号登录。新建游戏实例，导入解压得到的 ' + name + '。',
     '3. 启动器会按清单联网下载所需文件。核对游戏版本和加载器，保留必需模组，可选模组按需安装。',
     '4. 如需核对模组，用浏览器打开 BlockIsle-Check.html，先选择解压出的 .mrpack，再选择游戏实例 mods 文件夹中已启用的 .jar 文件。核对在本机完成。',
     '5. 启动游戏，在多人游戏中加入服务器。连接地址请另向服主索取。',

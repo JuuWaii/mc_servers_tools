@@ -118,6 +118,12 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 - 任务 `core.fabric.prepare` 走已有下载队列与实例作用域，应用重启会结束旧任务。重新检查，确认后才可使用仍有效的分段。预下载独立于 EULA、Java、启动和启动器信任。
 - 后端用 `node --test backend/tests/fabric-server.test.js`，前端在 `frontend` 下运行 `npm run test -- FabricServer`。接口和限制见 [API](docs/API.md#fabric-原版服务端预下载)。
 
+## 玩家套件和迁移就绪
+
+- 玩家套件由 `backend/runtime/client-pack/kit.js` 写入四个固定条目。只打包本次验证过的 `.mrpack` 和静态离线页，使用 `backend/server/kit-checker.js` 检查静态文件。领取码、原始客户端包和套件是三个不同的请求。保留下载前后的权限复核。
+- 前端在 `frontend/src/api/client-pack.ts` 校验 ZIP 的长度、类型、文件名和 SHA-256。桌面通过独立的 `saveClientKit` 消息进入系统保存窗口，拒绝路径参数和已有文件。使用 `backend/tests/player-kit.test.js`、前端 `client-kit` 与 `ClientPack` 测试，加上 `desktop/shell/backup-save-smoke.mjs` 验证。
+- 试运行先识别 Minecraft 就绪，再检查正常退出。受管迁移还要求进程身份、端口释放、候选树校验及原租约有效。强制停止不能签发证据。修改后运行 `backend/tests/migration-trial-recorded-bridge.test.js`，再串行验证实际迁移与回滚。
+
 ## 下载验证
 
 - [整合包小文件缓存](backend/sources/pack-cache.mjs) 默认关闭。沿用 [连接复用](backend/sources/loader-connections.mjs) 的来源边界。命中必须复核目标文件及摘要，独立复制到实例，继续执行授权和队列约束。`reusedBytes` 进入整包进度，不得进入网络速度。修改后运行 [缓存测试](tests/sources/node/pack-cache.test.mjs) 和 [下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，覆盖未启用、重启、损坏、暂停、清理和并发。
