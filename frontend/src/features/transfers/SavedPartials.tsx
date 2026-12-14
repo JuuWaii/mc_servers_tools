@@ -6,6 +6,7 @@ import { useVisibleRead } from "../../app/useVisibleRead";
 import { Dialog } from "../../components/dialog";
 import { IconArchive, IconRefresh } from "../../components/icons";
 import { Button, formatBytes } from "../../components/primitives";
+import { BatchResumeDialog, type BatchSelection } from "./BatchResumeDialog";
 import { matchesPartial, resumable, ResumePartialDialog } from "./ResumePartial";
 import type { PartialItem, PartialList, ResumePlan } from "./types";
 import "./partials.css";
@@ -128,6 +129,7 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   const [selection, setSelection] = useState<Selection>();
+  const [batch, setBatch] = useState<BatchSelection>();
   const [feedback, setFeedback] = useState<Feedback>();
   const [removing, setRemoving] = useState(false);
   const deleting = useRef<AbortController | null>(null);
@@ -136,6 +138,12 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   const [resuming, setResuming] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const hadDialog = useRef(false);
+  const focusAfterBatch = useRef(false);
+  useLayoutEffect(() => {
+    if (batch || !focusAfterBatch.current) return;
+    focusAfterBatch.current = false;
+    if (!document.hidden) toggle.current?.focus();
+  }, [batch]);
   const details = useId();
   const [state, refresh] = useVisibleRead(signal => readList(client, signal), [client, activeJobs, revision], {
     interval: snapshot => nextExpiry(snapshot.data),
@@ -149,7 +157,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   const review = selected && selection?.action === "delete" && nameOf(selected);
   const resume = selected && selection?.action === "resume" ? selection : undefined;
   const denied = state.error instanceof ApiError && [401, 403].includes(state.error.status);
-  const hasResume = data?.items.some(resumable);
+  const eligible = data?.items.filter(resumable).length ?? 0;
+  const hasResume = eligible > 0;
   const availableBytes = !loading && state.status === "success" ? data?.availableBytes : undefined;
   const short = availableBytes !== undefined && data?.items.some(item => item.total - item.bytes > availableBytes);
   const written = data?.items.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
@@ -185,6 +194,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
   }, [selection]);
+
+  useLayoutEffect(() => { setBatch(undefined); }, [client]);
 
   useLayoutEffect(() => () => {
     planning.current?.abort();
@@ -319,13 +330,28 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
         {!data && <span>{state.status === "error" ? "读取失败" : "正在核对…"}</span>}
       </div>
       <div>
-        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing || resuming}
+        {open && data && eligible > 1 && <button type="button" className="btn btn--secondary" aria-haspopup="dialog"
+          disabled={loading || removing || resuming || !!selection || !!batch}
+          onClick={event => {
+            if (document.hidden || denied || batch) return;
+            event.currentTarget.focus();
+            setFeedback(undefined);
+            setBatch({ client, snapshot: data, loadedAtMs: state.loadedAtMs ?? Date.now() });
+          }}>批量续传…</button>}
+        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing || resuming || !!batch}
           onClick={() => { setFeedback(undefined); refresh(); }}><IconRefresh size={14} />刷新断点</button>}
         <button ref={toggle} type="button" className="btn btn--secondary" aria-expanded={open} aria-controls={details}
-          onClick={() => setOpen(!open)}>{open ? "收起断点" : "查看断点"}</button>
+          disabled={!!batch} onClick={() => setOpen(!open)}>{open ? "收起断点" : "查看断点"}</button>
       </div>
     </div>
-    <div id={details} className={hasResume ? "partial-body has-resume" : "partial-body"} hidden={!open}>
+    {batch?.client === client && <BatchResumeDialog {...batch} stale={!open || loading || data !== batch.snapshot}
+      activeJobs={activeJobs} onAccepted={reloadQueue} denied={denied} titleOf={item => nameOf(item).title} onExit={(message, reread) => {
+        setBatch(undefined);
+        if (message) setFeedback(message);
+        if (reread) { invalidate(); reloadQueue(); }
+        if (reread || loading || data !== batch.snapshot) focusAfterBatch.current = true;
+      }} />}
+    <div id={details} className={hasResume ? "partial-body has-resume" : "partial-body"} hidden={!open || batch?.client === client}>
       {resuming && <p role="status">正在提交续传请求，请稍候…</p>}
       {feedback && !denied && <p role={feedback.error ? "alert" : "status"}>{feedback.message}
         {feedback.fallback && <> <a href={feedback.fallback.href}>{feedback.fallback.name}</a></>}</p>}

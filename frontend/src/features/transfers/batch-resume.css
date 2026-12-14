@@ -1,0 +1,66 @@
+.resume-identity, .resume-identity > span { display: block; }
+.resume-identity > span { margin-top: 3px; color: var(--color-text-secondary); }
+.batch-resume {
+  color: var(--color-text-secondary);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: var(--text-sm);
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+  outline: 0;
+}
+.batch-resume p { margin: 0; }
+.batch-resume .resume-choose, .partial-panel .resume-total, .batch-resume .resume-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  justify-content: space-between;
+  align-items: center;
+}
+.batch-resume .resume-candidate {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding: 10px;
+  cursor: pointer;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-divider);
+}
+.batch-resume .resume-candidate:has(input:checked) {
+  background: color-mix(in srgb, var(--color-accent) 6%, transparent);
+  border-color: color-mix(in srgb, var(--color-accent) 48%, var(--color-divider));
+}
+.batch-resume .resume-candidate:has(input:disabled) { cursor: default; }
+.batch-resume .resume-candidate input { width: 16px; height: 16px; accent-color: var(--color-accent); margin: 2px 0 0; }
+.batch-resume .resume-candidate small { display: block; font-size: var(--text-xs); margin-top: 2px; }
+.partial-panel .resume-total {
+  flex: 1 0 100%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.batch-resume .resume-result { padding-block: 8px; border-top: 1px solid var(--color-divider); }
+.resume-total p { margin: 0; }
+.resume-total [role="alert"], .batch-resume .resume-problem, .batch-resume [role="alert"] { color: var(--color-warning); }
+.batch-resume summary { cursor: pointer; padding-block: 4px; color: var(--color-accent); width: fit-content; }
+.batch-resume details, .batch-resume .resume-timing { font-size: var(--text-xs); }
+.resume-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-divider);
+  background: var(--color-surface-subtle);
+}
+.resume-inline:focus { outline: 0; }
+@media (max-height: 510px) {
+  .partial-panel .dialog:has(.batch-resume) { max-height: 95vh; }
+  .partial-panel .dialog:has(.batch-resume) :is(.dialog__header, .dialog__footer) { padding-block: 6px; }
+  .partial-panel .resume-total { font-size: var(--text-xs); padding-block: 4px; }
+}
+.resume-inline > div { flex: 1 1 220px; }
+.resume-inline p { margin: 4px 0 0; }
+.batch-resume code { white-space: normal; user-select: all; }

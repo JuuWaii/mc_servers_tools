@@ -350,8 +350,8 @@ export class ApiClient extends ConsoleClient {
   }
 
   /** Operation 轮询（按 instance ACL）。 */
-  getOperation(operationId: string): Promise<{ operation: OperationRecord }> {
-    return this.request(`/operations/${encodeURIComponent(operationId)}`, { method: "GET" }, true);
+  getOperation(operationId: string, signal?: AbortSignal): Promise<{ operation: OperationRecord }> {
+    return this.request(`/operations/${encodeURIComponent(operationId)}`, { method: "GET", signal }, true);
   }
 
   listInstanceTasks(instanceId: string, query: { limit?: number; state?: InstanceTaskState; cursor?: string } = {}, signal?: AbortSignal): Promise<InstanceTaskPage> {

@@ -37,18 +37,23 @@ export function matchesPartial(plan: ResumePlan, item: PartialItem) {
     (core.source !== "mojang" || core.gameVersion === core.build);
 }
 
+export function PlanIdentity({ plan }: { plan: ResumePlan }) {
+  const installer = plan.core?.source === "forge" || plan.core?.source === "neoforge";
+  return <span className="resume-identity">
+    {plan.kind === "java" ? <>
+      <strong>Java {plan.java.major} · {plan.java.version} · {plan.java.architecture}</strong>
+      <span>来源 · Eclipse Adoptium / Temurin</span>
+    </> : <>
+      <strong>Minecraft {plan.core.gameVersion} · 构建 {plan.core.build}</strong>
+      <span>来源 · {sources.get(plan.core.source)}{installer && " 官方安装器"}</span>
+    </>}
+  </span>;
+}
+
 function Summary({ plan }: { plan: ResumePlan }) {
   const installer = plan.core?.source === "forge" || plan.core?.source === "neoforge";
   return <div className="resume-review">
-    <div>
-      {plan.kind === "java" ? <>
-        <strong>Java {plan.java.major} · {plan.java.version} · {plan.java.architecture}</strong>
-        <p>来源 · Eclipse Adoptium / Temurin</p>
-      </> : <>
-        <strong>Minecraft {plan.core.gameVersion} · 构建 {plan.core.build}</strong>
-        <p>来源 · {sources.get(plan.core.source)}{installer && " 官方安装器"}</p>
-      </>}
-    </div>
+    <PlanIdentity plan={plan} />
     <div className="resume-size">
       <div><span>已写 <b>{formatBytes(plan.bytes)}</b> / {formatBytes(plan.total)}</span>
         <span>还需约 <b>{formatBytes(plan.total - plan.bytes)}</b></span></div>

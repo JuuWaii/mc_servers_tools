@@ -359,7 +359,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
     <header className="page__header">
       <div>
         <h1 id="transfers-title" className="page__title" tabIndex={-1}>下载中心</h1>
-        <p className="page__subtitle">离开页面后下载会继续。任务列表只显示本次后台启动后的记录。</p>
+        <p className="page__subtitle">已提交的下载会在离开后继续。任务列表只显示本次后台启动后的记录。</p>
       </div>
       <Button onClick={reload}>刷新</Button>
     </header>
