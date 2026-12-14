@@ -44,6 +44,7 @@ jobs:
           node --test --test-concurrency=1 \
             tests/release/public-docs.test.mjs tests/release/update.test.mjs tests/release/glance.test.mjs tests/release/file-selection.test.mjs \
             tests/release/create-image.test.mjs tests/release/offline-player.test.mjs \
+            tests/release/installer-download.test.mjs tests/release/installer-transfer.test.mjs \
             backend/tests/watch-http.test.js backend/tests/watch-sampling.test.js backend/tests/desktop-glance.test.js backend/tests/daemon-footprint.test.js \
             backend/tests/migration-trial-port.test.js backend/tests/transfer-priority.test.js \
             tests/sources/node/pack-progress.test.mjs tests/sources/node/deferred-pack.test.mjs tests/sources/node/partials.test.mjs \
