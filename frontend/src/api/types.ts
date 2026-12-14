@@ -164,6 +164,7 @@ export interface Capabilities {
   fabricServerPrepare?: boolean;
   componentUpdates?: true;
   packReuse?: true;
+  clientPackKit?: boolean;
   marketplace?: boolean;
   downloadSources?: boolean;
   logs: boolean;

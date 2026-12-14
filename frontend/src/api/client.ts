@@ -133,11 +133,14 @@ export class ApiClient extends ConsoleClient {
     const path = `/instances/${encodeURIComponent(instanceId)}`;
     const result = await this.request<InstanceResponse>(path, { method: "GET", signal }, true);
     if (result.instance?.id === instanceId) {
-      bindClientPack(result.instance, (download, signal, version) =>
-        this.fetchImpl(this.baseUrl + path + "/client-pack" + (download ? "/download" : ""), {
+      const send = (suffix: "" | "/download" | "/kit", signal: AbortSignal, version?: string) =>
+        this.fetchImpl(this.baseUrl + path + "/client-pack" + suffix, {
           method: "GET", cache: "no-store", redirect: "error", signal,
           headers: { ...this.authHeadersInternal(), ...(version ? { "If-Match": '"' + version + '"' } : {}) },
-        }));
+        });
+      bindClientPack(result.instance,
+        (download, signal, version) => send(download ? "/download" : "", signal, version),
+        (signal, version) => send("/kit", signal, version));
     }
     return result;
   }

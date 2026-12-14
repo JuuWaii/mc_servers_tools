@@ -20,24 +20,35 @@ export interface ClientPlan {
 }
 
 type RequestPack = (download: boolean, signal: AbortSignal, version?: string) => Promise<Response>;
+type RequestKit = (signal: AbortSignal, version?: string) => Promise<Response>;
+class SaveError extends Error {}
+
 // Associate each fetched detail with its originating session, without storing
 // tokens on the instance, adding serializable fields or sharing across panels.
-const requests = new WeakMap<InstanceDetail, RequestPack>();
-export function bindClientPack(instance: InstanceDetail, request: RequestPack) {
-  requests.set(instance, request);
+const requests = new WeakMap<InstanceDetail, { pack: RequestPack; kit?: RequestKit }>();
+export function bindClientPack(instance: InstanceDetail, pack: RequestPack, kit?: RequestKit) {
+  requests.set(instance, { pack, kit });
 }
 
-async function request(instance: InstanceDetail, download: boolean, signal: AbortSignal, version?: string) {
+async function request(instance: InstanceDetail, action: "plan" | "pack" | "kit", signal: AbortSignal, version?: string) {
   const send = requests.get(instance);
-  if (!send) throw new Error("请刷新实例详情，再检查客户端包。");
-  const response = await send(download, signal, version);
-  if (response.status === 401 || response.status === 403) throw new Error("请使用有权操作此实例的账号重新登录。");
-  if (response.status !== 200) throw await apiErrorFromResponse(response);
-  return response;
+  if (!send) throw new SaveError("请刷新实例详情，再检查客户端包。");
+  const response = action === "kit" ? await send.kit?.(signal, version) : await send.pack(action === "pack", signal, version);
+  if (!response) throw new SaveError("请更新管理器并重新打开实例。");
+  if (response.status === 200) return response;
+  if (action === "kit") {
+    // Do not pass arbitrary server diagnostics into the download UI.
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 409 || response.status === 412) throw new SaveError("客户端包已变更或不完整，请重新检查清单。");
+    if (response.status === 404) throw new SaveError("未找到玩家套件，请刷新实例或更新管理器。");
+  }
+  if (response.status === 401 || response.status === 403) throw new SaveError("请使用有权操作此实例的账号重新登录。");
+  if (action === "kit") throw new SaveError("无法获取玩家套件，请检查清单后重试。");
+  throw await apiErrorFromResponse(response);
 }
 
 export async function checkClientPack(instance: InstanceDetail, signal: AbortSignal): Promise<ClientPlan> {
-  const response = await request(instance, false, signal);
+  const response = await request(instance, "plan", signal);
   const plan = await response.json();
   if (!plan.ready) throw new Error(plan.message || "无法确定客户端版本，请检查实例配置。");
   if (typeof plan.versionId !== "string" || !digestPattern.test(plan.versionId) ||
@@ -47,70 +58,131 @@ export async function checkClientPack(instance: InstanceDetail, signal: AbortSig
   return plan;
 }
 
+interface SaveBridge {
+  postMessage(input: { instanceId: string; versionId?: string }): Promise<{ state: string; reason?: string }>;
+}
 type Desktop = Window & { webkit?: { messageHandlers?: {
   saveBackupArchive?: unknown;
-  saveClientPack?: { postMessage(input: { instanceId: string; versionId?: string }): Promise<{ state: string; reason?: string }> };
+  saveClientPack?: SaveBridge;
+  saveClientKit?: SaveBridge;
 } } };
 
 export type ClientSaveStage = "native" | "receiving" | "verifying";
+type StageListener = (stage: ClientSaveStage) => void;
+const formats = {
+  pack: { label: "客户端包", bridge: "saveClientPack", prefix: "blockisle-", local: "BlockIsle-client-", ext: ".mrpack", max: 4 * 1024 * 1024 },
+  kit: { label: "玩家套件", bridge: "saveClientKit", prefix: "blockisle-kit-", local: "BlockIsle-kit-", ext: ".zip", max: 8 * 1024 * 1024 },
+} as const;
+type Format = typeof formats[keyof typeof formats];
+const uncertain = "无法确认保存结果，请先检查所选文件夹，再决定是否重试。";
 
-export async function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string,
-  onStage?: (stage: ClientSaveStage) => void) {
-  signal.throwIfAborted();
-  if (version !== undefined && !digestPattern.test(version)) throw new Error("清单版本无效，请重新检查。");
-  const handlers = (window as Desktop).webkit?.messageHandlers;
-  if (handlers?.saveClientPack) {
-    // Once the sheet opens, cancellation belongs to macOS, not AbortController.
-    onStage?.("native");
-    let reply;
-    try {
-      reply = await handlers.saveClientPack.postMessage({ instanceId: instance.id, ...(version ? { versionId: version } : {}) });
-    } catch {
-      throw new Error("无法确认保存结果，请先检查所选文件夹，再决定是否重试。");
-    }
-    if (reply?.state === "saved") return "客户端包已保存。";
-    if (reply?.state === "cancelled") return "已取消保存。";
-    if (reply?.reason === "CLIENT_PACK_CHANGED") throw new Error("客户端包已变更或不完整，请重新检查清单。");
-    if (reply?.reason?.endsWith("DESTINATION_EXISTS")) throw new Error("已有同名文件，请换一个文件名。");
-    if (reply?.reason?.endsWith("SAVE_BUSY")) throw new Error("请先完成当前的桌面操作。");
-    if (reply?.reason === "CLIENT_PACK_SAVE_INSUFFICIENT_SPACE") throw new Error("保存空间不足，请清理磁盘或选择其他位置。");
-    if (reply?.reason === "CLIENT_PACK_TRANSFER_FAILED") throw new Error("客户端包传输失败，请检查网络后重试。");
-    if (reply?.reason === "CLIENT_PACK_EXTENSION") throw new Error("请使用 .mrpack 扩展名保存客户端包。");
-    if (reply?.reason === "FORBIDDEN") throw new Error("请使用有权操作此实例的账号重新登录。");
-    throw new Error("保存失败。请检查清单并确认保存位置可写，再重试。");
+async function saveNative(bridge: SaveBridge, format: Format, instanceId: string, version?: string) {
+  // Once the sheet opens, cancellation belongs to macOS, not AbortController.
+  let reply;
+  try {
+    reply = await bridge.postMessage({ instanceId, ...(version ? { versionId: version } : {}) });
+  } catch {
+    throw new SaveError(uncertain);
   }
-  if (handlers?.saveBackupArchive) throw new Error("请更新桌面应用或在浏览器中下载。");
+  if (reply?.state === "saved") return format.label + "已保存。";
+  if (reply?.state === "cancelled") return "已取消保存。";
+  if (reply?.state !== "error") throw new SaveError(uncertain);
+  const reason = typeof reply.reason === "string" ? reply.reason : "";
+  if (reason.endsWith("_CHANGED")) throw new SaveError("客户端包已变更或不完整，请重新检查清单。");
+  if (reason.endsWith("DESTINATION_EXISTS")) throw new SaveError("已有同名文件，请换一个文件名。");
+  if (reason.endsWith("SAVE_BUSY")) throw new SaveError("请先完成当前的桌面操作。");
+  if (reason.endsWith("_SAVE_INSUFFICIENT_SPACE")) throw new SaveError("保存空间不足，请清理磁盘或选择其他位置。");
+  if (reason.endsWith("_TRANSFER_FAILED")) throw new SaveError(format.label + "传输失败，请检查网络后重试。");
+  if (reason.endsWith("_EXTENSION")) throw new SaveError("请使用 " + format.ext + " 扩展名保存" + format.label + "。");
+  if (reason === "FORBIDDEN") throw new SaveError("请使用有权操作此实例的账号重新登录。");
+  throw new SaveError("保存失败。请检查清单并确认保存位置可写，再重试。");
+}
 
-  if (!globalThis.crypto?.subtle) throw new Error("浏览器无法校验文件，请通过本机、HTTPS 或桌面应用下载。");
-  onStage?.("receiving");
-  const response = await request(instance, true, signal, version);
+// Content-Length alone is not a bound on the data delivered by a stream.
+async function readArchive(body: ReadableStream<Uint8Array>, size: number, signal: AbortSignal) {
+  const data = new Uint8Array(size);
+  const reader = body.getReader();
+  const stop = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", stop, { once: true });
+  let offset = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      if (value.byteLength > size - offset) {
+        stop();
+        throw new SaveError("下载不完整，请重试。");
+      }
+      data.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    reader.releaseLock();
+  }
+  if (offset !== size || data[0] !== 80 || data[1] !== 75 || data[2] !== 3 || data[3] !== 4) {
+    throw new SaveError("下载不完整，请重试。");
+  }
+  return data;
+}
+
+async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail, signal: AbortSignal, version?: string,
+  onStage?: StageListener) {
   signal.throwIfAborted();
+  if (version !== undefined && (typeof version !== "string" || !digestPattern.test(version))) {
+    throw new SaveError("清单版本无效，请重新检查。");
+  }
+  const format = formats[kind];
+  const handlers = (window as Desktop).webkit?.messageHandlers;
+  const bridge = handlers?.[format.bridge];
+  if (typeof bridge?.postMessage === "function") {
+    onStage?.("native");
+    signal.throwIfAborted();
+    return saveNative(bridge, format, instance.id, version);
+  }
+  if (handlers && (kind === "kit" || handlers.saveBackupArchive || bridge)) {
+    throw new SaveError("请更新桌面应用或在浏览器中下载。");
+  }
+
+  if (!globalThis.crypto?.subtle?.digest) throw new SaveError("浏览器无法校验文件，请通过本机、HTTPS 或桌面应用下载。");
+  onStage?.("receiving");
+  signal.throwIfAborted();
+  const response = await request(instance, kind, signal, version);
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+  }
   const etag = response.headers.get("etag") ?? "";
   const expected = response.headers.get("x-blockisle-sha256") ?? "";
   if (!/^"[0-9a-f]{64}"$/.test(etag) || (version && etag !== '"' + version + '"') || !digestPattern.test(expected)) {
-    throw new Error("客户端包已变更或缺少校验信息，请重新检查清单。");
+    void response.body?.cancel().catch(() => {});
+    throw new SaveError("客户端包已变更或缺少校验信息，请重新检查清单。");
   }
-  const size = Number(response.headers.get("content-length"));
-  const filename = "blockisle-" + instance.id + ".mrpack";
-  if (response.headers.get("content-type") !== "application/zip" ||
+  const length = response.headers.get("content-length") ?? "";
+  const size = Number(length);
+  const filename = format.prefix + instance.id + format.ext;
+  if (response.redirected || !response.body || response.headers.get("content-type") !== "application/zip" ||
+      (response.headers.get("content-encoding") ?? "identity") !== "identity" ||
       response.headers.get("content-disposition") !== 'attachment; filename="' + filename + '"' ||
-      !Number.isSafeInteger(size) || size < 30 || size > 4 * 1024 * 1024) throw new Error("客户端包响应无效，请重试。");
-  const data = new Uint8Array(await response.arrayBuffer());
-  signal.throwIfAborted();
-  if (data.length !== size || data[0] !== 80 || data[1] !== 75 || data[2] !== 3 || data[3] !== 4) {
-    throw new Error("下载不完整，请重试。");
+      !/^[1-9][0-9]{0,6}$/.test(length) || size < 30 || size > format.max) {
+    void response.body?.cancel().catch(() => {});
+    throw new SaveError(format.label + "响应无效，请重试。");
   }
+  const data = await readArchive(response.body, size, signal);
+  signal.throwIfAborted();
   onStage?.("verifying");
+  signal.throwIfAborted();
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   signal.throwIfAborted();
   const actual = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
-  if (actual !== expected) throw new Error("客户端包校验失败，请重新下载。");
+  if (actual !== expected) throw new SaveError(format.label + "校验失败，请重新下载。");
   const url = URL.createObjectURL(new Blob([data], { type: "application/zip" }));
   const link = document.createElement("a");
   try {
     link.href = url;
     // Never include an internal instance ID or server name in the shared copy.
-    link.download = "BlockIsle-client-" + etag.slice(1, 13) + ".mrpack";
+    link.download = format.local + etag.slice(1, 13) + format.ext;
     document.body.append(link);
     link.click();
   } finally {
@@ -118,4 +190,18 @@ export async function saveClientPack(instance: InstanceDetail, signal: AbortSign
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   }
   return "已发起下载，请在浏览器下载记录中查看。";
+}
+
+export function saveClientPack(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener) {
+  return saveArchive("pack", instance, signal, version, onStage);
+}
+
+export async function saveClientKit(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener) {
+  try {
+    return await saveArchive("kit", instance, signal, version, onStage);
+  } catch (error) {
+    if (error instanceof SaveError) throw error;
+    if (signal.aborted) throw new DOMException("已取消下载。", "AbortError");
+    throw new Error("玩家套件下载失败，请检查网络和浏览器下载记录后再试。");
+  }
 }
