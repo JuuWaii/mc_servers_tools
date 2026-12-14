@@ -607,6 +607,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 下载列表中每项可带两个非负整数字段。顶层 `receivedBytes` 是本次任务通过受管下载器读取的文件正文总字节数，跨文件、并行连接与重试累计，不含断点存量、本地复用、元数据、协议开销或第三方安装器的网络请求。`elapsedMs` 由单调时钟计量，自任务登记开始，包含队列、暂停与处理时间，终态后冻结。缺少字段表示没有统计，不能用 `bytes`、时间戳之差或 0 代填。嵌套的 `pack.receivedBytes` 和 `libraries.receivedBytes` 保留原来的文件进度含义。[查看示例](DOWNLOADS.md#核对实际下载量)
 
+普通下载列表中，单个文件暂停时可带 `pauseCheckpoint`。状态 `saving` 表示正在收尾，`saved` 附带正整数 `bytes`，表示已经同步并读回核实的断点字节数，`unavailable` 表示本次没有可确认的断点。外层 `bytes` 仍停在暂停瞬间，最后几次写入完成后两者可能不同。不能用 `resumable` 或进度条推算保存量。继续、切换文件和完成后不保留此字段。并行文件窗口和紧凑摘要不包含该字段。断点可用性在恢复时重新检查。
+
 多段文件在下载或暂停时可有 `segments`，按文件位置排列，含 2 至 24 项。每项的 `size` 是该段总字节数，`bytes` 是段内已写入字节数，`active` 表示该段正分配给传输任务。各段 `size` 和 `bytes` 合计分别等于当前文件的 `total` 和 `bytes`。暂停时所有 `active` 均为 `false`。分段边界和数量可以变化，不能把数组序号当成断点。快照不可用、回退和结束时省略该字段。
 
 `core.installer.install` 的依赖阶段使用 `phase: "loader-libraries"`。可选 `libraries` 和 `libraryRate` 分别沿用下述 `pack` 和 `packRate` 的统计口径，覆盖同一批加载器依赖，不包含安装器本身或原版服务端。`libraries.completed` 统计已核对的独立副本，包含提取的内置依赖和命中缓存的文件。`libraries.reusedFiles` 仅统计依赖缓存命中。并行期间的文件名和当前文件进度只对应其中一个依赖。任务的 `files` 仍为 `null`。

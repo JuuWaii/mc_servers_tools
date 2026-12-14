@@ -76,7 +76,7 @@
 <details>
 <summary>查看下载中心实机截图</summary>
 
-大文件可展开[分段详情](docs/DOWNLOADS.md#查看分段进度)，查看每段写到了哪里。安装 Forge 和 NeoForge 时，还能看到已核对的依赖数与总进度。
+大文件可展开[分段详情](docs/DOWNLOADS.md#查看分段进度)，查看每段写到了哪里。暂停后，可在支持续传的文件旁[核对实际保存量](docs/DOWNLOADS.md#暂停后保存了多少)。安装 Forge 和 NeoForge 时，还能看到已核对的依赖数与总进度。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-dark.png">
