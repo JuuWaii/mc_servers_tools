@@ -7,7 +7,7 @@
 import type { IssuedPackShare, PackShare } from "./pack-share-admin";
 import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { ConsoleClient } from "./console-client";
-import { bindClientPack } from "./client-pack";
+import { bindClientPack, checkedVersions } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
 import type { DailyLimit, PackCache, Parallelism, PartialList, ResumePlan, TransferList } from "../features/transfers/types";
@@ -99,11 +99,14 @@ export class ApiClient extends ConsoleClient {
     });
   }
 
-  async createPackShare(instanceId: string, versionId: string, signal: AbortSignal): Promise<IssuedPackShare> {
-    if (!/^[a-f0-9]{64}$/.test(versionId)) throw new Error("请重新核对客户端清单。");
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/pack-shares`, {
+  async createPackShare(instanceId: string, versionId: string, signal: AbortSignal,
+    references?: readonly string[]): Promise<IssuedPackShare> {
+    if (typeof versionId !== "string" || !/^[a-f0-9]{64}$/.test(versionId)) throw new Error("请重新核对客户端清单。");
+    const versions = references === undefined ? undefined : checkedVersions(references);
+    const path = `/instances/${encodeURIComponent(instanceId)}/pack-shares`;
+    return this.request(versions ? path + "/reference" : path, {
       method: "POST", signal, cache: "no-store", redirect: "error", mode: "same-origin",
-      body: JSON.stringify({ versionId, confirm: true }),
+      body: JSON.stringify({ versionId, confirm: true, versions }),
     });
   }
 

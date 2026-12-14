@@ -26,12 +26,19 @@ type RequestReference = (action: "plan" | "pack" | "kit", versions: readonly str
 class SaveError extends Error {}
 export class MissingModSource extends Error {}
 
-function checkedVersions(versions: readonly string[]) {
-  if (!Array.isArray(versions) || !versions.length || versions.length > 512 ||
-      versions.some(v => typeof v !== "string" || !/^[A-Za-z0-9]{8}$/.test(v)) || new Set(versions).size !== versions.length) {
-    throw new SaveError("请核对 Modrinth 版本编号。");
+export function checkedVersions(versions: readonly string[]): string[] {
+  const invalid = () => new SaveError("请核对 Modrinth 版本编号。");
+  if (!Array.isArray(versions) || !versions.length || versions.length > 512) throw invalid();
+  // Copy only validated strings. Do not serialize the caller's array or any
+  // extra properties attached to it. Sparse arrays are invalid too.
+  const ids: string[] = [];
+  for (let i = 0; i < versions.length; i++) {
+    const value = versions[i];
+    if (typeof value !== "string" || !/^[A-Za-z0-9]{8}$/.test(value)) throw invalid();
+    ids.push(value);
   }
-  return versions;
+  if (new Set(ids).size !== ids.length) throw invalid();
+  return ids;
 }
 
 // Associate each fetched detail with its originating session, without storing

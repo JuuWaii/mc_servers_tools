@@ -14,6 +14,7 @@ type Props = {
   instance: InstanceDetail;
   plan?: ClientPlan;
   planLabel?: string;
+  versions?: readonly string[];
   onPlan: (plan?: ClientPlan) => void;
   onClose: () => void;
 };
@@ -87,7 +88,7 @@ function Copy({ text, label, last, onCopy }: {
   </div>;
 }
 
-export function PackShareDialog({ api, instance, plan, planLabel, onPlan, onClose }: Props) {
+export function PackShareDialog({ api, instance, plan, planLabel, versions, onPlan, onClose }: Props) {
   const [items, setItems] = useState<PackShare[]>([]);
   const [issued, setIssued] = useState<IssuedPackShare>();
   const [lastCopy, setLastCopy] = useState<CopyLabel>();
@@ -127,10 +128,10 @@ export function PackShareDialog({ api, instance, plan, planLabel, onPlan, onClos
         setIssued(current => current && rows.some(row => row.id === current.item.id && row.sha256 === current.item.sha256 &&
           row.versionId === current.item.versionId && row.expiresAtMs === current.item.expiresAtMs) ? current : undefined);
       } else if (action === "check") {
-        const checked = await checkClientPack(instance, signal);
+        const checked = await checkClientPack(instance, signal, versions);
         if (!signal.aborted) onPlan(checked);
       } else if (action === "create" && plan) {
-        const result = await api.createPackShare(instance.id, plan.versionId, signal);
+        const result = await api.createPackShare(instance.id, plan.versionId, signal, versions);
         if (signal.aborted) return;
         const share = readIssuedShare(result, plan.versionId);
         setIssued(share);
@@ -219,6 +220,7 @@ export function PackShareDialog({ api, instance, plan, planLabel, onPlan, onClos
         {plan ? <>
           <h3>{planLabel ?? "Minecraft " + plan.dependencies.minecraft} · {plan.mods.length} 个客户端模组</h3>
           <p>已核对版本 <code>{plan.versionId.slice(0, 12)}</code> · 已排除 {plan.excluded} 项</p>
+          {versions && <p>将重新核对 {versions.length} 个补充版本编号。玩家只会取得这份清单，旧包和多余的编号不会分享。</p>}
           {plan.configuredOnly && <p>按实例配置生成，开服前请确认实际版本。</p>}
           <p>确认后将保留此版本的 .mrpack 快照。实例更新不会替换旧分享，也不会自动发送给朋友。</p>
           {items.length >= 8 && <p>分享已达上限。请等待领取或到期，或先撤销一份分享。</p>}
@@ -226,6 +228,7 @@ export function PackShareDialog({ api, instance, plan, planLabel, onPlan, onClos
             onClick={() => void run("create")}>{busy === "create" ? "正在核验并生成…" : "确认生成领取码"}</Button>
         </> : <>
           <h3>先核对客户端清单</h3>
+          {versions && <p>继续使用刚才的 {versions.length} 个补充版本编号。要更换来源，请先关闭分享窗口。</p>}
           <p>核对版本与公开模组来源时可能连接 Modrinth。核对完成后由你确认是否分享。</p>
           <Button disabled={!ready || !!busy} onClick={() => void run("check")}>{busy === "check" ? "正在核对…" : "核对清单"}</Button>
         </>}

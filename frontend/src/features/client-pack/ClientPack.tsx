@@ -10,7 +10,7 @@ import "./client-pack.css";
 
 const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
 const ReferenceVersions = deferredPanel(() => import("./ReferenceVersions").then(module => module.ReferenceVersions));
-type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean; reference?: boolean };
+type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean; reference?: boolean; referenceShare?: boolean };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
@@ -92,12 +92,13 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
   </details>;
 }
 
-export function ClientPack({ instance, shareApi, kit, reference }: Props) {
+export function ClientPack(props: Props) {
+  const { instance, reference, referenceShare } = props;
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key + String(!!reference)} instance={instance} shareApi={shareApi} kit={kit} reference={reference} />;
+  return <ClientTools key={key + String(!!reference) + String(!!referenceShare)} {...props} />;
 }
 
-function ClientTools({ instance, shareApi, kit, reference }: Props) {
+function ClientTools({ instance, shareApi, kit, reference, referenceShare }: Props) {
   const [sharing, setSharing] = useState<ApiClient>();
   useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
@@ -119,6 +120,7 @@ function ClientTools({ instance, shareApi, kit, reference }: Props) {
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
   const canReference = reference && !plain;
+  const canShare = !adding || (referenceShare === true && !!reviewed);
   const blocked = !!busy || (adding && !reviewed);
   function editReferences(open: boolean) {
     if (active.current) return;
@@ -212,7 +214,7 @@ function ClientTools({ instance, shareApi, kit, reference }: Props) {
       </div>
       <div className="client-pack__buttons">
         <button type="button" ref={checkButton} disabled={blocked} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
-        {shareApi && !adding && <button type="button" disabled={!!busy} onClick={() => setSharing(shareApi)}>分享给玩家</button>}
+        {shareApi && canShare && <button type="button" disabled={!!busy} onClick={() => setSharing(shareApi)}>分享给玩家</button>}
         <button type="button" ref={downloadButton} className="client-pack__download" disabled={blocked} onClick={() => run("download")}>
           下载客户端包
         </button>
@@ -230,7 +232,8 @@ function ClientTools({ instance, shareApi, kit, reference }: Props) {
         导出玩家套件
       </button>
     </div>}
-    {!adding && shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
+    {canShare && shareApi && sharing === shareApi && <ShareDialog api={shareApi} instance={instance} plan={plan}
+      versions={adding ? reviewed : undefined}
       planLabel={plan ? summary(plan) : undefined} onPlan={setPlan} onClose={() => setSharing(undefined)} />}
     {stage && <Progress stage={stage} kit={busy === "kit"} plain={plain} cancel={cancel} />}
     {error && <div className="client-pack__feedback">
@@ -256,7 +259,9 @@ function ClientTools({ instance, shareApi, kit, reference }: Props) {
       {reviewed && plan && <div className="pack-reference" role="status">
         <strong>已匹配 {plan.referenceMatches} 个手动放入的模组</strong>
         <p>已用 {reviewed.length} 个公开版本编号核对。现在可下载客户端包{kit ? "或导出玩家套件" : ""}。
-          切换页面后需重新选择来源。补充来源不用于领取码。</p>
+          切换页面后需重新选择来源。{shareApi && (referenceShare
+            ? "分享给玩家时会重新核对相同的版本编号。"
+            : "当前后台不支持用补充来源生成领取码。")}</p>
       </div>}
     </>}
     {notice && <p role="status">{notice}</p>}
