@@ -1,0 +1,131 @@
+import { useRef, useState, type ReactNode } from "react";
+import { Dialog } from "../../components/dialog";
+import { IconSearch } from "../../components/icons";
+import { Button } from "../../components/primitives";
+import { elapsed, measured, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
+import type { Transfer } from "./types";
+import "./transfer-history.css";
+
+const COMPACT_COUNT = 8;
+const results = { succeeded: "已完成", failed: "未完成", cancelled: "已取消" } as const;
+const fallbacks = { range: "分段不可用", network: "网络不稳定", limit: "来源限流或繁忙" } as const;
+const progressNote = "接收量只统计本次受管下载读到的文件数据，含重试时重复接收的部分。已有断点和本地复用的内容不计入。总耗时包括排队、暂停、校验和安装。";
+
+// Deliberately enumerate shareable values. Never copy an operation, free-form
+// error, filename, instance, identifier or URL from a remote response.
+function summary(item: Transfer) {
+  const result = Object.hasOwn(results, item.state) ? results[item.state as keyof typeof results] : "未知状态";
+  const { receivedBytes, elapsedMs, slowRestarts, fallback } = item;
+  const resumed = resumedAt(item);
+  return [
+    "方屿 · " + transferTitle(item) + " · " + result,
+    measured(receivedBytes) && "本次接收 " + receivedBytes + " B",
+    measured(elapsedMs) && "总耗时 " + elapsedMs + " ms",
+    resumed && "最近一次续传时已有 " + resumed + " B",
+    measured(slowRestarts) && slowRestarts > 0 && "慢速分段重连 " + slowRestarts + " 次",
+    fallback && Object.hasOwn(fallbacks, fallback) && "改用单连接 · " + fallbacks[fallback],
+  ].filter(Boolean).join("\n");
+}
+
+function ReceiptDialog({ item, close }: { item: Transfer; close: () => void }) {
+  const [state, setState] = useState<"ready" | "copying" | "copied" | "manual">("ready");
+  const box = useRef<HTMLTextAreaElement>(null);
+  const report = summary(item);
+
+  async function copy() {
+    setState("copying");
+    try {
+      await navigator.clipboard.writeText(report);
+      setState("copied");
+    } catch {
+      setState("manual");
+      box.current?.select();
+    }
+  }
+
+  return <Dialog open onClose={close} title="下载统计" description={progressNote}
+    footer={<>
+      <Button onClick={close}>关闭</Button>
+      <Button variant="primary" disabled={state === "copying"} onClick={() => void copy()}>复制统计</Button>
+    </>}>
+    <textarea ref={box} className="transfer-report mono" aria-label="可复制的统计内容" readOnly
+      rows={Math.max(4, report.split("\n").length)} value={report} />
+    <p className="transfer-report-note" role="status">
+      {state === "copied" ? "已复制上方内容。" : state === "manual" ? "请选中上方内容手动复制。" :
+        "只复制上方内容，不含服务器名称、文件名、地址或任务编号。"}
+    </p>
+  </Dialog>;
+}
+
+export function TransferReceipt({ item }: { item: Transfer }) {
+  const [open, setOpen] = useState(false);
+  const { receivedBytes, elapsedMs } = item;
+  if (!measured(receivedBytes) && !measured(elapsedMs)) return null;
+  return <div className="transfer-receipt">
+    {measured(receivedBytes) && <span title={receivedBytes + " B"}>本次接收 <b>{size(receivedBytes)}</b></span>}
+    {measured(elapsedMs) && <span title={elapsedMs + " ms"}>总耗时 <b>{elapsed(elapsedMs)}</b></span>}
+    <button type="button" className="transfer-inspect" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      查看统计
+    </button>
+    {open && <ReceiptDialog item={item} close={() => setOpen(false)} />}
+  </div>;
+}
+
+function total(items: Transfer[]) {
+  // Never infer traffic from file offsets or pack progress. Servers may
+  // report only elapsed time or have no measurements at all.
+  let count = 0;
+  let bytes = 0;
+  for (const item of items) {
+    if (measured(item.receivedBytes)) {
+      count++;
+      bytes += item.receivedBytes;
+    }
+  }
+  return count && measured(bytes) ? { count, bytes } : null;
+}
+
+export function TransferHistory({ history, renderRow }: {
+  history: Transfer[];
+  renderRow: (item: Transfer) => ReactNode;
+}) {
+  const [query, setQuery] = useState("");
+  const [state, setState] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const needle = query.trim().toLowerCase();
+  const items = history.filter(item => (!state || state === item.state) &&
+    (!needle || [transferContext(item), item.label, transferTitle(item), transferHint(item)]
+      .some(value => value?.toLowerCase().includes(needle))));
+  const first = expanded ? items : items.slice(0, COMPACT_COUNT);
+  const known = total(items);
+  const filtering = Boolean(state || query);
+
+  return <section className="transfer-history" aria-label="最近结束">
+    <div className="transfer-history__bar">
+      <h2>最近结束 <span>{filtering ? items.length + " / " : ""}{history.length}</span></h2>
+      {(history.length > 4 || filtering) && <div className="transfer-history__filters">
+        <label>
+          <IconSearch size={15} />
+          <input type="search" aria-label="搜索下载记录" placeholder="实例、文件或任务" maxLength={128}
+            value={query} onChange={e => { setQuery(e.currentTarget.value); setExpanded(false); }} />
+        </label>
+        <select aria-label="下载结果" value={state} onChange={e => { setState(e.currentTarget.value); setExpanded(false); }}>
+          <option value="">全部结果</option>
+          {Object.entries(results).map(([key, value]) => <option key={key} value={key}>{value}</option>)}
+        </select>
+        {filtering && <Button variant="ghost" onClick={() => { setQuery(""); setState(""); setExpanded(false); }}>清除筛选</Button>}
+      </div>}
+    </div>
+    <div className="transfer-history__note" role="status">
+      {!items.length ? "没有符合条件的记录。" : <>
+        {known && <span title={known.bytes + " B"}>{known.count} 项共接收 <b>{size(known.bytes)}</b>
+          {known.count < items.length && "，另有 " + (items.length - known.count) + " 项无统计"}</span>}
+        {items.length > COMPACT_COUNT && <span>显示 {first.length} / {items.length} 项</span>}
+      </>}
+    </div>
+    {first.map(renderRow)}
+    {items.length > COMPACT_COUNT && <Button variant="ghost" onClick={() => setExpanded(!expanded)}>
+      {expanded ? "收起记录" : "显示全部 " + items.length + " 项"}
+    </Button>}
+  </section>;
+}

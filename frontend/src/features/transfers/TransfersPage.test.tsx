@@ -27,7 +27,7 @@ function client(items: Transfer[]) {
 const show = (mock: ReturnType<typeof client>) => render(<TransfersPage api={mock as unknown as ApiClient} />);
 const button = (name: string) => screen.getByRole("button", { name });
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("plots real observations only and resets after a long gap, a new clock or a missing sample", () => {
   const trend = (at: number, speed: number | null) =>
@@ -1008,4 +1008,123 @@ it("uses the single-file fallback for missing, inconsistent or stale stream samp
     expect(row).toHaveTextContent("其中一个文件");
     expect(within(row).queryByRole("list")).toBeNull();
   }
+});
+
+it("counts network reads independently of offset, cache or a failed retry and ignores missing counters", async () => {
+  show(client([
+    transfer({ id: "older", state: "cancelled", bytes: 900, total: 1000 }),
+    transfer({ id: "zero", state: "succeeded", elapsedMs: 83, receivedBytes: 0, resumedBytes: MiB }),
+    transfer({ id: "bad", state: "failed", elapsedMs: -3, receivedBytes: Number.MAX_SAFE_INTEGER + 1 }),
+    transfer({ id: "partial", label: "other.jar", state: "failed", receivedBytes: MiB * 6, elapsedMs: 3662000 }),
+    transfer({ id: "active", receivedBytes: MiB * 3, elapsedMs: 1500 }),
+  ]));
+  const history = await screen.findByRole("region", { name: "最近结束" });
+  expect(history).toHaveTextContent("2 项共接收 6.0 MiB，另有 2 项无统计");
+  expect(within(history).getAllByRole("button", { name: "查看统计" })).toHaveLength(2);
+  expect(history).toHaveTextContent("本次接收 0 B");
+  expect(history).toHaveTextContent("不足 1 秒");
+  expect(history).toHaveTextContent("总耗时 1 小时 1 分 2 秒");
+  expect(history).not.toHaveTextContent("NaN");
+  expect(within(screen.getByRole("region", { name: "当前任务" })).queryByText("查看统计")).toBeNull();
+});
+
+it("filters by displayed task, import suffix, file and instance without hiding the live queue", async () => {
+  const jobs = Array.from({ length: 10 }, (_, i) => transfer({
+    id: "t-" + i, label: "Thing-" + i + ".jar", instanceName: "世界 " + i, receivedBytes: 1024,
+    state: i === 3 ? "failed" : "succeeded", updatedAtMs: 1000 + i,
+  }));
+  jobs[1] = { ...jobs[1]!, kind: "import.commit", id: "aeeb4433-abc1-7345-a442-abcdfd123456" };
+  const api = client([transfer({ id: "ongoing" }), ...jobs]);
+  show(api);
+  const history = await screen.findByRole("region", { name: "最近结束" });
+  const rows = within(history);
+  const query = rows.getByRole("searchbox", { name: "搜索下载记录" });
+  const result = rows.getByRole("combobox", { name: "下载结果" });
+  const search = (s: string) => fireEvent.change(query, { target: { value: s } });
+  expect(rows.getAllByRole("article")).toHaveLength(8);
+  expect(history).toHaveTextContent("10 项共接收 10.0 KiB");
+  fireEvent.click(button("显示全部 10 项"));
+  expect(rows.getAllByRole("article")).toHaveLength(10);
+  search("  thING-3  ");
+  expect(rows.getByRole("article")).toHaveTextContent("世界 3");
+  expect(history).toHaveTextContent("1 项共接收 1.0 KiB");
+  search("fd123456");
+  expect(rows.getByRole("article")).toHaveTextContent("世界 1");
+  search("aeeb4433");
+  expect(rows.queryByRole("article")).toBeNull();
+  search("整合包");
+  expect(rows.getByRole("article")).toHaveTextContent("Thing-1.jar");
+  search("世界 7");
+  fireEvent.change(result, { target: { value: "failed" } });
+  expect(history).toHaveTextContent("没有符合条件的记录");
+  expect(screen.getByText("正在下载")).toBeVisible();
+  search("");
+  expect(rows.getByRole("article")).toHaveTextContent("Thing-3.jar");
+  api.getTransfers.mockResolvedValue(response([jobs[3]!]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(rows.getByRole("combobox")).toHaveValue("failed");
+  fireEvent.click(button("清除筛选"));
+  expect(rows.queryByRole("searchbox")).toBeNull();
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+});
+
+it("refreshes a filtered history without retaining old values or closing an unchanged details view", async () => {
+  const row = transfer({ state: "succeeded", receivedBytes: MiB, elapsedMs: 1010 });
+  const api = client([row]);
+  show(api);
+  const link = await screen.findByRole("button", { name: "查看统计" });
+  link.focus();
+  fireEvent.click(link);
+  expect(screen.getByRole("dialog", { name: "下载统计" })).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([{ ...row }]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.getByRole("dialog")).toBeVisible();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(link).toHaveFocus();
+  fireEvent.click(link);
+  api.getTransfers.mockResolvedValue(response([]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText(/共接收/)).toBeNull();
+});
+
+it("copies a fixed summary without filenames, names, private identifiers or unknown errors", async () => {
+  const write = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText: write } });
+  show(client([transfer({ state: "failed", kind: "components.install", receivedBytes: 8181, elapsedMs: 1234,
+    fallback: "limit", errorCode: "PRIVATE_DATA", slowRestarts: 1, id: "private-id", label: "secret.jar" })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  const preview = screen.getByLabelText("可复制的统计内容");
+  expect(preview).toHaveValue("方屿 · 安装组件 · 未完成\n本次接收 8181 B\n总耗时 1234 ms\n慢速分段重连 1 次\n改用单连接 · 来源限流或繁忙");
+  expect(write).not.toHaveBeenCalled();
+  fireEvent.click(button("复制统计"));
+  await screen.findByText("已复制上方内容。");
+  expect(write).toHaveBeenCalledExactlyOnceWith((preview as HTMLTextAreaElement).value);
+});
+
+it("keeps the preview selectable if clipboard access fails and omits unsupported metrics", async () => {
+  vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockRejectedValue(new Error("private text")) } });
+  show(client([transfer({ state: "cancelled", kind: "__proto__", receivedBytes: -4, elapsedMs: 7200000,
+    fallback: "path" as Transfer["fallback"], slowRestarts: 0.1 })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  expect(screen.getByLabelText("可复制的统计内容")).toHaveValue("方屿 · 下载文件 · 已取消\n总耗时 7200000 ms");
+  expect(screen.getByText("2 小时")).toBeVisible();
+  fireEvent.click(button("复制统计"));
+  await screen.findByText(/手动复制/);
+  expect(document.body).not.toHaveTextContent("private text");
+});
+
+it("keeps the latest resume position distinct from reads across attempts and from a multi-file job", async () => {
+  const file = transfer({ kind: "core.library.download", state: "succeeded", bytes: 8 * MiB, total: 8 * MiB,
+    resumedBytes: 2 * MiB, receivedBytes: 7 * MiB, elapsedMs: 60000 });
+  show(client([file, { ...file, id: "many", kind: "core.installer.install" },
+    { ...file, id: "invalid", resumedBytes: 10 * MiB }, { ...file, id: "partial", bytes: MiB, state: "cancelled" }]));
+  const history = await screen.findByRole("region", { name: "最近结束" });
+  expect(within(history).getAllByText(/最近一次续传时已有/)).toHaveLength(1);
+  const article = within(history).getByText("最近一次续传时已有 2.0 MiB").closest("article")!;
+  expect(article).toHaveTextContent("本次接收 7.0 MiB");
+  expect(article).toHaveTextContent("总耗时 1 分");
+  fireEvent.click(within(article).getByRole("button", { name: "查看统计" }));
+  expect(screen.getByLabelText("可复制的统计内容")).toHaveValue(
+    "方屿 · 下载服务端核心 · 已完成\n本次接收 7340032 B\n总耗时 60000 ms\n最近一次续传时已有 2097152 B");
 });

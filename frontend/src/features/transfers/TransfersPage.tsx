@@ -4,7 +4,8 @@ import { ApiError } from "../../api/errors";
 import type { AsyncState } from "../../app/hooks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
-import { importTaskHint } from "./importTaskHint";
+import { resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
+import { TransferHistory, TransferReceipt } from "./TransferHistory";
 import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconSliders } from "../../components/icons";
@@ -16,13 +17,6 @@ import { QueueControls, TransferSettings } from "./TransferControls";
 import type { PackProgress, Transfer, TransferList, TransferState } from "./types";
 import "./transfers.css";
 
-const names: Record<string, string> = {
-  "core.fabric.prepare": "Fabric · 原版服务端",
-  "core.install": "安装服务端核心", "core.library.download": "下载服务端核心",
-  "core.installer.install": "安装加载器", "core.installer.download": "下载加载器",
-  "runtime.library.install": "下载 Java", "runtime.provision": "配置 Java",
-  "components.install": "安装组件", "components.upgrade": "更新组件", "import.commit": "导入整合包",
-};
 const states: Record<TransferState, string> = {
   preparing: "正在准备", waiting: "排队中", queued: "排队中", downloading: "正在下载", retrying: "等待重连",
   paused: "已暂停", verifying: "正在校验", processing: "正在处理", failed: "未完成", cancelled: "已取消", succeeded: "已完成",
@@ -36,13 +30,6 @@ const fallback = {
 };
 const when = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const isFinished = (item: Transfer) => ["succeeded", "failed", "cancelled"].includes(item.state);
-
-function size(bytes: number) {
-  if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KiB";
-  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MiB";
-  return (bytes / 1024 ** 3).toFixed(2) + " GiB";
-}
 
 function remaining(seconds: number) {
   if (seconds < 60) return seconds + " 秒";
@@ -166,7 +153,9 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
   const liveFiles = progressRows(item, pack);
   const attempt = item.attempt > 1 && !done && <span>{item.state === "retrying" && "准备"}第 {item.attempt} 次连接</span>;
   const rate = timing(item, pack);
-  const title = names[item.kind] ?? "下载文件";
+  const title = transferTitle(item);
+  const timestamp = done ? item.updatedAtMs : item.createdAtMs;
+  const resumed = done && resumedAt(item);
   const fileMeter = !done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
     <FileProgress item={item} label={files ? "当前文件进度" : title + "文件进度"} total={total} size={size} />;
   const message = advice(item);
@@ -174,8 +163,8 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
   useEffect(() => {
     if (position === 1 && row.current === document.activeElement) row.current?.scrollIntoView?.({ block: "nearest" });
   }, [position]);
-  const hint = item.kind === "import.commit" ? importTaskHint(item.id) : "";
-  const context = item.instanceName || (item.kind === "import.commit" ? "新实例" : "全局资源库");
+  const hint = transferHint(item);
+  const context = transferContext(item);
 
   async function act(action: "pause" | "resume" | "cancel") {
     if (pending.current) return;
@@ -199,7 +188,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
       <h3>{libraries && liveFiles ? "加载器依赖" : item.label || title}</h3>
       {hint && <span className="mono">{hint}</span>}
       <span>{context}{item.label ? " · " + title : ""}</span>
-      <time dateTime={new Date(item.createdAtMs).toISOString()}>{when.format(item.createdAtMs)}</time>
+      <time dateTime={new Date(timestamp).toISOString()}>{done ? "结束于 " : ""}{when.format(timestamp)}</time>
     </div>
     <div className="transfer-meter">
       <div className="transfer-line">
@@ -221,12 +210,14 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
           {Number.isSafeInteger(item.slowRestarts) && (item.slowRestarts ?? 0) > 0 &&
             <span>慢速分段已重连 {item.slowRestarts} 次</span>}
           {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
+          {resumed && <span title={resumed + " B"}>最近一次续传时已有 {size(resumed)}</span>}
         </div>
         {pack && (!libraries || active || paused || item.state === "retrying") && fileMeter}
       </>}
       {message && <p>{message}</p>}
       {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
     </div>
+    {done && <TransferReceipt item={item} />}
     {!done && (prioritize || item.pausable || item.cancellable) && <div className="transfer-actions">
       {confirm && item.cancellable ? <>
         <span>取消整个任务并清除断点？</span>
@@ -411,10 +402,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
-      {history.length > 0 && <section aria-label="最近结束">
-        <h2>最近结束 <span>{history.length}</span></h2>
-        {history.map(renderRow)}
-      </section>}
+      {history.length > 0 && <TransferHistory history={history} renderRow={renderRow} />}
     </>}
   </section>;
 }

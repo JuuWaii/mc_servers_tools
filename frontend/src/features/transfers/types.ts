@@ -32,6 +32,10 @@ export interface Transfer {
   label: string | null;
   createdAtMs: number;
   updatedAtMs: number;
+  /** Download body bytes in this operation. Independent of logical file progress. */
+  receivedBytes?: number;
+  /** Monotonic operation time, including queue time and pauses. */
+  elapsedMs?: number;
   state: TransferState;
   phase: string | null;
   errorCode: string | null;
