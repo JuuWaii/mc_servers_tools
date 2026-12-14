@@ -117,6 +117,21 @@ it("checks the actual exported bytes and counts optional mods separately from re
   expect(screen.queryByRole("article")).toBeNull();
 });
 
+it("focuses each new report before interaction and keeps focus in the current search", async () => {
+  render(<PlayerCheckPage offline />);
+  await load();
+  for (const [file, title] of [[jar(1, "first"), "必需模组全部匹配"],
+    [jar(2, "second"), "有必需模组未匹配"], [jar(1, "last"), "必需模组全部匹配"]] as const) {
+    select(file);
+    const heading = await screen.findByRole("heading", { name: title });
+    expect(heading).toHaveFocus();
+    const search = screen.getByRole("searchbox", { name: "搜索核对结果" });
+    search.focus();
+    fireEvent.change(search, { target: { value: "p0000001" } });
+    expect(search).toHaveFocus();
+  }
+});
+
 it("an offline check surfaces files to review but never copies personal names or the pack", async () => {
   render(<PlayerCheckPage offline />);
   expect(screen.queryByRole("link")).toBeNull();

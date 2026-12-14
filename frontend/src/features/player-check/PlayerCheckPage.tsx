@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { ConsoleMark, WorldArt } from "../../components/WorldArt";
 import { IconCheck, IconDownload, IconShield } from "../../components/icons";
@@ -96,7 +96,9 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     };
   }, [offline]);
 
-  useEffect(() => {
+  // Move focus in the commit that inserts this report. A later passive
+  // effect can steal focus after someone has already reached the filters.
+  useLayoutEffect(() => {
     if (result) outcome.current?.focus();
   }, [result]);
 
