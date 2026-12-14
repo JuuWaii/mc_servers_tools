@@ -3,6 +3,7 @@
 // instance; the original data is kept until the user rolls back or deletes it.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { spawnOwnedTask } from './owned-task-processes.js';
+import { stopTimeout } from './stop-attempt.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -182,27 +183,27 @@ export class MigrationService {
     return this.#runTrial(instanceId,mid,input,context);
   }
 
-  async #runTrial(instanceId, mid, input = {}, { actor = 'local-shell', requestId = null } = {}) {
+  async #runTrial(instanceId, mid, input = {}, { actor = 'local-shell', requestId = null } = {}, capture = null) {
     const migration = this.requirePrepared(instanceId, mid);
     const instance = this.instances.get(instanceId);
     if (!['stopped', 'crashed'].includes(instance.state)) throw ERRORS.CONFLICT('实例必须停止后才能试运行候选');
     if (input.eulaAccepted !== true) {
-      this.setTrial(mid, 'blocked', 'eula-not-accepted');
+      this.#setTrial(mid, 'blocked', 'eula-not-accepted');
       throw ERRORS.EULA_REQUIRED();
     }
     if (input.trustJar !== true) {
-      this.setTrial(mid, 'blocked', 'jar-not-trusted');
+      this.#setTrial(mid, 'blocked', 'jar-not-trusted');
       throw ERRORS.JAR_TRUST_REQUIRED();
     }
     const artifact = migration.artifact;
     const jar = path.join(migration.candidateDir, 'server', 'server.jar');
     if (!fs.existsSync(jar)) {
-      this.setTrial(mid, 'blocked', 'target-artifact-missing');
+      this.#setTrial(mid, 'blocked', 'target-artifact-missing');
       throw ERRORS.JAR_NOT_FOUND({ expected: 'server/server.jar in candidate' });
     }
     const actual = sha256Sync(jar);
     if (actual !== artifact.sha256) {
-      this.setTrial(mid, 'failed', `artifact-sha-mismatch:${actual}`);
+      this.#setTrial(mid, 'failed', `artifact-sha-mismatch:${actual}`);
       throw ERRORS.RUNTIME_SHA_MISMATCH(artifact.sha256, actual);
     }
     const binding = this.bindings.activeForInstance(instanceId);
@@ -211,13 +212,13 @@ export class MigrationService {
     assertNativeJavaBinding(binding);
     const lease = await reserveTrialPort();
     try {
-      return await this.#runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease });
+      return await this.#runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease, capture });
     } finally {
       await lease.release();
     }
   }
 
-  async #runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease }) {
+  async #runReservedTrial({ instanceId, mid, input, actor, requestId, migration, binding, jar, lease, capture }) {
     const { port } = lease;
     const candidateProps = path.join(migration.candidateDir, 'server.properties');
     const propsFd=fs.openSync(candidateProps,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK,0o600);
@@ -239,7 +240,7 @@ export class MigrationService {
     const startedAt = Date.now();
     child.stdin.on('error',()=>{}); // process can exit between ready and the stop write
     this.db
-      .prepare('UPDATE instance_migration SET trial_state=?, trial_pid=?, trial_port=?, trial_start_text=?, trial_started_at_ms=?, updated_at_ms=? WHERE id=?')
+      .prepare('UPDATE instance_migration SET trial_state=?, trial_quality=NULL, trial_pid=?, trial_port=?, trial_start_text=?, trial_started_at_ms=?, updated_at_ms=? WHERE id=?')
       .run('running', pid, port, startText, startedAt, startedAt, mid);
 
     const holdMs = Number(input.holdMs ?? input.timeoutMs) || 2000;
@@ -272,24 +273,32 @@ export class MigrationService {
         }
       });
       child.stderr.on('data',(chunk)=>{out=(out+chunk.toString('utf8')).slice(-8192);});
-      child.once('error', (error) => finish(false, `spawn-error:${error.message}`));
-      child.once('exit', (code) => finish(false, `exit-before-ready:${code}`));
+      child.once('error', () => finish(false, 'spawn-error'));
+      child.once('exit', () => finish(false, readyAt === null ? 'exit-before-ready' : 'exit-during-hold'));
     });
 
     // Stop only our own child (identity check on the recorded start time).
-    if (!child.killed && child.exitCode === null) {
-      try { child.stdin.write('stop\n'); } catch { /* ignore */ }
-      const exited = await waitExit(child, 3000);
+    const stopAt = performance.now();
+    let delivered = false;
+    let forced = false;
+    if (!child.killed && !hasExited(child)) {
+      try { child.stdin.write('stop\n', error => { delivered = !error; }); } catch { /* not delivered */ }
+      // A ready server may still need to save and convert the candidate world.
+      // Give it the normal graceful stop window, without extending startup or
+      // retrying a failed trial. Any escalation disqualifies even a zero exit.
+      const gracefulMs = capture && outcome.ok && outcome.readyKind === 'mc-ready' ? stopTimeout() : 3000;
+      const exited = await waitExit(child, gracefulMs);
       if (!exited) {
         if (typeof startText !== 'string' || !startText) {
-          this.setTrial(mid, 'failed', 'trial-pid-identity-unavailable');
+          this.#setTrial(mid, 'failed', 'trial-pid-identity-unavailable');
           throw ERRORS.CONFLICT('缺少 process start identity，拒绝按 pid kill', { code: 'TRIAL_PROCESS_IDENTITY_UNAVAILABLE' });
         }
         const current = readStartText(pid);
         if (current !== startText) {
-          this.setTrial(mid, 'failed', 'trial-pid-identity-mismatch');
+          this.#setTrial(mid, 'failed', 'trial-pid-identity-mismatch');
           throw ERRORS.PROCESS_IDENTITY_MISMATCH({ expected: startText, actual: current });
         }
+        forced = true;
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
         if (!(await waitExit(child, 3000))) {
           try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -297,24 +306,44 @@ export class MigrationService {
         }
       }
     }
-    const stillRunning = child.exitCode === null;
-    if (stillRunning) {
-      this.setTrial(mid, 'failed', 'trial-process-still-running');
+    if (!hasExited(child)) {
+      this.#setTrial(mid, 'failed', 'trial-process-still-running');
       throw ERRORS.CONFLICT('试运行进程未被完全停止，拒绝标记通过');
     }
 
-    const state = outcome.ok ? 'passed' : 'failed';
-    const quality = outcome.ok ? (outcome.reason.startsWith('mc-ready') ? 'mc-ready' : 'process-ready') : null;
-    const evidence = JSON.stringify({ reason: outcome.reason, quality, pid, port, holdMs, readyMs: outcome.ok ? Date.now() - startedAt : null });
-    this.db.prepare('UPDATE instance_migration SET trial_pid=NULL, trial_quality=?, updated_at_ms=? WHERE id=?').run(quality, Date.now(), mid);
-    this.setTrial(mid, state, evidence, outcome.out.slice(-2000));
-    this.audit.append({ instanceId, actor, action: 'instance.migration.trial', detail: { migrationId: mid, state, reason: outcome.reason, pid, port }, requestId });
-    this.bus.publish('migration.trial', { instanceId, migrationId: mid, state, reason: outcome.reason, pid, port }, { instanceId });
-    if (state === 'passed' && quality === 'mc-ready' && child.exitCode===0 && child.signalCode===null && Number.isInteger(outcome.readyAt) && outcome.readyKind === 'mc-ready'
-      && this.#trialEvidenceCaptureToken?.migrationId === mid) {
-      let portClosed = false; try { portClosed = await isPortAvailable(port); } catch { portClosed = false; }
-      if (portClosed) { try { await this.#captureTrialEvidence({ instanceId, migration, pid, startText, startedAt, port, readyAt: outcome.readyAt, readyKind: outcome.readyKind, out: outcome.out }); } catch { /* optional evidence; .trial unchanged */ } }
+    // Don't leave a dead PID registered while hashing a potentially large world.
+    this.db.prepare('UPDATE instance_migration SET trial_pid=NULL, updated_at_ms=? WHERE id=?').run(Date.now(), mid);
+    const timing = { readyMs: outcome.readyAt === null ? null : outcome.readyAt - startedAt,
+      stopMs: Math.round(performance.now() - stopAt), exitCode: child.exitCode, signal: child.signalCode };
+    let failure = null;
+    if (!outcome.ok) failure = outcome.reason;
+    else if (forced || child.killed) failure = 'forced-stop';
+    else if (child.signalCode !== null) failure = 'signal-exit';
+    else if (child.exitCode !== 0) failure = 'nonzero-exit';
+    else if (!delivered) failure = 'stop-not-delivered';
+    else if (capture) {
+      if (outcome.readyKind !== 'mc-ready' || !Number.isInteger(outcome.readyAt)) failure = 'not-mc-ready';
+      else if (!startText) failure = 'missing-process-identity';
+      else if (!(await isPortAvailable(port).catch(() => false))) failure = 'port-not-released';
+      else {
+        try {
+          capture.pendingEvidence = await this.#captureTrialEvidence({ instanceId, migration, pid, startText, startedAt, port,
+            readyAt: outcome.readyAt, readyKind: outcome.readyKind, generationNonce: capture.generationNonce });
+          if (!capture.pendingEvidence) failure = 'capture-facts-invalid';
+        } catch (error) {
+          // Do not pass paths, candidate output or OS messages to the caller.
+          failure = typeof error?.code === 'string' && error.code.startsWith('BASELINE_') ? 'generation-baseline-failed' : 'capture-failed';
+        }
+      }
     }
+    if (capture && failure) capture.failure = { reason: failure, ...timing };
+    const state = failure ? 'failed' : 'passed';
+    const quality = failure ? null : outcome.readyKind;
+    const reason = failure ?? outcome.reason;
+    const evidence = JSON.stringify({ reason, quality, pid, port, holdMs, ...timing });
+    this.#setTrial(mid, state, evidence, outcome.out.slice(-2000), quality);
+    this.audit.append({ instanceId, actor, action: 'instance.migration.trial', detail: { migrationId: mid, state, reason, pid, port }, requestId });
+    this.bus.publish('migration.trial', { instanceId, migrationId: mid, state, reason, pid, port }, { instanceId });
     return this.get(mid);
   }
 
@@ -370,16 +399,21 @@ export class MigrationService {
     const before = this.#stableTrialFacts(instanceId, migrationId, generationNonce);
     this.#trialLease(instanceId, lockToken, migrationId, before.txnBefore.operation_id);
     this.#trialEvidenceByMigration.delete(migrationId);
-    this.#trialEvidenceCaptureToken = { migrationId, generationNonce, pendingEvidence: null };
+    const capture = { migrationId, generationNonce, pendingEvidence: null, failure: null };
+    this.#trialEvidenceCaptureToken = capture;
     try {
-      const migration = await this.#runTrial(instanceId, migrationId, input, { actor: 'r104-trial-evidence' });
+      const migration = await this.#runTrial(instanceId, migrationId, input, { actor: 'r104-trial-evidence' }, capture);
       this.#trialLease(instanceId, lockToken, migrationId, before.txnBefore.operation_id);
       const after = this.#stableTrialFacts(instanceId, migrationId, generationNonce);
       if (JSON.stringify(before.txnBefore) !== JSON.stringify(after.txnBefore) || JSON.stringify(before.dir) !== JSON.stringify(after.dir)
         || before.jar.sha256 !== after.jar.sha256 || before.jar.size !== after.jar.size || before.java.sha256 !== after.java.sha256
         || JSON.stringify(before.binding) !== JSON.stringify(after.binding) || JSON.stringify(before.generation) !== JSON.stringify(after.generation)) throw ERRORS.CONFLICT('trial stable facts changed', { code: 'TRIAL_FACTS_CHANGED' });
-      const evidence = this.#trialEvidenceCaptureToken?.pendingEvidence;
-      if (!evidence) throw ERRORS.CONFLICT('no live mc-ready evidence captured', { code: 'TRIAL_EVIDENCE_NOT_CAPTURED' });
+      const evidence = capture.pendingEvidence;
+      if (!evidence) {
+        const details = { code: 'TRIAL_EVIDENCE_NOT_CAPTURED', ...capture.failure };
+        const exit = details.signal ?? details.exitCode ?? '未知';
+        throw ERRORS.CONFLICT('未取得试运行成功证据（' + details.reason + '，停服等待 ' + details.stopMs + ' ms，退出 ' + exit + '）', details);
+      }
       // Commit evidence atomically only after all postchecks passed.
       this.#trialEvidence.set(evidence.evidenceId, evidence);
       this.#trialEvidenceByMigration.set(migrationId, evidence);
@@ -389,7 +423,7 @@ export class MigrationService {
     } finally { this.#trialEvidenceCaptureToken = null; }
   }
 
-  async #captureTrialEvidence({ instanceId, migration, pid, startText, startedAt, port, readyAt, readyKind, out }) {
+  async #captureTrialEvidence({ instanceId, migration, pid, startText, startedAt, port, readyAt, readyKind, generationNonce }) {
     const txn = this.db.prepare('SELECT * FROM instance_migration_txn WHERE migration_id=?').get(migration.id);
     if (!txn || txn.phase !== 'candidate_ready' || !txn.operation_id || !txn.java_runtime_id || !txn.java_snapshot_json) return null;
     const instance = this.instances.get(instanceId);
@@ -401,7 +435,6 @@ export class MigrationService {
     if (!snapshot || typeof snapshot !== 'object' || typeof txn.java_runtime_id !== 'string') return null;
     if (typeof startText !== 'string' || !startText || !Number.isInteger(pid) || !Number.isInteger(readyAt)) return null;
     if (!Number.isInteger(port) || port < 40000 || port >= 40100) return null;
-    const generationNonce = this.#trialEvidenceCaptureToken?.generationNonce ?? null;
     let generation = null;
     if (generationNonce !== null) {
       const baseline = await collectGenerationTreeBaseline({ root: migration.candidateDir, label: 'managed-trial-generation' });
@@ -420,7 +453,6 @@ export class MigrationService {
     };
     const canonical = JSON.stringify(body); const evidenceSha256 = crypto.createHash('sha256').update(canonical).digest('hex');
     const evidence = Object.freeze({ ...body, candidate: Object.freeze(body.candidate), runtime: Object.freeze(body.runtime), process: Object.freeze(body.process), port: Object.freeze(body.port), readiness: Object.freeze(body.readiness), evidenceSha256 });
-    this.#trialEvidenceCaptureToken.pendingEvidence = evidence;
     return evidence;
   }
 
@@ -443,11 +475,11 @@ export class MigrationService {
     });
   }
 
-  setTrial(mid, state, evidence, output = null) {
+  #setTrial(mid, state, evidence, output = null, quality = null) {
     const now = Date.now();
     this.db
-      .prepare('UPDATE instance_migration SET trial_state = ?, trial_evidence = ?, trial_at_ms = ?, updated_at_ms = ? WHERE id = ?')
-      .run(state, output ? `${evidence}\n---\n${output}` : evidence, now, now, mid);
+      .prepare('UPDATE instance_migration SET trial_state = ?, trial_quality = ?, trial_evidence = ?, trial_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+      .run(state, quality, output ? `${evidence}\n---\n${output}` : evidence, now, now, mid);
   }
 
   confirm(instanceId, mid, { actor = 'local-shell', requestId = null } = {}) {
@@ -591,13 +623,21 @@ function readStartText(pid) {
   }
 }
 
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 function waitExit(child, timeoutMs) {
-  if (child.exitCode !== null) return Promise.resolve(true);
+  if (hasExited(child)) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), timeoutMs);
-    child.once('exit', () => {
+    const timer = setTimeout(() => {
+      child.off('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    function onExit() {
       clearTimeout(timer);
       resolve(true);
-    });
+    }
+    child.once('exit', onExit);
   });
 }

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,11 +13,13 @@ import { EventBus } from '../server/events.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { InstanceLocks } from '../runtime/instance-locks.js';
 import { MigrationService } from '../runtime/migration-service.js';
+import { stopTimeout } from '../runtime/stop-attempt.js';
 import { recordObservedMigrationTrial, assertObservedMigrationTrialReceipt } from '../runtime/migration-trial-recorded-bridge.js';
 
 const MIGRATIONS = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const sha = (b) => createHash('sha256').update(b).digest('hex');
-async function fixture({ withGeneration = false } = {}) {
+const ready = 'printf \'[12:00:00 INFO]: Done (0.1s)! For help, type "help"\\n\'';
+async function prepareTrial({ withGeneration = false, script = ready + '\nread _\nexit 0' } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-r105-bridge-')));
   const db = openDatabase(path.join(dir, 'data', 'mc001.sqlite'), MIGRATIONS);
   const bus = new EventBus({ bufferSize: 10 });
@@ -29,7 +33,7 @@ async function fixture({ withGeneration = false } = {}) {
   const jar = path.join(candidateDir, 'server', 'server.jar'); fs.writeFileSync(jar, 'fake-candidate-jar', { mode: 0o444 });
   const jarData = fs.readFileSync(jar); const artifactSha = sha(jarData); const artifactSize = jarData.length;
   const javaPath = path.join(dir, 'fake-java');
-  fs.writeFileSync(javaPath, '#!/bin/sh\nprintf \'[12:00:00 INFO]: Done (0.1s)! For help, type "help"\\n\'\nread _\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(javaPath, '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
   const javaData = fs.readFileSync(javaPath); const javaSha = sha(javaData);
   const binding = { id: 'binding-1', runtimeId: 'rt21', resolvedAbsPath: javaPath, resolvedVendor: 'Eclipse Adoptium', resolvedVersion: '21.0.13', resolvedArch: 'arm64', checksum: javaSha };
   const snapshot = { runtimeId: 'rt21', bindingId: 'binding-1', absPath: javaPath, runtimeSha256: javaSha, version: '21.0.13', vendor: 'Eclipse Adoptium', arch: 'arm64' };
@@ -46,13 +50,98 @@ async function fixture({ withGeneration = false } = {}) {
   const locks = new InstanceLocks({ db, bootId: 'r105-bridge' });
   const lock = await locks.acquire(instance.id, { purpose: 'core-write', operationId: 'op-trial-1' });
   const service = new MigrationService({ db, instances, bindings: { activeForInstance: () => binding }, audit, bus, dataDir: dir, locks });
-  const trial = await service.trialWithEvidence({ instanceId: instance.id, migrationId: mid, lockToken: lock.ownerToken, generationNonce: withGeneration ? generationNonce : null, input: { eulaAccepted: true, trustJar: true, holdMs: 50, readyTimeoutMs: 5000 } });
-  const observedEvidence = service.getTrialEvidenceObserver().readSameProcessEvidence({ migrationId: mid });
-  return { dir, db, instance, locks, lock, mid, service, trial, observedEvidence, artifactSha, artifactSize, runtimeId: 'rt21', generation: observedEvidence.generation };
+  const run = () => service.trialWithEvidence({ instanceId: instance.id, migrationId: mid, lockToken: lock.ownerToken, generationNonce: withGeneration ? generationNonce : null, input: { eulaAccepted: true, trustJar: true, holdMs: 50, readyTimeoutMs: 5000 } });
+  return { dir, db, instance, locks, lock, mid, service, run, candidateDir, artifactSha, artifactSize, runtimeId: 'rt21' };
+}
+async function fixture(options) {
+  const s = await prepareTrial(options);
+  const trial = await s.run();
+  const observedEvidence = s.service.getTrialEvidenceObserver().readSameProcessEvidence({ migrationId: s.mid });
+  return { ...s, trial, observedEvidence, generation: observedEvidence.generation };
 }
 function cleanup(s) { try { s.db.close(); } catch { /* ignore */ } fs.rmSync(s.dir, { recursive: true, force: true }); }
 const expectedOf = (s) => ({ db: s.db, locks: s.locks, lockToken: s.lock.ownerToken, migrationId: s.mid, instanceId: s.instance.id, operationId: 'op-trial-1', artifactSha256: s.artifactSha, artifactSize: s.artifactSize, runtimeId: s.runtimeId });
 function blockRotation(s) { s.db.prepare('UPDATE instance_migration_txn SET phase=? WHERE migration_id=?').run('candidate_ready', s.mid); }
+
+test('managed trial waits for one clean slow save past the old 3s termination boundary', async t => {
+  const s = await prepareTrial({ withGeneration: true, script: [
+    "trap 'echo interrupted > signal; exit 143' TERM", ready, 'read cmd', '[ "$cmd" = stop ] || exit 2',
+    'sleep 3.4', 'echo complete > saved', 'exit 0',
+  ].join('\n') });
+  t.after(() => cleanup(s));
+  const result = await s.run();
+  assert.equal(fs.existsSync(path.join(s.candidateDir, 'signal')), false);
+  assert.equal(fs.readFileSync(path.join(s.candidateDir, 'saved'), 'utf8'), 'complete\n');
+  assert.equal(result.migration.trialState, 'passed');
+  const evidence = s.service.resolveTrialEvidence(result.evidenceId);
+  assert.equal(evidence.readiness.kind, 'mc-ready');
+  assert.match(evidence.generation.contentDigest, /^[0-9a-f]{64}$/);
+});
+
+async function expectFailure(s, reason) {
+  let details;
+  await assert.rejects(s.run, error => {
+    details = error.details;
+    assert.equal(details.code, 'TRIAL_EVIDENCE_NOT_CAPTURED');
+    assert.equal(details.reason, reason);
+    assert.ok(error.message.includes(reason)); // also visible in assert.rejects diagnostics
+    assert.deepEqual(Object.keys(details).sort(), ['code', 'exitCode', 'readyMs', 'reason', 'signal', 'stopMs']);
+    assert.ok(Number.isSafeInteger(details.stopMs) && details.stopMs >= 0);
+    return true;
+  });
+  const row = s.service.get(s.mid);
+  assert.equal(row.trialState, 'failed');
+  assert.equal(row.trialQuality, null);
+  assert.equal(row.trialPid, null);
+  assert.equal(JSON.parse(row.trialEvidence.split('\n')[0]).reason, reason);
+  assert.equal(s.service.readSameProcessEvidence({ migrationId: s.mid }), null);
+  return details;
+}
+
+test('an escalated stop cannot mint evidence even when a signal handler exits zero', async t => {
+  const s = await prepareTrial({ withGeneration: true, script: [
+    "trap 'exit 0' TERM", ready, 'read cmd', 'while true; do sleep 0.05; done',
+  ].join('\n') });
+  t.after(() => cleanup(s));
+  // Expire just the graceful deadline early, keeping real pipes and signals.
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) =>
+    schedule(fn, ms === stopTimeout() ? 200 : ms, ...args));
+  const details = await expectFailure(s, 'forced-stop');
+  assert.equal(details.exitCode, 0);
+  assert.equal(details.signal, null);
+});
+
+for (const [reason, script] of [
+  ['exit-before-ready', 'exit 0'],
+  ['not-mc-ready', 'echo READY\nread cmd\nexit 0'],
+  ['nonzero-exit', ready + '\nread cmd\nexit 143'],
+  ['signal-exit', ready + '\nread cmd\nkill -TERM $$'],
+  ['generation-baseline-failed', ready + '\nread cmd\nln -s server private-marker\nexit 0'],
+]) {
+  test('managed trial never reports a pass after ' + reason, async t => {
+    const s = await prepareTrial({ withGeneration: true, script });
+    t.after(() => cleanup(s));
+    await expectFailure(s, reason);
+  });
+}
+
+test('a TCP listener still present after clean exit blocks evidence under the port lease', async t => {
+  const s = await prepareTrial({ withGeneration: true, script: [
+    ready, 'read cmd', 'touch stopping', 'while [ ! -f finish ]; do sleep 0.05; done', 'exit 0',
+  ].join('\n') });
+  t.after(() => cleanup(s));
+  const listener = createServer();
+  const pending = expectFailure(s, 'port-not-released');
+  try {
+    await t.waitFor(() => assert.ok(fs.existsSync(path.join(s.candidateDir, 'stopping'))));
+    listener.listen({ host: '127.0.0.1', port: s.service.get(s.mid).trialPort, exclusive: true });
+    await once(listener, 'listening');
+  } finally {
+    fs.writeFileSync(path.join(s.candidateDir, 'finish'), '');
+    try { await pending; } finally { listener.close(); }
+  }
+});
 
 test('recordObservedMigrationTrial uses fixed broker/private evidence + recorder, then assert re-reads SQL and lease', async () => {
   const s = await fixture();
