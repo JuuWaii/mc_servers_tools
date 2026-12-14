@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | 本机窗口、菜单、应用启动与重连 | [Swift 桌面入口](desktop/shell/MC001Shell.swift)、[本机控制通道](backend/server/desktop-control.js) | [桌面构建与冒烟测试](desktop/shell/build_and_smoke.sh) |
 | 原生轻量看板、菜单栏、窗口切换 | [AppKit 看板](desktop/shell/GlanceView.swift)、[私有桌面套接字](backend/server/desktop-control.js) | [数据格式](tests/release/glance.test.mjs)、[权限与数量](backend/tests/desktop-glance.test.js)、[双向切换](desktop/shell/smoke.mjs) |
+| 进服检查与游戏邀请 | [进程与套接字核对](backend/runtime/join-check.js)、[本机对话框](frontend/src/features/instances/JoinDialog.tsx) | [测试](backend/tests/join-check.test.js)、[隔离游戏验证](tests/acceptance/join-check-live.mjs) |
+| 玩家补充文件核对 | [清单与补充文件](frontend/src/features/player-check/MissingMods.tsx) | [在线与离线共用测试](frontend/src/features/player-check/PlayerCheckPage.test.tsx) |
 | 本机换包比较与文件选择 | [套件校验](frontend/src/features/client-pack/archive-reader.ts)、[目录选择](frontend/src/features/player-check/folder.ts)、[只读比较](frontend/src/features/client-pack/compare.ts)、[原生选择](desktop/shell/ConsoleFilePurpose.swift) | [格式与资源上限](frontend/src/features/client-pack/compare.test.ts)、[选择与取消](tests/release/file-selection.test.mjs) |
 | 断点管理 | [分段暂存](backend/sources/transfer-store.mjs)、[资源库续传](backend/sources/resume-library.mjs)、[管理界面](frontend/src/features/transfers/SavedPartials.tsx)、[权限与接口](docs/API.md#保留的断点) | [HTTP 鉴权](backend/tests/partials.test.js)、[列表、续传与删除](frontend/src/features/transfers/SavedPartials.test.tsx) |
 | 开服和时段限速 | [进程生命周期](backend/runtime/process-manager.js)、[传输策略](backend/sources/transfer-center.mjs) | [跨连接调速](tests/sources/node/game-limit.test.mjs)、[跨午夜、夏令时及无界面切换](tests/sources/node/daily-limit.test.mjs)、[浏览器](tests/ui/transfer-game-limit.mjs) |

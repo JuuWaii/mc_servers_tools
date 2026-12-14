@@ -321,6 +321,7 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | --- | --- | --- | --- |
 | POST | `/api/v1/instances/{id}/clone` | 不限实例范围的 read + operate + admin | 停服后提交 `{name,port:null,copyWorld:false,attemptId}`，自动选端口，默认新世界。返回源实例的 `202 {operation}`。同一源和 UUID 重发须保持参数不变。 |
 | GET | `/api/v1/instances/{id}/clone?attemptId=…` | 同上 | 按请求 UUID 查询原任务。成功的 `operation.result.instanceId` 指向副本。[克隆范围与恢复](INSTANCE_CLONE.md) |
+| GET | `/api/v1/instances/{id}/join-check` | 本机全局静态管理员 | 仅在 `capabilities.joinCheck` 为真时显示，按需[检查游戏状态](#本机游戏状态检查)。 |
 | GET | `/api/v1/instances/{id}/port-status` | read + 实例 ACL | `configuredPort` 是实例配置，`listenPort` 是当前已核实归属的监听端口或 `null`。 `listener` 为 `owned`、`free`、`occupied-or-unavailable` 或 `unconfigured`。 |
 | PATCH | `/api/v1/instances/{id}` | read + operate + 实例 ACL | 仅修改显示名称，正文 `{"name":"新名称"}`。将实例详情的 `nameEtag` 原样放入 `If-Match`，缺失或过期返回 412。改名时与其他未删除实例重名返回 409，按 NFC 归一化、去首尾空白并忽略大小写。返回更新后的 `{instance}`。端口另走服务器属性。 |
 | DELETE | `/api/v1/instances/{id}` | admin | 默认仅删除已停实例，需 `?confirm=<name>`；数据默认保留并提示 |
@@ -448,6 +449,19 @@ Fabric 启动器下载原版服务端时连接超时，详情中的 `exitDiagnos
 共享缓存用相同路径的 `DELETE` 提交 `{confirm:true,expectedRevision}`。需要不限实例范围的 `read`、`operate` 和 `admin`。任务进行中或未完成的迁移依赖该缓存时禁止移除。缓存移除保留实例副本。Java 仍用回收预检及恢复接口，已登记组件仍用停服后带修订值的组件移除接口。启动回执保护实例当前核心。来源记录与用户原件保留。
 
 Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。桌面壳取得并核对文件身份后调用 Finder。HTTP 只返回相对位置，常规浏览器不提供 Finder 操作。
+
+### 本机游戏状态检查
+
+`GET /api/v1/instances/{id}/join-check` 仅接受实例 ID。不接受目标地址、查询串、正文或 Range。配对、远程和受限会话不能使用。返回一次状态采样，不会自动重试或写回配置。
+
+| 字段 | 含义 |
+| --- | --- |
+| `status` | `starting`、`stopping`、`stopped`、`unowned`、`disabled`、`unresponsive`、`ready` 或 `version-mismatch` |
+| `port`、`listenerOwned` | 配置端口，以及能否确认本轮托管进程拥有监听 |
+| `gameVersion`、`reportedVersion`、`protocol` | 配置版本、可识别的响应版本和协议编号。缺失或无法解析时相应字段为 `null` |
+| `online`、`max`、`sampledAtMs` | 玩家数与上限可以为 `null`，最后一项是服务端采样时间戳，单位为毫秒 |
+
+`ready` 只表示游戏状态查询成功。检查期间进程、实例或配置变化时会拒绝旧响应。对同一实例进行中的查询可共享一次采样，过于频繁会得到 HTTP 429 和 `JOIN_CHECK_BUSY`。不返回进程标识、玩家姓名、原始消息或本机路径。游戏邀请在前端生成，不需要传入地址。
 
 ### 玩家客户端包
 
