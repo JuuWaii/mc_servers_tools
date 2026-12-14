@@ -8,6 +8,7 @@ import { ERRORS } from '../core/errors.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
 import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
+import { downloadWithRetries } from '../sources/verified-transfer.mjs';
 
 async function setup(t) {
   const root = await mkdtemp(join(tmpdir(), 'blockisle-transfer-acl-'));
@@ -64,6 +65,30 @@ async function setup(t) {
   }
   return { center, sessions, request, register };
 }
+
+test('only a visible transfer can reveal its live cooldown, without the response or source', async t => {
+  const { request, register, center } = await setup(t);
+  const op = register('private', 'A', 'components.install');
+  const download = downloadWithRetries('https://cdn.modrinth.com/private-file?token=secret-456', {
+    signal: op.controller.signal, dest: join(center.store.root, 'synthetic.jar'),
+    allowedHosts: ['cdn.modrinth.com'], resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async () => ({ status: 503, headers: { 'retry-after': '60', 'x-error': 'do-not-show' }, stream: [] }),
+  });
+  const stopped = assert.rejects(download, { code: 'CANCELED' });
+  try {
+    for (let i = 0; i < 200 && !center.list()[0].retryInMs; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const row = (await request('operator')).body.items[0];
+    assert.equal(row.retryReason, 'unavailable');
+    assert.ok(row.retryInMs > 0 && row.retryInMs <= 60_000);
+    assert.doesNotMatch(JSON.stringify(row), /private-file|token|secret-456|https|modrinth|do-not-show|synthetic|until|deadline/);
+    for (const role of ['owner', 'limited', 'reader']) assert.deepEqual((await request(role)).body.items, []);
+    assert.equal((await request('operator', '/private/pause')).status, 200);
+    assert.doesNotMatch(JSON.stringify((await request('operator')).body), /retryReason|retryInMs/);
+  } finally {
+    op.controller.abort();
+    await stopped;
+  }
+});
 
 test('transfer routes isolate private attempts, instances, global downloads and pause vs commit permissions', async t => {
   const { center, sessions, request, register } = await setup(t);

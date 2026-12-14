@@ -4,10 +4,9 @@ import { downloadRanges, rangeKey } from './range-transfer.mjs';
 import { randomUUID } from 'node:crypto';
 import { lstat, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, downloadVerified, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
 
-import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
+import { DownloadBudget, isTransientDownload, backoff, retryWindow, waitForRetry } from './download-budget.mjs';
 export { DownloadBudget, isTransientDownload };
 
 // Retry just one GET. Ownership, locking, publication and cache writes stay with
@@ -48,7 +47,7 @@ export async function downloadWithRetries(url, options, packFile = null) {
       return singleStream(url, request, active);
     }, options.resumeSlot);
   } catch (error) {
-    throwIfSourceAborted(options.signal);
+    throwIfSourceAborted(error.code === 'HTTP_ERROR' ? task.signal : options.signal);
     if (options.resumeSlot?.checkResume && ['CONFLICT', 'PARTIAL_INVALID', 'ENOENT', 'ELOOP'].includes(error.code)) {
       throw ERRORS.CONFLICT('排队期间原断点已失效，请刷新下载中心后重新核对。');
     }
@@ -66,7 +65,8 @@ async function singleStream(url, {
   }
   const pinned = Object.entries({ sha512: 128, sha256: 64, sha1: 40, md5: 32 }).some(([key, length]) =>
     typeof hashes?.[key] === 'string' && hashes[key].length === length && /^[a-f0-9]+$/i.test(hashes[key]));
-  const budget = adaptive && pinned && retries === undefined ? new DownloadBudget() : null;
+  const state = task?.retryState ?? {};
+  const budget = adaptive && pinned && retries === undefined ? (state.budget ??= new DownloadBudget()) : null;
   if (options.timeoutMs === undefined) {
     options.timeoutMs = budget ? 30_000 : 300_000;
     if (budget) options.idleTimeoutMs ??= 60_000;
@@ -74,7 +74,7 @@ async function singleStream(url, {
   const partialPath = join(dirname(dest), '.partial-' + randomUUID());
   let resumeFrom = null;
   try {
-    for (let attempt = 1; ; attempt++) {
+    for (let attempt = state.attempt ?? 1; ; attempt++) {
       throwIfSourceAborted(signal);
       if (task) task.status = 'downloading';
       if (attempt > 1) onProgress?.(resumeFrom?.bytes ?? 0, size, attempt);
@@ -87,7 +87,9 @@ async function singleStream(url, {
         });
         return { ...result, attempts: attempt };
       } catch (error) {
-        throwIfSourceAborted(signal);
+        // A temporary pause must not turn an observed server refusal into
+        // a fresh attempt, even when it races the partial-file checks.
+        if (error.code !== 'HTTP_ERROR' || !task) throwIfSourceAborted(signal);
         const reset = resumeFrom && (error.code === 'RANGE_INVALID' ||
           (error.code === 'HTTP_ERROR' && error.detail?.status === 416));
         if (!reset && !isTransientDownload(error)) throw error;
@@ -102,18 +104,19 @@ async function singleStream(url, {
         const wait = backoff(error, budget ? budget.nextDelay(resumeFrom?.bytes ?? 0, retryDelayMs) : retryDelayMs,
           attempt, retryDelayMs);
         if (wait === null) throw error;
+        const retry = retryWindow(error, wait);
+        state.window = retry;
+        state.attempt = attempt + 1;
         if (!resumeFrom && part) await rm(partialPath, { force: true });
         if (task) {
-          task.status = 'retrying';
-          task.backoff?.(wait);
-          task.attempt = attempt + 1;
+          task.attempt = state.attempt;
           if ([429, 503].includes(error.detail?.status)) task.fallback = 'limit';
-        }
-        await delay(wait, undefined, { signal });
+          await task.backoff(retry, signal);
+        } else await waitForRetry(retry, signal);
       }
     }
   } catch (error) {
-    throwIfSourceAborted(signal);
+    throwIfSourceAborted(error.code === 'HTTP_ERROR' && task ? task.signal : signal);
     throw safeFailure(error);
   } finally {
     await rm(partialPath, { force: true });

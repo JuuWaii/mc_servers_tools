@@ -2,9 +2,8 @@ import { createHash } from 'node:crypto';
 import { constants as C } from 'node:fs';
 import { lstat, mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_MAX_BYTES, fileBody, hashPrefix, headerValue, retryAfter, safeGet, SourcePolicyError, throwIfSourceAborted } from './http.mjs';
-import { DownloadBudget, isTransientDownload, backoff } from './download-budget.mjs';
+import { DownloadBudget, isTransientDownload, backoff, retryWindow } from './download-budget.mjs';
 import { checkpointParts, lendTail, MAX_HANDOFFS, SlowTail, spreadResume } from './range-balance.mjs';
 import { safePart, transferKey } from './transfer-store.mjs';
 import { checkpointBytes, checkpointDescription, checkpointLibrary, MIN_RANGE_BYTES, received, strongTag } from './transfer-checkpoint.mjs';
@@ -14,6 +13,16 @@ const MiB = 1024 ** 2;
 const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
 const diskFull = error => error?.code === 'ENOSPC' || error?.code === 'EDQUOT';
 const algorithms = ['sha512', 'sha256', 'sha1', 'md5'];
+
+// Sibling headers may already have arrived when the first failure aborts
+// the round. Preserve permanent failures, throttling and the longest wait.
+function combineRefusals(first, next) {
+  if (!first || !isTransientDownload(next)) return next;
+  if (!isTransientDownload(first)) return first;
+  const [longer, shorter] = next.detail.wait > first.detail.wait ? [next, first] : [first, next];
+  if ([429, 503].includes(longer.detail.status) || ![429, 503].includes(shorter.detail.status)) return longer;
+  return failure('HTTP_ERROR', { status: shorter.detail.status, wait: longer.detail.wait });
+}
 
 export function rangeKey(url, { size, hashes, maxBytes = DEFAULT_MAX_BYTES }, owner) {
   if (!Number.isSafeInteger(size) || size < MIN_RANGE_BYTES || size > maxBytes) return null;
@@ -103,7 +112,7 @@ export async function downloadRanges(url, options, task) {
   let parts;
   let tag = null;
   let receipt;
-  let lanes = task.center.parallelism;
+  let lanes = task.fallback ? 1 : task.center.parallelism;
   let handoffs = MAX_HANDOFFS;
   let lastCheckpoint = Date.now();
   let writing;
@@ -207,7 +216,7 @@ export async function downloadRanges(url, options, task) {
         tag ??= current;
       } else if (status !== 200) {
         if (range && [400, 405, 416, 501].includes(status)) throw failure('RANGE_INVALID');
-        throw failure('HTTP_ERROR', { status, wait: retryAfter(response.headers) });
+        throw failure('HTTP_ERROR', { status, wait: retryAfter(response.headers, stream) });
       } else tag = current;
       const declared = header('content-length');
       if (declared != null && String(declared) !== String(part.end - part.next)) throw failure('SIZE_MISMATCH');
@@ -235,6 +244,7 @@ export async function downloadRanges(url, options, task) {
     const cancel = new AbortController();
     const group = AbortSignal.any([signal, cancel.signal]);
     let cause;
+    let refusal;
     const workers = [];
     const owners = new Set();
     const { bandwidth } = task.center;
@@ -269,6 +279,7 @@ export async function downloadRanges(url, options, task) {
         }
       } catch (error) {
         cause ??= error;
+        if (error.code === 'HTTP_ERROR') refusal = combineRefusals(refusal, error);
         cancel.abort();
       } finally { task.connections--; }
     };
@@ -321,6 +332,10 @@ export async function downloadRanges(url, options, task) {
       await worker(true);
       for (const work of workers) await work;
     } finally { clearInterval(timer); }
+    if (refusal && (cause.code === 'RANGE_INVALID' || isTransientDownload(cause))) {
+      if (cause.code === 'RANGE_INVALID') await resetToSerial();
+      throw refusal;
+    }
     if (cause) throw cause;
     throwIfSourceAborted(signal);
   }
@@ -346,7 +361,7 @@ export async function downloadRanges(url, options, task) {
       delete slot.checkResume;
     }
     task.resumedBytes = received(parts);
-    budget = new DownloadBudget(task.resumedBytes);
+    budget = task.retryState.budget ??= new DownloadBudget(task.resumedBytes);
     for (;;) {
       throwIfSourceAborted(signal);
       task.status = 'downloading';
@@ -357,7 +372,9 @@ export async function downloadRanges(url, options, task) {
       } catch (error) {
         await writing;
         if (checkpointError && !diskFull(error) && error.code !== 'RANGE_INVALID') throw checkpointError;
-        throwIfSourceAborted(signal);
+        // A pause can race draining a sibling or a checkpoint. Preserve
+        // the provider's response on the operation before restarting.
+        if (error.code !== 'HTTP_ERROR') throwIfSourceAborted(signal);
         if (error.code === 'RANGE_INVALID') {
           await resetToSerial();
         } else if (!isTransientDownload(error)) throw error;
@@ -372,10 +389,10 @@ export async function downloadRanges(url, options, task) {
           lanes = 1;
         }
         task.resumedBytes = received(parts);
-        task.status = 'retrying';
         task.attempt = budget.attempt;
+        task.retryState.window = retryWindow(error, wait);
         await checkpoint();
-        await delay(wait, undefined, { signal });
+        await task.backoff(task.retryState.window, signal);
       }
     }
     await writing;

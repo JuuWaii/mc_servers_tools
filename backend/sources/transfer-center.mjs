@@ -1,5 +1,6 @@
 import { ERRORS } from '../core/errors.js';
 import { Bandwidth, validLimit } from './bandwidth.mjs';
+import { retryRemaining, waitForRetry } from './download-budget.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { PackWindow } from './pack-window.mjs';
 import { TransferStore } from './transfer-store.mjs';
@@ -52,6 +53,8 @@ function waitForTurn(queue, signal) {
 }
 
 class Task {
+  #held = false;
+  #cooling;
   #pack = null;
   #packFileActive = false;
   #packMeter = null;
@@ -200,7 +203,11 @@ class Task {
       ? this.#packMeter.read(this.#pack.totalBytes === null ? null : this.#pack.totalBytes - this.#pack.verifiedBytes - current)
       : null;
     const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
+    const retry = state === 'retrying' && running
+      ? this.#cooling ?? (window ? window.retry : this.retryState?.window) : null;
+    const retryInMs = retryRemaining(retry);
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label: this.packLabel ?? this.label ?? null,
+      ...(retryInMs > 0 && { retryInMs, retryReason: retry.reason }),
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
       ...(packRate ? { packRate } : {}),
       ...(pack ? { pack: { ...pack, receivedBytes: pack.verifiedBytes + current,
@@ -221,10 +228,12 @@ class Task {
       this.#pausedBytes = this.bytes;
       if (this.window) this.pausedWindow = { ...this.window.snapshot(), pack: { ...this.#pack } };
       this.resetTiming();
-      this.round?.abort();
+      // While parked for a cooldown there are no live streams. Keep the
+      // original retry loop, deadline and verified prefix across a pause.
+      if (!this.#cooling) this.round?.abort();
     } else {
       this.pausedWindow = null;
-      if (this.status !== 'waiting') this.status = 'queued';
+      if (!this.#cooling && this.status !== 'waiting') this.status = 'queued';
       for (const wake of this.waiters) wake();
       this.waiters.clear();
     }
@@ -239,6 +248,55 @@ class Task {
     }
   }
 
+  // Called only when every stream using this worker has drained. Rejoin
+  // the ordinary source queue first, then the shared file queue. A parked
+  // worker still counts towards the original operation admission bound.
+  async acquireAfter(retry, local) {
+    throwIfSourceAborted(local);
+    if (retryRemaining(retry)) {
+      this.status = 'retrying';
+      this.#cooling = retry;
+      this.worker?.park();
+      try {
+        await waitForRetry(retry, local);
+        while (this.pause) await waitForTurn(this.waiters, local);
+      } finally { this.#cooling = null; }
+      await this.worker?.rejoin();
+      throwIfSourceAborted(local);
+    }
+    this.status = 'queued';
+    await this.center.acquire(local);
+    if (local.aborted) {
+      this.center.release();
+      throwIfSourceAborted(local);
+    }
+  }
+
+  #releaseFile() {
+    if (!this.#held) return;
+    this.#held = false;
+    this.center.bandwidth.release(this);
+    this.center.release();
+  }
+
+  async backoff(retry, local) {
+    this.status = 'retrying';
+    try {
+      if (retry.yieldSlot) {
+        this.#releaseFile();
+        await this.acquireAfter(retry, local);
+        this.#held = true;
+      } else await waitForRetry(retry, local);
+    } catch (error) {
+      // Both queues and the timer use different cancellation errors. Normalize
+      // before the range writer decides whether to keep a shutdown checkpoint.
+      throwIfSourceAborted(local);
+      throw error;
+    }
+    throwIfSourceAborted(local);
+    this.retryState.window = null;
+  }
+
   async run(size, key, transfer, claimed = null) {
     this.hasFile = true;
     this.total = size ?? null;
@@ -246,6 +304,7 @@ class Task {
     this.#packFileActive = this.#pack !== null && this.#pack.completed < this.#pack.total;
     this.fallback = null;
     this.attempt = this.#lastSampleAttempt = 1;
+    this.retryState = {};
     const { signal, center } = this;
     if (claimed && (!center.available || !key || key !== claimed.key || !claimed.checkResume)) {
       throw ERRORS.CONFLICT('下载目标与原断点不一致，请重新核对。');
@@ -263,11 +322,11 @@ class Task {
         this.status = 'queued';
         this.round = new AbortController();
         const local = AbortSignal.any([signal, this.round.signal]);
-        let acquired = false;
         try {
-          await center.acquire(local);
-          acquired = true;
+          await this.acquireAfter(this.retryState.window, local);
+          this.#held = true;
           local.throwIfAborted();
+          this.retryState.window = null;
           this.status = 'downloading';
           this.meter.reset();
           this.connections = 1;
@@ -285,11 +344,12 @@ class Task {
           throwIfSourceAborted(signal);
           if (!this.round.signal.aborted || !['CANCELED', 'ABORT_ERR', 'NETWORK_ERROR'].includes(error.code) && error.name !== 'AbortError') throw error;
         } finally {
-          if (acquired) center.release();
+          this.#releaseFile();
           this.round = null;
         }
       }
     } finally {
+      this.retryState = null;
       this.status = 'processing';
       this.pause = false;
       this.batchSession = null;

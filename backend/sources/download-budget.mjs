@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 const MAX_ATTEMPTS = 24;
 const MAX_STALLED_ATTEMPTS = 3;
 const MIN_ADVANCE = 1024 * 1024;
@@ -36,8 +38,30 @@ export function isTransientDownload(error) {
 // Retry-After is a lower bound, never a value to truncate and retry earlier.
 export function backoff(error, wait, attempt, base) {
   const requested = error.detail?.wait ?? 0;
-  if (wait === null || requested > 60_000) return null;
+  if (wait === null || !Number.isSafeInteger(requested) || requested < 0 || requested > 60_000) return null;
   const limit = [429, 503].includes(error.detail?.status);
   const pause = limit ? Math.min(30_000, base * 4 * (2 ** Math.min(5, attempt - 1))) : wait;
-  return Math.max(wait, requested, pause);
+  const ms = Math.max(wait, requested, pause);
+  return Number.isFinite(ms) && ms <= 60_000 ? Math.ceil(ms) : null;
+}
+
+// Keep only the monotonic deadline and a closed set of public reasons.
+// A wall-clock HTTP date has already been converted at the response boundary.
+const now = () => Number(process.hrtime.bigint()) / 1e6;
+export const retryRemaining = window => window ? Math.max(0, Math.ceil(window.until - now())) : 0;
+
+export function retryWindow(error, ms) {
+  const status = error.code === 'HTTP_ERROR' ? error.detail?.status : null;
+  const reason = status === 429 ? 'rate-limit' : status >= 500 && status < 600 ? 'unavailable' : 'network';
+  return { until: now() + ms, reason, yieldSlot: ms >= 1000 };
+}
+
+export async function waitForRetry(window, signal) {
+  // Timers can wake just before the requested interval has elapsed.
+  for (;;) {
+    signal?.throwIfAborted();
+    const remaining = retryRemaining(window);
+    if (remaining <= 0) return;
+    await delay(remaining, undefined, { signal });
+  }
 }

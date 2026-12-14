@@ -1,4 +1,4 @@
-import { setTimeout as delay } from 'node:timers/promises';
+import { waitForRetry } from './download-budget.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
@@ -10,8 +10,9 @@ class PackFile {
   bytes = 0;
   meter = new TransferRate();
   interrupt = new AbortController();
+  held = true;
 
-  constructor(parent, index, lane, total, round) {
+  constructor(parent, index, lane, total, round, retryState = {}) {
     this.parent = parent;
     this.center = parent.center;
     this.op = parent.op;
@@ -20,6 +21,7 @@ class PackFile {
     this.index = index;
     this.lane = lane;
     this.total = total;
+    this.retryState = retryState;
   }
 
   get pause() { return this.parent.pause; }
@@ -42,9 +44,28 @@ class PackFile {
     return response;
   }
 
-  backoff(wait) {
+  release() {
+    if (!this.held) return;
+    this.held = false;
+    this.center.bandwidth.release(this);
+    this.center.release();
+  }
+
+  async backoff(retry, signal) {
     this.requesting = false;
-    this.retryAt = performance.now() + wait;
+    this.status = 'retrying';
+    throwIfSourceAborted(signal);
+    if (retry.yieldSlot) {
+      // Preserve this exact GET loop (including its private partial and
+      // retry budget). The window owns the shared worker and readmission.
+      this.pending = Promise.withResolvers();
+      this.release();
+      this.parent.window.wake?.();
+      try { await this.pending.promise; }
+      finally { this.pending = null; }
+    } else await waitForRetry(retry, signal);
+    throwIfSourceAborted(signal);
+    this.retryState.window = null;
   }
 
   measure(bytes, total, attempt) {
@@ -90,8 +111,10 @@ export class PackWindow {
     const main = this.primary();
     let state = files.length ? 'verifying' : this.parent.status;
     if (downloading.length) state = 'downloading';
-    else if (this.cooling || files.some(file => file.status === 'retrying')) state = 'retrying';
+    else if (files.every(file => file.pending)) state = this.parent.status;
+    else if (files.some(file => file.status === 'retrying')) state = 'retrying';
     return { state, connections: downloading.length, bytes: main?.bytes ?? 0, total: main?.total ?? null,
+      retry: files.length === 1 ? main?.retryState.window : undefined,
       attempt: main?.attempt ?? 1, fallback: main?.fallback ?? null, meter: main?.meter,
       received: files.reduce((n, file) => n + file.bytes, 0) };
   }
@@ -102,14 +125,15 @@ export class PackWindow {
     const { parent, active } = this;
     const { center, signal } = parent;
     const retry = [];
+    const interruptedFiles = new Map();
     let cursor = start;
     let failure;
-    let wake;
     let round;
-    let notBefore = 0;
+    let notBefore;
     let deferred;
     const launch = (index, lane) => {
-      const file = new PackFile(parent, index, lane, files[index].size, round);
+      const file = new PackFile(parent, index, lane, files[index].size, round, interruptedFiles.get(index));
+      interruptedFiles.delete(index);
       active.add(file);
       const work = async () => {
         try {
@@ -119,7 +143,9 @@ export class PackWindow {
             (error.name === 'AbortError' || ['CANCELED', 'ABORT_ERR', 'NETWORK_ERROR'].includes(error.code));
           if (interrupted) {
             // A pause or handoff must not shorten a server's Retry-After.
-            notBefore = Math.max(notBefore, file.retryAt ?? 0);
+            const ticket = file.retryState.window;
+            if (ticket && (!notBefore || ticket.until > notBefore.until)) notBefore = ticket;
+            interruptedFiles.set(index, file.retryState);
             if (file.interrupt.signal.aborted) deferred = index;
             retry.push(index);
           } else if (!failure) {
@@ -129,9 +155,8 @@ export class PackWindow {
         } finally {
           if (file.fallback === 'limit') parent.packLimited = true;
           active.delete(file);
-          center.bandwidth.release(file);
-          center.release();
-          wake?.();
+          file.release();
+          this.wake?.();
         }
       };
       void work();
@@ -149,13 +174,8 @@ export class PackWindow {
         parent.round = new AbortController();
         round = AbortSignal.any([signal, parent.round.signal]);
         try {
-          const wait = notBefore - performance.now();
-          if (wait > 0) {
-            this.cooling = true;
-            try { await delay(Math.ceil(wait), undefined, { signal: round }); }
-            finally { this.cooling = false; }
-          }
-          await center.acquire(round);
+          await parent.acquireAfter(notBefore, round);
+          notBefore = null;
         } catch (error) {
           throwIfSourceAborted(signal);
           if (round.aborted) continue;
@@ -165,7 +185,21 @@ export class PackWindow {
         retry.sort((a, b) => a - b);
         launch(retry.shift() ?? cursor++, 0);
       }
-      const [first] = active;
+      const [first, second] = active;
+      if (first?.pending && (!second || second.pending)) {
+        // No socket or verifier still needs the worker. Respect the latest
+        // deadline across siblings, then restart only one at a time. If an
+        // unrelated lane failed or was paused, drain every suspended visit.
+        const last = second && second.retryState.window.until > first.retryState.window.until
+          ? second.retryState.window : first.retryState.window;
+        try {
+          await parent.acquireAfter(last, round);
+          first.held = true;
+          first.pending.resolve();
+        } catch (error) {
+          for (const file of active) file.pending.reject(error);
+        }
+      }
       const next = retry[0] ?? cursor;
       // A displaced file only restarts as primary. Different destinations
       // with the same digest wait for their sibling's possible cache fill.
@@ -174,7 +208,7 @@ export class PackWindow {
           files[first.index].sha512 !== files[next].sha512 && center.borrowFile(() => this.yieldSpare())) {
         launch(retry.shift() ?? cursor++, 1 - first.lane);
       }
-      if (active.size) await new Promise(resolve => { wake = resolve; });
+      if (active.size) await new Promise(resolve => { this.wake = resolve; });
     }
     if (failure) throw failure;
     throwIfSourceAborted(signal);

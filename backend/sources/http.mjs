@@ -144,11 +144,18 @@ export function headerValue(headers, name) {
   return headers[name] ?? headers[name.toLowerCase()] ?? null;
 }
 
-export function retryAfter(headers) {
+export function retryAfter(headers, stream) {
   const raw = headerValue(headers, 'retry-after');
-  if (!raw) return 0;
-  const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
-  return ms > 0 ? ms : 0;
+  if (raw == null) return 0;
+  // Fail closed on malformed or combined headers. Date.parse alone treats
+  // strings such as "1, 30" as old calendar dates, defeating the cooldown.
+  // IncomingMessage.headers can silently discard duplicate Retry-After lines.
+  if (typeof raw !== 'string' || raw.length > 64 || stream?.headersDistinct?.['retry-after']?.length > 1) return Infinity;
+  const value = raw.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  if (!Number.isFinite(date) || new Date(date).toUTCString() !== value) return Infinity;
+  return Math.max(0, date - Date.now());
 }
 
 // Normalize caller cancellation at the source boundary, including native
@@ -725,10 +732,10 @@ export async function downloadVerified(rawUrl, {
     start = 0;
   } else if (append && status !== 206) {
     stream?.destroy?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders) });
+    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders, stream) });
   } else if (!append && status !== 200) {
     stream?.destroy?.();
-    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders) });
+    throw new SourcePolicyError("HTTP_ERROR", `HTTP ${status} for ${finalUrl}`, { status, wait: retryAfter(responseHeaders, stream) });
   }
   if (append) {
     const cr = headerValue(responseHeaders, "content-range");

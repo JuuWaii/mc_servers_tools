@@ -491,6 +491,9 @@ test('429 while borrowing yields to a waiter, respects cooldown and disables fur
   };
   const { view, done } = await f.start();
   await waitFor(() => throttled && view().pack?.receivedBytes === KiB && view().connections === 1);
+  assert.equal(view().retryReason, undefined);
+  assert.equal(view().retryInMs, undefined);
+  assert.equal(capacity().active, 1);
   await f.center.acquire(AbortSignal.timeout(1700));
   f.center.release();
   held.get(0)();
@@ -503,6 +506,103 @@ test('429 while borrowing yields to a waiter, respects cooldown and disables fur
   for (const [i, event] of rest.entries()) {
     if (i) assert.ok(rest[i - 1].end <= event.start);
   }
+});
+
+test('both throttled TLS lanes release their worker and file permits, then resume the same visits once', async t => {
+  const f = await setup(t, 4);
+  const blocked = new Map();
+  f.stats.serve = ({ index, res, body }) => {
+    if (index < 2 && !blocked.has(index)) {
+      blocked.set(index, performance.now());
+      res.writeHead(index ? 429 : 503, { 'retry-after': index ? '2' : '1' });
+      res.end();
+    } else res.end(body);
+  };
+  const job = await f.start();
+  await waitFor(() => blocked.size === 2 && capacity().active === 0 && job.view().retryInMs > 0);
+  assert.equal(job.view().retryReason, 'rate-limit');
+  assert.equal(job.view().connections, 0);
+  const signal = AbortSignal.timeout(500);
+  await f.center.acquire(signal);
+  await f.center.acquire(signal);
+  f.center.release();
+  f.center.release();
+  f.center.control(job.op.id, 'pause');
+  assert.equal(job.view().retryReason, undefined);
+  f.center.control(job.op.id, 'resume');
+  await sleep(60);
+  assert.equal(f.events.length, 2);
+  assert.equal(job.view().state, 'retrying');
+  assert.equal(capacity().active, 0);
+  const result = await job.done();
+  const rest = f.events.slice(2);
+  assert.ok(rest[0].start - blocked.get(1) >= 2000);
+  assert.deepEqual(rest.map(event => event.index), [0, 1, 2, 3]);
+  assert.equal(f.rows().length, 1);
+  assert.equal(result.pack.completed, 4);
+  assert.equal(result.pack.verifiedBytes, result.pack.totalBytes);
+  assert.equal(result.retryInMs, undefined);
+  assert.equal(result.retryReason, undefined);
+  assert.ok(job.samples.every(sample => sample.attempt <= 2));
+});
+
+test('a waiting TLS lane drains on cancellation or a sibling failure, without an extra GET or publication', async t => {
+  for (const mode of ['cancel', 'fail']) {
+    const f = await setup(t, 2);
+    let fail;
+    f.stats.serve = ({ index, res, body }) => {
+      if (mode === 'fail' && index === 0) {
+        fail = () => res.end(Buffer.alloc(body.length, 17));
+      } else {
+        res.writeHead(503, { 'retry-after': '60' });
+        res.end();
+      }
+    };
+    const job = await f.start();
+    if (mode === 'cancel') {
+      await waitFor(() => job.view().retryReason === 'unavailable');
+      f.operations.cancel(job.op.id);
+    } else {
+      await waitFor(() => fail && f.events.length === 2 && f.stats.active === 1);
+      fail();
+    }
+    await job.op.done;
+    assert.equal(job.op.state, mode === 'cancel' ? 'cancelled' : 'failed');
+    if (mode === 'fail') assert.equal(job.op.error.code, 'HASH_MISMATCH');
+    assert.equal(f.events.length, 2);
+    assert.equal(job.view().retryInMs, undefined);
+    await f.unpublished();
+  }
+});
+
+test('a quick pause with one live TLS stream and one cooling stream retains the shared deadline', async t => {
+  const f = await setup(t, 2);
+  const first = new Set();
+  let refused;
+  f.stats.serve = ({ index, res, body }) => {
+    if (first.has(index)) return res.end(body);
+    first.add(index);
+    if (index === 0) {
+      res.writeHead(200, { 'content-length': body.length });
+      res.write(body.subarray(0, KiB));
+    } else {
+      refused = performance.now();
+      res.writeHead(429, { 'retry-after': '1' });
+      res.end();
+    }
+  };
+  const job = await f.start();
+  await waitFor(() => refused && job.view().pack?.receivedBytes === KiB && job.view().connections === 1);
+  f.center.control(job.op.id, 'pause');
+  f.center.control(job.op.id, 'resume');
+  await waitFor(() => job.view().retryReason === 'rate-limit');
+  assert.equal(capacity().active, 0);
+  assert.equal(f.events.length, 2);
+  const result = await job.done();
+  assert.equal(f.events.length, 4);
+  assert.ok(f.events[2].start - refused >= 1000);
+  assert.equal(result.pack.completed, 2);
+  assert.equal(f.rows().length, 1);
 });
 
 
