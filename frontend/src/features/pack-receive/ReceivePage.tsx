@@ -5,12 +5,14 @@ import { IconCheck, IconDownload, IconShield } from "../../components/icons";
 import { Button } from "../../components/primitives";
 import { browserProblem, redeem } from "./receive";
 import { uncertain, type VerifiedPack } from "./transport";
+import { ClaimTools } from "./ClaimTools";
 import "./receive.css";
 
 type Phase = "input" | "receiving" | "ready";
 
 export function ReceivePage() {
   const [phase, setPhase] = useState<Phase>("input");
+  const [tools, setTools] = useState(false);
   const [notice, setNotice] = useState("");
   const [filled, setFilled] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -31,6 +33,7 @@ export function ReceivePage() {
 
   function clear(message = "") {
     discard();
+    setTools(false);
     setFilled(false);
     setPhase("input");
     setNotice(message);
@@ -48,7 +51,7 @@ export function ReceivePage() {
     // A pasted URL must never become a source of credentials or a route into
     // the console. Discard extraneous parameters without interpreting them.
     function cleanAddress() {
-      if (location.hash.startsWith("#get-pack") && (location.search || location.hash !== "#get-pack")) {
+      if (location.search || location.hash !== "#get-pack") {
         clear(pending.current ? uncertain : "已忽略网址中的附加内容。请单独输入领取码。");
         history.replaceState(null, "", location.pathname + "#get-pack");
       }
@@ -71,7 +74,7 @@ export function ReceivePage() {
   useLayoutEffect(() => {
     if (phase === "ready") result.current?.focus();
     else if (phase === "input" && notice) input.current?.focus();
-  }, [phase, notice]);
+  }, [phase, notice, tools]);
 
   function save() {
     if (!file.current) return;
@@ -116,6 +119,10 @@ export function ReceivePage() {
     }
   }
 
+  if (tools && phase === "ready" && file.current) {
+    return <ClaimTools file={file.current} onClose={() => setTools(false)} />;
+  }
+
   return <main className="pack-receive" aria-labelledby="receive-title">
     <div className="receive-card">
       <header>
@@ -128,7 +135,8 @@ export function ReceivePage() {
           <h2 tabIndex={-1} ref={result}><IconCheck /> 文件已通过 SHA-256 校验</h2>
           <p className="receive-name">{file.current?.name}</p>
           <p role="status">请查看浏览器下载记录。若下载被拦截或已取消，可在本页再次保存。离开或刷新后副本会清除。</p>
-          <Button variant="primary" onClick={save}><IconDownload /> 再次保存</Button>
+          <Button variant="primary" onClick={() => setTools(true)}>用这份清单下载模组</Button>
+          <Button onClick={save}><IconDownload /> 再次保存</Button>
           <Button variant="ghost" onClick={() => clear("已清除本页副本，已下载的文件不受影响。")}>清除本页副本</Button>
         </> : <>
           <p>无需登录。请在玩游戏的设备上用浏览器打开此页，只领取来自可信服主的文件。</p>
@@ -152,8 +160,8 @@ export function ReceivePage() {
           <li>打开 Prism Launcher 等兼容启动器，选择「添加实例」→「导入」，选中下载的 <code>.mrpack</code> 文件。</li>
           <li>让启动器下载所需文件，用自己的游戏账号启动新实例。向服主单独获取服务器地址。</li>
         </ol>
-        <p>进服遇到模组问题？<a href="/app/#check-pack" target="_blank" rel="noopener noreferrer">在本机核对模组</a>
-          {" · "}<a href="/app/BlockIsle-Mods.html" target="_blank" rel="noopener noreferrer">下载缺少的模组</a></p>
+        {phase !== "ready" && <p>进服遇到模组问题？<a href="/app/#check-pack" target="_blank" rel="noopener noreferrer">在本机核对模组</a>
+          {" · "}<a href="/app/BlockIsle-Mods.html" target="_blank" rel="noopener noreferrer">下载缺少的模组</a></p>}
       </footer>
     </div>
   </main>;

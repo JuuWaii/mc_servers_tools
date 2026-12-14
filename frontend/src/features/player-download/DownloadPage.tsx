@@ -10,8 +10,10 @@ import { ChooseMods } from "./ChooseMods";
 import { BatchView } from "./BatchView";
 import "./player-download.css";
 
-export function DownloadPage() {
-  const [manifest, setManifest] = useState<PlayerManifest>();
+type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boolean) => void };
+
+export function DownloadPage({ initialManifest, onBatchChange }: Props) {
+  const [manifest, setManifest] = useState<PlayerManifest | undefined>(initialManifest);
   const [job, setJob] = useState<Run>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -53,8 +55,12 @@ export function DownloadPage() {
     if (revision || job) title.current?.focus();
   }, [revision, job]);
 
+  useLayoutEffect(() => {
+    if (!job) onBatchChange?.(false);
+  }, [onBatchChange, job]);
+
   async function choose(file: File | null) {
-    if (reader.current || !secure || batch.current) return;
+    if (initialManifest || reader.current || !secure || batch.current) return;
     if (!file) { setError("请一次选择一份方屿客户端包或玩家套件。"); return; }
     const current = new AbortController();
     reader.current = current;
@@ -88,7 +94,7 @@ export function DownloadPage() {
     }
   }
 
-  const drop = useFileDrop(secure && !busy && !job, source => void choose(droppedPack(source)));
+  const drop = useFileDrop(!initialManifest && secure && !busy && !job, source => void choose(droppedPack(source)));
   const select = () => picker.current?.click();
   return <main className="pd" aria-labelledby="pd-title">
     <div className="pd-frame">
@@ -104,17 +110,17 @@ export function DownloadPage() {
           </div>
           {manifest ? <div className="pd-actions">
             <small className="pd-code"><IconCheck size={16} /> {manifest.versionId.slice(0, 12)}</small>
-            {!job && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
+            {!job && !initialManifest && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
           </div> : <WorldArt />}
         </div>
         {!secure && <p role="alert">当前浏览器无法校验文件。请使用受信任的 HTTPS 地址、本机地址或在新版浏览器打开下载的工具。</p>}
         {error && <p role="alert">{error}{manifest && !job && " 原先的清单已保留。"}</p>}
-        <input ref={picker} type="file" hidden disabled={!secure || !!job || busy} aria-label="选择方屿清单" accept=".mrpack,.zip"
+        {!initialManifest && <input ref={picker} type="file" hidden disabled={!secure || !!job || busy} aria-label="选择方屿清单" accept=".mrpack,.zip"
           onChange={event => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = "";
             if (file) void choose(file);
-          }} />
+          }} />}
         {!manifest ? <section className="pd-drop" {...drop}>
           <h2>拖入客户端包或玩家套件</h2>
           <p>方屿导出的 .mrpack 或 ZIP，无需解压。</p>
@@ -125,10 +131,10 @@ export function DownloadPage() {
         </section> : !manifest.mods.length ? <section className="pd-drop">
           <h2>这个客户端包没有玩家模组</h2>
           <p>请在启动器里核对游戏和加载器版本。插件通常只需要装在服务端。</p>
-          <button type="button" onClick={select} disabled={busy}>换一个包</button>
+          {!initialManifest && <button type="button" onClick={select} disabled={busy}>换一个包</button>}
         </section> : <>
-          <div hidden={!!job}><ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={select} start={start} /></div>
-          {job && <BatchView key={job.index} run={job} version={manifest.versionId} onBack={() => {
+          <div hidden={!!job}><ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select} start={start} /></div>
+          {job && <BatchView key={job.index} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");

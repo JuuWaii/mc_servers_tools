@@ -78,7 +78,10 @@ export async function fetchPack(code: string): Promise<Result> {
   try {
     const response = await fetch(location.origin + endpoint, {
       method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
-      referrerPolicy: "no-referrer",
+      // WebKit serializes Origin as "null" on same-origin worker POSTs
+      // with no-referrer. Send just the fixed site root back to that same
+      // origin. Never send the page location, code or worker file name.
+      referrer: location.origin + "/", referrerPolicy: "same-origin",
       headers: { "Content-Type": "application/json", Accept: "application/zip" },
       body: JSON.stringify({ code }),
     });

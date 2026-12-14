@@ -136,6 +136,8 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 - [玩家下载页](frontend/src/features/player-download/DownloadPage.tsx)由 `frontend/src/player-download.tsx` 单独启动。构建脚本的 `--mods` 模式输出 `frontend/dist/BlockIsle-Mods.html`。不要把它打进四文件玩家套件，也不要给离线核对页增加网络权限。
 - `/app/BlockIsle-Mods.html` 在独立的沙箱中运行，脚本和样式由内容哈希固定。文件版本也要能从本地打开。先在浏览器校验清单，用户明确选择下载后才访问 Modrinth CDN，省略凭据，拒绝重定向。下载器不调用控制台 API，不保存文件夹权限。
+- `/app/#get-pack` 通过 [固定入口](frontend/src/features/pack-receive/ReceiveLink.tsx)打开[单独构建的领取页](frontend/src/player-receive.tsx)。只有 `/app/player-receive.html` 需要 `frame-src` 中的 `blob:`，供 WebKit 保存嵌入工具生成的 ZIP。不要改动控制台策略。领取 POST 保留同源限制和固定根地址来源，以免 WebKit 把请求来源序列化为 `null`。
+- [领取结果页](frontend/src/features/pack-receive/ClaimTools.tsx)只在用户点选后打开精确路径 `/app/player-mods.html`，静态响应使用同一份 HTML。该路径允许同源嵌入，沙箱只允许运行脚本和保存下载，不加 `allow-same-origin`。子页向固定父源转交 `MessagePort`。父页核对消息来源窗口、隔离源和协议标识后，只走这条通道传文件名和字节。[子页](frontend/src/features/player-download/ClaimedPlayer.tsx)须重新校验清单，只回传固定状态。不得使用通配目标、传递领取码、复用登录信息或自动联网下载。保留失败后返回本页重新保存的路径。
 - [下载逻辑](frontend/src/features/player-download/engine.ts)最多并发两份，单批 128 MiB，流式限长。SHA-512 通过的文件才能参与打包。严格未满且有强 ETag 的前缀可以在当前批次内存中保留，用户再次操作才发起单个 [Range 请求](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Range)。206 必须核对完整 [Content-Range](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Range)、可见的长度和同一强 ETag。200 会复用缓冲区从零开始接收。不得给未校验的片段生成文件，禁止跨页面恢复。速度使用 `transferredBytes` 的差值，进度使用有效的 `receivedBytes`。测试覆盖取消、重试、部分保存、清单变化、批次边界和请求策略。发布时从已核验的 DMG 提取独立 HTML，核对两种架构内容一致，发行说明列出 HTML 的 SHA-256。旧版更新器读取的 `SHA256SUMS` 保持两行 DMG 校验值。
 
 ## 玩家套件和迁移就绪

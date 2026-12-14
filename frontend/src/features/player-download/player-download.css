@@ -142,6 +142,12 @@
 .pd-rate b { font-size: 17px; }
 .pd .pd-kept { border-inline-start: 3px solid var(--color-accent); padding-inline-start: 10px; }
 .pd-file small { line-height: 1.65; }
+.pd-source { flex: none; font-size: 13px; }
+.pd-source summary { cursor: pointer; padding-block: 8px; color: var(--color-accent); }
+.pd-list li:has(.pd-source[open]) { flex-wrap: wrap; }
+.pd-source[open] { flex-basis: 100%; min-width: 0; }
+.pd-source code { user-select: all; -webkit-user-select: all; }
+.pd-source p { margin: 0 0 4px; }
 .pd .pd-error { color: var(--color-danger); font-size: 14px; }
 .pd p[role="alert"], .pd .pd-warning { padding: 12px 14px; border-radius: var(--radius-md); }
 .pd p[role="alert"] { color: var(--color-danger); background: var(--color-danger-subtle); }

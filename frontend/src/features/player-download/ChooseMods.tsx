@@ -3,13 +3,14 @@ import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { CheckError, checkPlayerMods, type ExpectedMod, type PlayerManifest } from "../client-pack/verify";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { droppedMods, pickedFolder } from "../player-check/folder";
-import { MAX_BATCH_BYTES, modrinthVersionPage } from "./engine";
+import { VersionLink } from "./VersionLink";
+import { MAX_BATCH_BYTES } from "./engine";
 import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
   manifest: PlayerManifest;
   busy: boolean;
-  select: () => void;
+  select?: () => void;
   start: (groups: ExpectedMod[][]) => void;
 }
 
@@ -113,7 +114,7 @@ export function ChooseMods({ manifest, busy, select, start }: Props) {
     <section className="pd-choose" aria-labelledby="pd-choose">
       <div className="pd-split">
         <h2 id="pd-choose">选择模组 <small>必需 {required} · 可选 {mods.length - required}</small></h2>
-        <button type="button" className="pd-quiet" disabled={disabled} onClick={select}>换一个包</button>
+        {select && <button type="button" className="pd-quiet" disabled={disabled} onClick={select}>换一个包</button>}
       </div>
       {oversized > 0 && <p className="pd-warning">{oversized} 个文件超过 128 MiB，请从对应版本页手动下载。</p>}
       <div className="pd-split">
@@ -138,7 +139,7 @@ export function ChooseMods({ manifest, busy, select, start }: Props) {
               {matched.has(mod.project) && <span className="pd-match"><IconCheck size={13} /> 已匹配</span>}
               {mod.size > MAX_BATCH_BYTES && " · 需手动下载"}</small></span>
           </label>
-          <a href={modrinthVersionPage(mod)} target="_blank" rel="noopener noreferrer" aria-label={mod.title + " 的 Modrinth 版本页"}>版本页 ↗</a>
+          <VersionLink mod={mod} />
         </li>)}
       </ul>
       {view.length > PAGE && <div className="pd-actions">

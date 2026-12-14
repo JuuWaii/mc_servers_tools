@@ -1,6 +1,7 @@
 import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
-import { modrinthVersionPage, type DownloadItem } from "./engine";
+import { VersionLink } from "./VersionLink";
+import type { DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
@@ -10,6 +11,7 @@ interface Props {
   version: string;
   onBack: () => void;
   onNext: () => void;
+  onBatchChange?: (pending: boolean) => void;
 }
 
 const label: Record<DownloadItem["status"], string> = {
@@ -30,11 +32,11 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
       </small>
       {error && <p className="pd-error">{error}</p>}
     </div>
-    <a href={modrinthVersionPage(mod)} target="_blank" rel="noopener noreferrer" aria-label={mod.title + " 的 Modrinth 版本页"}>版本页 ↗</a>
+    <VersionLink mod={mod} />
   </li>;
 });
 
-export function BatchView({ run: { batch, groups, index }, version, onBack, onNext }: Props) {
+export function BatchView({ run: { batch, groups, index }, version, onBack, onNext, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes } = view;
   const [saved, setSaved] = useState(0);
@@ -51,6 +53,8 @@ export function BatchView({ run: { batch, groups, index }, version, onBack, onNe
   const missing = items.length - verified;
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
+  const pending = active || saving || verified > saved || kept > 0;
+  useLayoutEffect(() => { onBatchChange?.(pending); }, [onBatchChange, pending]);
   const transferring = active && items.some(row => row.status === "downloading");
   const state = saving ? "正在打包" : active ? "下载中" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";

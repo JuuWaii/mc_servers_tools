@@ -6,7 +6,7 @@ import "./styles/app.css";
 
 const Console = deferredPanel(() => import("./app/App").then(m => m.App));
 const Watch = deferredPanel(() => import("./features/watch/WatchPage").then(m => m.WatchPage));
-const Receive = deferredPanel(() => import("./features/pack-receive/ReceivePage").then(m => m.ReceivePage));
+const Receive = deferredPanel(() => import("./features/pack-receive/ReceiveLink").then(m => m.ReceiveLink));
 const PlayerCheck = deferredPanel(() => import("./features/player-check/PlayerCheckPage").then(m => m.PlayerCheckPage));
 function subscribe(listener: () => void) {
   window.addEventListener("hashchange", listener);

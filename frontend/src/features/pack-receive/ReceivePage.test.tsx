@@ -2,6 +2,8 @@ import { createHash, webcrypto } from "node:crypto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { requestPack } from "../player-download/claim";
+import { receiptRoute } from "./ReceiveLink";
 import { ReceivePage } from "./ReceivePage";
 import { redeem } from "./receive";
 import { normalizeCode, fetchPack } from "./transport";
@@ -61,6 +63,31 @@ function submit(text = code) {
   fireEvent.click(screen.getByRole("button", { name: "领取并下载" }));
 }
 
+it("只用固定地址进入专用领取页，不转发粘错的参数、片段或查询码", () => {
+  const page = "/app/player-receive.html#get-pack";
+  expect(receiptRoute({ pathname: "/app/", search: "", hash: "#get-pack" })).toBe(page);
+  expect(receiptRoute({ pathname: "/", search: "", hash: "#get-pack" })).toBe(page.slice(4));
+  for (const [search, hash] of [["?" + code, "#get-pack"], ["", "#get-pack?code=" + code], ["?x", "#" + code]] as const) {
+    expect(receiptRoute({ pathname: "/app/" + code, search, hash })).toBe(page + "-ignored");
+  }
+});
+
+it("领取页切换片段清除副本，不进入控制台或从新地址读取凭据", async () => {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  send.mockResolvedValueOnce(response());
+  history.replaceState(null, "", "/app/player-receive.html#get-pack");
+  render(<ReceivePage />);
+  submit();
+  await screen.findByRole("button", { name: "再次保存" });
+  history.replaceState(null, "", "#watch?" + code);
+  fireEvent(window, new Event("hashchange"));
+  expect(location.hash).toBe("#get-pack");
+  expect(input()).toHaveValue("");
+  expect(screen.getByRole("alert")).toHaveTextContent("忽略");
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it("仅接受有 BP1 前缀的完整领取码，不提取链接、登录令牌或文字中的码", async () => {
   expect(normalizeCode(" bp1 0123-4567 89ab cdef-0123 4567 ")).toBe(code);
   expect(normalizeCode(code.replaceAll("-", ""))).toBe(code);
@@ -93,7 +120,7 @@ it("手动键盘提交一次，不读凭据，不重定向；保存失败可再�
   expect(send).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledWith(location.origin + "/api/v1/pack-shares/redeem", {
     method: "POST", mode: "same-origin", cache: "no-store", credentials: "omit", redirect: "error",
-    referrerPolicy: "no-referrer", headers: { "Content-Type": "application/json", Accept: "application/zip" },
+    referrer: location.origin + "/", referrerPolicy: "same-origin", headers: { "Content-Type": "application/json", Accept: "application/zip" },
     body: JSON.stringify({ code }),
   });
   request.resolve(response());
@@ -245,4 +272,106 @@ it.each(["pagehide", "clear"])("清除下载副本和对象地址 %s", async mod
   expect(revoke).toHaveBeenCalledWith("blob:temporary");
   expect(input()).toHaveValue("");
   expect(screen.queryByText(name)).toBeNull();
+});
+
+async function openTools() {
+  const save = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  send.mockResolvedValueOnce(response());
+  render(<ReceivePage />);
+  expect(document.querySelector("iframe")).toBeNull();
+  submit();
+  fireEvent.click(await screen.findByRole("button", { name: "用这份清单下载模组" }));
+  const frame = screen.getByTitle("核对和下载玩家模组") as HTMLIFrameElement;
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-downloads");
+  expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+  expect(frame.src).toBe(location.origin + "/app/player-mods.html");
+  expect(frame).not.toBeVisible();
+  expect(save).toHaveBeenCalledOnce();
+  expect(location.hash).toBe("#get-pack");
+  return { save, frame };
+}
+
+function fakePort() {
+  const port = {
+    onmessage: null as null | ((e: MessageEvent) => void),
+    close: vi.fn(),
+    postMessage: vi.fn(),
+    reply: (data: string) => act(() => port.onmessage?.(new MessageEvent("message", { data }))),
+  };
+  return port;
+}
+
+it("只向本页的隔离工具一次移交文件和固定名称，其他窗口、来源及重复握手都无效", async () => {
+  const { save, frame } = await openTools();
+  const port = fakePort();
+  const provide = (source: Window | null, origin = "null", request = requestPack, ports = [port]) =>
+    fireEvent(window, new MessageEvent("message", { origin, data: request, source, ports: ports as unknown as MessagePort[] }));
+  provide(null);
+  provide(window);
+  provide(frame.contentWindow, location.origin);
+  provide(frame.contentWindow, "null", code);
+  provide(frame.contentWindow, "null", requestPack, []);
+  provide(frame.contentWindow, "null", requestPack, [port, port]);
+  expect(port.postMessage).not.toHaveBeenCalled();
+  provide(frame.contentWindow);
+  provide(frame.contentWindow);
+  await waitFor(() => expect(port.postMessage).toHaveBeenCalledOnce());
+  const [payload, transfers] = port.postMessage.mock.calls[0]!;
+  expect(Object.keys(payload).sort()).toEqual(["bytes", "name"]);
+  expect(payload.name).toBe(name);
+  expect(new Uint8Array(payload.bytes)).toEqual(data);
+  expect(transfers).toEqual([payload.bytes]);
+  port.reply("loaded");
+  expect(frame).toBeVisible();
+  port.reply("pending");
+  const back = screen.getByRole("button", { name: "返回领取结果" });
+  fireEvent.click(back);
+  expect(screen.getByRole("button", { name: "留在下载页" })).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(frame).toBeVisible();
+  expect(port.close).not.toHaveBeenCalled();
+  fireEvent.click(back);
+  fireEvent.click(screen.getByRole("button", { name: "结束并返回" }));
+  expect(port.close).toHaveBeenCalledOnce();
+  expect(document.querySelector("iframe")).toBeNull();
+  expect(screen.getByText(/文件已通过/)).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "再次保存" }));
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledOnce();
+  expect(document.body.textContent).not.toContain(code);
+});
+
+it("工具读取失败后保留原件，再次打开超时也无需重领", async () => {
+  const { frame } = await openTools();
+  const port = fakePort();
+  fireEvent(window, new MessageEvent("message", { origin: "null", data: requestPack, source: frame.contentWindow,
+    ports: [port as unknown as MessagePort] }));
+  await waitFor(() => expect(port.postMessage).toHaveBeenCalledOnce());
+  port.reply(code);
+  expect(screen.getByRole("alert")).toHaveTextContent("无需重新领取");
+  expect(document.body.textContent).not.toContain(code);
+  expect(port.close).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "返回领取结果" }));
+  vi.useFakeTimers();
+  fireEvent.click(screen.getByRole("button", { name: "用这份清单下载模组" }));
+  act(() => vi.advanceTimersByTime(15001));
+  expect(screen.getByRole("alert")).toHaveTextContent("无需重新领取");
+  fireEvent.click(screen.getByRole("button", { name: "返回领取结果" }));
+  expect(screen.getByText(name)).toBeVisible();
+  expect(send).toHaveBeenCalledOnce();
+  expect(revoke).not.toHaveBeenCalled();
+});
+
+it("中途离开时回收隔离工具、已领取副本和任何待发消息", async () => {
+  const { frame } = await openTools();
+  const port = fakePort();
+  fireEvent(window, new MessageEvent("message", { origin: "null", data: requestPack, source: frame.contentWindow,
+    ports: [port as unknown as MessagePort] }));
+  fireEvent(window, new Event("pagehide"));
+  expect(port.close).toHaveBeenCalledOnce();
+  expect(port.postMessage).not.toHaveBeenCalled();
+  expect(document.querySelector("iframe")).toBeNull();
+  expect(input()).toHaveValue("");
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
 });

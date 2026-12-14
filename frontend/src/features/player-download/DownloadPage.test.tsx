@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 // @ts-expect-error The desktop exporter is a JS module.
 import { clientArchive, storedArchive } from "../../../../backend/runtime/client-pack/archive.js";
 import { readLocalFile } from "../client-pack/compare";
+import { isClaimView, openClaim, playerPath } from "./claim";
 import { DownloadPage } from "./DownloadPage";
 import { MAX_BATCH_BYTES } from "./engine";
 import { choose, planBatches } from "./selection";
@@ -235,4 +236,66 @@ it("preserves the working plan on bad input and never fetches metadata when sear
   expect(screen.getByText("public-2.jar")).toBeVisible();
   expect(screen.getByText(/已选 12 个/)).toBeVisible();
   expect(get).not.toHaveBeenCalled();
+});
+
+it("enables the receipt bridge only for an opaque subframe at the fixed address", () => {
+  const view = (url: string, origin = "null", top = false) => {
+    const host = { parent: {}, origin, location: { href: url } };
+    if (top) host.parent = host;
+    return isClaimView(host as Window);
+  };
+  const target = "https://server.example" + playerPath;
+  expect(view(target)).toBe(true);
+  expect(view(target, "https://server.example")).toBe(false);
+  expect(view(target, "null", true)).toBe(false);
+  for (const url of [target + "?x", target + "#test", "file://" + playerPath,
+    "https://server.example/app/BlockIsle-Mods.html", "https://server.example/app/player-mods.html/"]) {
+    expect(view(url)).toBe(false);
+  }
+});
+
+it("independently rechecks the bounded receipt, archive, file name and content before loading it", async () => {
+  const { versionId, archive } = clientArchive({ minecraft: "1.21.4", "fabric-loader": "0.16.11" }, [row(1)]);
+  const name = "BlockIsle-client-" + versionId.slice(0, 12) + ".mrpack";
+  const bytes = Uint8Array.from(archive).buffer;
+  const controller = new AbortController();
+  expect((await openClaim({ name, bytes }, controller.signal)).versionId).toBe(versionId);
+  for (const invalid of [null, { bytes }, { name: "../" + name, bytes }, { name, bytes: new Uint8Array(bytes) },
+    { name, bytes: bytes.slice(0, 29) }, { name, bytes: new ArrayBuffer(4194305) },
+    { name: "BlockIsle-client-aaaaaaaaaaaa.mrpack", bytes }, { name, bytes: bytes.slice(1) }]) {
+    await expect(openClaim(invalid, controller.signal)).rejects.toThrow();
+  }
+  controller.abort();
+  await expect(openClaim({ name, bytes }, controller.signal)).rejects.toThrow();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("a pinned manifest cannot be replaced; version URLs need no pop-up permission and no file is fetched on load", async () => {
+  const { versionId, archive } = clientArchive({ minecraft: "1.21.4", "fabric-loader": "0.16.11" }, [row(1)]);
+  const value = await openClaim({ name: "BlockIsle-client-" + versionId.slice(0, 12) + ".mrpack",
+    bytes: Uint8Array.from(archive).buffer }, new AbortController().signal);
+  const route = location.href;
+  history.replaceState(null, "", playerPath);
+  try {
+    const changed = vi.fn();
+    get.mockResolvedValueOnce(response(1));
+    render(<DownloadPage initialManifest={value} onBatchChange={changed} />);
+    expect(changed).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByLabelText("选择方屿清单")).toBeNull();
+    expect(screen.queryByText("换一个包")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(screen.getByText("版本地址"));
+    expect(screen.getByText("https://modrinth.com/mod/p0000001/version/v0000001")).toBeVisible();
+    expect(get).not.toHaveBeenCalled();
+    press("下载并校验");
+    await screen.findByText(/保存 1 个模组 ZIP/);
+    expect(changed).toHaveBeenLastCalledWith(true);
+    expect(get).toHaveBeenCalledOnce();
+    press("返回选择");
+    press("放弃并返回");
+    expect(changed).toHaveBeenLastCalledWith(false);
+    expect(screen.getByLabelText("public-1.jar")).toBeChecked();
+  } finally {
+    history.replaceState(null, "", route);
+  }
 });

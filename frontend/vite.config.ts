@@ -75,10 +75,12 @@ export default defineConfig({
         },
       },
       "/health": { target, changeOrigin: true },
+      "/app/player-mods.html": { target, changeOrigin: true },
     },
   },
   build: {
     outDir: "dist",
+    rollupOptions: { input: ["index.html", "player-receive.html"] },
     emptyOutDir: true,
     sourcemap: false,
     license: { fileName: "LICENSES.txt" },
