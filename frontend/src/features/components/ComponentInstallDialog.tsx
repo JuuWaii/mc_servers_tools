@@ -40,7 +40,7 @@ type InstallDialogProps = {
   onSubmitting?: () => void;
 };
 
-const PLUGIN_CORES = new Set(["paper", "purpur", "folia"]);
+export const PLUGIN_CORES = new Set(["paper", "purpur", "folia"]);
 const MOD_CORES = new Set(["fabric", "forge", "neoforge", "quilt"]);
 type SearchState = { status: "idle" | "loading" } |
   { status: "error"; error: unknown } | { status: "success"; data: MarketplaceSearchResponse };
@@ -385,7 +385,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           ) : tab === "search" ? (
             <div className="form">
               {initialDependency && <p id="dependency-search-hint" className="field-hint">
-                前置 ID 仅供搜索，可修改。点击「搜索」或按回车才会将关键词发送至 Modrinth。请核对项目来源、版本和服务端适用环境。
+                {projectType === "plugin" ? "前置插件名仅供搜索，可修改。" : "前置 ID 仅供搜索，可修改。"}点击「搜索」或按回车才会将关键词发送至 Modrinth。请核对项目来源、版本和服务端适用环境。
               </p>}
               <div className="search-row">
                 <input className="field__input" value={q} data-initial-focus={!!initialDependency}

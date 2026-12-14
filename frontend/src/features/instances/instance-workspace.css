@@ -431,6 +431,16 @@
 
 .instance-components .section-title { margin: 0; }
 .instance-components .components__toolbar { gap: var(--space-2); flex-wrap: wrap; }
+.instance-components .component-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.instance-components .component-filter input { flex: 1 1 14rem; min-width: 0; }
+.instance-components .component-filter select { flex: 0 1 auto; width: auto; max-width: 100%; }
+.instance-components .component-filter .field-hint { margin: 0; }
 .instance-components .component-list { table-layout: fixed; width: 100%; }
 .instance-components .component-list th:nth-child(1) { width: 40%; }
 .instance-components .component-list th:nth-child(2) { width: 6rem; }

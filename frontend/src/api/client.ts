@@ -34,6 +34,7 @@ import type {
   PreflightResponse,
   ComponentsResponse,
   FabricAudit,
+  PluginAudit,
   ImportedComponentInventory,
   ImportInboxResponse,
   ImportInspectResponse,
@@ -642,6 +643,12 @@ export class ApiClient extends ConsoleClient {
 
   auditFabricMods(instanceId: string, signal: AbortSignal): Promise<{ audit: FabricAudit }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/components/fabric-audit`, {
+      method: "POST", body: "{}", signal, cache: "no-store", redirect: "error",
+    });
+  }
+
+  auditPlugins(instanceId: string, signal: AbortSignal): Promise<{ audit: PluginAudit }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/plugin-audit`, {
       method: "POST", body: "{}", signal, cache: "no-store", redirect: "error",
     });
   }

@@ -7,9 +7,10 @@ import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 import { IconRefresh } from "../../components/icons";
 import { formatRelative } from "../../components/primitives";
-import { FabricAuditPanel } from "./FabricAuditPanel";
+import { useComponentFilter } from "./useComponentFilter";
+import { ComponentAuditPanel } from "./ComponentAuditPanel";
 import { ComponentUpdates } from "./ComponentUpdates";
-import { ComponentInstallDialog } from "./ComponentInstallDialog";
+import { ComponentInstallDialog, PLUGIN_CORES } from "./ComponentInstallDialog";
 import { PluginSettingsPanel } from "./PluginSettingsPanel";
 import { ResourceFileActions } from "../library/ResourceFileActions";
 
@@ -85,16 +86,20 @@ export function ComponentsPanel({
   const stopped = instance.state === "stopped";
   const response = state.data?.instanceId === instance.id ? state.data.response : null;
   const components = response?.components ?? [];
+  const inventory = useComponentFilter(instance.id, components);
   const pendingRemoval = components.find((component) => component.removalPending);
   const settingComponent = settingsTarget?.instanceId === instance.id && capability?.settings === true
     ? components.find(component => component.id === settingsTarget.componentId && !component.removalPending) : undefined;
   const currentRemoveTarget = removeTarget?.instanceId === instance.id ? removeTarget.component : null;
-  const canAudit = instance.core?.type === "fabric" && meta?.canOperateInstances === true && meta.capabilities.fabricAudit === true;
+  const plugin = PLUGIN_CORES.has(instance.core?.type);
+  const canAudit = meta?.canOperateInstances === true && (plugin
+    ? meta.capabilities.pluginAudit === true
+    : instance.core?.type === "fabric" && meta.capabilities.fabricAudit === true);
   const auditReady = canAudit && listEnabled && state.status === "success" && response && !busyId && !pendingRemoval && !upgradeTarget;
   const revision = JSON.stringify([instance.id, state.loadedAtMs, instance.state, instance.updatedAtMs,
-    instance.mcVersion, instance.core?.loader, instance.core?.loaderVersion, instance.javaBinding?.runtimeId]);
+    instance.mcVersion, instance.core?.type, instance.core?.loader, instance.core?.loaderVersion, instance.javaBinding?.runtimeId]);
   const canFind = auditReady && stopped && capability?.install === true && meta.capabilities.marketplace === true &&
-    (instance.core.loader ?? "fabric").replace(/-loader$/, "") === "fabric";
+    (plugin || (instance.core.loader ?? "fabric").replace(/-loader$/, "") === "fabric");
   const staleLookup = !!install?.lookup && (!canFind || install.lookup.revision !== revision);
   useEffect(() => {
     if (staleLookup) setInstall(null);
@@ -206,7 +211,7 @@ export function ComponentsPanel({
           onInstalled={message => { setRollbackNotice(null); onNotify(message); reload(); }} />}
       {/* Discard the snapshot and abort pending reads when the installation changes or the list is refreshed. */}
       {auditReady && (!install || install.lookup) &&
-        <FabricAuditPanel key={revision} api={api} instanceId={instance.id}
+        <ComponentAuditPanel review={inventory.review} key={revision} plugin={plugin} api={api} instanceId={instance.id}
           onFind={canFind ? dependency => setInstall({ instanceId: instance.id, lookup: { dependency, revision } }) : undefined} />}
       {state.status === "loading" && !response ? <Spinner label="正在读取组件" /> : null}
       {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
@@ -226,7 +231,8 @@ export function ComponentsPanel({
         />
       ) : null}
 
-      {components.length > 0 ? (
+      {inventory.controls}
+      {inventory.visible.length > 0 ? (
         <div className="table-wrap">
           <table className="table component-list">
             <caption className="sr-only">实例组件</caption>
@@ -238,7 +244,7 @@ export function ComponentsPanel({
               </tr>
             </thead>
             <tbody>
-              {components.map((component) => (
+              {inventory.visible.map((component) => (
                 <tr key={component.id}>
                   <td>
                     <span className="cell-strong">{deployedFileNameOf(component)}</span>

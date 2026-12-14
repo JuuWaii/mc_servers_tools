@@ -173,6 +173,7 @@ export interface Capabilities {
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
+  pluginAudit?: boolean;
   fabricServerPrepare?: boolean;
   componentUpdates?: true;
   packReuse?: true;
@@ -505,6 +506,16 @@ export interface FabricAudit {
   incomplete: boolean;
   issuesTotal: number;
   issues: FabricIssue[];
+}
+
+export interface PluginIssue {
+  kind: "missing" | "duplicate" | "cycle" | "folia" | "uncertain";
+  plugin: string;
+  dependency?: string;
+}
+
+export interface PluginAudit extends Omit<FabricAudit, "nested" | "issues"> {
+  issues: PluginIssue[];
 }
 
 export interface ComponentsResponse {
