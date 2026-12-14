@@ -5,7 +5,7 @@ import { clientArchive, storedArchive } from "../../../../backend/runtime/client
 import { readLocalFile } from "../client-pack/compare";
 import { readPlayerManifest, type ExpectedMod } from "../client-pack/verify";
 import {
-  createDownloadBatch, DownloadError, MAX_BATCH_BYTES, modrinthVersionPage, type DownloadProgress,
+  createDownloadBatch, DownloadError, MAX_BATCH_BYTES, modrinthVersionPage, type DownloadOptions, type DownloadProgress,
 } from "./engine";
 
 const fresh = () => new AbortController().signal;
@@ -152,6 +152,305 @@ describe("validated selection, fixed public requests and deterministic ZIP", () 
     expect(await retry).toMatchObject({ verified: 3, failed: 0, receivedBytes: 27, transferredBytes: 36 });
     expect(get).toHaveBeenCalledTimes(4);
     expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3));
+  });
+});
+
+describe("batch connection settings and opt-in body recovery", () => {
+  const auto: DownloadOptions = { connections: 2, retryInterrupted: true };
+  const tag = { etag: '"private-SECRET"' };
+  const cut = (i: number) => reply(url(i), interrupted(jar(i).subarray(0, 3)), { headers: tag });
+  const range = (start: number) => ({ ...tag, "content-range": "bytes " + start + "-8/9", "content-length": String(9 - start) });
+  const tail = (i: number, start: number) =>
+    reply(url(i), jar(i).subarray(start), { status: 206, headers: range(start) });
+
+  it.each([1, 2, 4] as const)("never exceeds %i live file bodies, including the final wave", async connections => {
+    const pending = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    let peak = 0;
+    get.mockImplementation(async address => reply(address, new ReadableStream({
+      start(controller) {
+        pending.set(address, controller);
+        peak = Math.max(peak, pending.size);
+      },
+    })));
+    const ids = [1, 2, 3, 4, 5, 6, 7];
+    const batch = createDownloadBatch(ids.map(mod), { connections, retryInterrupted: true });
+    const run = batch.run(fresh());
+    expect(get.mock.calls.map(([address]) => address)).toEqual(ids.slice(0, connections).map(url));
+    for (const i of ids) {
+      await vi.waitFor(() => expect(pending.has(url(i))).toBe(true), { interval: 5 });
+      const stream = pending.get(url(i))!;
+      pending.delete(url(i));
+      stream.enqueue(jar(i));
+      stream.close();
+    }
+    expect((await run).verified).toBe(ids.length);
+    expect(peak).toBe(connections);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(...ids));
+  });
+
+  it("invalid or incomplete settings opt in to neither more lanes nor extra GETs", async () => {
+    get.mockImplementation(async address => reply(address, interrupted(jar(1).subarray(0, 3))));
+    for (const invalid of [undefined, null, {}, { connections: 4 }, { retryInterrupted: true },
+      { connections: 0, retryInterrupted: true }, { connections: 8, retryInterrupted: true },
+      { connections: "4", retryInterrupted: true }, { connections: 4, retryInterrupted: 1 }]) {
+      get.mockClear();
+      const batch = createDownloadBatch([mod(1), mod(2), mod(3)], invalid as DownloadOptions);
+      const run = batch.run(fresh());
+      expect(get).toHaveBeenCalledTimes(2);
+      expect((await run).failed).toBe(3);
+      expect(get).toHaveBeenCalledTimes(3);
+    }
+  });
+
+  it("snapshots a one-run override on restored pieces, then uses the original defaults again", async () => {
+    vi.useFakeTimers();
+    const defaults: DownloadOptions = { connections: 1, retryInterrupted: false };
+    const batch = createDownloadBatch([1, 2, 3, 4, 5].map(mod), defaults);
+    Object.assign(defaults, auto);
+    await batch.restore([
+      { project: mod(1).project, bytes: Uint8Array.from(jar(1).subarray(0, 2)), tagHash: hash(Buffer.from(tag.etag), "sha256") },
+      { project: mod(5).project, bytes: Uint8Array.from(jar(5)), tagHash: null },
+    ], fresh());
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(2, 4)), { status: 206, headers: range(2) }))
+      .mockImplementation(async address => address === url(1) ? tail(1, 4)
+        : reply(address, interrupted(jar(2).subarray(0, 3)), { headers: { etag: 'W/"unsafe"' } }));
+    const options: DownloadOptions = { connections: 4, retryInterrupted: true };
+    let waitForPrefix!: () => void;
+    const waiting = new Promise<void>(resolve => { waitForPrefix = resolve; });
+    const run = batch.run(fresh(), p => { if (p.items[0]?.autoRetry === "waiting") waitForPrefix(); }, options);
+    options.retryInterrupted = false;
+    expect(get).toHaveBeenCalledTimes(4);
+    await waiting;
+    expect(batch.snapshot().items[0]).toMatchObject({ status: "queued", bytes: 4, resumedBytes: 2, autoRetry: "waiting" });
+    await vi.advanceTimersByTimeAsync(2000);
+    const result = await run;
+    expect(result.items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9, resumedBytes: 4, autoRetry: "attempted" });
+    expect(result).toMatchObject({ receivedBytes: 18, transferredBytes: 16, verified: 2, failed: 3 });
+    expect(get.mock.calls.filter(([address]) => address === url(1)).map(([, init]) => init.headers))
+      .toEqual([{ Range: "bytes=2-" }, { Range: "bytes=4-" }]);
+    get.mockClear().mockImplementation(async address => reply(address, interrupted(jar(2).subarray(0, 2))));
+    const again = batch.run(fresh());
+    expect(get).toHaveBeenCalledTimes(1);
+    expect((await again).items.every(row => !row.autoRetry)).toBe(true);
+    expect(get.mock.calls.map(([address]) => address)).toEqual([url(2), url(3), url(4)]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("releases the lane while waiting, admits four retries per run and never retries the same file twice", async () => {
+    vi.useFakeTimers();
+    const ids = [1, 2, 3, 4, 5, 6, 7];
+    get.mockImplementation(async (address, init) => {
+      const i = ids.find(n => address === url(n))!;
+      return init.headers ? reply(address, interrupted(jar(i).subarray(3, 6)), { status: 206, headers: range(3) }) : cut(i);
+    });
+    const batch = createDownloadBatch(ids.map(mod), { ...auto, connections: 1 });
+    const history: DownloadProgress[] = [];
+    const run = batch.run(fresh(), p => history.push(p));
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(get.mock.calls.map(([address]) => address)).toEqual(ids.map(url));
+    const parked = batch.snapshot();
+    expect(parked).toMatchObject({ receivedBytes: 21, transferredBytes: 21, verified: 0, failed: 3 });
+    expect(parked.items.slice(0, 4).every(item => item.status === "queued" && item.autoRetry === "waiting")).toBe(true);
+    expect(parked.items.slice(4).every(item => item.status === "failed" && !item.autoRetry)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await run;
+    expect(result).toMatchObject({ receivedBytes: 33, transferredBytes: 33, verified: 0, failed: 7 });
+    expect(result.items.slice(0, 4).every(item => item.autoRetry === "attempted" && item.resumedBytes === 3)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(get).toHaveBeenCalledTimes(11);
+    expect(JSON.stringify(history)).not.toMatch(/private|SECRET|https:|etag/);
+    expect(history.every((p, i) => p.transferredBytes >= (history[i - 1]?.transferredBytes ?? 0))).toBe(true);
+    await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+    get.mockImplementation(async address => {
+      const i = ids.find(n => address === url(n))!;
+      return tail(i, i <= 4 ? 6 : 3);
+    });
+    expect(await batch.run(fresh())).toMatchObject({ transferredBytes: 63, verified: 7 });
+    expect(get.mock.calls.slice(11).map(([, init]) => init.headers))
+      .toEqual(ids.map(i => ({ Range: i <= 4 ? "bytes=6-" : "bytes=3-" })));
+    expect(batch.snapshot().items.every(item => !item.autoRetry)).toBe(true);
+    vi.useRealTimers();
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(...ids));
+  });
+
+  it.each([429, 503])("a trusted HTTP %i withdraws pending retries and bars later ones in this run", async status => {
+    vi.useFakeTimers();
+    let refuse!: () => void, interrupt!: () => void;
+    get.mockResolvedValueOnce(cut(1)).mockImplementationOnce(async address => new Promise(resolve => {
+      refuse = () => resolve(reply(address, "private SECRET", { status }));
+    })).mockImplementationOnce(async address => reply(address, new ReadableStream({
+      start(c) {
+        c.enqueue(jar(3).subarray(0, 2));
+        interrupt = () => c.error(new TypeError("SECRET"));
+      },
+    }), { headers: tag }));
+    const batch = createDownloadBatch([mod(1), mod(2), mod(3)], auto);
+    const run = batch.run(fresh());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(batch.snapshot().items[0]?.autoRetry).toBe("waiting");
+    expect(batch.snapshot().items[2]?.bytes).toBe(2);
+    refuse();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(batch.snapshot().items[0]).toMatchObject({ status: "failed", bytes: 3, error: expect.stringContaining("繁忙") });
+    interrupt();
+    const result = await run;
+    expect(result.failed).toBe(3);
+    expect(result.items.every(item => !item.autoRetry)).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("SECRET");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(get).toHaveBeenCalledTimes(3);
+    // A new manual run can opt in again. It must still resume at the
+    // prefix kept through the refusal and skip files verified in this run.
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(3, 5)), { status: 206, headers: range(3) }))
+      .mockResolvedValueOnce(reply(url(2), jar(2))).mockResolvedValueOnce(tail(3, 2)).mockResolvedValueOnce(tail(1, 5));
+    const next = batch.run(fresh());
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await next).toMatchObject({ verified: 3, receivedBytes: 27, transferredBytes: 27 });
+    expect(get.mock.calls.slice(3).map(([, init]) => init.headers))
+      .toEqual([{ Range: "bytes=3-" }, undefined, { Range: "bytes=2-" }, { Range: "bytes=5-" }]);
+  });
+
+  it("never opens an extra lane for a due retry and cancels both waiting and in-flight work", async () => {
+    vi.useFakeTimers();
+    const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    get.mockResolvedValueOnce(cut(1)).mockResolvedValueOnce(cut(2))
+      .mockImplementation(async address => reply(address, new ReadableStream({
+        start(c) {
+          streams.set(address, c);
+          if (address === url(1)) c.enqueue(jar(1).subarray(3, 5));
+        },
+      }), address === url(1) ? { status: 206, headers: range(3) } : {}));
+    const batch = createDownloadBatch([1, 2, 3, 4].map(mod), auto);
+    const controller = new AbortController();
+    const run = batch.run(controller.signal);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(batch.snapshot().items.map(item => item.autoRetry)).toEqual(["waiting", "waiting", undefined, undefined]);
+    streams.get(url(3))!.error(new TypeError());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get).toHaveBeenCalledTimes(5);
+    expect(batch.snapshot().items[0]).toMatchObject({ status: "downloading", autoRetry: "attempted", bytes: 5 });
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    expect(batch.snapshot().items[1]).toEqual({ mod: mod(2), bytes: 3, status: "queued" });
+    expect(batch.snapshot()).toMatchObject({ receivedBytes: 8, transferredBytes: 8, verified: 0 });
+    expect(get.mock.calls.slice(-2).every(([, init]) => init.signal?.aborted)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+    const saved = await batch.savePieces(fresh());
+    expect(saved.map(piece => piece.blob.size)).toEqual([5, 3]);
+    get.mockResolvedValueOnce(tail(1, 5)).mockResolvedValueOnce(tail(2, 3))
+      .mockResolvedValueOnce(reply(url(3), jar(3))).mockResolvedValueOnce(reply(url(4), jar(4)));
+    const done = await batch.run(fresh(), undefined, { connections: 1, retryInterrupted: false });
+    expect(done).toMatchObject({ verified: 4, receivedBytes: 36, transferredBytes: 36 });
+    expect(done.items.every(item => !item.autoRetry)).toBe(true);
+    expect(get.mock.calls.slice(5).map(([, init]) => init.headers))
+      .toEqual([{ Range: "bytes=5-" }, { Range: "bytes=3-" }, undefined, undefined]);
+  });
+
+  it.each(["abort", "dispose", "callback"])("clears the delay immediately on %s, with no late request", async mode => {
+    vi.useFakeTimers();
+    get.mockResolvedValueOnce(cut(1));
+    const batch = createDownloadBatch([mod(1)], auto);
+    const controller = new AbortController();
+    const stopped = expect(batch.run(controller.signal, progress => {
+      if (progress.items[0]?.autoRetry !== "waiting") return;
+      if (mode === "abort") controller.abort();
+      else if (mode === "dispose") batch.dispose();
+      else throw new Error("private");
+    })).rejects.toThrow(mode === "callback" ? /进度/ : /取消/);
+    await stopped;
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(batch.snapshot().items).toEqual(mode === "dispose" ? [] : [{ mod: mod(1), bytes: 3, status: "queued" }]);
+  });
+
+  it("retries a body idle timeout after two seconds, using only the fixed URL and Range", async () => {
+    vi.useFakeTimers();
+    get.mockResolvedValueOnce(reply(url(1), new ReadableStream({
+      start(controller) { controller.enqueue(jar(1).subarray(0, 3)); },
+    }), { headers: tag })).mockResolvedValueOnce(tail(1, 3));
+    const batch = createDownloadBatch([mod(1)], auto);
+    const history: DownloadProgress[] = [];
+    const run = batch.run(fresh(), p => history.push(p));
+    await vi.advanceTimersByTimeAsync(61_999);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(batch.snapshot().items[0]).toMatchObject({ status: "queued", bytes: 3, autoRetry: "waiting" });
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await run;
+    expect(result).toMatchObject({ transferredBytes: 9, receivedBytes: 9, verified: 1, failed: 0 });
+    expect(result.items[0]).toEqual({ mod: mod(1), bytes: 9, status: "verified", resumedBytes: 3, autoRetry: "attempted" });
+    expect(history.some(p => p.items[0]?.status === "verifying" && p.items[0]?.autoRetry === "attempted")).toBe(true);
+    expect(JSON.stringify(history)).not.toMatch(/SECRET|private|https:|etag/);
+    expect(get.mock.calls[1]).toEqual([url(1), { method: "GET", mode: "cors", credentials: "omit",
+      referrer: "", referrerPolicy: "no-referrer", redirect: "error", cache: "no-store",
+      signal: expect.any(AbortSignal), headers: { Range: "bytes=3-" } }]);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+  });
+
+  it("an automatic Range still requires the validator, exact offsets and final digest, or a clean full 200", async () => {
+    vi.useFakeTimers();
+    const suffix = jar(1).subarray(3);
+    for (const response of [
+      reply(url(1), suffix, { status: 206, headers: { ...range(3), etag: '"changed"' } }),
+      reply(url(1), suffix, { status: 206, headers: range(4) }),
+      reply(url(1), jar(2).subarray(3), { status: 206, headers: range(3) }),
+      reply(url(1), jar(1), { headers: { etag: '"new"' } }),
+    ]) {
+      get.mockClear().mockResolvedValueOnce(cut(1)).mockResolvedValueOnce(response);
+      const batch = createDownloadBatch([mod(1)], auto);
+      const run = batch.run(fresh());
+      await vi.advanceTimersByTimeAsync(2000);
+      const result = await run;
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(result.items[0]?.autoRetry).toBe("attempted");
+      if (response.status === 200) {
+        expect(result).toMatchObject({ transferredBytes: 12, receivedBytes: 9, verified: 1 });
+        expect(result.items[0]?.restarted).toBe(true);
+        vi.useRealTimers();
+        expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+      } else {
+        expect(result).toMatchObject({ receivedBytes: 0, failed: 1 });
+        await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+      }
+    }
+  });
+
+  it("never retries headers, CORS, refusals or invalid/empty bodies, even with a restored prefix", async () => {
+    vi.useFakeTimers();
+    const empty = new ReadableStream<Uint8Array>({ start(c) { c.error(new TypeError("SECRET")); } });
+    const suffix = jar(1).subarray(3);
+    const headerTimeout = () => new Promise<Response>(() => {});
+    const attempts: (() => Promise<Response>)[] = [
+      async () => { throw new TypeError("CORS SECRET"); },
+      headerTimeout,
+      async () => Object.defineProperty(tail(1, 3), "type", { value: "opaque" }),
+      ...[408, 416, 429, 500, 502, 503].map(status => async () => reply(url(1), "SECRET", { status })),
+      async () => reply(url(1), empty, { status: 206, headers: range(3) }),
+      async () => reply(url(1), interrupted(suffix), { status: 206, headers: range(2) }),
+      async () => reply(url(1), interrupted(suffix), { status: 206, headers: { ...range(3), etag: '"changed"' } }),
+      async () => reply(url(1), interrupted(suffix), { headers: { etag: 'W/"weak"' } }),
+      async () => reply(url(1), suffix.subarray(1), { status: 206, headers: range(3) }),
+      async () => reply(url(1), jar(2), { headers: tag }),
+    ];
+    for (const respond of attempts) {
+      const batch = createDownloadBatch([mod(1)], auto);
+      await batch.restore([{ project: mod(1).project, bytes: Uint8Array.from(jar(1).subarray(0, 3)),
+        tagHash: hash(Buffer.from(tag.etag), "sha256") }], fresh());
+      get.mockClear().mockImplementationOnce(respond);
+      const run = batch.run(fresh());
+      await vi.advanceTimersByTimeAsync(respond === headerTimeout ? 32_001 : 2001);
+      const result = await run;
+      expect(result.failed).toBe(1);
+      expect(result.items[0]).not.toHaveProperty("autoRetry");
+      expect(JSON.stringify(result)).not.toMatch(/SECRET|https:|etag/);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    }
   });
 });
 

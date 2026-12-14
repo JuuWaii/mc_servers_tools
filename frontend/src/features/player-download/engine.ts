@@ -5,15 +5,19 @@ import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
 export class DownloadError extends Error {}
+class InterruptedBody extends DownloadError {}
+
+export type DownloadOptions = { connections: 1 | 2 | 4; retryInterrupted: boolean };
 
 export interface DownloadItem {
   mod: ExpectedMod;
   status: "queued" | "downloading" | "verifying" | "verified" | "failed";
   bytes: number;
-  /** Bytes kept from earlier runs once this attempt actually appends a 206 body. */
+  /** Bytes kept from earlier attempts once this attempt actually appends a 206 body. */
   resumedBytes?: number;
   /** The CDN answered this attempt's Range with a full 200. */
   restarted?: boolean;
+  autoRetry?: "waiting" | "attempted";
   error?: string;
 }
 
@@ -32,8 +36,8 @@ export interface DownloadBatch {
   /** Restore only into a fresh batch. This does not grant permission to run. */
   restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
-  /** Explicit user action only. A second run skips every verified file. */
-  run(signal: AbortSignal, onProgress?: (progress: DownloadProgress) => void): Promise<DownloadProgress>;
+  /** Explicit user action only. Overrides last for this run, which skips verified files. */
+  run(signal: AbortSignal, onProgress?: (progress: DownloadProgress) => void, options?: DownloadOptions): Promise<DownloadProgress>;
   zip(signal: AbortSignal): Promise<Blob>;
   dispose(): void;
 }
@@ -43,6 +47,7 @@ const tooLarge = "每个文件和每批总计最多 128 MiB。请减少选择，
 const wrongSize = "文件大小与清单不符，请核对版本或向服主索取新清单。";
 const wrongRange = "无法核对续传范围或文件已变化。";
 const network = "连接中断或浏览器无法读取官方文件。请检查网络后重试，或到 Modrinth 版本页下载。";
+const busySource = "下载源繁忙，请稍后重试。";
 const id = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9]{8}$/.test(s);
 type Prefix = { data: Uint8Array<ArrayBuffer>; crc: number } &
   ({ tag: string | null; tagHash?: never } | { tagHash: string | null; tag?: never });
@@ -135,7 +140,7 @@ function discard(row: Row) {
   delete row.restarted;
 }
 
-async function receive(row: Row, parent: AbortSignal, report: (force: boolean) => void): Promise<StoredJar> {
+async function receive(row: Row, parent: AbortSignal, report: (force: boolean) => void, throttled: () => void): Promise<StoredJar> {
   const { url, mod } = row;
   const offset = row.bytes;
   const local = new AbortController();
@@ -150,6 +155,8 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let ended = false;
   let transient = true;
+  let reading = false;
+  let advanced = false;
   active(parent);
   parent.addEventListener("abort", stop, { once: true });
   arm(30_000);
@@ -163,8 +170,9 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
     transient = false;
     if (response.redirected || response.url !== url || response.type !== "cors") throw new DownloadError(network);
     if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      if (response.status === 429 || response.status === 503) throttled();
       transient = true;
-      throw new DownloadError("下载源繁忙，请稍后重试。");
+      throw new DownloadError(busySource);
     }
     if (response.status === 416) throw new DownloadError(wrongRange);
     if ((response.status !== 200 && response.status !== 206) || !response.body) {
@@ -183,8 +191,10 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
       transient = true;
       active(signal);
       arm(60_000);
+      reading = true;
       const { value, done } = await interruptible(reader.read(), signal);
       active(signal);
+      reading = false;
       transient = false;
       if (done) { ended = true; break; }
       if (!ArrayBuffer.isView(value) || !value.byteLength || value.byteLength !== value.length) {
@@ -196,6 +206,7 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
       prefix.crc = updateCrc(prefix.crc, data.subarray(row.bytes, row.bytes + value.byteLength));
       const firstSuffix = response.status === 206 && row.bytes === offset;
       row.bytes += value.byteLength;
+      advanced = true;
       if (firstSuffix) row.resumedBytes = offset;
       report(firstSuffix);
     }
@@ -219,6 +230,9 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
     active(parent);
     const reason = signal.aborted ? "下载或校验超时，请检查网络后重试。" :
       error instanceof DownloadError ? error.message : network;
+    // A prefix from an earlier run alone never authorizes another GET.
+    // Require progress on this validated body followed by a failed read.
+    if (keep && reading && advanced) throw new InterruptedBody(reason);
     throw new DownloadError(reason + (restart ? "已丢弃未核验的数据，下次将从头下载。" : ""));
   } finally {
     clearTimeout(timer);
@@ -282,11 +296,34 @@ async function keepPieces(rows: Row[], signal: AbortSignal) {
   return pieces;
 }
 
-// Keep the two-request ceiling even if multiple controls submit different
-// batches in the same page. There is no automatic queue of deferred actions.
+function settings(options?: DownloadOptions): DownloadOptions {
+  if (options && typeof options === "object" && !Array.isArray(options) && Object.keys(options).length === 2 &&
+      Object.hasOwn(options, "connections") && Object.hasOwn(options, "retryInterrupted")) {
+    const { connections, retryInterrupted } = options;
+    if ((connections === 1 || connections === 2 || connections === 4) && typeof retryInterrupted === "boolean") {
+      return { connections, retryInterrupted };
+    }
+  }
+  return { connections: 2, retryInterrupted: false };
+}
+
+// A delay never occupies a download lane. At most four such timers can be
+// created per manual run. Waking idle workers does not itself authorize a GET.
+function delayedRetry(row: Row) {
+  let ready = false;
+  let cancel!: () => void;
+  const delay = new Promise<void>(resolve => {
+    const timer = setTimeout(() => { ready = true; resolve(); }, 2000);
+    cancel = () => { clearTimeout(timer); resolve(); };
+  });
+  return { row, delay, cancel, get ready() { return ready; } };
+}
+
+// Only one batch may use the page's connections at a time.
 let downloading = false;
 
-export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch {
+export function createDownloadBatch(mods: readonly ExpectedMod[], options?: DownloadOptions): DownloadBatch {
+  const defaults = settings(options);
   let rows = plan(mods);
   let fresh = true;
   let busy = false;
@@ -295,14 +332,14 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
-    const items = rows.map(({ mod, status, bytes, transferred, resumedBytes, restarted, error }) => {
+    const items = rows.map(({ mod, status, bytes, transferred, resumedBytes, restarted, autoRetry, error }) => {
       receivedBytes += bytes;
       transferredBytes += transferred;
       totalBytes += mod.size;
       if (status === "verified") verified++;
       if (status === "failed") failed++;
       return { mod, status, bytes, ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
-        ...(error && { error }) };
+        ...(autoRetry && { autoRetry }), ...(error && { error }) };
     });
     return { items, receivedBytes, transferredBytes, totalBytes, verified, failed };
   }
@@ -338,8 +375,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
         return pieces;
       } finally { busy = false; }
     },
-    async run(signal, onProgress) {
+    async run(signal, onProgress, options) {
       ready(signal);
+      const { connections, retryInterrupted } = options === undefined ? defaults : settings(options);
       if (downloading) throw new DownloadError("已有一批模组正在下载，请等它结束或先取消。");
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
@@ -351,6 +389,21 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
       signal.addEventListener("abort", stop, { once: true });
       let callbackFailed = false;
       let cursor = 0, last = -Infinity;
+      let retriesLeft = retryInterrupted ? 4 : 0;
+      const waiting: ReturnType<typeof delayedRetry>[] = [];
+      function stopRetries() {
+        retriesLeft = 0;
+        for (const pending of waiting) {
+          pending.cancel();
+          delete pending.row.autoRetry;
+          if (!batch.signal.aborted) {
+            pending.row.status = "failed";
+            pending.row.error = busySource;
+          }
+        }
+        waiting.length = 0;
+      }
+      batch.signal.addEventListener("abort", stopRetries, { once: true });
       function report(force: boolean) {
         if (!onProgress || batch.signal.aborted || (!force && performance.now() - last < 100)) return;
         last = performance.now();
@@ -358,15 +411,27 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
         catch { callbackFailed = true; stop(); }
       }
       async function worker() {
-        while (!batch.signal.aborted && cursor < rows.length) {
-          const row = rows[cursor++]!;
-          if (row.jar) continue;
+        while (!batch.signal.aborted) {
+          while (cursor < rows.length && rows[cursor]!.jar) cursor++;
+          const next = waiting[0];
+          if (!next?.ready && cursor >= rows.length) {
+            if (!next) return;
+            await next.delay;
+            continue;
+          }
+          // Every worker rechecks the shared queue after waking. Only the
+          // worker removing this row may issue its single automatic Range.
+          const retry = next?.ready ? waiting.shift() : undefined;
+          const row = retry ? retry.row : rows[cursor++]!;
           row.status = "downloading";
           delete row.resumedBytes;
           delete row.restarted;
-          report(true);
+          if (retry) row.autoRetry = "attempted";
+          else report(true);
           try {
-            const jar = await receive(row, batch.signal, report);
+            const pending = receive(row, batch.signal, report, stopRetries);
+            if (retry) report(true);
+            const jar = await pending;
             active(batch.signal);
             row.jar = jar;
             delete row.prefix;
@@ -374,21 +439,30 @@ export function createDownloadBatch(mods: readonly ExpectedMod[]): DownloadBatch
           } catch (error) {
             if (row.bytes === row.mod.size) discard(row);
             if (batch.signal.aborted) { row.status = "queued"; return; }
-            row.error = error instanceof DownloadError ? error.message : network;
-            row.status = "failed";
+            if (error instanceof InterruptedBody && !retry && retriesLeft > 0) {
+              retriesLeft--;
+              row.status = "queued";
+              row.autoRetry = "waiting";
+              waiting.push(delayedRetry(row));
+            } else {
+              row.error = error instanceof DownloadError ? error.message : network;
+              row.status = "failed";
+            }
           }
           report(true);
         }
       }
       try {
         for (const row of rows) {
+          delete row.autoRetry;
           if (!row.jar) { row.status = "queued"; delete row.error; }
         }
-        await Promise.all([worker(), worker()]);
+        await Promise.all(Array.from({ length: Math.min(connections, rows.length) }, worker));
         if (callbackFailed) throw new DownloadError("无法更新下载进度，请重试。");
         active(batch.signal);
         return snapshot();
       } finally {
+        batch.signal.removeEventListener("abort", stopRetries);
         signal.removeEventListener("abort", stop);
         running = undefined;
         busy = downloading = false;
