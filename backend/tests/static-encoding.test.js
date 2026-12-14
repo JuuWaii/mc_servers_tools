@@ -48,6 +48,7 @@ async function serve(t, staticDir, overrides = {}) {
 }
 
 const frame = '/app/player-mods.html';
+const receive = '/app/player-receive.html';
 const toolName = 'BlockIsle-Mods.html';
 const consolePolicy = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'";
 const toolLimits = "connect-src https://cdn.modrinth.com/data/; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'";
@@ -108,58 +109,106 @@ test('only the literal guest frame aliases the standalone tool; both HTML polici
   }
 });
 
-test('normalized paths, alternate casing, credentials, bodies and methods cannot select the frame', async t => {
+test('only the dedicated player receiver permits the child ZIP blob, with local assets and no external CORS', async t => {
+  const dir = staticFixture(t);
+  const remote = 'https://friend.example';
+  const html = Buffer.from('<title>领取客户端包</title><script type="module" src="./assets/receive.js"></script>');
+  writeFileSync(join(dir, 'player-receive.html'), html);
+  writeFileSync(join(dir, toolName), 'TOOL');
+  mkdirSync(join(dir, 'assets'));
+  const files = ['assets/receive.js', 'assets/receive.worker.js', 'assets/receive.css', 'favicon.svg'];
+  for (const file of files) writeFileSync(join(dir, file), file);
+  const fetchRaw = await serve(t, dir, { remoteEnabled: true, remoteOrigins: [remote] });
+  for (const method of ['GET', 'HEAD']) {
+    const { status, headers, body } = await fetchRaw(receive, 'gzip', method, { origin: remote });
+    assert.equal(status, 200);
+    assert.deepEqual(body, method === 'GET' ? html : Buffer.alloc(0));
+    assert.equal(headers['content-type'], 'text/html; charset=utf-8');
+    assert.equal(headers['content-length'], String(html.length));
+    assert.equal(headers['content-security-policy'], consolePolicy +
+      "; worker-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+    assert.equal(headers['x-frame-options'], 'DENY');
+    assert.equal(headers['referrer-policy'], 'same-origin');
+    assert.equal(headers['x-content-type-options'], 'nosniff');
+    assert.equal(headers['cache-control'], 'no-store');
+    for (const name of ['access-control-allow-origin', 'set-cookie', 'content-disposition', 'content-encoding']) {
+      assert.equal(headers[name], undefined);
+    }
+  }
+  for (const file of ['index.html', ...files]) {
+    const { status, headers, body } = await fetchRaw('/app/' + file);
+    assert.equal(status, 200);
+    assert.equal(body.toString(), file === 'index.html' ? 'CONSOLE' : file);
+    assert.equal(headers['content-security-policy'], consolePolicy);
+    assert.equal(headers['x-frame-options'], 'DENY');
+  }
+  assert.equal((await fetchRaw(frame)).headers['content-security-policy'], framePolicy);
+  assert.doesNotMatch((await fetchRaw('/app/' + toolName)).headers['content-security-policy'], /blob:/);
+});
+
+test('normalized paths, alternate casing, credentials, bodies and methods cannot select either guest document', async t => {
   const dir = staticFixture(t);
   writeFileSync(join(dir, toolName), 'TOOL');
+  writeFileSync(join(dir, 'player-receive.html'), 'RECEIVER');
   const fetchRaw = await serve(t, dir);
   async function rejected(path, status, method = 'GET', headers, body) {
     const res = await fetchRaw(path, undefined, method, headers, body);
     assert.equal(res.status, status, method + ' ' + path);
     assert.equal(res.headers['x-frame-options'], 'DENY');
     assert.equal(res.headers['content-security-policy'], undefined);
-    assert.doesNotMatch(res.body.toString(), /TOOL|SHADOW|CONSOLE|OFFLINE|secret/);
+    assert.doesNotMatch(res.body.toString(), /TOOL|SHADOW|CONSOLE|OFFLINE|RECEIVER|secret/);
   }
-  for (const path of [frame + '?', frame + '?code=secret', frame + '/', frame + '/other',
-    '/app/PLAYER-Mods.HTML', '/app/player-mods%2ehtml', '/app/%70layer-mods.html', '/app//player-mods.html',
-    '/app/%2Fplayer-mods.html', '/app/unused/../player-mods.html', '/app/unused/%2e%2e/player-mods.html',
-    '/app/unused%2f..%2fplayer-mods.html', '/app\\player-mods.html', '/app/./player-mods.html',
-    'http://localhost/app/player-mods.html', '/app/blockisle-mods.html', '/app/BLOCKISLE-CHECK.HTML',
-    '/app/BlockIsle-Mods.html/other', '/app/encoded/player-mods.html', frame + '.gz']) {
-    await rejected(path, 404);
+  for (const target of [frame, receive]) {
+    const name = target.slice('/app/'.length);
+    for (const path of [target + '?', target + '?code=secret', target + '/', target + '/other',
+      '/app/' + name.toUpperCase(), target.replace('.', '%2e'), target.replace('.', '%252e'), target.replace('player', '%70layer'),
+      target + '/%2e%2e', target.replace('-', '%2d') + '%2f..', target + '/../index.html',
+      '/app//' + name, '/app/%2F' + name, '/app/unused/../' + name, '/app/unused/%2e%2e/' + name,
+      '/app/unused%2f..%2f' + name, '/app\\' + name, '/app/./' + name, 'http://localhost' + target,
+      '/app/encoded/' + name, target + '.gz']) {
+      await rejected(path, 404);
+    }
+    await rejected(target + '?secret', 404, 'HEAD');
+    for (const method of ['POST', 'DELETE', 'OPTIONS', 'PUT', 'PATCH']) await rejected(target, 405, method);
+    for (const header of [{ authorization: 'Bearer secret' }, { 'proxy-authorization': 'Basic secret' },
+      { cookie: 'sid=secret' }, { range: 'bytes=0-1' }, { 'content-encoding': 'gzip' }]) {
+      await rejected(target, 400, 'GET', header);
+    }
+    await rejected(target, 400, 'GET', { 'content-length': '6' }, 'secret');
+    await rejected(target, 400, 'GET', { 'transfer-encoding': 'chunked' }, 'secret');
+    await rejected(target, 403, 'GET', { origin: 'https://foreign.example' });
+    await rejected(target, 403, 'GET', { host: 'foreign.example' });
   }
-  await rejected(frame + '?secret', 404, 'HEAD');
+  await rejected('/app/blockisle-mods.html', 404);
+  await rejected('/app/BLOCKISLE-CHECK.HTML', 404);
+  await rejected('/app/BlockIsle-Mods.html/other', 404);
   await rejected('/app/%invalid', 400);
-  for (const method of ['POST', 'DELETE', 'OPTIONS', 'PUT', 'PATCH']) await rejected(frame, 405, method);
-  for (const header of [{ authorization: 'Bearer secret' }, { 'proxy-authorization': 'Basic secret' },
-    { cookie: 'sid=secret' }, { range: 'bytes=0-1' }, { 'content-encoding': 'gzip' }]) {
-    await rejected(frame, 400, 'GET', header);
-  }
-  await rejected(frame, 400, 'GET', { 'content-length': '6' }, 'secret');
-  await rejected(frame, 400, 'GET', { 'transfer-encoding': 'chunked' }, 'secret');
-  await rejected(frame, 403, 'GET', { origin: 'https://foreign.example' });
-  await rejected(frame, 403, 'GET', { host: 'foreign.example' });
 });
 
-test('a missing, linked, empty or directory tool never substitutes another document in the player frame', async t => {
+test('missing, linked, empty or directory builds never substitute another guest document or the console', async t => {
   const dir = staticFixture(t);
-  const file = join(dir, toolName);
   const index = join(dir, 'index.html');
   const fetchRaw = await serve(t, dir);
-  for (const populate of [() => {}, () => writeFileSync(file, ''), () => symlinkSync(index, file),
-    () => linkSync(index, file), () => { mkdirSync(file); writeFileSync(join(file, 'index.html'), 'SHADOW'); }]) {
-    populate();
-    for (const method of ['GET', 'HEAD']) {
-      const res = await fetchRaw(frame, undefined, method);
-      assert.equal(res.status, 404);
-      assert.equal(res.headers['x-frame-options'], 'DENY');
-      assert.doesNotMatch(res.body.toString(), /CONSOLE|SHADOW/);
+  for (const [target, file] of [[frame, join(dir, toolName)], [receive, join(dir, 'player-receive.html')]]) {
+    for (const populate of [() => {}, () => writeFileSync(file, ''), () => symlinkSync(index, file),
+      () => linkSync(index, file), () => { mkdirSync(file); writeFileSync(join(file, 'index.html'), 'SHADOW'); }]) {
+      populate();
+      for (const method of ['GET', 'HEAD']) {
+        const res = await fetchRaw(target, undefined, method);
+        assert.equal(res.status, 404);
+        assert.equal(res.headers['x-frame-options'], 'DENY');
+        assert.equal(res.headers['content-security-policy'], undefined);
+        assert.doesNotMatch(res.body.toString(), /CONSOLE|SHADOW/);
+      }
+      rmSync(file, { recursive: true, force: true });
     }
-    rmSync(file, { recursive: true, force: true });
   }
   rmSync(index);
-  writeFileSync(file, 'TOOL');
+  writeFileSync(join(dir, toolName), 'TOOL');
+  writeFileSync(join(dir, 'player-receive.html'), 'RECEIVER');
   const noBuild = await serve(t, dir);
   assert.equal((await noBuild(frame)).status, 404);
+  assert.equal((await noBuild(receive)).status, 404);
 });
 
 const dist = new URL('../../frontend/dist/', import.meta.url);
