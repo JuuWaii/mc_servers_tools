@@ -37,6 +37,8 @@ Forge 的 Guava 和 failureaccess 从已核验的 Mojang 服务端 `META-INF/lib
 * 安装操作沿用 `downloading`。进度中的 `libraryIndex` 从 1 开始，指向当前展示的依赖，`attempt` 对应同一项，`libraryCount` 为总项数。文件可先后完成，`done` 和 `bytes` 合计已完成副本和各路正在接收的有效字节，包含缓存和本地提取。丢弃前缀时数值可回退，重试流量不重复累计。`total` 为固定清单总字节数。进入 `checking-libraries` 时清空计数，按原清单复核后才进入 `installing`。
 * 下载中心 `/transfers` 的 `phase` 用 `loader-libraries` 区分依赖与原版服务端。`connections` 表示活动请求数。标签、字节、速度与尝试次数仍按同一个文件显示，例如 `[1 of 30] neoforge-26.3.0.109-universal.jar`。
 
+* 依赖组另有 `libraries` 进度与 `libraryRate` 速率，和导入整合包的 `pack` 互斥。界面与菜单栏合计速度只取组速率，不重复叠加当前文件。见[下载中心](DOWNLOADS.md#查看-forge-和-neoforge-依赖进度)。
+
 ## 单次依赖下载中的 HTTPS 连接复用
 
 只有固定依赖清单上的 GET 可使用本次任务的 [HTTPS Agent](https://nodejs.org/api/https.html#class-httpsagent)。不使用全局池或 TLS 会话缓存，不传递凭证，只允许固定的用户代理和续传 Range。每笔请求仍经过下载中心与完整的地址检查，包括重新解析 DNS，拒绝任何包含非公网地址的结果。

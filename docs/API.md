@@ -529,13 +529,17 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 `id` 对应原任务，取消使用原任务的接口。`bytes`、`total` 和 `resumedBytes` 按当前文件计，`speed` 为实际写入字节每秒，`eta` 为当前文件估计剩余秒数，无可靠估计时为 `null`。`meter` 为 `starting`（正在采样）、`active`（已有速率）、`stalled`（近期未写入）或 `null`（非下载阶段）。可选的 `slowRestarts` 是慢速分段触发的重连次数，当前每项任务只允许一次，触发后才返回 `1`。它与下载轮次 `attempt`、从磁盘恢复的 `resumedBytes` 分开统计。`connections` 是活动传输连接数，`files` 单独给出适用任务的文件进度。操作按钮应检查 `pausable`、`cancellable` 及 `state`。下载中心是运行期视图，后台重启后不恢复会话或重放命令。[分段条件、自动回退和断点有效期](DOWNLOADS.md)
 
+多段文件在下载或暂停时可有 `segments`，按文件位置排列，含 2 至 24 项。每项的 `size` 是该段总字节数，`bytes` 是段内已写入字节数，`active` 表示该段正分配给传输任务。各段 `size` 和 `bytes` 合计分别等于当前文件的 `total` 和 `bytes`。暂停时所有 `active` 均为 `false`。分段边界和数量可以变化，不能把数组序号当成断点。快照不可用、回退和结束时省略该字段。
+
+`core.installer.install` 的依赖阶段使用 `phase: "loader-libraries"`。可选 `libraries` 和 `libraryRate` 分别沿用下述 `pack` 和 `packRate` 的统计口径，覆盖同一批加载器依赖，不包含安装器本身或原版服务端。`libraries.completed` 统计已核对的独立副本，包含提取的内置依赖和命中缓存的文件。`libraries.reusedFiles` 仅统计依赖缓存命中。`libraries.parallelFiles` 为 2 时，当前文件数字和文件名只对应其中一个文件。任务的 `files` 仍为 `null`。
+
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加所有在途文件当前有效的接收字节。重试或重新开始小文件时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
 `parallelism` 选 2 或 4 时，连续的 Modrinth 官方 CDN 小文件可借用空闲的第二个全局文件名额。仅适用于无查询参数或片段、明确大小小于 8 MiB 且具备 SHA-1 和 SHA-512 的直接下载。选 1 时逐个下载。大文件仍按原分段策略处理。所有传输共用当前生效的总上限。其他任务等待时优先交还空位，必要时中止借用名额的未完成小文件，稍后从头下载该文件。暂停、继续和取消仍作用于整个导入任务。
 
 仅在两个小文件同时联网下载时返回 `pack.parallelFiles: 2`。其余情形省略此字段，包括单个大文件分段下载。`connections` 为活动请求数。`bytes`、`total`、`attempt` 和文件速度始终对应同一个文件，当前文件完成或等待重试时可以切换。跨文件统计使用 `pack` 和 `packRate`，不相加各次请求的字节数。
 
-有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上。速度汇总所有在途文件的实际网络传输，不计缓存复制。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
+有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上。速度汇总所有在途文件的实际网络传输，不计缓存复制。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate` 或 `libraryRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
 
 #### 整合包小文件复用
 
