@@ -81,10 +81,10 @@ async function fixture(t) {
     fs.writeFileSync(join(root, 'eula.txt'), 'eula=false\n');
     instances.insert({ id, name: id, mcVersion: version, core: 'fabric', loaderVersion: '0.16.10', rootDir: root,
       state: 'stopped', createdAtMs: 1, updatedAtMs: 1 });
-    const receipt = () => coreReceipts.recordFixture({
+    const receipt = (installer = '1.1.2') => coreReceipts.recordFixture({
       instanceId: id, source: 'fabric', instanceCore: 'fabric', gameVersion: version,
       artifactSha256: hash(launcher), artifactSize: launcher.length,
-      artifactSourceUrl: 'https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.16.10/1.1.2/server/jar',
+      artifactSourceUrl: 'https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.16.10/' + installer + '/server/jar',
     }).receiptId;
     return { id, root, jar, folder, dest, receipt, receiptId: receipt() };
   };
@@ -310,6 +310,195 @@ test('refuses linked directories, hardlinks, dangling targets, temporary files a
   assert.equal(hash(fs.readFileSync(a.dest)), hash(Buffer.alloc(body.length)));
   assert.equal(f.files().length, 0);
   assert.deepEqual(fs.readFileSync(b.jar), launcher);
+});
+
+function interrupted(f, contents = 'unfinished') {
+  const { a } = f;
+  f.instances.setState(a.id, 'stopped', 'repair-after-crash', Date.now());
+  fs.mkdirSync(a.folder, { recursive: true });
+  const tmp = a.dest + '.tmp';
+  fs.writeFileSync(tmp, contents, { flag: 'wx' });
+  return tmp;
+}
+
+test('a crash repair leaves the launcher temp untouched, downloads independently and rechecks the final JAR', async t => {
+  const f = await fixture(t);
+  const { a } = f;
+  const receiptId = a.receipt('1.0.1');
+  const tmp = interrupted(f, 'private interrupted bytes');
+  fs.chmodSync(tmp, 0);
+  fs.utimesSync(tmp, 1, 2);
+  const original = fs.lstatSync(tmp, { bigint: true });
+  const before = f.instances.get(a.id);
+  await f.plan(a, 'other', 403);
+  await f.plan(a, 'reader', 403);
+  const { plan } = await f.plan();
+  assert.deepEqual(plan, { gameVersion: version, sha1, size: body.length, receiptId, fingerprint: plan.fingerprint,
+    ready: false, retainedTempBytes: Number(original.size) });
+  await f.api(f.route(a) + 'prepare', { confirm: true, fingerprint: plan.fingerprint, retainedTempBytes: 1 }, 'operator', 400);
+  assert.equal((await f.prepare(plan, a, 'peer', 409)).error.code, 'FABRIC_PLAN_STALE');
+  assert.equal(f.files().length, 0);
+  const result = await f.finish(await f.prepare(plan));
+  assert.equal(f.files().length, 2);
+  assertPrepared(a.dest);
+  const target = fs.statSync(a.dest);
+  assert.notEqual(BigInt(target.ino), original.ino);
+  const ready = (await f.plan()).plan;
+  assert.ok(ready.ready);
+  assert.equal(ready.retainedTempBytes, plan.retainedTempBytes);
+  await f.finish(await f.prepare(ready));
+  assert.equal(fs.statSync(a.dest).ino, target.ino);
+  assert.equal(f.files().length, 2);
+  assert.deepEqual(f.instances.get(a.id), before);
+  assert.equal(fs.readFileSync(join(a.root, 'eula.txt'), 'utf8'), 'eula=false\n');
+  assert.deepEqual(fs.readFileSync(a.jar), launcher);
+  assert.doesNotMatch(JSON.stringify([plan, ready, result, f.events]), /\.tmp|\.fabric\/|private interrupted/);
+  assert.deepEqual(fs.lstatSync(tmp, { bigint: true }), original);
+  fs.chmodSync(tmp, 0o600);
+  assert.equal(fs.readFileSync(tmp, 'utf8'), 'private interrupted bytes');
+  fs.writeFileSync(a.dest, 'different final file');
+  assert.equal((await f.plan(a, 'operator', 409)).error.code, 'FABRIC_SERVER_CONFLICT');
+  assert.equal(fs.readFileSync(a.dest, 'utf8'), 'different final file');
+});
+
+test('only protected maintenance may retain a same-owner single regular file within the official size', async t => {
+  const f = await fixture(t);
+  const { a, instances } = f;
+  const tmp = interrupted(f, '');
+  const reject = async (code = 'FABRIC_PATH_UNSAFE') => {
+    const { error } = await f.plan(a, 'operator', 409);
+    assert.equal(error.code, code);
+    assert.doesNotMatch(JSON.stringify(error), /\.tmp|\.fabric|private/);
+  };
+  for (const reason of [null, 'stop-save-unconfirmed', 'stop-forced']) {
+    instances.setState(a.id, 'stopped', reason, Date.now());
+    await reject('FABRIC_SERVER_TEMP');
+  }
+  instances.setState(a.id, 'crashed', 'repair-after-crash', Date.now());
+  await reject('INSTANCE_RUNNING');
+  instances.setState(a.id, 'stopped', 'repair-after-crash', Date.now());
+  const lstat = fs.lstatSync;
+  for (const foreign of [tmp, a.folder]) {
+    const mock = t.mock.method(fs, 'lstatSync', (path, options) => {
+      const st = lstat(path, options);
+      if (path === foreign && options?.bigint) st.uid += 1n;
+      return st;
+    });
+    try { await reject(); } finally { mock.mock.restore(); }
+  }
+  fs.unlinkSync(tmp);
+  fs.mkdirSync(tmp);
+  await reject();
+  fs.rmdirSync(tmp);
+  fs.symlinkSync(f.b.jar, tmp);
+  await reject();
+  fs.unlinkSync(tmp);
+  fs.linkSync(f.b.jar, tmp);
+  await reject();
+  fs.unlinkSync(tmp);
+  fs.renameSync(a.folder, a.folder + '.old');
+  fs.symlinkSync(a.folder + '.old', a.folder);
+  await reject();
+  fs.unlinkSync(a.folder);
+  fs.renameSync(a.folder + '.old', a.folder);
+  assert.equal(f.requests.length, 0);
+  fs.writeFileSync(tmp, '');
+  fs.truncateSync(tmp, body.length + 1);
+  await reject('FABRIC_SERVER_TEMP');
+  assert.equal(fs.statSync(tmp).size, body.length + 1);
+  fs.truncateSync(tmp, 0);
+  assert.equal((await f.plan()).plan.retainedTempBytes, 0);
+  assert.equal(f.files().length, 0);
+  assert.deepEqual(fs.readFileSync(f.b.jar), launcher);
+});
+
+test('unstable temp, changed identity, new or missing temp and leaving maintenance invalidate the preview', async t => {
+  const f = await fixture(t);
+  const { a } = f;
+  const tmp = interrupted(f);
+  f.source.onMetadata = () => fs.appendFileSync(tmp, 'growing');
+  assert.equal((await f.plan(a, 'operator', 409)).error.code, 'FABRIC_PLAN_STALE');
+  delete f.source.onMetadata;
+  const reject = async (change, code = 'FABRIC_PLAN_STALE') => {
+    const { plan } = await f.plan();
+    change();
+    assert.equal((await f.prepare(plan, a, 'operator', 409)).error.code, code);
+    assert.ok(!fs.existsSync(a.dest));
+  };
+  fs.utimesSync(tmp, 1, 2);
+  await reject(() => {
+    fs.writeFileSync(tmp, 'unfinishedchanged');
+    fs.utimesSync(tmp, 1, 2);
+  });
+  await reject(() => {
+    fs.renameSync(tmp, tmp + '.old');
+    fs.writeFileSync(tmp, 'unfinishedchanged');
+    fs.utimesSync(tmp, 1, 2);
+  });
+  await reject(() => fs.unlinkSync(tmp));
+  await reject(() => { fs.writeFileSync(tmp, 'new'); fs.unlinkSync(tmp); });
+  await reject(() => fs.writeFileSync(tmp, 'new'));
+  await reject(() => f.instances.setState(a.id, 'stopped', null, Date.now()), 'FABRIC_SERVER_TEMP');
+  assert.equal(fs.readFileSync(tmp, 'utf8'), 'new');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM operation').get().n, 0);
+});
+
+test('temp identity must survive upstream lookup, paused network I/O and final commit', async t => {
+  const f = await fixture(t);
+  const { a } = f;
+  const tmp = interrupted(f);
+  const { plan } = await f.plan();
+  f.source.onMetadata = () => fs.appendFileSync(tmp, '1');
+  const fail = async admission => {
+    const result = await f.finish(admission, 'failed');
+    assert.equal(result.error.code, 'FABRIC_PLAN_STALE');
+    assert.ok(!fs.existsSync(a.dest));
+  };
+  await fail(await f.prepare(plan));
+  delete f.source.onMetadata;
+  assert.equal(f.files().length, 0);
+  const job = await pauseInFlight(f);
+  fs.appendFileSync(tmp, '2');
+  await f.center.configure({ limitKiBps: 0 });
+  await f.api('transfers/' + job.operation.id + '/resume', {});
+  await fail(job);
+  const commit = f.operations.beginCommit.bind(f.operations);
+  t.mock.method(f.operations, 'beginCommit', op => {
+    commit(op);
+    fs.appendFileSync(tmp, '3');
+  });
+  await fail(await f.prepare((await f.plan()).plan));
+  assert.equal(fs.readFileSync(tmp, 'utf8'), 'unfinished123');
+  assert.deepEqual(fs.readdirSync(f.cache), [sha1 + '.jar']);
+});
+
+test('even a complete temp cannot rescue a bad hash or replace a concurrent final file', async t => {
+  const f = await fixture(t);
+  const tmp = interrupted(f, body);
+  fs.utimesSync(tmp, 1, 2);
+  const original = fs.lstatSync(tmp, { bigint: true });
+  const fail = async () => {
+    const { plan } = await f.plan();
+    assert.equal(plan.retainedTempBytes, body.length);
+    assert.equal(plan.ready, false);
+    return f.finish(await f.prepare(plan), 'failed');
+  };
+  f.source.badBody = true;
+  assert.equal((await fail()).error.code, 'HASH_MISMATCH');
+  assert.ok(f.files().length > 0);
+  assert.ok(!fs.existsSync(f.a.dest));
+  assert.deepEqual(fs.readdirSync(f.cache), []);
+  f.source.badBody = false;
+  const link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (src, dest) => {
+    if (dest === f.a.dest) fs.writeFileSync(dest, 'concurrent', { flag: 'wx' });
+    link(src, dest);
+  });
+  assert.equal((await fail()).error.code, 'FABRIC_SERVER_CONFLICT');
+  assert.equal(fs.readFileSync(f.a.dest, 'utf8'), 'concurrent');
+  assert.deepEqual(fs.lstatSync(tmp, { bigint: true }), original);
+  assertPrepared(tmp);
+  assert.deepEqual(fs.readdirSync(f.cache), [sha1 + '.jar']);
 });
 
 test('checks manifest bytes, version, exact object URL, length and preview drift before starting the file', async t => {

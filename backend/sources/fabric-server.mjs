@@ -4,6 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs, { constants as C } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { isUuid } from '../core/ids.js';
 import { assertComponentJournalClear } from '../components/crash-journal.mjs';
@@ -28,6 +29,7 @@ const unsafe = () => conflict('FABRIC_PATH_UNSAFE', '目录或文件不安全，
 const busy = () => conflict('INSTANCE_BUSY', '实例有其他任务或待恢复的变更，请完成后再试。');
 const coreRequired = () => conflict('FABRIC_CORE_REQUIRED', '请先安装与此实例版本一致的官方 Fabric 启动器。');
 const mismatch = () => conflict('FABRIC_SERVER_CONFLICT', '已有原版服务端与官方文件不一致。请手动核对，方屿不会覆盖。');
+const temporary = () => conflict('FABRIC_SERVER_TEMP', '发现 Fabric 未完成的临时下载。请确认已正常停服并手动核对临时文件。');
 const invalidCache = () => conflict('HASH_MISMATCH', '原版服务端校验不一致，请检查缓存后重试。');
 const sourceError = () => new ApiError('FABRIC_SOURCE_UNAVAILABLE', '无法核验 Mojang 官方版本信息，请稍后重新检查。', { status: 502 });
 
@@ -82,12 +84,17 @@ async function official(gameVersion, authorize, signal) {
 
 const stat = path => fs.lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const identity = st => [st.dev, st.ino, st.birthtimeNs].join(':');
-const revision = st => [identity(st), st.size, st.ctimeNs, st.mtimeNs, st.mode, st.nlink].join(':');
-function directory(path, optional = false) {
+const revision = st => [identity(st), st.size, st.ctimeNs, st.mtimeNs, st.mode, st.nlink, st.uid, st.gid].join(':');
+function directoryInfo(path, optional = false) {
   const st = stat(path);
   if (optional && !st) return null;
   if (!st?.isDirectory() || fs.realpathSync(path) !== path) throw unsafe();
-  return identity(st);
+  return st;
+}
+
+function directory(path, optional) {
+  const st = directoryInfo(path, optional);
+  return st && identity(st);
 }
 
 function regular(path, optional = false) {
@@ -155,22 +162,39 @@ function capture(ctx, ownerToken) {
   const { services, instanceId, base, root } = ctx;
   services.instanceLocks.assertOwned(instanceId, ownerToken, { purpose: 'core-write' });
   const { row, receipt } = stopped(ctx);
-  const parents = [base, join(base, 'instances'), root, join(root, 'server')].map(path => directory(path));
+  const baseDir = directoryInfo(base);
+  const instancesDir = directoryInfo(join(base, 'instances'));
+  const rootDir = directoryInfo(root);
+  const launcherDir = directoryInfo(join(root, 'server'));
   const jar = join(root, 'server', 'server.jar');
   const launcher = regular(jar, true);
   if (!launcher) throw coreRequired();
   const fabric = join(root, '.fabric');
   const servers = join(fabric, 'server');
-  const dirs = [directory(fabric, true), directory(servers, true)];
+  const fabricDir = directoryInfo(fabric, true);
+  const serversDir = directoryInfo(servers, true);
+  const dirs = [baseDir, instancesDir, rootDir, launcherDir, fabricDir, serversDir];
   const dest = join(servers, row.mcVersion + '-server.jar');
-  if (stat(dest + '.tmp')) {
-    throw conflict('FABRIC_SERVER_TEMP', '发现 Fabric 未完成的临时下载。请确认已正常停服并手动核对临时文件。');
+  // Only the protected post-crash transition qualifies. The launcher's
+  // temporary file is never opened, even if its size matches the whole JAR.
+  const repair = row.stateReason === 'repair-after-crash';
+  const temp = stat(dest + '.tmp');
+  if (temp) {
+    if (!repair) throw temporary();
+    const owner = BigInt(process.getuid());
+    if (!temp.isFile() || temp.nlink !== 1n ||
+        [...dirs, launcher, temp].some(st => st?.uid !== owner)) throw unsafe();
+    if (temp.size > BigInt(DEFAULT_MAX_BYTES)) throw temporary();
   }
   const target = regular(dest, true);
+  // Pin the nearest existing parent too: creating then removing a name
+  // during an unlocked download must invalidate a maintenance preview.
   const version = createHash('sha256').update(JSON.stringify([
-    row, receipt, parents, revision(launcher), dirs, target && revision(target),
+    row, receipt, dirs.map(st => st && identity(st)), revision(launcher), target && revision(target),
+    repair && revision(serversDir ?? fabricDir ?? rootDir), temp && revision(temp),
   ])).digest('hex');
-  return { version, gameVersion: row.mcVersion, receipt, jar, fabric, servers, dest, ready: !!target };
+  return { version, gameVersion: row.mcVersion, receipt, jar, fabric, servers, dest, ready: !!target,
+    retainedTempBytes: temp && Number(temp.size) };
 }
 
 // No instance lock across network I/O, queueing or a user pause. Check the
@@ -183,7 +207,8 @@ async function inspect(ctx, expected, publish) {
   }, async ({ ownerToken }) => {
     const snapshot = capture(ctx, ownerToken);
     if (expected && expected.version !== snapshot.version) throw stale();
-    const { receipt, gameVersion, ready, version } = snapshot;
+    const { receipt, gameVersion, ready, version, retainedTempBytes } = snapshot;
+    if (expected && retainedTempBytes !== undefined && retainedTempBytes > expected.size) throw temporary();
     const gate = await evaluateGenerationStartupGate({ db: services.instances.db, instanceId, journalRoot: join(base, 'generation-journal') });
     if (gate.status !== 'allow' || !['NO_INTENT', 'NO_JOURNAL_ROOT'].includes(gate.reason)) throw busy();
     try { await assertComponentJournalClear({ dataDir: base, instanceId }); }
@@ -196,7 +221,7 @@ async function inspect(ctx, expected, publish) {
     };
     recheck();
     publish?.(snapshot, recheck);
-    return { gameVersion, receiptId: receipt.id, ready, version };
+    return { gameVersion, receiptId: receipt.id, ready, version, retainedTempBytes };
   });
 }
 
@@ -303,12 +328,18 @@ function publishCopy(ctx, snapshot, recheck, area, copy, pinned) {
     area.guard();
     const st = regular(copy);
     if (revision(st) !== pinned) throw unsafe();
-    for (const dir of [snapshot.fabric, snapshot.servers]) {
-      if (directory(dir, true)) continue;
-      fs.mkdirSync(dir, { mode: 0o700 });
-      created.push([dir, directory(dir)]);
+    if (snapshot.retainedTempBytes !== undefined) {
+      // Both directories must still exist. Recheck the pinned temp and
+      // maintenance state immediately before the no-replace link.
+      recheck();
+    } else {
+      for (const dir of [snapshot.fabric, snapshot.servers]) {
+        if (directory(dir, true)) continue;
+        fs.mkdirSync(dir, { mode: 0o700 });
+        created.push([dir, directory(dir)]);
+      }
+      if (stat(snapshot.dest + '.tmp')) throw temporary();
     }
-    if (stat(snapshot.dest + '.tmp')) throw conflict('FABRIC_SERVER_TEMP', 'Fabric 正在下载，请重新检查。');
     // link is atomic and fails on an existing name, even a dangling symlink.
     // The link is from an independent staging inode, never the cache blob.
     fs.linkSync(copy, snapshot.dest);
@@ -398,14 +429,20 @@ export function createFabricServer({ services, dataDir }) {
       for (const [key, value] of tickets) if (value.until <= Date.now()) tickets.delete(key);
       if (preview) {
         const local = await inspect(ctx);
-        const server = await official(local.gameVersion, authorize);
+        // Observe stability across metadata lookup and at least 300 ms,
+        // without holding the instance lock or delaying ordinary previews.
+        const [server] = await Promise.all([
+          official(local.gameVersion, authorize),
+          local.retainedTempBytes !== undefined && delay(300),
+        ]);
         const ticket = { ...local, ...server, instanceId, sessionId, until: Date.now() + 600_000 };
         await inspect(ctx, ticket);
         authorize();
         const fingerprint = randomBytes(32).toString('hex');
         if (tickets.size >= 128) tickets.delete(tickets.keys().next().value);
         tickets.set(fingerprint, ticket);
-        return { plan: { ...server, receiptId: local.receiptId, ready: local.ready, fingerprint } };
+        return { plan: { ...server, receiptId: local.receiptId, ready: local.ready, fingerprint,
+          ...(local.retainedTempBytes !== undefined && { retainedTempBytes: local.retainedTempBytes }) } };
       }
       const ticket = tickets.get(body.fingerprint);
       if (!ticket || ticket.sessionId !== sessionId || ticket.instanceId !== instanceId) throw stale();
