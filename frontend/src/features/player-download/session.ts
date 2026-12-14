@@ -1,5 +1,5 @@
 import { CheckpointError, readCheckpoint, writeCheckpoint } from "./checkpoint";
-import { createDownloadBatch, DownloadError, type DownloadBatch, type DownloadProgress } from "./engine";
+import { createDownloadBatch, DownloadError, type DownloadBatch, type DownloadOptions, type DownloadProgress } from "./engine";
 import { createMeter, pending, type Reading } from "./meter";
 import { active } from "../client-pack/compare";
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
@@ -8,8 +8,8 @@ export type SessionView = DownloadProgress & { reading: Reading; phase: "active"
 
 // One user gesture, one batch. Keep the request lifetime independent of
 // React effects and the verified buffers outside of rendered state.
-export function startBatch(files: ExpectedMod[]) {
-  return session(createDownloadBatch(files), true);
+export function startBatch(files: ExpectedMod[], options: DownloadOptions) {
+  return session(createDownloadBatch(files, options), true);
 }
 
 export async function openProgress(file: File, manifest: PlayerManifest, signal: AbortSignal): Promise<Run> {
@@ -43,14 +43,15 @@ function session(batch: DownloadBatch, start: boolean) {
   function update(phase: SessionView["phase"], progress = batch.snapshot(), issue = "") {
     if (closed) return;
     if (phase !== "active") stopMeter();
-    const remaining = progress.failed ? null : progress.totalBytes - progress.receivedBytes;
+    const remaining = progress.failed || progress.items.some(row => row.autoRetry === "waiting")
+      ? null : progress.totalBytes - progress.receivedBytes;
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
     view = { ...progress, phase, issue, reading };
     for (const fn of listeners) fn();
   }
-  async function run() {
+  async function run(options?: DownloadOptions) {
     if (closed || current) return;
     const controller = current = new AbortController();
     measure = createMeter(view.transferredBytes);
@@ -60,7 +61,7 @@ function session(batch: DownloadBatch, start: boolean) {
     }, 1000);
     update("active");
     try {
-      const result = await batch.run(controller.signal, p => update("active", p));
+      const result = await batch.run(controller.signal, p => update("active", p), options);
       update("finished", result);
     } catch (e) {
       if (!closed) update("stopped", batch.snapshot(), controller.signal.aborted ? ""

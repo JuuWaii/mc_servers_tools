@@ -173,6 +173,66 @@ it.each([206, 200])("keeps a paused prefix on the page, handles a %i reply and v
   expect(Buffer.from(data).equals(storedArchive([[file.path, bytes]]))).toBe(true);
 });
 
+it("limits work to the selected file count and only changes it on an explicit start or resume", async () => {
+  get.mockImplementation(() => new Promise(() => {}));
+  await load(pack([row(1), row(2), row(3), row(4), row(5)]));
+  const concurrency = (count: number) => screen.getByRole("radio", { name: count + " 个" });
+  const reconnect = () => screen.getByRole("checkbox", { name: "中断时自动续传" });
+  expect(concurrency(2)).toBeChecked();
+  expect(reconnect()).not.toBeChecked();
+  fireEvent.click(concurrency(4));
+  fireEvent.click(reconnect());
+  expect(get).not.toHaveBeenCalled();
+  press("下载并校验");
+  expect(get).toHaveBeenCalledTimes(4);
+  expect(screen.getByText("4 个文件下载中 · 最多 4 个")).toBeVisible();
+  expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  expect(get.mock.calls.every(([, { signal }]) => signal?.aborted)).toBe(true);
+  expect(concurrency(4)).toBeChecked();
+  expect(reconnect()).toBeChecked();
+  fireEvent.click(concurrency(1));
+  fireEvent.click(reconnect());
+  expect(get).toHaveBeenCalledTimes(4);
+  press("继续下载");
+  expect(get).toHaveBeenCalledTimes(5);
+  expect(screen.getByText("1 个文件下载中 · 最多 1 个")).toBeVisible();
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  press("返回选择");
+  expect(concurrency(1)).toBeChecked();
+  input("选择方屿清单", pack([row(6)]));
+  await screen.findByText("public-6.jar");
+  expect(concurrency(2)).toBeChecked();
+  expect(reconnect()).not.toBeChecked();
+  expect(get).toHaveBeenCalledTimes(5);
+});
+
+it("shows a queued automatic resume and records it only when the interrupted body is requested again", async () => {
+  const file = row(11);
+  await load(pack([file]));
+  const cors = (response: Response) => Object.defineProperties(response, {
+    url: { value: source(11) }, type: { value: "cors" },
+  });
+  const broken = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(Uint8Array.of(49)); },
+    pull(controller) { controller.error(new TypeError("interrupted")); },
+  });
+  const headers = { ETag: '"v1"' };
+  get.mockResolvedValueOnce(cors(new Response(broken, { headers })));
+  get.mockResolvedValueOnce(cors(new Response("1", { status: 206, headers: { ...headers, "Content-Range": "bytes 1-1/2" } })));
+  fireEvent.click(screen.getByRole("checkbox", { name: "中断时自动续传" }));
+  press("下载并校验");
+  expect(await screen.findByText("等待自动续传")).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(1);
+  await screen.findByText("全部通过校验", {}, { timeout: 4000 });
+  expect(get.mock.calls[1]?.[1].headers).toEqual({ Range: "bytes=1-" });
+  expect(screen.getByRole("list", { name: "下载文件" })).toHaveTextContent("已尝试自动续传");
+  expect(screen.getByRole("list", { name: "下载文件" })).toHaveTextContent("续传复用 1 B");
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+});
+
 it("pages large batches and lets players find a download without submitting anything else", async () => {
   const count = 21;
   await load(pack(Array.from({ length: count }, (_, i) => row(i + 1))));

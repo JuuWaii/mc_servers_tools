@@ -8,6 +8,7 @@ import { DownloadError } from "./engine";
 import { openProgress, startBatch, type Run, type Session } from "./session";
 import { describe } from "./selection";
 import { ChooseMods } from "./ChooseMods";
+import { defaultOptions } from "./NetworkOptions";
 import { BatchView } from "./BatchView";
 import "./player-download.css";
 
@@ -16,6 +17,9 @@ type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boole
 export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const [manifest, setManifest] = useState<PlayerManifest | undefined>(initialManifest);
   const [job, setJob] = useState<Run>();
+  // These are local choices. A checkpoint or a different pack cannot opt in.
+  const [options, change] = useState(defaultOptions);
+  const network = { options, change };
   const [restoring, setRestoring] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -36,6 +40,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     setRestoring(false);
     setJob(undefined);
     setManifest(undefined);
+    change(defaultOptions);
     setRevision(current => current + 1);
   }
 
@@ -73,6 +78,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       const data = await readPlayerManifest(file, current.signal);
       if (reader.current === current) {
         setManifest(data);
+        change(defaultOptions);
         setRevision(v => v + 1);
       }
     } catch (e) {
@@ -110,7 +116,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   function start(groups: ExpectedMod[][], index = 0) {
     if (reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
     try {
-      const next = startBatch(groups[index]!);
+      const next = startBatch(groups[index]!, options);
       batch.current?.dispose();
       batch.current = next;
       setError("");
@@ -160,10 +166,10 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
           {!initialManifest && <button type="button" onClick={select} disabled={busy}>换一个包</button>}
         </section> : <>
           <div hidden={!!job}>
-            <ChooseMods key={revision} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
+            <ChooseMods key={revision} network={job ? undefined : network} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
               restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={start} />
           </div>
-          {job && <BatchView key={job.index} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
+          {job && <BatchView key={job.index} network={network} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");

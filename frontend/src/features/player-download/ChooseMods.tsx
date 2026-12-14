@@ -3,12 +3,14 @@ import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { CheckError, checkPlayerMods, type ExpectedMod, type PlayerManifest } from "../client-pack/verify";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { droppedMods, pickedFolder } from "../player-check/folder";
+import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { MAX_BATCH_BYTES } from "./engine";
 import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
   manifest: PlayerManifest;
+  network?: NetworkControl;
   busy: boolean;
   select?: () => void;
   restoring: boolean;
@@ -17,7 +19,7 @@ interface Props {
   start: (groups: ExpectedMod[][]) => void;
 }
 
-export function ChooseMods({ manifest, busy, select, restoring, restore, cancelRead, start }: Props) {
+export function ChooseMods({ manifest, network, busy, select, restoring, restore, cancelRead, start }: Props) {
   const progress = useRef<HTMLInputElement>(null);
   const { mods } = manifest;
   const [matched, setMatched] = useState<Set<string>>(new Set());
@@ -167,6 +169,7 @@ export function ChooseMods({ manifest, busy, select, restoring, restore, cancelR
         <button disabled={(page + 1) * PAGE >= view.length} onClick={() => setPage(page + 1)}>下一页</button>
       </div>}
     </section>
+    {network && <NetworkOptions {...network} disabled={disabled} />}
     <section className="pd-order">
       <div>
         <h2 aria-live="polite">已选 {selected.size} 个 · {size(plan.total)}</h2>
