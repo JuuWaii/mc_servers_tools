@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import dns from 'node:dns/promises';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -42,7 +45,7 @@ function checkerPage(script = 'const literal = "<script>";') {
 }
 const checker = checkerPage();
 
-async function fixture(t, beforeStart) {
+async function fixture(t, beforeStart, maxBodyBytes = 4096) {
   const base = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'player-kit-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const frontend = join(base, 'frontend');
@@ -67,7 +70,7 @@ async function fixture(t, beforeStart) {
   ]);
   const { server } = createApp({
     staticDir: dist,
-    config: { dataDir, port: 0, limits: { maxBodyBytes: 4096, authFailuresPerMinute: 50 } },
+    config: { dataDir, port: 0, limits: { maxBodyBytes, authFailuresPerMinute: 50 } },
     services: { instances: { get: key => key === id ? instance : null } }, tokenStore,
   });
   server.listen(0, '127.0.0.1');
@@ -81,6 +84,165 @@ async function fixture(t, beforeStart) {
   const meta = async () => (await (await fetch(api + 'meta', { headers: { authorization: 'Bearer ' + owner } })).json()).capabilities;
   return { base, dist, file, frontend, dataDir, instance, id, url, get, tokenStore, meta, viewer, other, noRead };
 }
+
+function reference(f, suffix = '', { token = owner, body = { versions: ['Version1'] }, headers, signal } = {}) {
+  return fetch(f.url + '/reference' + suffix, {
+    method: 'POST', signal,
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+test('reference API enforces the JSON contract, roles, exact URL and strong confirmation even with no manual mods', async t => {
+  const f = await fixture(t, undefined, 16384);
+  assert.equal((await f.meta()).clientPackReference, true);
+  const ordinary = await (await f.get('')).json();
+  const tag = '"' + ordinary.versionId + '"';
+  assert.equal(Object.hasOwn(ordinary, 'referenceMatches'), false);
+  const versions = Array.from({ length: 512 }, (_, i) => String(i).padStart(8, '0'));
+  const valid = await reference(f, '', { body: { versions } });
+  assert.equal(valid.status, 200);
+  assert.deepEqual(await valid.json(), { ...ordinary, referenceMatches: 0 });
+  for (const suffix of ['', '/download', '/kit']) {
+    assert.equal((await fetch(f.url + '/reference' + suffix, { method: 'POST' })).status, 401);
+    for (const token of [f.viewer, f.other, f.noRead]) assert.equal((await reference(f, suffix, { token })).status, 403);
+    assert.equal((await f.get('/reference' + suffix)).status, 405);
+    // fetch drops an empty query, so send the raw target including "?".
+    const target = new URL(f.url + '/reference' + suffix);
+    for (const s of ['/', '?test=1', '?']) {
+      const req = request(target, { path: target.pathname + s, method: 'POST', headers: {
+        authorization: 'Bearer ' + owner, 'content-type': 'application/json', 'if-match': tag,
+      } });
+      req.end(JSON.stringify({ versions: ['Version1'] }));
+      const [res] = await once(req, 'response');
+      res.resume();
+      assert.equal(res.statusCode, 400);
+    }
+  }
+  assert.equal((await reference(f, '/other')).status, 404);
+  for (const body of ['{}', 'null', '{}junk', [], { versions, name: 'private' }, { versions: [] },
+    { versions: ['Version1', 'Version1'] }, { versions: [...versions, 'Version1'] },
+    ...['1234567', '123456789', '1234567\n', '版本000000', '../test1', 'Version_', ['Version1'], 12345678, null]
+      .map(id => ({ versions: [id] }))]) {
+    assert.equal((await reference(f, '', { body })).status, 400);
+  }
+  for (const headers of [{ 'content-type': 'text/plain' }, { 'content-encoding': 'gzip' }, { range: 'bytes=1-' }]) {
+    assert.equal((await reference(f, '', { headers })).status, 400);
+  }
+  assert.equal((await reference(f, '', { body: ' '.repeat(8193) })).status, 413);
+  for (const suffix of ['/download', '/kit']) {
+    assert.equal((await reference(f, suffix)).status, 400);
+    for (const value of [ordinary.versionId, '*', 'W/' + tag, tag + ', ' + tag]) {
+      assert.equal((await reference(f, suffix, { headers: { 'if-match': value } })).status, 400);
+    }
+    const reply = await reference(f, suffix, { headers: { 'if-match': tag } });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.arrayBuffer(), await (await f.get(suffix)).arrayBuffer());
+  }
+});
+
+test('reference verification rechecks the same read and operate session before looking up files and before returning', async t => {
+  const f = await fixture(t);
+  const { versionId } = await (await f.get('')).json();
+  const verify = f.tokenStore.verify;
+  for (const suffix of ['', '/download', '/kit']) {
+    for (const [at, replacement, status] of [[2, null, 401], [3, null, 401], [3, { scopes: ['operate'] }, 403],
+      [3, { scopes: ['read'] }, 403], [3, { instanceIds: [] }, 403], [3, { sessionId: 'other-session' }, 403]]) {
+      let calls = 0;
+      f.tokenStore.verify = header => ++calls === at ? replacement && { ...verify(header), ...replacement } : verify(header);
+      const res = await reference(f, suffix, { headers: { 'if-match': '"' + versionId + '"' } });
+      assert.equal(res.status, status);
+      assert.equal(calls, at);
+      assert.equal(res.headers.has('content-disposition'), false);
+      assert.equal(res.headers.has('x-blockisle-sha256'), false);
+    }
+  }
+});
+
+test('real HTTP reference preview, kit and download re-read official records, sending only public IDs', async t => {
+  const f = await fixture(t);
+  Object.assign(f.instance, { core: 'forge', loaderVersion: '54.0.1' });
+  const bytes = Buffer.from('PRIVATE-MOD-BYTES');
+  const dir = join(f.instance.rootDir, 'mods');
+  fs.mkdirSync(dir);
+  const file = join(dir, 'PRIVATE-RENAMED.jar');
+  fs.writeFileSync(file, bytes);
+  const jar = { filename: 'public.jar', size: bytes.length, url: 'https://cdn.modrinth.com/data/Project1/versions/Version1/public.jar',
+    hashes: { sha512: createHash('sha512').update(bytes).digest('hex'), sha1: createHash('sha1').update(bytes).digest('hex') } };
+  const version = { id: 'Version1', project_id: 'Project1', status: 'listed', files: [jar],
+    loaders: ['forge'], game_versions: ['1.21.4'], dependencies: [] };
+  const project = { id: 'Project1', status: 'approved', project_type: 'mod', title: 'Public Mod',
+    license: { id: 'MIT' }, client_side: 'required', server_side: 'optional' };
+  // Keep the production lookup, response limits and policy; route only the
+  // final transport into this test's loopback server, with no external DNS.
+  const requests = [];
+  const upstream = createServer((req, res) => {
+    res.end(JSON.stringify([req.url.startsWith('/v2/versions?') ? version : project]));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const resolve = t.mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
+  syncBuiltinESMExports();
+  t.after(() => {
+    resolve.mock.restore();
+    syncBuiltinESMExports();
+    return new Promise(done => upstream.close(done));
+  });
+  t.mock.method(https, 'request', (options, cb) => {
+    requests.push(options);
+    return request({ ...options, protocol: 'http:', hostname: '127.0.0.1', port: upstream.address().port }, cb);
+  });
+  assert.equal((await (await f.get('')).json()).code, 'SOURCE');
+  assert.equal((await f.get('/download')).status, 409);
+  assert.equal((await f.get('/kit')).status, 409);
+  assert.equal((await reference(f, '/download')).status, 400);
+  assert.equal(requests.length, 0);
+  const preview = await (await reference(f)).json();
+  assert.equal(preview.ready, true);
+  assert.equal(preview.referenceMatches, 1);
+  assert.equal(preview.mods[0].client, 'required');
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|https:|\.jar/);
+  const headers = { 'if-match': '"' + preview.versionId + '"' };
+  const download = await reference(f, '/download', { headers });
+  const kit = await reference(f, '/kit', { headers });
+  assert.equal(requests.length, 6);
+  for (const res of [download, kit]) {
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('etag'), headers['if-match']);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('content-type'), 'application/zip');
+  }
+  const mrpack = Buffer.from(await download.arrayBuffer());
+  const zip = Buffer.from(await kit.arrayBuffer());
+  assert.equal(sha(mrpack), download.headers.get('x-blockisle-sha256'));
+  assert.equal(sha(zip), kit.headers.get('x-blockisle-sha256'));
+  assert.ok(!zip.includes('PRIVATE'));
+  assert.deepEqual((await entries(f.base, zip, preview.versionId)).mrpack, mrpack);
+  project.client_side = 'optional';
+  const changed = await reference(f, '/download', { headers });
+  assert.equal(changed.status, 409);
+  assert.equal((await changed.json()).error.details.code, 'CHANGED');
+  project.client_side = 'required';
+  fs.writeFileSync(file, 'PRIVATE-CHANGED');
+  const unmatched = await reference(f, '/kit', { headers });
+  assert.equal(unmatched.status, 409);
+  assert.equal((await unmatched.json()).error.details.code, 'SOURCE');
+  assert.equal(requests.length, 9);
+  for (const [i, options] of requests.entries()) {
+    assert.equal(options.hostname, 'api.modrinth.com');
+    assert.equal(options.method, 'GET');
+    assert.equal(options.path, i % 2 === 0 ? '/v2/versions?ids=%5B%22Version1%22%5D' : '/v2/projects?ids=%5B%22Project1%22%5D');
+    for (const secret of [owner, f.id, f.base, 'PRIVATE', jar.hashes.sha1, jar.hashes.sha512, sha(bytes)]) {
+      assert.ok(!JSON.stringify(options).includes(secret));
+    }
+  }
+  fs.writeFileSync(file, bytes);
+  fs.writeFileSync(f.file, 'changed offline checker');
+  assert.equal((await reference(f, '/kit', { headers })).status, 503);
+  assert.equal((await (await f.get('')).json()).code, 'SOURCE');
+  assert.deepEqual(fs.readdirSync(dir), ['PRIVATE-RENAMED.jar']);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
 
 async function entries(base, zip, versionId) {
   const name = 'BlockIsle-client-' + versionId.slice(0, 12) + '.mrpack';

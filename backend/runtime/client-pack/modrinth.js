@@ -15,6 +15,12 @@ export function check(value, code = 'UNVERIFIED', publicTitle, explanation) {
 const ID = /^[A-Za-z0-9]{8}$/;
 const CDN = /^https:\/\/cdn\.modrinth\.com\/data\/([A-Za-z0-9]{8})\/versions\/([A-Za-z0-9]{8})\/([^/?#\s\\]+\.jar)$/i;
 const sides = new Set(['optional', 'required', 'unsupported']);
+const batchSize = 40;
+
+export function validReferenceVersions(ids) {
+  return Array.isArray(ids) && ids.length > 0 && ids.length <= 512 &&
+    ids.every(id => typeof id === 'string' && ID.test(id)) && new Set(ids).size === ids.length;
+}
 
 export function publicFile(url) {
   const match = typeof url === 'string' && url.length <= 1024 && CDN.exec(url);
@@ -26,12 +32,12 @@ export function publicFile(url) {
   return { project: match[1], version: match[2], filename };
 }
 
-// Only public IDs already present in a Modrinth URL are sent. Never send
-// local files, local filenames, hashes of unknown JARs or session credentials.
+// Only public IDs from a validated URL or explicit version selection are sent.
+// Never send local files, filenames, hashes or session credentials.
 export async function publicMetadata(kind, ids, signal) {
   const rows = [];
-  for (let i = 0; i < ids.length; i += 40) {
-    const batch = ids.slice(i, i + 40);
+  for (let i = 0; i < ids.length; i += batchSize) {
+    const batch = ids.slice(i, i + batchSize);
     const params = new URLSearchParams({ ids: JSON.stringify(batch) });
     const { json } = await fetchJson(SOURCE_CATALOG.modrinth.endpoints.api + '/' + kind + '?' + params,
       { signal, allowedHosts: ['api.modrinth.com'], timeoutMs: 10_000, maxBytes: 8 * 1024 * 1024 });
@@ -44,6 +50,55 @@ export async function publicMetadata(kind, ids, signal) {
     for (const row of json) rows.push(Object.fromEntries(fields.map(key => [key, row[key]])));
   }
   return rows;
+}
+
+// Resolve only untracked entries. Inspect the entire selection before
+// accepting any hit: the same bytes can be published under several IDs or
+// multiple filenames. Unrelated version records are dropped after each batch.
+async function matchReferences(candidates, ids, signal, lookup) {
+  const pending = new Map(), known = new Set(), records = new Map();
+  for (const item of candidates) {
+    if (!item.reference) { known.add(item.version); continue; }
+    check(!pending.has(item.sha512), 'DUPLICATE');
+    pending.set(item.sha512, item);
+  }
+  if (!pending.size) return records;
+  check(!candidates.some(item => !item.reference && pending.has(item.sha512)), 'DUPLICATE', null,
+    '手工模组与已有记录的文件内容重复，请核对已安装的组件和原包清单。');
+  check(validReferenceVersions(ids), 'SOURCE');
+  for (let start = 0; start < ids.length; start += batchSize) {
+    const batch = ids.slice(start, start + batchSize);
+    const expected = new Set(batch);
+    let rows;
+    try {
+      signal?.throwIfAborted();
+      rows = await lookup('versions', batch, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (error instanceof PackIssue) throw error;
+      throw new PackIssue('NETWORK');
+    }
+    check(Array.isArray(rows) && rows.length === batch.length, 'METADATA');
+    for (const version of rows) {
+      check(expected.delete(version?.id) && Array.isArray(version.files), 'METADATA');
+      if (known.has(version.id)) records.set(version.id, version);
+      for (const file of version.files) {
+        const item = pending.get(file?.hashes?.sha512);
+        if (!item || file.size !== item.size || file.hashes.sha1 !== item.sha1) continue;
+        check(!item.version, 'DUPLICATE', null, '同一份手工模组匹配了多个公开文件。请只保留对应的版本编号再核对。');
+        const source = publicFile(file.url);
+        check(source.project === version.project_id && source.version === version.id &&
+          source.filename === file.filename, 'SOURCE');
+        check(version.status === 'listed', 'METADATA');
+        Object.assign(item, source);
+        records.set(version.id, version);
+      }
+    }
+  }
+  for (const item of pending.values()) {
+    check(item.version, 'SOURCE', null, '有手工模组未匹配到所选的公开文件。请补齐对应的 Modrinth 版本编号，并核对本机文件是否改动。');
+  }
+  return records;
 }
 
 // Only override an explicit client requirement for a verified server install.
@@ -68,18 +123,26 @@ function exclusionFor(candidate, project, title) {
   return { title, version: candidate.version, reason, corrected };
 }
 
-export async function matchFiles(candidates, game, loader, signal, lookup = publicMetadata) {
-  if (!candidates.length) return { files: [], mods: [], excluded: 0, exclusions: [] };
+export async function matchFiles(items, game, loader, signal, lookup = publicMetadata, referenceVersions) {
+  if (!items.length) return { files: [], mods: [], excluded: 0, exclusions: [] };
+  const candidates = referenceVersions === undefined ? items : items.map(item => item.reference ? { ...item } : item);
+  const resolved = referenceVersions === undefined ? null :
+    await matchReferences(candidates, referenceVersions, signal, lookup);
   const versions = new Set(candidates.map(c => c.version));
   const projects = new Set(candidates.map(c => c.project));
   check(projects.size === candidates.length && versions.size === candidates.length, 'DUPLICATE');
-  // Both sets already come from the local inventory. Keep batching within
-  // each feed, and fetch at most one batch of each type concurrently. A
-  // failed or cancelled check drains both streams before releasing its slot.
+  if (resolved) {
+    const paths = new Set(candidates.map(item => (item.project + '-' + item.version).toLowerCase()));
+    check(paths.size === candidates.length, 'DUPLICATE');
+    for (const id of resolved.keys()) versions.delete(id);
+  }
+  // Reuse only records from this very check. Fetch at most one batch of
+  // each type concurrently, draining both streams before releasing the slot.
   const stopped = new AbortController();
   const combined = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
   const load = async (kind, ids) => {
     combined.throwIfAborted();
+    if (!ids.size) return new Map();
     const rows = await lookup(kind, [...ids], combined);
     combined.throwIfAborted();
     return new Map(rows.map(row => [row.id, row]));
@@ -94,6 +157,7 @@ export async function matchFiles(candidates, game, loader, signal, lookup = publ
     if (error instanceof PackIssue) throw error;
     throw new PackIssue('NETWORK');
   }
+  if (resolved) for (const [id, version] of resolved) byVersion.set(id, version);
   const included = new Map();
   const exclusions = [];
   for (const candidate of candidates) {

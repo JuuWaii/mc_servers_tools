@@ -495,6 +495,24 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
 | `/api/v1/instances/{id}/client-pack/kit` | 仅在 `meta.capabilities.clientPackKit=true` 时使用，无查询参数。返回最多 8 MiB 的 [玩家套件](CLIENT_PACK.md#一次发给玩家所需的文件)。沿用清单的 `If-Match`、`ETag`，套件字节以独立的 `X-BlockIsle-SHA256` 和长度核对。离线工具无法安全读取时返回 503。 |
 
+#### 用公开版本编号核对手工模组
+
+当 `meta.capabilities.clientPackReference=true`，管理端可在用户主动选择后调用以下三个 POST。三者都需要 read、operate 和该实例的访问权，读取请求后和返回前会复核同一会话。原 GET 和限时分享仍只使用已登记来源，不会继承本次核对结果。
+
+| 路径 | 用途 |
+| --- | --- |
+| `/api/v1/instances/{id}/client-pack/reference` | 预览。返回 200，结构同原 GET。成功时增加 `referenceMatches`，统计完整匹配的手工 JAR 数，含最终剔除的服务端专用文件。没有手工项时为 0。 |
+| `/api/v1/instances/{id}/client-pack/reference/download` | 下载核对后的 `.mrpack`。 |
+| `/api/v1/instances/{id}/client-pack/reference/kit` | 下载同一清单的四文件 ZIP 套件，另需 `clientPackKit=true`。 |
+
+每次提交相同的 `application/json` 对象，例如 `{"versions":["Ab12Cd34","Ef56Gh78"]}`。限 1 至 512 个不重复、区分大小写的 Modrinth 公开版本编号，每个编号为 8 位 ASCII 字母或数字。请求体最多 8 KiB，受后台更低的请求上限约束。禁止查询参数、其他字段和压缩正文。旧玩家包仅供操作端提取编号，不上传原包、地址、文件名、摘要或必需性标记。
+
+仅当 Fabric、Forge 或 NeoForge 实例的 `mods` 顶层存在没有组件登记和原包记录的启用 JAR 时，后台才会按每批最多 40 个编号查询所选版本。后台只向 Modrinth 发送公开版本和项目编号，按本机文件大小、SHA-512 和 SHA-1 唯一匹配。多余的公开版本不会自动加入清单或补齐依赖。已登记文件和原包仍须通过原有核验，不会被候选替代。核对结果不写入实例、索引或持久缓存。
+
+整个检查与普通导出和分享共用并发限制，同一实例最多 1 项，后台总计最多 3 项，检查时限 45 秒。预览失败时检查 `ready:false`、`code` 和 `message`。手工文件未匹配为 `SOURCE`，命中多个文件或内容重复为 `DUPLICATE`，公开记录不完整为 `METADATA`。不返回部分清单。
+
+用户确认预览后，两种下载均须在 `If-Match` 中提交带双引号的 `versionId`（64 位小写十六进制）。缺少或格式错误返回 400。后台重新读取文件和公开资料，版本变化或核验未通过返回 409，详见 `error.details.code`。成功响应沿用对应 GET 的文件格式、校验头和缓存策略。
+
 #### 给一名朋友分享已核对的客户端包
 
 仅直接通过回环连接、用本机静态管理员凭据登录、具备不限实例的 read、operate 和 admin 权限时，`GET /api/v1/meta` 才返回顶层 `canManagePackShares: true`。字段缺省时继续使用普通导出。配对会话、临时看板、经代理转发或来自远端的请求均不能管理分享。

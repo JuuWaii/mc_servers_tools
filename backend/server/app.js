@@ -272,6 +272,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       if (kitChecker) meta.capabilities.clientPackKit = true;
+      if (services.instances?.get && config.dataDir) meta.capabilities.clientPackReference = true;
       if (services.processManager?.canPreviewMemory && canReadMemoryPreview(session) && !services.isClosing?.()) {
         meta.capabilities.memoryPreview = true;
       }
@@ -586,32 +587,59 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (parts[4] === 'client-pack') {
       requireScope(session, 'operate');
       requireInstanceAccess(session, instanceId);
-      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
-      const download = parts.length === 6 && parts[5] === 'download';
-      const kit = parts.length === 6 && parts[5] === 'kit';
-      if ((!download && !kit && parts.length !== 5) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
+      const reference = parts[5] === 'reference';
+      if (req.method !== (reference ? 'POST' : 'GET')) throw ERRORS.METHOD_NOT_ALLOWED();
+      const action = reference ? 6 : 5;
+      const download = parts.length === action + 1 && parts[action] === 'download';
+      const kit = parts.length === action + 1 && parts[action] === 'kit';
+      if ((!download && !kit && parts.length !== action) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
         throw ERRORS.NOT_FOUND('未知客户端包');
       }
-      if (kit) {
-        if (req.url !== '/api/v1/instances/' + instanceId + '/client-pack/kit' ||
-            req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
-          throw ERRORS.BAD_REQUEST('下载玩家安装包时请勿附加参数或请求正文。');
+      const originalSession = session.sessionId;
+      const authorizePack = () => {
+        const current = authenticate(req);
+        requireScope(current, 'read');
+        requireScope(current, 'operate');
+        requireInstanceAccess(current, instanceId);
+        if ((kit || reference) && current.sessionId !== originalSession) throw ERRORS.FORBIDDEN();
+      };
+      let referenceVersions;
+      if (reference) {
+        if (req.url !== '/' + parts.join('/') || req.headers['content-encoding'] !== undefined ||
+            req.headers.range !== undefined || req.headersDistinct['content-type']?.length !== 1 ||
+            req.headersDistinct.authorization?.length !== 1) {
+          throw ERRORS.BAD_REQUEST('请仅提交包含版本编号的 JSON 对象。');
         }
-        checkKitBuild(kitChecker);
+        if ((download || kit) && !/^"[a-f0-9]{64}"$/.test(req.headers['if-match'] ?? '')) {
+          throw ERRORS.BAD_REQUEST('请先核对清单，下载时需带上已确认的清单版本。');
+        }
+        const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 8192, 8192));
+        const { validReferenceVersions } = await import('../runtime/client-pack/modrinth.js');
+        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'versions') || !validReferenceVersions(body.versions)) {
+          throw ERRORS.BAD_REQUEST('请提交 1 至 512 个不重复的 Modrinth 版本编号，每个编号为 8 位英文字母或数字。');
+        }
+        referenceVersions = body.versions;
+      } else if (kit && (req.url !== '/api/v1/instances/' + instanceId + '/client-pack/kit' ||
+          req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0)) {
+        throw ERRORS.BAD_REQUEST('下载玩家安装包时请勿附加参数或请求正文。');
       }
+      if (kit) checkKitBuild(kitChecker);
+      const prepare = await loadClientPacks();
+      const buildKit = kit ? (await import('../runtime/client-pack/kit.js')).playerKit : null;
+      if (res.destroyed) return;
+      if (reference) authorizePack();
       const abort = new AbortController();
       const disconnect = () => abort.abort();
       res.once('close', disconnect);
-      const prepare = await loadClientPacks();
-      const buildKit = kit ? (await import('../runtime/client-pack/kit.js')).playerKit : null;
-      const { preview, archive } = await prepare(instanceId, abort.signal);
-      res.off('close', disconnect);
+      let result;
+      try {
+        result = await prepare(instanceId, abort.signal, referenceVersions);
+      } finally {
+        res.off('close', disconnect);
+      }
       if (res.destroyed) return;
-      const current = authenticate(req);
-      requireScope(current, 'read');
-      requireScope(current, 'operate');
-      requireInstanceAccess(current, instanceId);
-      if (kit && current.sessionId !== session.sessionId) throw ERRORS.FORBIDDEN();
+      authorizePack();
+      const { preview, archive } = result;
       if (!download && !kit) return sendJson(res, 200, preview, requestId);
       if (!preview.ready) throw ERRORS.CONFLICT(preview.message, { code: preview.code });
       const etag = '"' + preview.versionId + '"';

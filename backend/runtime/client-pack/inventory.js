@@ -145,13 +145,57 @@ function candidate(row, installed, actual) {
   return { ...source, installed, client: row.env?.client, server: row.env?.server, sha1: row.hashes.sha1, sha512: row.hashes.sha512, size: row.fileSize };
 }
 
-async function mods(root, index, checks, core) {
+async function record(checks, file, reference) {
+  // Missing is different from a corrupt index that happens to contain JSON null.
+  if (reference && !await checks.inspect(file)) return null;
+  const value = await checks.read(file, 8 * MiB, 'json');
+  if (reference) check(value && typeof value === 'object' && !Array.isArray(value), 'CHANGED');
+  return value;
+}
+
+const alias = rel => rel.normalize('NFKC').toLowerCase().replace(/\.disabled$/, '');
+
+// A renamed disabled component, an imported override or an altered index
+// must not turn into an untracked file through the reference-only path.
+function protectedMods(info) {
+  const reserved = new Set();
+  const installed = new Map();
+  if (info) {
+    check(['mrpack', 'zip', 'directory', 'desktop-directory'].includes(info.source?.kind), 'ORIGINAL');
+    check(Array.isArray(info.files) || (info.files === undefined && info.source.kind !== 'zip'), 'ORIGINAL');
+    for (const file of info.files ?? []) {
+      check(typeof file?.path === 'string', 'ORIGINAL');
+      if (!MOD.test(file.path.replace(/\.disabled$/i, ''))) continue;
+      reserved.add(alias(file.path));
+      if (!MOD.test(file.path)) continue;
+      check(!installed.has(file.path), 'DUPLICATE');
+      installed.set(file.path, file);
+    }
+  }
+  return { reserved, installed };
+}
+
+async function mods(root, index, checks, core, reference, info) {
   const modsDir = path.join(root, 'mods');
   const names = await checks.inspect(modsDir, true) ? await readdir(modsDir) : [];
   check(names.length <= 4096, 'LIMIT');
-  const state = await checks.read(path.join(root, '.mc-components/index.json'), 8 * MiB, 'json');
+  const dir = path.join(root, '.mc-components');
+  const indexed = reference && await checks.inspect(dir, true);
+  const state = reference && !indexed ? null : await checks.read(path.join(dir, 'index.json'), 8 * MiB, 'json');
+  const protectedPaths = reference ? protectedMods(info) : null;
+  if (indexed) {
+    check(state?.components && typeof state.components === 'object' && !Array.isArray(state.components), 'CHANGED');
+    check(Object.keys(state.components).length <= 4096, 'LIMIT');
+  }
   const managed = new Map();
   for (const entry of Object.values(state?.components ?? {})) {
+    if (reference) {
+      check(entry && typeof entry.path === 'string' && typeof entry.kind === 'string', 'CHANGED');
+      if (entry.kind === 'mod') {
+        check(typeof entry.enabled === 'boolean' && MOD.test(entry.path.replace(/\.disabled$/i, '')), 'CHANGED');
+      }
+      protectedPaths.reserved.add(alias(entry.path));
+    }
     if (entry.kind !== 'mod' || !entry.enabled) continue;
     check(MOD.test(entry.path) && !managed.has(entry.path), 'CHANGED');
     managed.set(entry.path, entry);
@@ -163,6 +207,7 @@ async function mods(root, index, checks, core) {
     const sides = ['unsupported', 'optional', 'required'];
     check(!row.env || sides.includes(row.env.server) && sides.includes(row.env.client), 'SIDE');
     originals.set(row.path, row);
+    protectedPaths?.reserved.add(alias(row.path));
   }
   const active = new Set();
   const candidates = [];
@@ -177,10 +222,20 @@ async function mods(root, index, checks, core) {
     active.add(rel);
     const entry = managed.get(rel);
     const original = originals.get(rel);
-    check(entry?.source === 'modrinth' || (!entry && original), 'SOURCE');
+    const manual = !entry && !original;
+    if (manual) {
+      check(reference, 'SOURCE');
+      check(!protectedPaths.reserved.has(alias(rel)), 'CHANGED');
+    } else if (entry) check(entry.source === 'modrinth', 'SOURCE');
     const actual = await checks.read(path.join(modsDir, name), 512 * MiB, 'mod');
     check(actual, 'CHANGED');
-    if (entry) {
+    const installed = protectedPaths?.installed.get(rel);
+    if (installed) check(installed.size === actual.size && installed.sha256 === actual.sha256, 'CHANGED');
+    if (manual) {
+      // Only hashes and size stay in this local inventory. A filename is
+      // obtained from public metadata only after a unique match.
+      candidates.push({ reference: true, installed: true, size: actual.size, sha1: actual.sha1, sha512: actual.sha512 });
+    } else if (entry) {
       check(!original, 'DUPLICATE');
       check(entry.sha256 === actual.sha256 && entry.size === actual.size, 'CHANGED');
       const item = candidate({ downloads: [entry.artifact?.url], hashes: actual, fileSize: actual.size }, true, actual);
@@ -192,11 +247,13 @@ async function mods(root, index, checks, core) {
     }
     if (core === 'fabric') {
       const descriptor = await inspectJar(path.join(modsDir, name));
+      if (reference) await checks.inspect(path.join(modsDir, name));
       check(descriptor.format === 'fabric' && ['server', '*'].includes(descriptor.environment), 'SIDE');
       candidates.at(-1).serverOnly = descriptor.environment === 'server';
     }
   }
   for (const rel of managed.keys()) check(active.has(rel), 'CHANGED');
+  if (reference) for (const rel of protectedPaths.installed.keys()) check(active.has(rel), 'CHANGED');
   for (const [rel, row] of originals) {
     if (active.has(rel)) continue;
     check(['optional', 'unsupported'].includes(row.env?.server), 'CHANGED');
@@ -206,14 +263,14 @@ async function mods(root, index, checks, core) {
   return candidates;
 }
 
-export async function inventory({ services, dataDir, instanceId, signal }) {
+export async function inventory({ services, dataDir, instanceId, signal, referenceVersions }) {
   const checks = fileChecks(signal);
   const current = () => {
     const instance = services.instances.get(instanceId);
     check(instance && instance.id === instanceId && !instance.deletedAtMs && instance.state !== 'installing', 'CHANGED');
     const receipt = services.coreReceipts?.getActive(instanceId);
-    const { core, mcVersion, loader, loaderVersion, rootDir } = instance;
-    return { core, mcVersion, loader, loaderVersion, rootDir, receipt };
+    const { core, mcVersion, loader, loaderVersion, rootDir, createdAtMs } = instance;
+    return { core, mcVersion, loader, loaderVersion, rootDir, receipt, createdAtMs };
   };
   const instance = current();
   const { receipt, core, mcVersion } = instance;
@@ -230,10 +287,11 @@ export async function inventory({ services, dataDir, instanceId, signal }) {
   } else {
     const loader = loaderFor(instance, receipt);
     dependencies[loader.key] = loader.version;
-    const info = await checks.read(path.join(root, '.mc-import.json'), 8 * MiB, 'json');
+    const reference = referenceVersions !== undefined;
+    const info = await record(checks, path.join(root, '.mc-import.json'), reference);
     imported = info?.source?.kind === 'mrpack';
     const index = imported ? await originalIndex(canonical, info, checks, dependencies) : null;
-    candidates = await mods(root, index, checks, core);
+    candidates = await mods(root, index, checks, core, reference, info);
   }
   return {
     dependencies, core, imported, configuredOnly: !receipt, candidates,

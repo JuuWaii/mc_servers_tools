@@ -26,11 +26,13 @@ const issues = {
 export async function buildClientPack(options) {
   const state = await inventory(options);
   const { core, dependencies, candidates, imported, configuredOnly } = state;
-  const { files, mods, excluded, exclusions } = await matchFiles(candidates, dependencies.minecraft, core, options.signal, options.lookup);
+  const { files, mods, excluded, exclusions } = await matchFiles(candidates, dependencies.minecraft, core,
+    options.signal, options.lookup, options.referenceVersions);
   const { versionId, archive } = clientArchive(dependencies, files);
   await state.recheck();
   return {
     preview: { ready: true, dependencies, versionId, configuredOnly, imported, mods, excluded, exclusions,
+      ...(options.referenceVersions !== undefined && { referenceMatches: candidates.filter(item => item.reference).length }),
       downloadBytes: files.reduce((sum, file) => sum + file.fileSize, 0) },
     archive,
   };
@@ -38,18 +40,21 @@ export async function buildClientPack(options) {
 
 export function createClientPacks({ services, dataDir, lookup }) {
   const active = new Set();
-  return async (instanceId, disconnected) => {
+  return async (instanceId, disconnected, referenceVersions) => {
     if (active.has(instanceId) || active.size >= 3) return { preview: { ready: false, code: 'BUSY', message: issues.BUSY } };
     active.add(instanceId);
     const signal = AbortSignal.any([disconnected, AbortSignal.timeout(45_000)]);
     try {
-      return await buildClientPack({ instanceId, services, dataDir, signal, lookup });
+      return await buildClientPack({ instanceId, services, dataDir, signal, lookup, referenceVersions });
     } catch (error) {
       const code = signal.aborted ? 'NETWORK' : error instanceof PackIssue && Object.hasOwn(issues, error.message)
         ? error.message : 'UNVERIFIED';
-      const context = error instanceof PackIssue && code === error.message && error.publicTitle
-        ? '「' + error.publicTitle + '」' + (error.explanation ?? '') : '';
-      return { preview: { ready: false, code, message: context + issues[code] } };
+      let message = issues[code];
+      if (error instanceof PackIssue && code === error.message) {
+        if (error.publicTitle) message = '「' + error.publicTitle + '」' + (error.explanation ?? '') + message;
+        else if (error.explanation) message = error.explanation;
+      }
+      return { preview: { ready: false, code, message } };
     } finally {
       active.delete(instanceId);
     }
