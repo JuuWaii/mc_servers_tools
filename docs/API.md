@@ -258,6 +258,15 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
 | GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
 
+#### 安装新的前置项目
+
+用户点「查看前置」后，从原组件计划的 `dependencies.missing` 选择一条 `type: "required"`、`installed: false` 且项目 ID 有效的记录。只对明确的 Modrinth 项目发起请求。需要 `operate` 权限和对应实例的访问权。
+
+1. `POST /api/v1/instances/{id}/components/plan`，传 `{source:"modrinth", kind, projectIdOrSlug, newProjectOnly:true}`。仅支持 `mod` 或 `plugin`，项目 ID 必须是 8 位字母或数字。有固定版本要求时另传 `versionId`。未指定版本时按官方发布时间选取兼容的公开正式版。拒绝额外字段。
+2. 检查 `plan.newProjectOnly === true`。未返回标记时请更新后台。检查项目、种类、版本、文件与 SHA-512。只有 `installable` 为真且用户单独确认后才可提交。
+3. 停服后 `POST /api/v1/instances/{id}/components`，传上一步的项目、种类、来源和标记，补齐确切的 `versionId`、`expectedSha512` 和 `confirm:true`，同时发送本次提交独有的 `Idempotency-Key`。任务受理和文件校验沿用组件安装流程。在下载前和写入前核对项目记录，包括停用项和可识别的导入项。同项目已存在时拒绝替换。
+4. 等待任务成功，再按原计划的项目及版本查询，复核 SHA-512。回到升级流程时仍需验证当前文件的 SHA-256。未确认的父项目、兄弟项目和可选依赖均不会自动安装。
+
 #### 检查已安装组件更新
 
 仅当 `GET /api/v1/meta` 返回 `capabilities.componentUpdates === true` 时显示检查入口。用户点击后提交 `{"componentIds":["modrinth:Ab123CdE"]}`，一次 1 到 16 个不同的已装组件 ID。打开页面、列出组件和后台轮询均不会触发检查。检查不会创建安装任务、执行 JAR 或更改实例。
