@@ -8,7 +8,7 @@ export interface PackProgress {
   verifiedBytes: number;
   receivedBytes: number;
   totalBytes: number | null;
-  /** Concurrent files reported for this import, independent of range connections. */
+  /** Concurrent files reported for this group, independent of range connections. */
   parallelFiles?: number;
   reusedFiles?: number;
   reusedBytes?: number;
@@ -38,7 +38,11 @@ export interface Transfer {
   bytes: number;
   total: number | null;
   queuePosition?: number;
+  /** Optional samples, ordered by offset. Not resumable handles or URLs. */
+  segments?: { size: number; bytes: number; active: boolean }[];
   pack?: PackProgress;
+  libraries?: PackProgress;
+  libraryRate?: Transfer["packRate"];
   packRate?: { speed: number; eta: number | null; meter: "starting" | "active" | "stalled" };
   files: { completed: number; total: number } | null;
   attempt: number;

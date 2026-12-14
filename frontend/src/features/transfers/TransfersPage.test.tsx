@@ -487,6 +487,47 @@ it("distinguishes identical imports by their task suffix, never by a private pat
   expect(screen.queryByText(/private|019e4a06/)).toBeNull();
 });
 
+it("distinguishes loader dependencies from the installer, a split JAR and a modpack", async () => {
+  const job = transfer({ kind: "core.installer.install", phase: "loader-libraries", label: "[2 of 30] lib.jar",
+    libraries: { completed: 8, total: 30, verifiedBytes: MiB * 4, receivedBytes: MiB * 7, totalBytes: MiB * 14,
+      parallelFiles: 2, reusedFiles: 3, reusedBytes: MiB * 3 },
+    libraryRate: { speed: 4 * MiB, meter: "active", eta: 2 } });
+  const api = client([job, transfer({ id: "other" })]);
+  show(api);
+  const row = within((await screen.findByText(job.label!)).closest("article")!);
+  expect(row.getByText("并行下载 2 个依赖")).toBeVisible();
+  expect(row.getByText("已核对依赖 8 / 30")).toBeVisible();
+  expect(row.getByText("依赖进度 7.0 MiB / 14.0 MiB · 50%")).toBeVisible();
+  expect(row.getByText(/其中复用 3 个依赖/)).toBeVisible();
+  expect(row.getByText("依赖 4.0 MiB/s")).toBeVisible();
+  expect(row.getByText("依赖约剩 2 秒")).toBeVisible();
+  expect(row.getByRole("progressbar", { name: "加载器依赖总进度" })).toHaveAttribute("value", String(MiB * 7));
+  expect(row.getByRole("progressbar", { name: "当前文件进度" })).toHaveAttribute("value", String(MiB * 2));
+  expect(row.queryByText(/Mojang|整包/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("5.0 MiB/s");
+  api.getTransfers.mockResolvedValue(response([{ ...job, libraryRate: undefined, libraries: undefined }]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(row.getByText("正在下载加载器依赖")).toBeVisible();
+  expect(row.queryByText(/并行下载/)).toBeNull();
+  expect(row.getAllByRole("progressbar")).toHaveLength(1);
+});
+
+it("does not double count range connections or treat multiple files as slices", async () => {
+  const api = client([transfer({ segments: [
+    { size: 4 * MiB, bytes: 2 * MiB, active: true },
+    { size: 4 * MiB, bytes: 0, active: true },
+  ] })]);
+  show(api);
+  const row = within(await screen.findByRole("article"));
+  expect(row.getByText(/分段详情/)).toBeVisible();
+  expect(row.queryByText(/并行下载/)).toBeNull();
+  expect(screen.getByLabelText("可见任务合计速度")).toHaveTextContent("1.0 MiB/s");
+  expect(row.getByRole("progressbar")).toHaveAttribute("value", String(MiB * 2));
+  api.getTransfers.mockResolvedValue(response([transfer({ state: "succeeded", bytes: 8 * MiB })]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(screen.queryByText(/分段详情/)).toBeNull();
+});
+
 it("shows a single pack-wide estimate across files without adding the file speed twice", async () => {
   const packRate = { speed: MiB * 2, eta: 15, meter: "active" as const };
   const job = transfer({ kind: "import.commit", pack, packRate });

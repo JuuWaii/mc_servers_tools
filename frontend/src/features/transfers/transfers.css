@@ -152,7 +152,7 @@
 .transfer-row[data-state="paused"] .transfer-line strong,
 .transfer-row[data-state="retrying"] .transfer-line strong { color: var(--color-warning); }
 .transfer-name time { color: var(--color-text-muted); }
-.transfer-meter progress {
+.transfer-meter progress:where(:not(.sr-only)) {
   width: 100%;
   min-width: 0;
   height: 8px;
