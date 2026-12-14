@@ -19,7 +19,7 @@ test('the release links, application version and package locks agree', () => {
   const urls = read('README.md').match(/https:\/\/github\.com\/JuuWaii\/mc_servers_tools\/releases\/download\/[^\s)"]+/g) ?? [];
   const base = 'https://github.com/JuuWaii/mc_servers_tools/releases/download/v' + VERSION + '/';
   const expected = ['arm64', 'x86_64'].map(arch => base + 'BlockIsle-' + VERSION + '-macos-' + arch + '.dmg');
-  assert.deepEqual([...new Set(urls)].sort(), [...expected, base + 'SHA256SUMS'].sort());
+  assert.deepEqual([...new Set(urls)].sort(), [...expected, base + 'BlockIsle-Mods.html', base + 'SHA256SUMS'].sort());
 });
 
 test('local navigation and screenshots in the guides exist in a fresh checkout', () => {

@@ -127,6 +127,12 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 - `fabric-download-timeout` 只用于本轮 Fabric 主线程启动失败，要求原版服务端下载调用链与超时线索同时出现。维护入口仍需 `repairRevision` 和人工确认。不可因诊断放宽启动、停服维护或文件检查。
 - 后端用 `node --test backend/tests/fabric-server.test.js backend/tests/exit-diagnosis.test.js`，前端在 `frontend` 下运行 `npm run test -- FabricServer FabricLaunch ExitAdvice`。接口和限制见 [API](docs/API.md#fabric-原版服务端预下载)。
 
+## 玩家下载工具
+
+- [玩家下载页](frontend/src/features/player-download/DownloadPage.tsx)由 `frontend/src/player-download.tsx` 单独启动。构建脚本的 `--mods` 模式输出 `frontend/dist/BlockIsle-Mods.html`。不要把它打进四文件玩家套件，也不要给离线核对页增加网络权限。
+- `/app/BlockIsle-Mods.html` 在独立的沙箱中运行，脚本和样式由内容哈希固定。文件版本也要能从本地打开。先在浏览器校验清单，用户明确选择下载后才访问 Modrinth CDN，省略凭据，拒绝重定向。下载器不调用控制台 API，不保存文件夹权限。
+- [下载逻辑](frontend/src/features/player-download/engine.ts)最多并发两份，单批 128 MiB，流式限长。SHA-512 通过的文件才能参与打包。测试覆盖取消、重试、部分保存、清单变化、批次边界和请求策略。发布时从已核验的 DMG 提取独立 HTML，核对两种架构内容一致，发行说明列出 HTML 的 SHA-256。旧版更新器读取的 `SHA256SUMS` 保持两行 DMG 校验值。
+
 ## 玩家套件和迁移就绪
 
 - 玩家套件由 `backend/runtime/client-pack/kit.js` 写入四个固定条目。只打包本次验证过的 `.mrpack` 和静态离线页，使用 `backend/server/kit-checker.js` 检查静态文件。领取码、原始客户端包和套件是三个不同的请求。保留下载前后的权限复核。
