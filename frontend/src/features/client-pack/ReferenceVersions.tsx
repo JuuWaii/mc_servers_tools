@@ -93,13 +93,13 @@ export function ReferenceVersions({ busy, onReview }: Props) {
       </> : <span>也可拖入方屿导出的 .mrpack 或玩家套件 ZIP</span>}
     </div>
     {issue && <p role="alert">{issue}</p>}
-    <label>
-      <span>Modrinth 版本编号或版本链接</span>
-      <textarea className="field__input" rows={2} value={manual} disabled={disabled} spellCheck={false}
+    <div className="pack-reference__editor">
+      <label htmlFor={id + "-versions"}>Modrinth 版本编号或版本链接</label>
+      <textarea id={id + "-versions"} className="field__input" rows={2} value={manual} disabled={disabled} spellCheck={false}
         autoComplete="off" autoCapitalize="off" placeholder="每行一个，注意区分版本编号和项目编号"
         aria-describedby={invalid ? id + "-invalid" : undefined}
         aria-invalid={!!invalid} onChange={e => { setManual(e.currentTarget.value); setIssue(""); }} />
-    </label>
+    </div>
     {invalid && <p role="alert" id={id + "-invalid"}>{invalid}</p>}
     {!invalid && !!versions.length && <details>
       <summary>查看将用于核对的 {versions.length} 个版本编号</summary>

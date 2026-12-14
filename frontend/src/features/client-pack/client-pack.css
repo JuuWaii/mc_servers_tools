@@ -115,7 +115,7 @@
 }
 .pack-reference[data-drop-active] { outline: var(--focus-ring); background: var(--color-accent-subtle); }
 .pack-reference strong { color: var(--pack-sea); }
-.pack-reference label { display: grid; gap: 6px; font-size: var(--text-sm); font-weight: 500; }
+.pack-reference__editor { display: grid; gap: 6px; font-size: var(--text-sm); font-weight: 500; }
 .pack-reference textarea { width: 100%; min-height: 68px; resize: vertical; font: 14px/1.5 var(--font-mono); }
 .pack-reference .client-pack__buttons span { font-size: 13px; color: var(--color-text-secondary); }
 .pack-reference > details { min-width: 0; font-size: 14px; }
