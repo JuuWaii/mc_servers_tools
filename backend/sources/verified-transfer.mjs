@@ -1,4 +1,5 @@
 import { transferFor } from './transfer-center.mjs';
+import { ERRORS } from '../core/errors.js';
 import { downloadRanges, rangeKey } from './range-transfer.mjs';
 import { randomUUID } from 'node:crypto';
 import { lstat, rm } from 'node:fs/promises';
@@ -13,6 +14,7 @@ export { DownloadBudget, isTransientDownload };
 // the caller. Never resume from a path or byte count supplied by an exception.
 export async function downloadWithRetries(url, options) {
   const task = transferFor(options.signal);
+  if (!task && options.resumeSlot) throw new SourcePolicyError('PARTIAL_INVALID', '原断点已失效。');
   if (!task) return singleStream(url, options);
   const key = options.adaptive && options.retries === undefined &&
     (!options.downloadImpl || options.downloadImpl === downloadVerified)
@@ -44,9 +46,12 @@ export async function downloadWithRetries(url, options) {
       };
       if (active.reservation) return downloadRanges(url, request, active);
       return singleStream(url, request, active);
-    });
+    }, options.resumeSlot);
   } catch (error) {
     throwIfSourceAborted(options.signal);
+    if (options.resumeSlot?.checkResume && ['CONFLICT', 'PARTIAL_INVALID', 'ENOENT', 'ELOOP'].includes(error.code)) {
+      throw ERRORS.CONFLICT('排队期间原断点已失效，请刷新下载中心后重新核对。');
+    }
     throw safeFailure(error);
   }
 }

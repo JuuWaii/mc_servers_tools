@@ -3,11 +3,13 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ApiError } from '../core/errors.js';
+import { CORE_LIBRARY_OPERATION } from '../runtime/operations.js';
 import { artifactPath } from './cache.mjs';
 import { allowedHostsFor, SOURCE_CATALOG } from './catalog.mjs';
 import { downloadArtifact } from './download.mjs';
 import { fetchJson, fetchText } from './http.mjs';
 import { PROVIDERS } from './index.mjs';
+import { runOperation } from './operations.mjs';
 
 const SOURCES = new Set(['mojang', 'paper', 'purpur', 'folia', 'forge', 'neoforge']);
 const GAME_VERSION = /^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/;
@@ -167,9 +169,13 @@ export async function downloadCoreArtifact(options) {
 }
 
 export async function saveCoreLibraryDownload(plan, options) {
-  const downloaded = await downloadCoreArtifact({ ...options, artifact: plan.artifact, beforeStore: options.beginCommit });
-  if (downloaded.cacheHit) options.beginCommit();
   const { key, source, gameVersion, build } = plan;
+  const downloaded = await downloadCoreArtifact({ ...options, artifact: plan.artifact, beforeStore: options.beginCommit,
+    librarySelection: { source, gameVersion, build } });
+  if (downloaded.cacheHit) {
+    options.resumeSlot?.checkResume();
+    options.beginCommit();
+  }
   const record = { key, source, gameVersion, build, fileName: plan.artifact.fileName,
     sha256: downloaded.sha256, size: downloaded.size, downloadedAtMs: Date.now() };
   const dest = indexPath(options.cacheRoot, key);
@@ -211,4 +217,46 @@ export async function verifyCoreLibraryEntry(cacheRoot, key, signal) {
     await verifyBlob(cacheRoot, record.sha256, record.size, {}, signal);
     return { key, sha256: record.sha256, verified: true };
   } catch { throw error('CORE_LIBRARY_VERIFY_FAILED', '缓存文件缺失或校验失败。'); }
+}
+
+/** Both library entry points use the same admission, verification and commit
+ * path. A direct resume has already re-resolved the official plan immediately
+ * before admission. It must never resolve a different target in the queue. */
+export function startCoreLibrary(body, { services, dataDir, actor, resume = null }) {
+  if (body?.confirm !== true || typeof body.expectedKey !== 'string' || !SHA256.test(body.expectedKey)) {
+    throw error('CORE_LIBRARY_CONFIRM_REQUIRED', '请核对具体构建及官方校验值。', 400);
+  }
+  if (services.operations.activeLibraryOperation(CORE_LIBRARY_OPERATION)) {
+    throw error('CORE_LIBRARY_BUSY', '已有核心下载任务。');
+  }
+  return runOperation({ services, kind: CORE_LIBRARY_OPERATION, run: async ({ signal, progress, beginCommit }) => {
+    try {
+      progress({ phase: 'resolve', done: 0, total: 0 });
+      const plan = resume?.plan ?? await coreLibraryPlan(body, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+      if (plan.key !== body.expectedKey) throw error('CORE_LIBRARY_PLAN_CHANGED', '官方构建信息已变化，请重新核对。', 412);
+      resume?.slot.checkResume();
+      progress({ phase: 'download', done: 0, total: plan.artifact.size ?? 0 });
+      let reported = 0;
+      let lastReport = 0;
+      const record = await saveCoreLibraryDownload(plan, {
+        cacheRoot: join(dataDir, 'cache', 'artifacts'), downloadsRoot: join(dataDir, 'cache', 'downloads'),
+        signal, beginCommit, resumeSlot: resume?.slot,
+        onProgress: (bytes, total, attempt) => {
+          if (bytes - reported >= 1024 * 1024 || bytes === total || bytes < reported || Date.now() - lastReport >= 2000) {
+            lastReport = Date.now();
+            progress({ phase: 'download', done: bytes, bytes, total: total ?? plan.artifact.size ?? 0, attempt });
+            reported = bytes;
+          }
+        },
+      });
+      services.audit?.append({ actor, action: 'core.library.download', detail: record });
+      return { sha256: record.sha256 };
+    } catch (cause) {
+      if (signal.aborted || cause instanceof ApiError) throw cause;
+      if (['HASH_MISMATCH', 'SIZE_MISMATCH'].includes(cause.code)) {
+        throw error('CORE_LIBRARY_CHECKSUM_FAILED', '下载文件未通过官方大小或校验值检查。', 502);
+      }
+      throw error('CORE_LIBRARY_DOWNLOAD_FAILED', '无法写入可信核心缓存，请检查连接和磁盘空间后重试。', 502);
+    }
+  } });
 }

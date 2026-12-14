@@ -7,6 +7,10 @@ import { SOURCE_CATALOG, allowedHostsFor } from "./catalog.mjs";
 import { downloadVerified, throwIfSourceAborted } from "./http.mjs";
 import { storeArtifact } from "./cache.mjs";
 
+export function artifactHashes(artifact) {
+  return { ...(artifact.sha256 && { sha256: artifact.sha256 }), ...artifact.hashes };
+}
+
 /**
  * Download one resolved artifact and store it in the immutable content cache.
  * - upstream hashes (sha1/sha256/md5) are always verified when present;
@@ -21,6 +25,8 @@ export async function downloadArtifact({
   signal = undefined,
   onProgress = undefined,
   beforeStore = undefined,
+  librarySelection,
+  resumeSlot,
   requestImpl = undefined,
   resolver = undefined,
   timeoutMs,
@@ -49,7 +55,8 @@ export async function downloadArtifact({
   try {
     const result = await downloadWithRetries(artifact.url, {
       dest: tmpDest, allowedHosts: hosts,
-      hashes: { ...(artifact.sha256 && { sha256: artifact.sha256 }), ...artifact.hashes },
+      hashes: artifactHashes(artifact),
+      librarySelection, resumeSlot,
       size: artifact.size ?? undefined,
       signal, onProgress, requestImpl, resolver, maxBytes,
       timeoutMs, idleTimeoutMs,

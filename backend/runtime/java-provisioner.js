@@ -223,7 +223,7 @@ export class JavaProvisioner {
     }
   }
 
-  startLibrary(input, { actor = 'local-shell', requestId = null } = {}) {
+  startLibrary(input, { actor = 'local-shell', requestId = null, resume = null } = {}) {
     if (!input || Object.keys(input).sort().join(',') !== 'architecture,confirm,expectedSha256,major' ||
         input.confirm !== true || !SHA256.test(input.expectedSha256 ?? '') ||
         !LIBRARY_MAJORS.includes(input.major) || !Object.hasOwn(ARCHITECTURES, input.architecture)) {
@@ -238,13 +238,14 @@ export class JavaProvisioner {
       try {
         const metadataSignal = AbortSignal.any([signal, AbortSignal.timeout(METADATA_TIMEOUT_MS)]);
         progress({ phase: 'discover' });
-        const asset = await this.libraryPlan(input, metadataSignal);
+        const asset = resume?.plan ?? await this.libraryPlan(input, metadataSignal);
         if (asset.sha256 !== input.expectedSha256) throw provisionError('JAVA_LIBRARY_PLAN_CHANGED', '发行包校验值已变化，请重新核对。', 412);
         const plan = { requiredMajor: input.major, architecture: input.architecture };
+        resume?.slot.checkResume();
         let runtime = this.findInstalled(asset, plan);
         if (!runtime) {
           let archivePath;
-          ({ staging, archivePath } = await this.downloadAsset(asset, signal, progress));
+          ({ staging, archivePath } = await this.downloadAsset(asset, signal, progress, resume?.slot));
           try {
             runtime = await this.installer.install({
               archivePath, sha256: asset.sha256, expectedMajor: plan.requiredMajor,
@@ -272,7 +273,7 @@ export class JavaProvisioner {
     return op;
   }
 
-  async downloadAsset(asset, signal, progress) {
+  async downloadAsset(asset, signal, progress, resumeSlot) {
     for (const dir of [this.installer.root, path.dirname(this.downloadRoot), this.downloadRoot]) {
       await mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       if (!(await lstat(dir)).isDirectory()) throw ERRORS.PATH_ESCAPE();
@@ -298,6 +299,7 @@ export class JavaProvisioner {
         dest: archivePath, allowedHosts: ASSET_HOSTS, hashes: { sha256: asset.sha256 },
         size: asset.size, maxBytes: MAX_PACKAGE_BYTES, idleTimeoutMs: this.idleTimeoutMs,
         mode: 0o600, signal, adaptive: true, onProgress: report, displayName: 'Temurin ' + asset.version,
+        librarySelection: { major: asset.major, architecture: asset.architecture, version: asset.version }, resumeSlot,
       });
       return { staging, archivePath };
     } catch (error) {
