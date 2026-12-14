@@ -258,6 +258,14 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | POST | `/api/v1/sources/marketplace/pack-import` | 不限实例范围的 admin + operate | 校验已审查的官方 Modrinth 版本和 SHA-512，原子导入为新停服实例。按已验证清单保留 Minecraft 和加载器版本，并预配唯一回环端口。暂存阶段规范化 `server.properties` 的网络项，保留游戏设置，导入记录保存源配置与生效配置摘要。Java、核心、EULA 和启动分别确认。 |
 | GET | `/api/v1/sources/marketplace/install-attempts/{key}` | 原提交会话的 operate + 当前目标授权 | 以安装尝试键查询同一任务。整合包还要求不限定实例范围的 admin。 |
 
+#### 查询模组或插件版本
+
+用 `GET /api/v1/sources/marketplace` 查询 Modrinth 时，传入 `kind=mod` 或 `kind=plugin`、`instanceId`、`q` 和 `verifyRelease=1`。后台使用该实例的具体加载器和游戏版本，复用兼容性检查取回的版本信息。
+
+- 每个结果的 `compatibleVersions` 最多返回 32 项。每项含版本 ID `id`、作者版本号 `version`、发布渠道 `channel`、发布时间 `publishedAt`、字节数 `size` 和文件摘要 `sha512`。
+- 正式版优先，同组按发布时间降序。首选版本的 ID 为 `compatibleVersionId`。若 `versionsTruncated` 为真，还有更靠后的版本。旧后台可能只提供首选 ID。
+- 用户选择版本后，请将相应项目、种类和 `versionId` 传到组件计划接口。核对计划里的项目、版本、发布渠道、文件大小和摘要。修改选择后，丢弃此前的确认和晚到的响应。安装时仍须提交确切版本和 `expectedSha512`。
+
 #### 安装新的前置项目
 
 用户点「查看前置」后，从原组件计划的 `dependencies.missing` 选择一条 `type: "required"`、`installed: false` 且项目 ID 有效的记录。只对明确的 Modrinth 项目发起请求。需要 `operate` 权限和对应实例的访问权。
