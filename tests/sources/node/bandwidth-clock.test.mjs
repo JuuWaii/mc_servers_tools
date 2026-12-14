@@ -103,3 +103,114 @@ test('partial group distribution survives cancellation, a switch to 1 KiB/s and 
   assert.equal(await last, block);
   assert.ok(controllers.every(({ signal }) => !getEventListeners(signal, 'abort').length));
 });
+
+// One read per stream, then one write per grant as in fileBody(). Timer
+// callbacks run before same-tick write completions. No stalls or sleep on
+// the host machine, and no new take() until the preceding write finishes.
+async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = () => 1 }) {
+  const { limiter, advance, clock } = setup(t);
+  const cap = 4096;
+  const target = cap * KiB / 1000;
+  limiter.setLimit(cap);
+  const files = [{}, {}];
+  const lanes = width.flatMap((count, index) => Array.from({ length: count }, () => ({
+    file: files[index], sizes: sizes[index] ?? sizes[0], chunk: 0, remaining: 0, written: 0,
+  })));
+  const controller = new AbortController();
+  let last = 0, burst = 0, peak = 0, granted = 0;
+  let unexpectedError;
+  function request(lane) {
+    if (!lane.remaining) lane.remaining = lane.sizes[lane.chunk++ % lane.sizes.length] * KiB;
+    const count = limiter.take(lane.file, lane.remaining, controller.signal);
+    function receive(n) {
+      burst = Math.max(0, burst - (clock() - last) * target) + n;
+      peak = Math.max(peak, burst);
+      last = clock();
+      granted += n;
+      lane.remaining -= n;
+      lane.busy = n;
+      lane.due = clock() + write;
+    }
+    if (typeof count === 'number') receive(count);
+    else count.then(receive, error => {
+      if (error !== controller.signal.reason) unexpectedError = error;
+    });
+  }
+  lanes.forEach(request);
+  while (clock() < 3000) {
+    advance(Math.min(3000 - clock(), step(clock())));
+    await Promise.resolve();
+    for (const lane of lanes) {
+      if (lane.due <= clock()) {
+        lane.written += lane.busy;
+        lane.due = undefined;
+        request(lane);
+      }
+    }
+  }
+  controller.abort();
+  await Promise.resolve();
+  assert.equal(unexpectedError, undefined);
+  for (const file of files) limiter.release(file);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.ok(peak <= Math.ceil(75 * target));
+  assert.ok(granted <= target * clock());
+  const rates = files.map(file => lanes.reduce((n, lane) => n + (lane.file === file ? lane.written : 0), 0) / 3 / KiB);
+  const total = rates[0] + rates[1];
+  t.diagnostic(JSON.stringify({ cap, totalKiBps: Math.round(total), files: rates.map(Math.round),
+    grantedKiBps: Math.round(granted / 3 / KiB), peakMs: +(peak / target).toFixed(2) }));
+  assert.ok(total <= cap);
+  assert.ok(rates.every(n => n > total * 0.4 && n < total * 0.6));
+  return total;
+}
+
+// Advance over 60 ms at each 120 ms boundary. Several scheduling windows
+// are late, but the two writers could consume far more than the shared cap.
+const jitter = now => now % 120 === 119 ? 61 : 1;
+const mixed = [[64, 37, 27, 64, 64, 16, 16, 32], [64, 64, 48, 16, 64, 4, 60, 64]];
+for (const [name, options] of [
+  ['4+1 full blocks with periodic stalls', { step: jitter }],
+  ['4+1 uneven blocks with periodic stalls', { step: jitter, sizes: mixed }],
+  ['4+1 late single writer', { step: () => 24 }],
+  ['4+1 sustained slow writes', { write: 30 }],
+  ['two single-stream pack files', { step: jitter, width: [1, 1] }],
+]) {
+  test(name + ' share 4 MiB/s without combining bursts', async t => {
+    assert.ok(await simulate(t, options) > 4096 * 0.9);
+  });
+}
+
+test('a writer that goes idle cannot retain a missing file share indefinitely', async t => {
+  const { limiter, advance } = setup(t);
+  limiter.setLimit(4096);
+  const { signal } = new AbortController();
+  const active = {}, idle = {};
+  const first = limiter.take(active, block, signal);
+  const pending = limiter.take(active, 8 * block, signal);
+  const other = limiter.take(idle, block, signal);
+  advance(32);
+  assert.deepEqual(await Promise.all([first, other]), [block, block]);
+  advance(32);
+  const next = await pending;
+  const last = limiter.take(active, 8 * block, signal);
+  advance(32);
+  assert.ok(await last >= 2 * block);
+  assert.ok(next >= block);
+});
+
+test('releasing a completed pack file immediately returns its share to the waiting transfer', async t => {
+  const { limiter, advance } = setup(t);
+  limiter.setLimit(4096);
+  const { signal } = new AbortController();
+  const active = {}, finished = {};
+  const first = limiter.take(active, block, signal);
+  const backlog = limiter.take(active, 8 * block, signal);
+  const last = limiter.take(finished, block, signal);
+  advance(32);
+  assert.deepEqual(await Promise.all([first, last]), [block, block]);
+  limiter.release(finished);
+  advance(32);
+  assert.ok(await backlog >= 2 * block);
+  limiter.release(active);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+});

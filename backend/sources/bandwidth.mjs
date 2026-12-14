@@ -2,6 +2,7 @@
 // each file its own share before scheduling the connections of that file.
 // No bytes or stream chunks are copied into this queue.
 const WINDOW_MS = 50;
+const MIN_WINDOW_MS = 10;
 const MAX_BURST_MS = WINDOW_MS * 1.5;
 const BLOCK = 64 * 1024;
 export const validLimit = value => Number.isSafeInteger(value) && value >= 0 && value <= 1024 * 1024;
@@ -9,7 +10,9 @@ export const validLimit = value => Number.isSafeInteger(value) && value >= 0 && 
 export class Bandwidth {
   #pending = new Map();
   #credit = new Map();
+  #writing;
   #timer;
+  #due;
   #last = performance.now();
   #refilled = this.#last;
   #tokens = 0;
@@ -24,13 +27,14 @@ export class Bandwidth {
     if (this.#limit === value) return;
     this.#limit = value;
     this.#credit.clear();
+    this.#writing = undefined;
     this.#tokens = 0;
     this.#last = this.#refilled = performance.now();
     // When a window can fund a full block for each of the two active
     // files, stagger their lanes instead of chopping every TCP chunk.
     const pairMs = 2 * BLOCK * 1000 / (value * 1024);
     this.#whole = pairMs <= WINDOW_MS;
-    this.#window = this.#whole ? Math.max(10, pairMs) : WINDOW_MS;
+    this.#window = this.#whole ? Math.max(MIN_WINDOW_MS, pairMs) : WINDOW_MS;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     if (!value) this.#distribute();
@@ -38,11 +42,27 @@ export class Bandwidth {
   }
 
   #schedule() {
-    if (!this.#pending.size || this.#timer) return;
+    if (!this.#pending.size) return;
+    const pair = this.#whole && this.#pending.size === 2;
+    if (this.#timer && !pair) return;
+    let interval = this.#window;
+    if (pair) {
+      // A late turn can leave both files just short of their next block.
+      // Waiting another full window risks hitting the bucket ceiling. Count
+      // only credit both files still hold, never a fast lane's surplus alone.
+      let common = BLOCK;
+      for (const file of this.#pending.keys()) common = Math.min(common, this.#credit.get(file) ?? 0);
+      const fundedMs = 2 * common * 1000 / (this.#limit * 1024);
+      interval = Math.max(MIN_WINDOW_MS, interval / 2, interval - fundedMs);
+    }
     // Even overdue requests join the same turn: the first disk completion
     // must not reserve the whole budget before its siblings can queue.
-    const wait = this.#window - (performance.now() - this.#last);
-    this.#timer = setTimeout(() => this.#distribute(), Math.max(1, Math.ceil(wait)));
+    const now = performance.now();
+    const wait = Math.max(1, Math.ceil(interval - (now - this.#last)));
+    if (this.#timer && this.#due <= now + wait) return;
+    clearTimeout(this.#timer);
+    this.#due = now + wait;
+    this.#timer = setTimeout(() => this.#distribute(), wait);
   }
 
   // File credit is a claim on these same tokens, never a second bucket.
@@ -66,6 +86,7 @@ export class Bandwidth {
       this.#refill(now);
       this.#tokens -= count;
       this.#credit.set(file, available - count);
+      if (this.#whole && this.#pending.size === 1) this.#writing = file;
       return count;
     }
     return new Promise((resolve, reject) => {
@@ -86,26 +107,42 @@ export class Bandwidth {
       };
       group.add(request);
       signal.addEventListener('abort', abort, { once: true });
-      this.#schedule();
+      if (group.size === 1) this.#schedule();
     });
   }
 
-  release(file) { this.#credit.delete(file); }
+  release(file) {
+    this.#credit.delete(file);
+    if (this.#writing === file) this.#writing = undefined;
+  }
 
   #distribute() {
     this.#timer = undefined;
     const now = performance.now();
     this.#refill(now);
+    // A timer may run just before a single stream's write completion. A
+    // four-lane peer still has requests queued then. Let the writer spend
+    // its share for one turn only; without a new grant it expires next turn.
+    const fresh = this.#whole && now - this.#last < MAX_BURST_MS;
+    const writer = fresh && this.#pending.size === 1 && !this.#pending.has(this.#writing)
+      ? this.#writing : undefined;
+    this.#writing = undefined;
     // Return unused shares to the common pool. Keep the last fraction of
     // a block for a waiting file so smaller network chunks cannot starve it.
     let carry = 0;
     for (const [file, bytes] of this.#credit) {
-      if (this.#whole && bytes < BLOCK && now - this.#last < MAX_BURST_MS && this.#pending.has(file)) carry += bytes;
+      if (fresh && bytes < BLOCK && (this.#pending.has(file) || file === writer)) carry += bytes;
       else this.#credit.delete(file);
     }
     let budget = Math.floor(this.#tokens) - carry;
+    if (writer !== undefined) {
+      const reserved = Math.floor(budget / 2);
+      budget -= reserved;
+      this.#credit.set(writer, reserved + (this.#credit.get(writer) ?? 0));
+    }
     this.#last = now;
     let files = this.#pending.size;
+    const pair = this.#whole && files === 2;
     for (const [file, group] of this.#pending) {
       const earned = Math.floor(budget / files--);
       budget -= earned;
@@ -123,7 +160,10 @@ export class Bandwidth {
         group.delete(request);
         request.grant(count);
       }
-      if (!group.size) this.#pending.delete(file);
+      if (!group.size) {
+        this.#pending.delete(file);
+        if (pair) this.#writing = file;
+      }
       if (share) this.#credit.set(file, share);
       else this.#credit.delete(file);
     }

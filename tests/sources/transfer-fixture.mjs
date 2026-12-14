@@ -111,13 +111,25 @@ export function observeRates(t, center, files) {
   const limiter = center.bandwidth;
   const take = limiter.take.bind(limiter);
   const granted = new Map(files.map(file => [file.op, 0]));
+  // Account for intervals with outstanding grants directly. No diagnostic
+  // timer: an additional wakeup could affect the jitter being measured.
+  let waiting = 0, since = 0, waited = 0, longest = 0;
+  const settle = () => {
+    const now = performance.now();
+    waited += now - since;
+    longest = Math.max(longest, now - since);
+    since = now;
+    waiting--;
+  };
   limiter.take = (task, bytes, signal) => {
     const record = count => {
       granted.set(task.op, granted.get(task.op) + count);
       return count;
     };
     const n = take(task, bytes, signal);
-    return typeof n === 'number' ? record(n) : n.then(record);
+    if (typeof n === 'number') return record(n);
+    if (!waiting++) since = performance.now();
+    return n.then(count => { settle(); return record(count); }, error => { settle(); throw error; });
   };
   const counts = () => files.map(file => granted.get(file.op));
   const writes = () => files.map(file => file.view().bytes);
@@ -126,6 +138,10 @@ export function observeRates(t, center, files) {
   async function sample(cap) {
     assert.equal(limiter.limitKiBps, cap);
     const switched = performance.now();
+    since = switched;
+    waited = longest = 0;
+    const cpu = process.cpuUsage();
+    const loop = performance.eventLoopUtilization();
     const before = counts();
     const outstanding = sum(before) - sum(writes());
     assert.ok(outstanding >= 0);
@@ -140,8 +156,14 @@ export function observeRates(t, center, files) {
     const total = sum(rates);
     const allocated = (sum(counts()) - sum(before)) / 1024;
     const grantRate = allocated * 1000 / (end - switched);
+    const pending = waiting ? end - since : 0;
+    const usage = process.cpuUsage(cpu);
     t.diagnostic(JSON.stringify({ cap, outstanding, files: rates.map(Math.round),
-      totalKiBps: Math.round(total), grantedKiBps: Math.round(grantRate), elapsedMs: Math.round(end - start) }));
+      totalKiBps: Math.round(total), grantedKiBps: Math.round(grantRate), elapsedMs: Math.round(end - start),
+      grantWindowMs: Math.round(end - switched), waitingForBudgetMs: Math.round(waited + pending),
+      longestBudgetGapMs: Math.round(Math.max(longest, pending)),
+      cpuPct: Math.round((usage.user + usage.system) / (end - switched) / 10),
+      busyPct: Math.round(performance.eventLoopUtilization(loop).utilization * 100) }));
     assert.equal(limiter.limitKiBps, cap);
     // At most one grant from the 50 ms scheduling window (75 ms with jitter)
     // can straddle the left endpoint; there is no accumulated idle allowance.
