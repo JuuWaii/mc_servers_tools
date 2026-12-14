@@ -1,6 +1,7 @@
 import { javaRebindMessage } from "../library/javaRebind";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { deferredPanel } from "../../app/deferredPanel";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
 import { useVisibleRead } from "../../app/useVisibleRead";
@@ -120,11 +121,15 @@ export function LaunchChecklist({ instance, check, meta, repairs, onReview }: {
   </section>;
 }
 
+const JoinDialog = deferredPanel(() => import("./JoinDialog").then(module => module.JoinDialog));
+
 export function ConnectionLine({ api, instance, meta, copy, logs }: {
   logs?: () => void;
   api: ApiClient; instance: InstanceDetail; meta: Meta; copy: (text: string) => void;
 }) {
   const local = meta.localSession === true && ["127.0.0.1", "[::1]", "localhost"].includes(window.location.hostname);
+  const [checking, setChecking] = useState(false);
+  const allowCheck = local && instance.state === "running" && meta.capabilities.joinCheck === true;
   const verify = local && meta.capabilities.portStatus === true && instance.state === "running";
   function matchesPort(port: Awaited<ReturnType<ApiClient["getPortStatus"]>> | null) {
     return port?.listener === "owned" && port.listenPort === instance.port &&
@@ -142,15 +147,20 @@ export function ConnectionLine({ api, instance, meta, copy, logs }: {
     : port.data.listener === "unconfigured" ? "未配置游戏端口，请停服后检查服务器属性。"
     : "暂未确认监听地址，配置端口与运行端口可能不一致。";
   const address = "127.0.0.1:" + instance.port;
-  return <div className="instance-line connection-line">
-    {confirmed ? <><span>本机连接 <code>{address}</code></span>
-      <span className="section-hint">在 Minecraft {instance.mcVersion} 选择「多人游戏」→「直接连接」</span><Button onClick={() => copy(address)}>复制地址</Button></>
-      : !local ? <span>游戏仅允许从服务器所在 Mac 本机连接，远程控制台地址不能用于加入游戏。</span>
-      : !verify ? <span>当前管理器不支持核对监听端口。</span>
-      : <><span>{message}</span>
-        {logs && port.data?.listener === "occupied-or-unavailable" && <Button onClick={logs}>查看启动日志</Button>}
-        <Button variant="ghost" disabled={port.status === "loading"} onClick={refresh}>检查端口</Button></>}
-  </div>;
+  return <>
+    <div className="instance-line connection-line">
+      {confirmed ? <><span>本机连接 <code>{address}</code></span>
+        <span className="section-hint">在 Minecraft {instance.mcVersion} 选择「多人游戏」→「直接连接」</span><Button onClick={() => copy(address)}>复制地址</Button></>
+        : !local ? <span>游戏仅允许从服务器所在 Mac 本机连接，远程控制台地址不能用于加入游戏。</span>
+        : !verify ? <span>当前管理器不支持核对监听端口。</span>
+        : <><span>{message}</span>
+          {logs && port.data?.listener === "occupied-or-unavailable" && <Button onClick={logs}>查看启动日志</Button>}
+          <Button variant="ghost" disabled={port.status === "loading"} onClick={refresh}>检查端口</Button></>}
+      {allowCheck && <Button onClick={() => setChecking(true)}>进服检查</Button>}
+    </div>
+    {allowCheck && checking && <JoinDialog key={[instance.id, instance.port, instance.mcVersion, instance.isolation.pid].join("|")}
+      instance={instance} api={api} close={() => setChecking(false)} logs={logs} />}
+  </>;
 }
 
 // Keep one relevant task visible while preparing a server. Only poll when an

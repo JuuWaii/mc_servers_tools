@@ -81,6 +81,18 @@ export interface ExitDiagnosis {
 }
 
 /** GET /api/v1/instances/{id} 的完整对象 */
+export interface JoinStatus {
+  status: "ready" | "version-mismatch" | "starting" | "stopping" | "stopped" | "disabled" | "unowned" | "unresponsive";
+  listenerOwned: boolean;
+  port: number | null;
+  gameVersion: string | null;
+  reportedVersion: string | null;
+  online: number | null;
+  max: number | null;
+  protocol: number | null;
+  sampledAtMs: number;
+}
+
 export interface InstanceDetail {
   exitDiagnosis?: ExitDiagnosis;
   repairRevision?: string;
@@ -189,6 +201,7 @@ export interface Capabilities {
     eulaStartGate?: boolean;
   } | null;
   portStatus?: boolean;
+  joinCheck?: boolean;
   startupEligibility?: boolean;
   instanceTasks?: boolean;
   schedules?: { save?: boolean; snapshot?: boolean; note?: string } | null;

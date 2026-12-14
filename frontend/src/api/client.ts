@@ -24,6 +24,7 @@ import type {
 } from "./custom-sources";
 import type {
   InstanceDetail,
+  JoinStatus,
   InstanceResponse,
   RuntimeListResponse,
   RuntimeRecord,
@@ -677,7 +678,13 @@ export class ApiClient extends ConsoleClient {
     });
   }
 
-  /** task43：启动资格只读投影；不返回路径/EULA/token；ready 不是启动保证。 */
+  checkJoin(instanceId: string, signal: AbortSignal): Promise<JoinStatus> {
+    // One deliberate check, never replay a game probe on a network error.
+    return this.request("/instances/" + encodeURIComponent(instanceId) + "/join-check", {
+      method: "GET", signal, cache: "no-store", mode: "same-origin", redirect: "error",
+    });
+  }
+
   getPortStatus(instanceId: string, signal?: AbortSignal): Promise<{ configuredPort: number | null; listenPort: number | null; listener: string }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/port-status`, { method: "GET", signal }, true);
   }
