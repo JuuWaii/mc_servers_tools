@@ -107,6 +107,20 @@ test('references match renamed bytes only, ignore extras and do not replace or p
   assert.deepEqual(calls, []);
 });
 
+test('changing local JAR names or the order of proposed versions keeps the verified player archive identical', async t => {
+  const ctx = await setup(t);
+  const first = mod(1, 'required'), second = mod(2);
+  const file = await manual(ctx, first, 'zzz-private.jar');
+  await manual(ctx, second, 'middle-private.jar');
+  const before = await buildClientPack({ ...ctx, referenceVersions: ['Version2', 'Version1'], lookup: lookup(second, first) });
+  await rename(file, path.join(ctx.root, 'mods', 'aaa-private.jar'));
+  const after = await buildClientPack({ ...ctx, referenceVersions: ['Version1', 'Version2'], lookup: lookup(first, second) });
+  assert.deepEqual(before.preview.mods.map(row => row.project), ['Project1', 'Project2']);
+  assert.equal(before.preview.referenceMatches, 2);
+  assert.deepEqual(before, after);
+  assert.doesNotMatch(before.archive.toString(), /private/);
+});
+
 test('an unmatched or ambiguous reference fails the entire set, including hits in separate batches', async t => {
   const ctx = await setup(t);
   const a = mod(1), b = mod(2), also = mod(3);

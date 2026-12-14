@@ -128,6 +128,13 @@ export async function matchFiles(items, game, loader, signal, lookup = publicMet
   const candidates = referenceVersions === undefined ? items : items.map(item => item.reference ? { ...item } : item);
   const resolved = referenceVersions === undefined ? null :
     await matchReferences(candidates, referenceVersions, signal, lookup);
+  // The manifest digest includes file order. For a supplemented inventory,
+  // sort the private copy by public, case-sensitive ASCII project ID so that a
+  // local rename cannot change a player's version or reveal filename order.
+  // Leave ordinary exports (including zero matches) byte-for-byte compatible.
+  if (resolved && candidates.some(item => item.reference)) {
+    candidates.sort((a, b) => a.project < b.project ? -1 : a.project > b.project ? 1 : 0);
+  }
   const versions = new Set(candidates.map(c => c.version));
   const projects = new Set(candidates.map(c => c.project));
   check(projects.size === candidates.length && versions.size === candidates.length, 'DUPLICATE');
