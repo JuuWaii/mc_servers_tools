@@ -170,6 +170,61 @@ it.each(["switch", "revoke", "close"])("aborts and ignores a late POST on %s wit
   expect(mock.createPackShare).toHaveBeenCalledOnce();
 });
 
+it.each([["NETWORK", "网络"], ["BUSY", "稍后"]] as const)(
+  "keeps the reviewed version after %s and sends a new confirmation only on click", async (reason, hint) => {
+    const posts: unknown[] = [];
+    const api = new ApiClient({ retries: 4, fetchImpl: async (_, init) => {
+      if (init?.method === "GET") return json({ items: [item({ id: "e".repeat(32) })] });
+      posts.push(init?.body);
+      if (posts.length === 1) return json({ error: {
+        code: "CONFLICT", details: { code: reason }, message: "/private/token",
+      } }, 409);
+      return json({ code, item: item() }, 201);
+    } });
+    const onPlan = vi.fn();
+    render(<PackShareDialog api={api} instance={instance} plan={plan} onPlan={onPlan} onClose={vi.fn()} />);
+    await screen.findByText("撤销");
+    await click("确认生成领取码");
+    const body = JSON.stringify({ versionId: plan.versionId, confirm: true });
+    expect(posts).toEqual([body]);
+    expect(screen.getByRole("alert")).toHaveTextContent("未生成领取码");
+    expect(screen.getByRole("alert")).toHaveTextContent(hint);
+    expect(document.body.textContent).not.toMatch(/private|BP1-|重新核对/);
+    expect(onPlan).not.toHaveBeenCalled();
+    expect(button("撤销")).toBeEnabled();
+    expect(button("确认生成领取码")).toBeEnabled();
+    await click("确认生成领取码");
+    expect(posts).toEqual([body, body]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(issued()).toBe(true);
+    expect(screen.getAllByText("撤销")).toHaveLength(2);
+  });
+
+it("requires a fresh review after a retry detects a different version", async () => {
+  const api = await mount();
+  for (const details of [{ code: "NETWORK" }, undefined]) {
+    api.createPackShare.mockRejectedValueOnce(new ApiError({
+      status: 409, code: "CONFLICT", details, message: "private",
+    }));
+    await click("确认生成领取码");
+  }
+  expect(api.onPlan).toHaveBeenCalledExactlyOnceWith(undefined);
+  expect(screen.getByRole("alert")).toHaveTextContent("重新核对");
+  expect(issued()).toBe(false);
+});
+
+it("does not treat an interrupted POST as a failed upstream check", async () => {
+  const api = await mount();
+  api.createPackShare.mockRejectedValueOnce(new TypeError("NETWORK /private/token"));
+  await click("确认生成领取码");
+  expect(screen.getByRole("alert")).toHaveTextContent("请先刷新列表");
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/未生成领取码|private/);
+  expect(button("确认生成领取码")).toBeDisabled();
+  await click("刷新列表");
+  expect(api.createPackShare).toHaveBeenCalledOnce();
+  expect(button("确认生成领取码")).toBeEnabled();
+});
+
 it.each([[409, "重新核对"], [403, "本机管理员"], [404, "后台是否支持"], [429, "分享上限"], [503, "后台繁忙"]] as const)(
   "handles %i with bounded local guidance, never displaying server text", async (status, hint) => {
     const api = await mount();

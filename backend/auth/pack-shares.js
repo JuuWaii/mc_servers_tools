@@ -80,7 +80,19 @@ export class PackShares {
   }
 
   issue({ instanceId, createdAtMs, versionId }, { preview, archive }) {
-    if (preview?.ready !== true || !validVersion(versionId) || preview.versionId !== versionId ||
+    if (!validVersion(versionId)) throw changed();
+    // Only a failed live check on this same instance can be retried against
+    // the reviewed version. Never forward the verifier's free-form context.
+    if (preview?.ready === false && preview.versionId === undefined && archive === undefined &&
+        this.#current(instanceId) === createdAtMs) {
+      if (preview.code === 'NETWORK') {
+        throw ERRORS.CONFLICT('清单核对超时或暂时无法核对 Modrinth 记录。未生成领取码，请检查网络后重试。', { code: 'NETWORK' });
+      }
+      if (preview.code === 'BUSY') {
+        throw ERRORS.CONFLICT('已有客户端包正在核对。未生成领取码，请稍后重试。', { code: 'BUSY' });
+      }
+    }
+    if (preview?.ready !== true || preview.versionId !== versionId ||
         !Buffer.isBuffer(archive) || !archive.length) throw changed();
     if (archive.length > 4 * MiB) throw ERRORS.PAYLOAD_TOO_LARGE('单份分享不能超过 4 MiB。');
     this.#capacity(archive.length);

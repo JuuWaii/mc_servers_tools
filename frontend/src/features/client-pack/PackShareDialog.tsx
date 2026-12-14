@@ -28,11 +28,20 @@ const directions = [
   "用 Prism Launcher 的「添加实例 → 导入」打开文件，按提示下载游戏与模组。游戏地址请另向服主索取。",
 ].join("\n");
 
+function retryHint(error: ApiError) {
+  if (error.code !== "CONFLICT") return;
+  if (error.details?.code === "NETWORK") {
+    return "清单核对超时或暂时无法核对 Modrinth 记录，未生成领取码。请检查网络后再点「确认生成领取码」。";
+  }
+  if (error.details?.code === "BUSY") {
+    return "已有客户端包正在核对，未生成领取码。请稍后再点「确认生成领取码」。";
+  }
+}
+
 function problem(action: Action, error: unknown) {
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403) return "无法管理分享，请使用本机管理员会话。";
     if (error.status === 404) return action === "revoke" ? "该分享已不可用，请刷新列表。" : "请确认实例仍存在，并检查后台是否支持分享。";
-    if (action === "create" && error.status === 409) return "客户端包已变化或无法核验，请重新核对清单后再生成。";
     if (error.status === 413) return "客户端包超过 4 MiB，请改用下载客户端包。";
     if (error.status === 429 || error.status === 503) return "后台繁忙或已达分享上限。请稍后刷新，或撤销不再使用的分享。";
   }
@@ -139,9 +148,14 @@ export function PackShareDialog({ api, instance, plan, planLabel, onPlan, onClos
       }
     } catch (caught) {
       if (signal.aborted) return;
+      if (action === "create" && caught instanceof ApiError && caught.status === 409) {
+        const hint = retryHint(caught);
+        setError(hint ?? "客户端包已变化或无法核验，请重新核对清单后再生成。");
+        if (!hint) onPlan(undefined);
+        return;
+      }
       setError(problem(action, caught));
-      if (action === "create" && caught instanceof ApiError && caught.status === 409) onPlan(undefined);
-      else if (action !== "check") {
+      if (action !== "check") {
         setReady(false);
         setIssued(undefined);
         setTarget(undefined);

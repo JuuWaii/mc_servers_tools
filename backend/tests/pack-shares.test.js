@@ -14,6 +14,7 @@ import { WatchService } from '../auth/watch.js';
 import { loadConfig } from '../core/config.js';
 import { openDatabase } from '../db/database.js';
 import { InstanceRepository, AuditRepository } from '../db/repositories.js';
+import { PackIssue } from '../runtime/client-pack/modrinth.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
@@ -118,6 +119,35 @@ test('real reviewed export is frozen once and atomically redeemed without any cl
   assert.deepEqual(f.tokenStore.list(), []);
   assert.equal(f.bus.seq, events);
   assert.equal(services.audit.list().length, audits);
+});
+
+test('authenticated creation distinguishes temporary checks without publishing or replaying a share', async t => {
+  const { preview, path, call, services, a } = await fixture(t);
+  const { versionId } = await preview();
+  const confirm = () => post({ versionId, confirm: true }, admin);
+  // Inject the verifier's failures at the inventory boundary, without contacting Modrinth.
+  for (const [code, hint] of [['NETWORK', /网络/], ['BUSY', /稍后/], ['HASH'], ['CHANGED'], ['UNVERIFIED']]) {
+    let checks = 0;
+    services.coreReceipts = { getActive() {
+      checks++;
+      throw new PackIssue(code, 'PRIVATE', '/private/token');
+    } };
+    const { error } = await call(path, confirm(), 409);
+    assert.equal(checks, 1);
+    assert.equal(error.code, 'CONFLICT');
+    assert.deepEqual(error.details, hint ? { code } : undefined);
+    assert.match(error.message, hint ?? /重新检查/);
+    assert.doesNotMatch(JSON.stringify(error), /private|token|BP1-/i);
+    assert.deepEqual(await call(path), { items: [] });
+  }
+  delete services.coreReceipts;
+  services.instances.updateVersion(a.id, { core: 'paper', mcVersion: '1.21.3' }, Date.now());
+  assert.equal((await call(path, confirm(), 409)).error.details, undefined);
+  assert.deepEqual(await call(path), { items: [] });
+  services.instances.updateVersion(a.id, { core: 'paper', mcVersion: '1.21.4' }, Date.now());
+  const { item } = await call(path, confirm(), 201);
+  assert.equal(item.versionId, versionId);
+  assert.deepEqual(await call(path), { items: [item] });
 });
 
 test('strict confirmation, stale versions, unverified exports, revoke, deletion, replacement and restart', async t => {
@@ -342,6 +372,8 @@ test('unused snapshots are released even without polls; wall time and instance g
   const other = issue();
   row.createdAtMs++;
   assert.throws(() => issue(), { status: 409 });
+  assert.throws(() => store.issue(plan, { preview: { ready: false, code: 'NETWORK' } }),
+    { status: 409, details: undefined });
   assert.throws(() => store.redeem({ code: other.code }), { status: 404 });
 });
 
