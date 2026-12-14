@@ -1,0 +1,52 @@
+.component-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.component-choice strong { font-size: var(--text-lg); overflow-wrap: anywhere; }
+.component-choice span { color: var(--color-text-secondary); font-size: var(--text-sm); }
+.plan:has(.component-choice) { overflow-wrap: anywhere; }
+.prereqs, .prereq-review {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.prereqs {
+  padding-block: 10px 2px;
+  border-top: 1px solid var(--color-divider);
+}
+.prereq-review { display: grid; gap: 12px; }
+.prereqs > p, .prereqs li span, .prereq-review__from, .prereq-review__file span {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+.prereqs > p { margin: 3px 0 8px; }
+.prereqs ul { list-style: none; padding: 0; margin: 0; }
+.prereqs li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding-block: 8px;
+  border-top: 1px solid var(--color-divider);
+}
+.prereqs li > div, .prereq-review__file > div { min-width: 0; }
+.prereqs li span, .prereq-review__file span { display: block; }
+.prereqs li button { flex: none; }
+.prereq-review p { margin: 0; }
+.prereq-review__file {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--color-divider);
+  background: color-mix(in srgb, var(--color-accent) 5%, transparent);
+}
+.prereq-review__file svg { color: var(--color-accent); flex: none; }
+.prereq-review__file strong { font-size: 16px; line-height: 1.35; }
+.prereq-review__file span { margin-top: 3px; }
+.prereq-review details code { white-space: normal; }

@@ -45,6 +45,30 @@ function setup(records = [first], initial = instance, session = meta) {
   return { api, notify, user, change, check, preview };
 }
 
+it("completes a prerequisite and still requires the exact original upgrade including its old file hash", async () => {
+  const { api, check, preview, user } = setup();
+  const blocked = { ...plan, installable: false, blockers: [{ code: "DEPENDENCY_MISSING", message: "缺少前置" }],
+    dependencies: { missing: [{ projectId: "Library1", type: "required", installed: false }] } };
+  const dep = { ...plan, project: { id: "Library1" }, newProjectOnly: true,
+    file: { sha512: "e".repeat(128), size: 990 }, version: { id: "LibVers1", versionNumber: "1" } };
+  api.planComponent.mockResolvedValueOnce({ plan: blocked }).mockResolvedValueOnce({ plan: dep });
+  api.installComponent.mockResolvedValueOnce({ operation: { id: "pre", instanceId: "a", kind: "components.install", state: "succeeded" } });
+  await check();
+  await preview();
+  expect(button("确认升级")).toBeDisabled();
+  await user.click(button("查看前置 Library1"));
+  await user.click(button("确认安装此前置"));
+  await waitFor(() => expect(button("确认升级")).toBeEnabled());
+  expect(api.planComponent).toHaveBeenLastCalledWith("a", {
+    source: "modrinth", kind: "plugin", versionId: candidate.versionId, projectIdOrSlug: candidate.projectId,
+  });
+  expect(api.upgradeComponent).not.toHaveBeenCalled();
+  await user.click(button("确认升级"));
+  expect(api.upgradeComponent).toHaveBeenCalledExactlyOnceWith("a", first.id, {
+    expectedCurrentSha256: first.sha256, expectedSha512: candidate.sha512, versionId: candidate.versionId, confirm: true,
+  });
+});
+
 it("requires a deliberate check, a separate pinned plan, then an exact confirmation before the original task flow", async () => {
   const { api, notify, user, check, preview } = setup([first, { ...record(2), source: "local" }, { ...record(3), project: null }]);
   await screen.findByText(/另有 2 项/);

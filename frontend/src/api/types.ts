@@ -822,6 +822,7 @@ export interface SourceSearchResponse {
 
 /** 组件安装计划（不自动装依赖；installable=false 时展示 blockers） */
 export interface ComponentPlan {
+  newProjectOnly?: boolean;
   installable: boolean;
   source: string;
   project?: Record<string, unknown> | null;

@@ -9,6 +9,8 @@ import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
 import { installedVersion, matchesPlan, type UpdateReview } from "./updateReview";
+import { PrerequisiteChoices, PrerequisiteDialog } from "./PrerequisiteDialog";
+import { missingProjects, pinFile, planRequest, projectLabel, sameFile, type PinnedFile, type RequiredProject } from "./prerequisites";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, ErrorState, formatBytes, Spinner } from "../../components/primitives";
 
@@ -58,6 +60,9 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const [q, setQ] = useState(upgrading ? "" : initialDependency ?? "");
   const [lookup, setLookup] = useState<SearchState>({ status: "idle" });
   const [plan, setPlan] = useState<ComponentPlan | null>(checkedUpgrade?.plan ?? null);
+  const [prerequisite, setPrerequisite] = useState<RequiredProject | null>(null);
+  const additions = useRef(0);
+  const reviewRef = useRef<HTMLDivElement>(null);
   const [planning, setPlanning] = useState(false);
   const [planError, setPlanError] = useState<unknown>(null);
   const [reviewedPlan, setReviewedPlan] = useState<ReviewedPlan | null>(() => {
@@ -74,6 +79,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const readEpoch = useRef(0);
   useEffect(() => () => { ++epoch.current; ++readEpoch.current; }, []);
 
+  useEffect(() => {
+    if (plan && !prerequisite && additions.current) reviewRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [plan, prerequisite]);
+
   function clearReview() {
     ++epoch.current;
     setReviewedPlan(null);
@@ -87,7 +96,12 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     setLookup({ status: "idle" });
     clearReview();
   }
-  const close = () => { ++epoch.current; ++readEpoch.current; onClose(); };
+  const close = () => {
+    ++epoch.current;
+    ++readEpoch.current;
+    if (additions.current) onInstalled("已安装 " + additions.current + " 项前置，下次开服时生效。");
+    onClose();
+  };
   const stopped = instance.state === "stopped";
   const searching = lookup.status === "loading";
   const searchData = lookup.status === "success" ? lookup.data : null;
@@ -113,9 +127,9 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     }
   }
 
-  async function makePlan(body: Record<string, unknown>) {
+  async function makePlan(body: Record<string, unknown>, prior?: PinnedFile) {
     let effective = body;
-    if (upgrading && component) {
+    if (!prior && upgrading && component) {
       if (component.source === "local") {
         if (!trustLocal || !localPath.trim()) return;
         effective = { source: "local", path: localPath.trim(), kind: component.kind ?? undefined, trustConfirmed: true };
@@ -134,6 +148,9 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     try {
       const response = await api.planComponent(instanceIdAtStart, effective);
       if (epochAtStart !== epoch.current) return;
+      if (prior && (!sameFile(response.plan, prior) || (checkedUpgrade && !matchesPlan({ ...checkedUpgrade, plan: response.plan })))) {
+        throw new Error("原计划中的项目、版本或文件已变化。请关闭窗口并重新核对。");
+      }
       const source = effective.source === "local" ? "local" : "modrinth";
       const versionId = source === "modrinth" ? planVersionId(response.plan) : null;
       if (response.plan.installable && effective.versionId && effective.versionId !== versionId) {
@@ -168,7 +185,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
 
   function reviewedInputMatches(reviewed: ReviewedPlan): boolean {
     if (checkedUpgrade) {
-      return upgrading && component === checkedUpgrade.component && plan === checkedUpgrade.plan &&
+      return upgrading && component === checkedUpgrade.component && !!plan && matchesPlan({ ...checkedUpgrade, plan }) &&
         meta?.canOperateInstances === true && meta.capabilities.componentUpdates === true &&
         matchesPlan(checkedUpgrade) && reviewed.versionId === checkedUpgrade.update.candidate.versionId &&
         reviewed.projectId === checkedUpgrade.update.candidate.projectId && reviewed.sha512 === checkedUpgrade.update.candidate.sha512;
@@ -256,11 +273,27 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
 
   const canSearch = meta?.capabilities.components?.install === true;
   const canUpgrade = meta?.capabilities.components?.upgrade === true;
+  const original = plan && reviewedPlan?.source === "modrinth" ? pinFile(plan) : null;
+  const reviewingSearch = !upgrading && tab === "search" && searchData && !!plan;
+  const prerequisites = original && original.kind === projectType && canSearch && stopped && meta?.canOperateInstances === true
+    ? original : null;
+  const explainMissing = !!prerequisites && !!plan && !!missingProjects(plan).length &&
+    missingProjects(plan).length === plan.dependencies?.missing?.length;
+  const blockers = plan?.blockers.filter(b => !explainMissing || b.code !== "DEPENDENCY_MISSING") ?? [];
+  if (prerequisite && plan && original) {
+    return <PrerequisiteDialog api={api} meta={meta} instance={instance}
+      original={original} parentName={projectLabel(plan)} target={prerequisite}
+      onSubmitting={onSubmitting} onClose={close} onChanged={() => { additions.current++; }}
+      onBack={installed => {
+        setPrerequisite(null);
+        if (installed) void makePlan(planRequest(original), original);
+      }} />;
+  }
   return (
     <Dialog
       open
       title={upgrading ? "升级组件" : "安装组件"}
-      description={checkedUpgrade ? "只更新选中的组件，下次开服时生效。" : upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
+      description={reviewingSearch ? instance.name + " · " + core + " · Minecraft " + instance.mcVersion : checkedUpgrade ? "只更新选中的组件，下次开服时生效。" : upgrading ? "升级前会核对同项目版本或指定的本地文件，并重新校验文件。" : "按当前实例筛选可用于服务端的文件。生成安装计划后可检查版本、校验值和依赖。"}
       onClose={close}
       footer={
         <>
@@ -329,7 +362,9 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
             </button>
           </div>
 
-          {tab === "search" ? (
+          {reviewingSearch ? (
+            <div><Button variant="ghost" onClick={clearReview}>返回搜索结果</Button></div>
+          ) : tab === "search" ? (
             <div className="form">
               {initialDependency && <p id="dependency-search-hint" className="field-hint">
                 前置 ID 仅供搜索，可修改。点击「搜索」或按回车才会将关键词发送至 Modrinth。请核对项目来源、版本和服务端适用环境。
@@ -401,12 +436,16 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           {planning ? <Spinner label={upgrading ? "正在生成升级计划" : "正在生成安装计划"} /> : null}
           {planError ? <ErrorState error={planError} compact /> : null}
           {plan ? (
-            <div className="plan">
-              <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : (upgrading ? "暂不可升级" : "不可安装")}</p>
+            <div className="plan" ref={reviewRef}>
+              {additions.current > 0 && <Banner tone="success">已安装 {additions.current} 项前置。请核对原计划，确认后再{upgrading ? "升级" : "安装"}。</Banner>}
+              {reviewingSearch && original ? <div className="component-choice" role="status">
+                <strong><bdi>{projectLabel(plan)}</bdi></strong>
+                <span>{plan.installable ? "可安装" : explainMissing && !blockers.length ? "需安装前置" : "暂不可安装"}</span>
+              </div> : <p className="section-title">{upgrading ? "升级计划" : "安装计划"}：{plan.installable ? (upgrading ? "可升级" : "可安装") : (upgrading ? "暂不可升级" : "不可安装")}</p>}
               {!checkedUpgrade && typeof plan.file?.fileName === "string" ? <p className="field-hint">文件 <code>{plan.file.fileName}</code>{typeof plan.version?.versionNumber === "string" ? ` · ${plan.version.versionNumber}` : ""}</p> : null}
-              {plan.blockers.length > 0 ? (
+              {blockers.length > 0 ? (
                 <ul className="plan__blockers" role="alert">
-                  {plan.blockers.map((b) => <li key={b.code}>{b.code}：{b.message}</li>)}
+                  {blockers.map((b, i) => <li key={b.code + i}>{b.message || b.code}</li>)}
                 </ul>
               ) : null}
               {plan.warnings.length > 0 ? (
@@ -416,16 +455,19 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                     : w.message || w.code}</li>)}
                 </ul>
               ) : null}
-              {plan.dependencies ? (
+              {plan.dependencies && !explainMissing ? (
                 <p className="field-hint">
                   {plan.dependencies.missing?.length || plan.dependencies.incompatible?.length
                     ? <>缺少 {plan.dependencies.missing?.length ?? 0} 项依赖，有 {plan.dependencies.incompatible?.length ?? 0} 项不兼容。{plan.dependencies.autoInstall ? "将自动安装缺失的依赖。" : "请先处理依赖，再重新检查。"}</>
                     : plan.dependencies.required?.length ? "已满足声明的必需依赖。" : "没有声明必需的依赖。"}
                 </p>
               ) : null}
+              {prerequisites &&
+                <PrerequisiteChoices plan={plan} path={[prerequisites.projectId]} onReview={setPrerequisite} />}
               {reviewedPlan?.sha512 ? (
                 <details className="component-updates__files" key={reviewedPlan.sha512}>
                   <summary>文件与 SHA-512 校验值</summary>
+                  {original && !checkedUpgrade && <p className="field-hint">Modrinth 项目 <code>{original.projectId}</code> · 版本 <code>{original.versionId}</code></p>}
                   {checkedUpgrade && <>
                     <p className="field-hint">项目 ID <code>{checkedUpgrade.update.candidate.projectId}</code> · 版本 ID <code>{checkedUpgrade.update.candidate.versionId}</code></p>
                     {typeof plan.file?.fileName === "string" && <p className="field-hint">新文件 <code>{plan.file.fileName}</code></p>}
