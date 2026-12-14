@@ -29,6 +29,13 @@ const { createServer } = process.getBuiltinModule('node:http');
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
+const PLAYER_FRAME = '/app/player-mods.html';
+const PLAYER_TOOL = 'BlockIsle-Mods.html';
+const OFFLINE_CHECKER = 'BlockIsle-Check.html';
+const PLAYER_LIMITS = "connect-src https://cdn.modrinth.com/data/; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'";
+const PLAYER_POLICY = "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'; " + PLAYER_LIMITS;
+const FRAME_POLICY = "sandbox allow-scripts allow-downloads; frame-ancestors 'self'; frame-src 'none'; " + PLAYER_LIMITS;
+const CONSOLE_POLICY = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'";
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -148,7 +155,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const corsOrigin = allowedOrigin(req, config, state.port);
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
     if (isWatch) assertWatchTransport(req, url, config);
-    if (req.headers.origin && corsOrigin) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (req.headers.origin && corsOrigin && req.url !== PLAYER_FRAME) res.setHeader('access-control-allow-origin', corsOrigin);
     if (isPackShare) {
       if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
       if (!packShares) {
@@ -1813,7 +1820,16 @@ async function readJson(req, maxBytes, requireBody = false) {
 
 function serveStatic(req, res, url, staticDir) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw ERRORS.METHOD_NOT_ALLOWED();
-  let relative = decodeURIComponent(url.pathname.slice('/app'.length));
+  // Only the literal request target is frameable. URL parsing, decoding and
+  // the filesystem can all collapse otherwise distinct requests on macOS.
+  const embedded = req.url === PLAYER_FRAME;
+  if (embedded && (['authorization', 'proxy-authorization', 'cookie', 'range', 'transfer-encoding', 'content-encoding']
+    .some(name => req.headers[name] !== undefined) || Number(req.headers['content-length'] ?? 0) !== 0)) {
+    throw ERRORS.BAD_REQUEST('请直接打开玩家工具，勿附带凭据、请求正文或分段参数。');
+  }
+  let relative;
+  try { relative = embedded ? '/' + PLAYER_TOOL : decodeURIComponent(url.pathname.slice('/app'.length)); }
+  catch { throw ERRORS.BAD_REQUEST('静态资源路径无效'); }
   if (!relative || relative === '/') relative = '/index.html';
   let file;
   try {
@@ -1822,12 +1838,19 @@ function serveStatic(req, res, url, staticDir) {
     throw ERRORS.PATH_ESCAPE({ path: relative });
   }
   const key = path.relative(staticDir, file).split(path.sep).join('/');
-  if (/^encoded(?:\/|$)/i.test(key) || /\.gz$/i.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
-  if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
-  if (!fs.existsSync(file)) {
-    // SPA fallback for client-side routes (never for asset-like paths).
-    if (path.extname(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
-    file = path.join(staticDir, 'index.html');
+  if (/^(?:encoded|player-mods\.html)(?:\/|$)/iu.test(key) || /\.gz$/i.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
+  const playerTool = key === PLAYER_TOOL;
+  const checker = key === OFFLINE_CHECKER;
+  // Never serve another spelling of a protected document under the SPA
+  // policy, nor fall through to a directory index in a partial build.
+  if (!playerTool && !checker) {
+    if (/^blockisle-(?:mods|check)\.html(?:\/|$)/iu.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
+    if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
+    if (!fs.existsSync(file)) {
+      // SPA fallback for client-side routes (never for asset-like paths).
+      if (path.extname(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
+      file = path.join(staticDir, 'index.html');
+    }
   }
   const ext = path.extname(file).toLowerCase();
   const immutable = ext !== '.html' && (key.startsWith('assets/') || /-[A-Za-z0-9_-]{8,}\./.test(path.basename(file)));
@@ -1847,24 +1870,23 @@ function serveStatic(req, res, url, staticDir) {
   }
   // The player tool runs in an opaque origin. Its bundled meta CSP
   // pins the script and style hashes and excludes all other sources.
-  const playerTool = key === 'BlockIsle-Mods.html';
-  const stat = fs.statSync(file);
+  const html = ext === '.html';
+  const stat = html ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.statSync(file);
+  if (html && (!stat?.isFile() || !stat.size || stat.nlink !== 1)) throw ERRORS.NOT_FOUND('静态资源不存在');
   res.writeHead(200, {
     'content-type': MIME[ext] ?? 'application/octet-stream',
     // Keep the online CSP intact. This document runs only as a local file.
-    ...(key === 'BlockIsle-Check.html' && { 'content-disposition': 'attachment; filename="BlockIsle-Check.html"' }),
+    ...(checker && { 'content-disposition': 'attachment; filename="BlockIsle-Check.html"' }),
     'content-length': stat.size,
-    'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-    'content-security-policy': playerTool
-      ? "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'; " +
-        "connect-src https://cdn.modrinth.com/data/; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'"
-      : "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    'cache-control': embedded ? 'no-store' : immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'content-security-policy': embedded ? FRAME_POLICY : playerTool ? PLAYER_POLICY : CONSOLE_POLICY,
     ...securityHeaderValues(),
+    ...(embedded && { 'x-frame-options': 'SAMEORIGIN' }),
     // Preserve Origin on same-origin browser POSTs while suppressing cross-origin referrers.
-    ...(ext === '.html' && { 'referrer-policy': playerTool ? 'no-referrer' : 'same-origin' }),
+    ...(html && { 'referrer-policy': playerTool ? 'no-referrer' : 'same-origin' }),
   });
   if (req.method === 'HEAD') return res.end();
-  const stream = fs.createReadStream(file);
+  const stream = fs.createReadStream(file, html ? { flags: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW } : undefined);
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);

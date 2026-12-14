@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -21,21 +23,19 @@ test('static encoding honors explicit exclusions, wildcards, priorities and olde
   assert.equal(staticEncoding('gzip, identity;q=0', false), null);
 });
 
-const dist = new URL('../../frontend/dist/', import.meta.url);
-test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP, API or identity bytes', {
-  skip: !existsSync(new URL('index.html', dist)) && 'build frontend first',
-}, async t => {
+async function serve(t, staticDir, overrides = {}) {
   const { server } = createApp({
-    config: { host: '127.0.0.1', port: 0, version: 'test', limits: { maxBodyBytes: 8192 } },
-    services: {}, tokenStore: { verify: () => null },
+    config: { host: '127.0.0.1', port: 0, version: 'test', limits: { maxBodyBytes: 8192 }, ...overrides },
+    services: {}, staticDir, tokenStore: { verify: () => { throw Error('Unexpected authentication'); } },
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
 
-  const fetchRaw = (path, encoding, method = 'GET') => new Promise((resolve, reject) => {
+  // Keep the original HTTP target, including an empty '?' and dot segments.
+  return (path, encoding, method = 'GET', headers = {}, body) => new Promise((resolve, reject) => {
     const req = request({
       host: '127.0.0.1', port: server.address().port, path, method,
-      headers: encoding === undefined ? {} : { 'accept-encoding': encoding },
+      headers: { ...headers, ...(encoding !== undefined && { 'accept-encoding': encoding }) },
     }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
@@ -43,8 +43,130 @@ test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
     });
     req.once('error', reject);
-    req.end();
+    req.end(body);
   });
+}
+
+const frame = '/app/player-mods.html';
+const toolName = 'BlockIsle-Mods.html';
+const consolePolicy = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'";
+const toolLimits = "connect-src https://cdn.modrinth.com/data/; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'";
+const framePolicy = "sandbox allow-scripts allow-downloads; frame-ancestors 'self'; frame-src 'none'; " + toolLimits;
+
+function staticFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'blockisle-player-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'index.html'), 'CONSOLE');
+  writeFileSync(join(dir, 'BlockIsle-Check.html'), 'OFFLINE');
+  // A physical file at the virtual route must never be used.
+  writeFileSync(join(dir, 'player-mods.html'), 'SHADOW');
+  return dir;
+}
+
+test('only the literal guest frame aliases the standalone tool; both HTML policies and the attachment stay separate', async t => {
+  const dir = staticFixture(t);
+  const remote = 'https://friend.example';
+  const bytes = Buffer.from('玩家工具');
+  writeFileSync(join(dir, toolName), bytes);
+  const fetchRaw = await serve(t, dir, { remoteEnabled: true, remoteOrigins: [remote] });
+  for (const method of ['GET', 'HEAD']) {
+    const response = await fetchRaw(frame, 'gzip', method, { 'sec-fetch-dest': 'iframe', 'sec-fetch-site': 'same-origin' });
+    assert.equal(response.status, 200);
+    const h = response.headers;
+    assert.equal(h['content-type'], 'text/html; charset=utf-8');
+    assert.equal(h['content-length'], String(bytes.length));
+    assert.equal(h['content-security-policy'], framePolicy);
+    assert.equal(h['x-frame-options'], 'SAMEORIGIN');
+    assert.equal(h['referrer-policy'], 'no-referrer');
+    assert.equal(h['cache-control'], 'no-store');
+    assert.equal(h['x-content-type-options'], 'nosniff');
+    for (const name of ['set-cookie', 'access-control-allow-origin', 'content-disposition', 'content-encoding']) {
+      assert.equal(h[name], undefined);
+    }
+    assert.deepEqual(response.body, method === 'GET' ? bytes : Buffer.alloc(0));
+  }
+  const remoteRead = await fetchRaw(frame, undefined, 'GET', { origin: remote });
+  assert.equal(remoteRead.headers['access-control-allow-origin'], undefined);
+  assert.equal(remoteRead.headers['content-security-policy'], framePolicy);
+  for (const target of ['/app', '/app/', '/app/instances', '/app/BlockIsle-Check.html', '/app/BlockIsle-Mods.html',
+    '/app/%42lockIsle-Mods.html', '/app//BlockIsle-Mods.html?frame=true']) {
+    const res = await fetchRaw(target);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['x-frame-options'], 'DENY');
+    if (target.includes('Mods')) {
+      assert.deepEqual(res.body, bytes);
+      assert.equal(res.headers['content-security-policy'],
+        "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'; " + toolLimits);
+      assert.equal(res.headers['referrer-policy'], 'no-referrer');
+    } else {
+      assert.equal(res.headers['content-security-policy'], consolePolicy);
+      assert.equal(res.headers['referrer-policy'], 'same-origin');
+      if (target.includes('Check')) {
+        assert.equal(res.headers['content-disposition'], 'attachment; filename="BlockIsle-Check.html"');
+      }
+    }
+  }
+});
+
+test('normalized paths, alternate casing, credentials, bodies and methods cannot select the frame', async t => {
+  const dir = staticFixture(t);
+  writeFileSync(join(dir, toolName), 'TOOL');
+  const fetchRaw = await serve(t, dir);
+  async function rejected(path, status, method = 'GET', headers, body) {
+    const res = await fetchRaw(path, undefined, method, headers, body);
+    assert.equal(res.status, status, method + ' ' + path);
+    assert.equal(res.headers['x-frame-options'], 'DENY');
+    assert.equal(res.headers['content-security-policy'], undefined);
+    assert.doesNotMatch(res.body.toString(), /TOOL|SHADOW|CONSOLE|OFFLINE|secret/);
+  }
+  for (const path of [frame + '?', frame + '?code=secret', frame + '/', frame + '/other',
+    '/app/PLAYER-Mods.HTML', '/app/player-mods%2ehtml', '/app/%70layer-mods.html', '/app//player-mods.html',
+    '/app/%2Fplayer-mods.html', '/app/unused/../player-mods.html', '/app/unused/%2e%2e/player-mods.html',
+    '/app/unused%2f..%2fplayer-mods.html', '/app\\player-mods.html', '/app/./player-mods.html',
+    'http://localhost/app/player-mods.html', '/app/blockisle-mods.html', '/app/BLOCKISLE-CHECK.HTML',
+    '/app/BlockIsle-Mods.html/other', '/app/encoded/player-mods.html', frame + '.gz']) {
+    await rejected(path, 404);
+  }
+  await rejected(frame + '?secret', 404, 'HEAD');
+  await rejected('/app/%invalid', 400);
+  for (const method of ['POST', 'DELETE', 'OPTIONS', 'PUT', 'PATCH']) await rejected(frame, 405, method);
+  for (const header of [{ authorization: 'Bearer secret' }, { 'proxy-authorization': 'Basic secret' },
+    { cookie: 'sid=secret' }, { range: 'bytes=0-1' }, { 'content-encoding': 'gzip' }]) {
+    await rejected(frame, 400, 'GET', header);
+  }
+  await rejected(frame, 400, 'GET', { 'content-length': '6' }, 'secret');
+  await rejected(frame, 400, 'GET', { 'transfer-encoding': 'chunked' }, 'secret');
+  await rejected(frame, 403, 'GET', { origin: 'https://foreign.example' });
+  await rejected(frame, 403, 'GET', { host: 'foreign.example' });
+});
+
+test('a missing, linked, empty or directory tool never substitutes another document in the player frame', async t => {
+  const dir = staticFixture(t);
+  const file = join(dir, toolName);
+  const index = join(dir, 'index.html');
+  const fetchRaw = await serve(t, dir);
+  for (const populate of [() => {}, () => writeFileSync(file, ''), () => symlinkSync(index, file),
+    () => linkSync(index, file), () => { mkdirSync(file); writeFileSync(join(file, 'index.html'), 'SHADOW'); }]) {
+    populate();
+    for (const method of ['GET', 'HEAD']) {
+      const res = await fetchRaw(frame, undefined, method);
+      assert.equal(res.status, 404);
+      assert.equal(res.headers['x-frame-options'], 'DENY');
+      assert.doesNotMatch(res.body.toString(), /CONSOLE|SHADOW/);
+    }
+    rmSync(file, { recursive: true, force: true });
+  }
+  rmSync(index);
+  writeFileSync(file, 'TOOL');
+  const noBuild = await serve(t, dir);
+  assert.equal((await noBuild(frame)).status, 404);
+});
+
+const dist = new URL('../../frontend/dist/', import.meta.url);
+test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP, API or identity bytes', {
+  skip: !existsSync(new URL('index.html', dist)) && 'build frontend first',
+}, async t => {
+  const fetchRaw = await serve(t);
 
   const index = await fetchRaw('/app/', 'gzip');
   assert.equal(index.status, 200);
@@ -60,6 +182,12 @@ test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP
   assert.match(offline.body.toString(), /Content-Security-Policy/i);
   const tool = await fetchRaw('/app/BlockIsle-Mods.html', 'gzip');
   assert.equal(tool.status, 200);
+  assert.equal(tool.headers['x-frame-options'], 'DENY');
+  const framed = await fetchRaw(frame);
+  assert.equal(framed.status, 200);
+  assert.deepEqual(framed.body, tool.body);
+  assert.equal(framed.headers['content-security-policy'], framePolicy);
+  assert.equal(framed.headers['x-frame-options'], 'SAMEORIGIN');
   assert.equal(tool.headers['content-disposition'], undefined);
   assert.equal(tool.headers['referrer-policy'], 'no-referrer');
   assert.equal(tool.headers['cache-control'], 'no-cache');
