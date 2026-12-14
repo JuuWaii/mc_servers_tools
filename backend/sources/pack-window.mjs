@@ -41,6 +41,9 @@ class PackFile {
   async request(send, address, options) {
     this.requesting = true;
     const response = await send(address, options);
+    // Prevent a faster sibling refilling this batch while the GET loop
+    // records the server's cooldown and saves its own retry state.
+    if (response.status === 429 || response.status === 503) this.parent.smallFilesLimited = true;
     // A 200 instead of 206 restarts the body. Drop the old offset before
     // the first new chunk, even if that chunk is larger than the prefix.
     if (this.bytes && response.status === 200) this.measure(0, this.total, this.attempt);
@@ -101,11 +104,15 @@ export class PackWindow {
     return first;
   }
 
-  yieldSpare() {
-    // The first file owns a regular permit. Stop only the later file,
-    // never discard a body that has already reached verification.
-    const [, spare] = this.active;
-    if (spare && spare.status !== 'verifying') spare.interrupt.abort();
+  yieldSpares() {
+    // A cooling GET can still be in active without holding any permit.
+    // Protect the oldest holder and let verified bodies drain normally.
+    let primary = true;
+    for (const file of this.active) {
+      if (!file.held) continue;
+      if (primary) primary = false;
+      else if (file.status !== 'verifying') file.interrupt.abort();
+    }
   }
 
   snapshot({ includeFiles = false } = {}) {
@@ -129,7 +136,7 @@ export class PackWindow {
       received: files.reduce((n, file) => n + file.bytes, 0) };
   }
 
-  // At most two live promises and a single completion notification. Repeated
+  // At most four live promises and a single completion notification. Repeated
   // Promise.race on a stalled peer would retain a handler for every later mod.
   async run(files, start, end, visit) {
     const { parent, active } = this;
@@ -140,10 +147,11 @@ export class PackWindow {
     let failure;
     let round;
     let notBefore;
-    let deferred;
+    const deferred = new Set();
     const launch = (index, lane) => {
       const file = new PackFile(parent, index, lane, files[index].size, round, interruptedFiles.get(index));
       interruptedFiles.delete(index);
+      deferred.delete(index);
       active.add(file);
       const work = async () => {
         try {
@@ -156,7 +164,7 @@ export class PackWindow {
             const ticket = file.retryState.window;
             if (ticket && (!notBefore || ticket.until > notBefore.until)) notBefore = ticket;
             interruptedFiles.set(index, file.retryState);
-            if (file.interrupt.signal.aborted) deferred = index;
+            if (file.interrupt.signal.aborted) deferred.add(index);
             retry.push(index);
           } else if (!failure) {
             failure = error;
@@ -165,8 +173,10 @@ export class PackWindow {
         } finally {
           if (file.fallback === 'limit') parent.smallFilesLimited = true;
           active.delete(file);
-          file.release();
+          // Queue our continuation before release wakes a speculative peer.
+          // Existing FIFO waiters still receive the permit synchronously.
           this.wake?.();
+          file.release();
         }
       };
       void work();
@@ -195,13 +205,17 @@ export class PackWindow {
         retry.sort((a, b) => a - b);
         launch(retry.shift() ?? cursor++, 0);
       }
-      const [first, second] = active;
-      if (first?.pending && (!second || second.pending)) {
+      const peers = [...active];
+      if (peers.length && peers.every(file => file.pending)) {
         // No socket or verifier still needs the worker. Respect the latest
         // deadline across siblings, then restart only one at a time. If an
         // unrelated lane failed or was paused, drain every suspended visit.
-        const last = second && second.retryState.window.until > first.retryState.window.until
-          ? second.retryState.window : first.retryState.window;
+        const [first] = peers;
+        let last = notBefore;
+        for (const file of peers) {
+          const ticket = file.retryState.window;
+          if (!last || ticket.until > last.until) last = ticket;
+        }
         try {
           await parent.acquireAfter(last, round);
           first.held = true;
@@ -210,13 +224,19 @@ export class PackWindow {
           for (const file of active) file.pending.reject(error);
         }
       }
-      const next = retry[0] ?? cursor;
-      // A displaced file only restarts as primary. Different destinations
-      // with the same digest wait for their sibling's possible cache fill.
-      if (active.size === 1 && !round.aborted && next !== deferred && next < end &&
-          !parent.smallFilesLimited && !first.fallback && first.status !== 'retrying' &&
-          cacheDigest(files[first.index]) !== cacheDigest(files[next]) && center.borrowFile(() => this.yieldSpare())) {
-        launch(retry.shift() ?? cursor++, 1 - first.lane);
+      // Fill only free lanes. Preserve manifest order and every live TLS
+      // pool's ownership, even when a middle file finishes first. A displaced
+      // file can only restart as primary; matching hashes wait for cache fill.
+      while (active.size && active.size < center.parallelism && !round.aborted && !parent.smallFilesLimited) {
+        const next = retry[0] ?? cursor;
+        if (next >= end || deferred.has(next)) break;
+        const live = [...active];
+        if (live.some(file => !file.held || file.fallback || file.status === 'retrying' ||
+            cacheDigest(files[file.index]) === cacheDigest(files[next]))) break;
+        if (!center.borrowFile(this)) break;
+        let lane = 0;
+        while (live.some(file => file.lane === lane)) lane++;
+        launch(retry.shift() ?? cursor++, lane);
       }
       if (active.size) await new Promise(resolve => { this.wake = resolve; });
     }

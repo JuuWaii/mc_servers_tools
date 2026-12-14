@@ -112,7 +112,7 @@ async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = (
   const cap = 4096;
   const target = cap * KiB / 1000;
   limiter.setLimit(cap);
-  const files = [{}, {}];
+  const files = width.map(() => ({}));
   const lanes = width.flatMap((count, index) => Array.from({ length: count }, () => ({
     file: files[index], sizes: sizes[index] ?? sizes[0], chunk: 0, remaining: 0, written: 0,
   })));
@@ -156,11 +156,12 @@ async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = (
   assert.ok(peak <= Math.ceil(75 * target));
   assert.ok(granted <= target * clock());
   const rates = files.map(file => lanes.reduce((n, lane) => n + (lane.file === file ? lane.written : 0), 0) / 3 / KiB);
-  const total = rates[0] + rates[1];
+  const total = rates.reduce((sum, rate) => sum + rate, 0);
   t.diagnostic(JSON.stringify({ cap, totalKiBps: Math.round(total), files: rates.map(Math.round),
     grantedKiBps: Math.round(granted / 3 / KiB), peakMs: +(peak / target).toFixed(2) }));
   assert.ok(total <= cap);
-  assert.ok(rates.every(n => n > total * 0.4 && n < total * 0.6));
+  const equalShare = total / files.length;
+  assert.ok(rates.every(n => n > equalShare * 0.8 && n < equalShare * 1.2));
   return total;
 }
 
@@ -174,11 +175,29 @@ for (const [name, options] of [
   ['4+1 late single writer', { step: () => 24 }],
   ['4+1 sustained slow writes', { write: 30 }],
   ['two single-stream pack files', { step: jitter, width: [1, 1] }],
+  ['four single-stream pack files', { step: jitter, width: [1, 1, 1, 1] }],
 ]) {
   test(name + ' share 4 MiB/s without combining bursts', async t => {
     assert.ok(await simulate(t, options) > 4096 * 0.9);
   });
 }
+
+test('four small files progress even when four whole blocks exceed the burst ceiling', async t => {
+  const { limiter, advance } = setup(t);
+  limiter.setLimit(2560);
+  const controller = new AbortController();
+  const granted = [0, 0, 0, 0];
+  const files = granted.map(() => ({}));
+  const reads = files.map((file, index) => Promise.resolve(limiter.take(file, block, controller.signal))
+    .then(n => { granted[index] = n; }, error => assert.equal(error, controller.signal.reason)));
+  for (let i = 0; i < 5; i++) {
+    advance(50);
+    await Promise.resolve();
+  }
+  controller.abort();
+  await Promise.all(reads);
+  assert.deepEqual(granted, [block / 2, block / 2, block / 2, block / 2]);
+});
 
 test('a writer that goes idle cannot retain a missing file share indefinitely', async t => {
   const { limiter, advance } = setup(t);

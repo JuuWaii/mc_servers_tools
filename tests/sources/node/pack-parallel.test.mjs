@@ -115,7 +115,7 @@ async function setup(t, count = 4, size = 64 * KiB, tlsOptions) {
   return { root, center, operations, stats, events, bodies, entries, sockets, start, rows, locks, staging, unpublished };
 }
 
-test('cold TLS import: 1 stays serial, 2 and 4 use two independent pinned connections and the same manifest', async t => {
+test('cold TLS import: 1, 2 and 4 use the selected number of pinned connections and the same manifest', async t => {
   const f = await setup(t, 20);
   const elapsed = [];
   let manifest;
@@ -128,14 +128,14 @@ test('cold TLS import: 1 stays serial, 2 and 4 use two independent pinned connec
     const job = await f.start();
     const row = await job.done();
     elapsed.push(Math.round(performance.now() - now));
-    const expected = parallelism === 1 ? 1 : 2;
+    const expected = parallelism;
     assert.equal(f.stats.peak, expected);
     assert.equal(new Set(f.events.map(e => e.socket)).size, expected);
     assert.equal(f.events.length, 20);
     assert.equal(row.pack.completed, 20);
     assert.equal(row.pack.parallelFiles, undefined);
     assert.equal(row.pack.receivedBytes, row.pack.totalBytes);
-    assert.equal(job.samples.some(sample => sample.pack.parallelFiles === 2), expected === 2);
+    assert.equal(Math.max(...job.samples.map(sample => sample.pack.parallelFiles ?? 1)), expected);
     assert.equal(row.connections, 0);
     const path = join(f.root, 'instances', job.op.result.instanceId);
     const record = JSON.parse(await readFile(join(path, '.mc-import.json')));
@@ -149,7 +149,8 @@ test('cold TLS import: 1 stays serial, 2 and 4 use two independent pinned connec
       assert.ok(sample.progress.done >= done && sample.progress.done <= 20);
       assert.equal(sample.pack.completed, sample.progress.done);
       assert.ok(sample.pack.receivedBytes <= row.pack.totalBytes);
-      assert.ok(sample.connections <= 2);
+      assert.ok(sample.connections <= expected);
+      assert.equal(sample.pack.parallelFiles, sample.connections > 1 ? sample.connections : undefined);
       done = sample.progress.done;
     }
   }
@@ -332,6 +333,139 @@ test('stalled secondary yields to a waiting transfer and is retried as a primary
     assert.equal(f.events.filter(e => e.index === 0).length, 1);
     assert.equal(f.events.filter(e => e.index === 1).length, 2);
   } finally { f.center.release(); }
+});
+
+test('four lanes expand after a peer exits, refill a middle socket and yield to two FIFO waiters', async t => {
+  const f = await setup(t, 7);
+  await f.center.configure({ parallelism: 4 });
+  const finish = stall(f);
+  await f.center.acquire(AbortSignal.timeout(2000));
+  const job = await f.start();
+  await waitFor(() => job.view().pack?.receivedBytes === KiB);
+  assert.equal(f.events.length, 1);
+  // Expand while the first response remains stalled, not at a file boundary.
+  f.center.release();
+  await waitFor(() => job.view().pack?.receivedBytes === 10 * KiB);
+  assert.deepEqual([job.view().connections, job.view().pack.parallelFiles], [4, 4]);
+  assert.equal(capacity().active, 1);
+  finish.get(2)();
+  await waitFor(() => job.view().pack?.receivedBytes === 12 * KiB + f.bodies[2].length);
+  assert.equal(job.view().bytes, KiB);
+  assert.equal(f.events.find(e => e.index === 2).socket, f.events.find(e => e.index === 4).socket);
+
+  const admitted = [];
+  const start = performance.now();
+  const wait = id => f.center.acquire(AbortSignal.timeout(3500)).then(() => admitted.push(id));
+  const first = wait(1);
+  const second = wait(2);
+  // Natural completion of one spare must not reset the pressure deadline
+  // or admit a third independent operation through a borrowed permit.
+  finish.get(3)();
+  await waitFor(() => job.view().pack?.completed === 2);
+  assert.equal(job.view().pack.parallelFiles, 3);
+  assert.deepEqual(admitted, []);
+  await first;
+  t.diagnostic('contended four-lane grant after ' + Math.round(performance.now() - start) + ' ms');
+  assert.deepEqual(admitted, [1]);
+  assert.equal(job.view().connections, 1);
+  assert.equal(job.view().pack.receivedBytes, job.view().pack.verifiedBytes + KiB);
+  assert.equal(f.events.length, 5);
+  finish.get(0)();
+  await second;
+  assert.deepEqual(admitted, [1, 2]);
+  assert.equal(f.events.length, 5);
+  await waitFor(() => f.stats.active === 0);
+  f.stats.peak = 0;
+  f.stats.serve = ({ res, body }) => setTimeout(() => res.end(body), 10);
+  f.center.release();
+  try {
+    const row = await job.done();
+    assert.equal(f.stats.peak, 1);
+    assert.deepEqual(f.events.slice(5).map(e => e.index), [1, 4, 5, 6]);
+    assert.equal(row.pack.verifiedBytes, row.pack.totalBytes);
+    assert.equal(row.pack.completed, 7);
+    assert.equal(f.rows().length, 1);
+  } finally { f.center.release(); }
+});
+
+test('a competing batch keeps its regular turn across files while the other batch is stalled', async t => {
+  const f = await setup(t, 6);
+  await f.center.configure({ parallelism: 4 });
+  const finish = stall(f);
+  // Start both windows together so neither has already displaced any body.
+  await f.center.acquire(AbortSignal.timeout(2000));
+  await f.center.acquire(AbortSignal.timeout(2000));
+  const first = await f.start(f.entries.slice(0, 4));
+  const second = await f.start(f.entries.slice(4));
+  await waitFor(() => [first, second].every(j => j.view()?.state === 'queued'));
+  f.center.release();
+  f.center.release();
+  await waitFor(() => first.view().pack?.receivedBytes === KiB && second.view().pack?.receivedBytes === 5 * KiB);
+  finish.get(4)();
+  await waitFor(() => f.events.length >= 3);
+  assert.equal(f.events[2].index, 5);
+  await waitFor(() => finish.has(5));
+  assert.equal(f.stats.peak, 2);
+  finish.get(5)();
+  await waitFor(() => first.view().pack.parallelFiles === 4 && finish.size === 6);
+  for (const i of [0, 1, 2, 3]) finish.get(i)();
+  await Promise.all([first.op.done, second.op.done]);
+  await first.done();
+  await second.done();
+  assert.equal(f.events.length, 6);
+});
+
+test('four connections never admit a third import or let two batches expand together', async t => {
+  const f = await setup(t, 8);
+  await f.center.configure({ parallelism: 4 });
+  const finish = stall(f);
+  const first = await f.start(f.entries.slice(0, 4));
+  await waitFor(() => first.view().pack?.receivedBytes === 10 * KiB);
+  const second = await f.start(f.entries.slice(4, 6));
+  const third = await f.start(f.entries.slice(6));
+  await waitFor(() => second.view().pack?.receivedBytes === 5 * KiB && capacity().queued === 1);
+  assert.equal(capacity().active, 2);
+  assert.equal(first.view().connections, 1);
+  assert.equal(second.view().connections, 1);
+  assert.equal(f.events.length, 5);
+  finish.get(4)();
+  await waitFor(() => second.view().pack.receivedBytes === f.bodies[4].length + 6 * KiB);
+  assert.equal(capacity().queued, 1);
+  assert.equal(f.events.length, 6);
+  finish.get(5)();
+  await waitFor(() => third.view().pack?.receivedBytes === 7 * KiB);
+  assert.equal(second.op.state, 'succeeded');
+  assert.equal(third.view().connections, 1);
+  assert.equal(f.events.length, 7);
+  f.stats.serve = ({ res, body }) => res.end(body);
+  finish.get(6)();
+  finish.get(0)();
+  const jobs = [first, second, third];
+  await Promise.all(jobs.map(j => j.op.done));
+  await Promise.all(jobs.map(j => j.done()));
+  assert.equal(f.rows().length, 3);
+  assert.equal(f.events.length, 8 + 3); // only the three displaced bodies restart
+  assert.equal(capacity().active, 0);
+});
+
+test('a fourth mod sharing a non-primary digest waits for its verified cache copy', async t => {
+  const f = await setup(t, 5);
+  await f.center.configure({ parallelism: 4 });
+  await f.center.configurePackCache(true, () => true);
+  const finish = stall(f);
+  const twin = { ...f.entries[1], path: 'mods/another-copy.jar' };
+  const job = await f.start([...f.entries.slice(0, 3), twin, ...f.entries.slice(3)]);
+  await waitFor(() => job.view().pack?.receivedBytes === 6 * KiB);
+  assert.equal(job.view().pack.parallelFiles, 3);
+  finish.get(1)();
+  await waitFor(() => job.view().pack?.reusedFiles === 1 && job.view().pack.parallelFiles === 4 && finish.has(4));
+  for (const id of [3, 0, 2, 4]) finish.get(id)();
+  const result = await job.done();
+  assert.equal(result.pack.reusedBytes, f.bodies[1].length);
+  assert.deepEqual(f.events.map(e => e.index).sort(), [0, 1, 2, 3, 4]);
+  const root = join(f.root, 'instances', job.op.result.instanceId);
+  assert.deepEqual(await readFile(join(root, twin.path)), f.bodies[1]);
+  assert.notEqual((await lstat(join(root, twin.path))).ino, (await lstat(join(root, f.entries[1].path))).ino);
 });
 
 for (const status of [206, 200]) {
@@ -551,9 +685,42 @@ test('both throttled TLS lanes release their worker and file permits, then resum
   assert.ok(job.samples.every(sample => sample.attempt <= 2));
 });
 
-test('a waiting TLS lane drains on cancellation or a sibling failure, without an extra GET or publication', async t => {
+test('a cooling first file owns no permit: three remaining lanes yield, pause and obey Retry-After', async t => {
+  const f = await setup(t, 6);
+  await f.center.configure({ parallelism: 4 });
+  stall(f);
+  const serve = f.stats.serve;
+  let rejected;
+  f.stats.serve = arg => {
+    if (arg.index !== 0) return serve(arg);
+    rejected = performance.now();
+    arg.res.writeHead(429, { 'retry-after': '2' }).end();
+  };
+  const job = await f.start();
+  await waitFor(() => rejected && job.view().pack?.receivedBytes === 9 * KiB && job.view().connections === 3);
+  await f.center.acquire(AbortSignal.timeout(3000));
+  try {
+    const row = job.view();
+    assert.equal(row.connections, 1);
+    assert.deepEqual([row.bytes, row.total, row.pack.receivedBytes], [2 * KiB, f.bodies[1].length, 2 * KiB]);
+    assert.equal(f.events.length, 4);
+    f.center.control(job.op.id, 'pause');
+    f.stats.serve = ({ body, res }) => setTimeout(() => res.end(body), 20);
+    f.center.control(job.op.id, 'resume');
+  } finally { f.center.release(); }
+  const result = await job.done();
+  const retries = f.events.slice(4);
+  assert.ok(retries[0].start - rejected >= 2000);
+  assert.deepEqual(retries.map(e => e.index), [0, 1, 2, 3, 4, 5]);
+  assert.ok(retries.slice(1).every((event, i) => event.start >= retries[i].end));
+  assert.equal(result.pack.verifiedBytes, result.pack.totalBytes);
+  assert.equal(f.rows().length, 1);
+});
+
+for (const lanes of [2, 4]) test(lanes + ' TLS lanes drain on cancellation or failure, without extra GETs or publication', async t => {
   for (const mode of ['cancel', 'fail']) {
-    const f = await setup(t, 2);
+    const f = await setup(t, lanes);
+    if (lanes === 4) await f.center.configure({ parallelism: 4 });
     let fail;
     f.stats.serve = ({ index, res, body }) => {
       if (mode === 'fail' && index === 0) {
@@ -568,13 +735,13 @@ test('a waiting TLS lane drains on cancellation or a sibling failure, without an
       await waitFor(() => job.view().retryReason === 'unavailable');
       f.operations.cancel(job.op.id);
     } else {
-      await waitFor(() => fail && f.events.length === 2 && f.stats.active === 1);
+      await waitFor(() => fail && f.events.length === lanes && f.stats.active === 1);
       fail();
     }
     await job.op.done;
     assert.equal(job.op.state, mode === 'cancel' ? 'cancelled' : 'failed');
     if (mode === 'fail') assert.equal(job.op.error.code, 'HASH_MISMATCH');
-    assert.equal(f.events.length, 2);
+    assert.equal(f.events.length, lanes);
     assert.equal(job.view().retryInMs, undefined);
     await f.unpublished();
   }
@@ -645,6 +812,27 @@ test('cancelling a competing waiter does not interrupt either borrowed stream', 
   assert.equal(f.events.length, 2);
 });
 
+test('withdrawing the last waiter lets a four-lane import refill a vacant lane before its slow peers finish', async t => {
+  const f = await setup(t, 5);
+  await f.center.configure({ parallelism: 4 });
+  const responses = stall(f);
+  const { view, done } = await f.start();
+  await waitFor(() => view().pack?.receivedBytes === 10 * KiB);
+  const pending = new AbortController();
+  const turn = f.center.acquire(pending.signal);
+  responses.get(1)();
+  await waitFor(() => view().pack.completed === 1);
+  assert.equal(view().pack.parallelFiles, 3);
+  assert.equal(f.events.length, 4);
+  pending.abort();
+  await assert.rejects(turn, { name: 'AbortError' });
+  await waitFor(() => view().pack.receivedBytes === f.bodies[1].length + 13 * KiB);
+  await sleep(850);
+  assert.equal(view().pack.parallelFiles, 4);
+  for (const i of [0, 2, 3, 4]) responses.get(i)();
+  await done();
+  assert.equal(f.events.length, 5);
+});
 
 test('a resumed pack rejoining the source worker queue keeps its visible position and can be prioritized', async t => {
   const f = await setup(t, 2);

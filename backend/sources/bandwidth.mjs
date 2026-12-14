@@ -162,6 +162,10 @@ export class Bandwidth {
     }
     this.#last = now;
     let files = this.#pending.size;
+    // The whole-block threshold funds a pair. With more independent files
+    // their combined minimum could exceed the 75 ms bucket forever. Split
+    // this turn's grants instead of waiting for four complete blocks.
+    const whole = this.#whole && files <= 2;
     const pair = this.#whole && files === 2;
     for (const [file, group] of this.#pending) {
       const earned = Math.floor(budget / files--);
@@ -170,9 +174,9 @@ export class Bandwidth {
       for (const request of group) {
         // FIFO for block grants. At low rates serve every lane on every
         // tick, even at 1 KiB/s with two four-connection transfers.
-        if (this.#whole && share < Math.min(request.bytes, BLOCK)) break;
+        if (whole && share < Math.min(request.bytes, BLOCK)) break;
         const count = !this.#limit ? request.bytes :
-          Math.min(request.bytes, this.#whole ? share : Math.floor(share / group.size));
+          Math.min(request.bytes, whole ? share : Math.floor(share / group.size));
         if (this.#limit) {
           share -= count;
           this.#tokens -= count;

@@ -314,7 +314,7 @@ export async function importMrpack({
       }
     } finally {
       task?.endPack();
-      for (const pool of pools) pool.close();
+      for (const pool of pools) pool?.close();
     }
 
     // Overrides: base first, then server-overrides (later wins). client-overrides is ignored.

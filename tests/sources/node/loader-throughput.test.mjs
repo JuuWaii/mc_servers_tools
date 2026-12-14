@@ -96,7 +96,7 @@ async function replay(t, profile) {
     const sockets = new Set(f.events.map(e => e.socket)).size;
     t.diagnostic(JSON.stringify({ profile, parallelism, coldMs: elapsed[0], warmMs: elapsed[1],
       total, requests: f.events.length, peak: f.stats.peak, sockets }));
-    const expected = parallelism === 1 ? 1 : 2;
+    const expected = parallelism;
     assert.equal(f.stats.peak, expected);
     assert.equal(sockets, expected);
   }
@@ -259,18 +259,20 @@ for (const status of [206, 200]) {
   });
 }
 
-test('a source cooldown frees both permits, survives quick pause and disables further borrowing', async t => {
-  const f = await setup(t, [16000, 8000, 4096, 2048]);
+for (const lanes of [2, 4]) test('a source cooldown releases ' + lanes + ' lanes, survives quick pause and disables borrowing', async t => {
+  const sizes = [16000, 8000, 4096, 2048, 8192, 4096].slice(0, lanes + 2);
+  const f = await setup(t, sizes);
+  if (lanes === 4) await f.center.configure({ parallelism: 4 });
   const blocked = new Set();
   f.stats.send = ({ index, body, res }) => {
-    if (index < 2 && !blocked.has(index)) {
+    if (index < lanes && !blocked.has(index)) {
       blocked.add(index);
-      return res.writeHead(index ? 429 : 503, { 'retry-after': '1' }).end();
+      return res.writeHead(index % 2 ? 429 : 503, { 'retry-after': '1' }).end();
     }
     setTimeout(() => res.end(body), 25);
   };
   const job = await f.start();
-  await waitFor(() => blocked.size === 2 && job.view().retryInMs > 0);
+  await waitFor(() => blocked.size === lanes && job.view().retryInMs > 0);
   assert.equal(job.view().connections, 0);
   assert.ok(['rate-limit', 'unavailable'].includes(job.view().retryReason));
   await freeSlots(f.center);
@@ -280,16 +282,16 @@ test('a source cooldown frees both permits, survives quick pause and disables fu
   f.stats.peak = 0;
   await job.done;
   assert.equal(f.stats.peak, 1);
-  assert.deepEqual(f.events.slice(2).map(e => e.index), [0, 1, 2, 3]);
-  assert.ok(f.events[2].start - f.events[1].start >= 1000);
-  assert.equal(job.history.at(-1).done, 30144);
+  assert.deepEqual(f.events.slice(lanes).map(e => e.index), sizes.map((_, i) => i));
+  assert.ok(f.events[lanes].start - f.events[lanes - 1].start >= 1000);
+  assert.equal(job.history.at(-1).done, sizes.reduce((n, size) => n + size, 0));
   await freeSlots(f.center);
 });
 
-test('both streams share the strictest game/daily/global budget and cancellation drains them', async t => {
-  const f = await setup(t, [65536, 65536]);
+for (const width of [2, 4]) test(width + ' streams share the strictest game/daily/global budget and cancellation drains them', async t => {
+  const f = await setup(t, Array(width).fill(131072 / width));
   const hour = offset => String((new Date().getHours() + offset + 24) % 24).padStart(2, '0') + ':00';
-  await f.center.configure({ limitKiBps: 512, gameLimitKiBps: 128,
+  await f.center.configure({ parallelism: width, limitKiBps: 512, gameLimitKiBps: 128,
     dailyLimit: { start: hour(-1), end: hour(1), limitKiBps: 256 } });
   assert.equal(f.center.bandwidth.limitKiBps, 256);
   f.center.setGameActive(true);
@@ -304,11 +306,12 @@ test('both streams share the strictest game/daily/global budget and cancellation
   const start = performance.now();
   await (await f.start()).done;
   assert.ok(performance.now() - start >= 900);
-  assert.deepEqual(lanes, new Set([0, 1]));
+  assert.deepEqual(lanes, new Set(f.entries.keys()));
   const root = await mkdtemp(join(f.root, 'cancel-'));
   stall(f);
   const job = await f.start(root);
-  await waitFor(() => job.view().connections === 2 && f.stats.active === 2);
+  await waitFor(() => job.view().connections === width && f.stats.active === width);
+  assert.equal(job.view().libraries.parallelFiles, width);
   job.op.controller.abort();
   await assert.rejects(job.done, { code: 'CANCELED' });
   assert.ok(f.sockets.every(socket => socket.destroyed));

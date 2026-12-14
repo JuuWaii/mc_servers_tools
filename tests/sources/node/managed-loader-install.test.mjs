@@ -718,34 +718,35 @@ test('cancelling a later dependency preserves only the verified prefix of the pl
   assert.ok(!calls.includes('execute'));
 });
 
-test('a bad borrowed dependency drains the first stream before cleanup, re-confirmation installs once', async t => {
+for (const lanes of [2, 4]) test('a bad dependency drains all ' + lanes + ' lanes before cleanup, re-confirmation installs once', async t => {
   const network = await transferFixture(t);
+  if (lanes === 4) await network.center.configure({ parallelism: 4 });
   const { options, destEmpty, calls, receipts, root } = await fixture(t, 'forge');
-  const bodies = ['a', 'b', 'c'].map(id => Buffer.from(id + ' in isolation'));
+  const bodies = Array.from({ length: lanes + 1 }, (_, i) => Buffer.from(i + ' in isolation'));
   const rows = bodies.map((bytes, i) => pin('parallel' + i, bytes));
   const entries = planFor('forge', rows);
   const requested = [];
-  const reading = Promise.withResolvers();
-  let drained = false;
+  const reading = Array.from({ length: lanes - 1 }, () => Promise.withResolvers());
+  let drained = 0;
   const initial = network.task(network.center, 'core.installer.install', instanceId);
   const prepare = syntheticLibraries(rows, async url => {
     const index = entries.findIndex(entry => entry.url === url);
     requested.push(index);
-    if (index === 0) {
+    if (index < lanes - 1) {
       const stream = new Readable({
-        read() { reading.resolve(); },
-        destroy(error, done) { setTimeout(() => { drained = true; done(error); }, 40); },
+        read() { reading[index].resolve(); },
+        destroy(error, done) { setTimeout(() => { drained++; done(error); }, 40); },
       });
       return { status: 200, headers: {}, stream };
     }
-    assert.equal(index, 1);
-    await reading.promise;
-    return response(Buffer.alloc(bodies[1].length));
+    assert.equal(index, lanes - 1);
+    await Promise.all(reading.map(r => r.promise));
+    return response(Buffer.alloc(bodies[index].length));
   });
   await assert.rejects(installManagedLoader({ ...options, signal: initial.options.signal, prepareLibraries: prepare }),
     { code: 'INSTALLER_INTEGRITY_FAILED' });
-  assert.equal(drained, true);
-  assert.deepEqual(requested.sort(), [0, 1]);
+  assert.equal(drained, lanes - 1);
+  assert.deepEqual(requested.sort(), Array.from({ length: lanes }, (_, i) => i));
   assert.deepEqual(calls, ['download', 'server']);
   assert.equal(receipts.length, 0);
   await destEmpty();

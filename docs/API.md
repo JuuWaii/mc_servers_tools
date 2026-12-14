@@ -555,13 +555,18 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 多段文件在下载或暂停时可有 `segments`，按文件位置排列，含 2 至 24 项。每项的 `size` 是该段总字节数，`bytes` 是段内已写入字节数，`active` 表示该段正分配给传输任务。各段 `size` 和 `bytes` 合计分别等于当前文件的 `total` 和 `bytes`。暂停时所有 `active` 均为 `false`。分段边界和数量可以变化，不能把数组序号当成断点。快照不可用、回退和结束时省略该字段。
 
-`core.installer.install` 的依赖阶段使用 `phase: "loader-libraries"`。可选 `libraries` 和 `libraryRate` 分别沿用下述 `pack` 和 `packRate` 的统计口径，覆盖同一批加载器依赖，不包含安装器本身或原版服务端。`libraries.completed` 统计已核对的独立副本，包含提取的内置依赖和命中缓存的文件。`libraries.reusedFiles` 仅统计依赖缓存命中。`libraries.parallelFiles` 为 2 时，当前文件数字和文件名只对应其中一个文件。任务的 `files` 仍为 `null`。
+`core.installer.install` 的依赖阶段使用 `phase: "loader-libraries"`。可选 `libraries` 和 `libraryRate` 分别沿用下述 `pack` 和 `packRate` 的统计口径，覆盖同一批加载器依赖，不包含安装器本身或原版服务端。`libraries.completed` 统计已核对的独立副本，包含提取的内置依赖和命中缓存的文件。`libraries.reusedFiles` 仅统计依赖缓存命中。并行期间的文件名和当前文件进度只对应其中一个依赖。任务的 `files` 仍为 `null`。
 
 多文件 `.mrpack` 导入任务可另有 `pack` 对象，原有当前文件字段和 `files` 保留。`pack.completed` 和 `pack.total` 分别为已完成和选中的文件数，`pack.verifiedBytes` 只计已通过校验的字节。`pack.receivedBytes` 为已校验字节加所有在途文件当前有效的接收字节。重试或重新开始小文件时可能回退，不重复累计网络流量。任一选中文件大小未知时，`pack.totalBytes` 为 `null`，此时按文件数展示进度，不推算整包字节百分比。
 
-`parallelism` 选 2 或 4 时，连续的 Modrinth 官方 CDN 小文件可借用空闲的第二个全局文件名额。仅适用于无查询参数或片段、明确大小小于 8 MiB 且具备 SHA-1 和 SHA-512 的直接下载。选 1 时逐个下载。大文件仍按原分段策略处理。所有传输共用当前生效的总上限。其他任务等待时优先交还空位，必要时中止借用名额的未完成小文件，稍后从头下载该文件。暂停、继续和取消仍作用于整个导入任务。
+小文件批次沿用下载偏好 `parallelism`。选 1 时逐个下载，默认 2 时最多同时下载两份，手动选 4 时最多四份。仅以下连续小文件可以借用空位，大小须已知且小于 8 MiB。
 
-仅在两个小文件同时联网下载时返回 `pack.parallelFiles: 2`。其余情形省略此字段，包括单个大文件分段下载。`connections` 为活动请求数。`bytes`、`total`、`attempt` 和文件速度始终对应同一个文件，当前文件完成或等待重试时可以切换。跨文件统计使用 `pack` 和 `packRate`，不相加各次请求的字节数。
+- 整合包中的 Modrinth 官方 CDN 直接下载，地址不带查询参数或片段，同时提供 SHA-1 和 SHA-512。
+- 受支持的 Forge / NeoForge 安装中已固定来源、大小、SHA-1 和 SHA-256 的外部依赖。内置依赖和已有缓存按原流程核对并复制。
+
+只有同一批次独占下载名额且无人等待时才会借用。独立任务仍共用两个常规文件名额，所有连接共用当前生效的总限速。其他请求排队后不再补位，已有请求可在 750 毫秒内自然结束。若届时仍有等待者，系统中止多余的在途下载，已进入校验的文件继续收尾。空出的额外名额先收回，常规名额按原队列分配。中断的小文件稍后用常规名额从头下载。遇到上游 429 或 503 时遵守重试等待，停止该批次后续扩展。暂停、继续和取消仍作用于整个任务。大文件分段规则不变。
+
+仅在至少两份小文件同时联网下载时返回 `pack.parallelFiles` 或 `libraries.parallelFiles`，值为实际数量 2、3 或 4。单文件分段下载时省略该字段。`connections` 为活动请求数。`bytes`、`total`、`attempt` 和文件速度始终对应同一个文件，当前文件完成或等待重试时可以切换。跨文件统计使用对应的 `pack` 和 `packRate` 或 `libraries` 和 `libraryRate`，不相加各次请求的字节数。
 
 有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上。速度汇总所有在途文件的实际网络传输，不计缓存复制。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate` 或 `libraryRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
 

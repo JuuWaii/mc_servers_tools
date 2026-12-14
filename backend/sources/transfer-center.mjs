@@ -248,7 +248,7 @@ class Task {
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
       ...(groupRate && { [pack ? 'packRate' : 'libraryRate']: groupRate }),
       ...(group && { [pack ? 'pack' : 'libraries']: { ...group, receivedBytes: group.verifiedBytes + current,
-        ...(window && connections === 2 ? { parallelFiles: 2 } : {}) } }),
+        ...(window && connections > 1 ? { parallelFiles: connections } : {}) } }),
       connections,
       ...(group && connections > 1 && window?.parallelProgress && { parallelProgress: window.parallelProgress }),
       ...(segments && { segments }),
@@ -322,6 +322,7 @@ class Task {
 
   async backoff(retry, local) {
     this.status = 'retrying';
+    if (this.#group && this.fallback === 'limit') this.smallFilesLimited = true;
     try {
       if (retry.yieldSlot) {
         this.#releaseFile();
@@ -636,7 +637,7 @@ export class TransferCenter {
         // Most mods complete within the grace period. Interrupt a stalled
         // speculative body only if another operation is still waiting.
         this.#pressure = setTimeout(() => {
-          if (this.#waiting.size) this.#borrower?.();
+          if (this.#waiting.size) this.#borrower?.yieldSpares();
         }, 750);
       }
       try {
@@ -645,27 +646,45 @@ export class TransferCenter {
         if (!this.#waiting.size) {
           clearTimeout(this.#pressure);
           this.#pressure = null;
+          // A cancelled waiter may have suppressed a refill while another
+          // lane drained. Reuse the idle lane without waiting for a new body.
+          this.#borrower?.wake?.();
         }
       }
     }
   }
 
-  // Never enqueue a speculative second file. A real waiter gets the first
-  // released permit, whichever file finishes first.
-  borrowFile(onPressure) {
-    if (this.parallelism === 1 || this.closing || this.#active !== 1 || this.#waiting.size) return false;
+  // Only an uncontested small-file window can expand beyond the two regular
+  // permits. Two unrelated holders can never borrow on each other's behalf.
+  borrowFile(window) {
+    if (this.closing || this.#waiting.size || this.#active !== window.active.size ||
+        !this.#active || this.#active >= this.parallelism || (this.#active > 1 && this.#borrower !== window)) return false;
     this.#active++;
-    this.#borrower = onPressure;
+    this.#borrower = window;
     return true;
   }
 
   release() {
+    // Retire surplus lanes first. Never grant one as an ordinary permit or
+    // clear the original waiter's pressure timer while other spares remain.
+    if (this.#active > 2) {
+      this.#active--;
+      return;
+    }
+    const contested = !this.#borrower;
     clearTimeout(this.#pressure);
     this.#pressure = this.#borrower = null;
     const next = this.#waiting.values().next().value;
     if (next) {
       this.#waiting.delete(next);
       next();
-    } else this.#active--;
+      return;
+    }
+    this.#active--;
+    if (this.#active === 1 && contested && this.parallelism === 4) {
+      // The remaining file might be slow. Reconsider borrowing now instead
+      // of waiting for it to finish. This never creates a speculative waiter.
+      for (const task of this.#recent.values()) task.window?.wake?.();
+    }
   }
 }
