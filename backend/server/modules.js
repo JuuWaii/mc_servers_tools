@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { STORAGE_ERRORS } from '../storage/errors.js';
 
 const BACKEND_DIR = fileURLToPath(new URL('../', import.meta.url));
 const cache = new Map();
@@ -21,6 +22,7 @@ async function moduleFor(name) {
       const mod = await import(pathToFileURL(file).href);
       if (typeof mod.handle === 'function') handler = mod.handle;
     } catch (error) {
+      if (name === 'storage') throw STORAGE_ERRORS.MODULE_UNAVAILABLE();
       throw new Error(`module route ${name} failed to load: ${error.message}`, { cause: error });
     }
   }

@@ -20,7 +20,9 @@ import { createDesktopEulaConsent } from '../runtime/desktop-eula-consent.js';
 import { InstanceService } from '../runtime/instance-service.js';
 import { JavaService } from '../runtime/java-service.js';
 import { ProcessManager } from '../runtime/process-manager.js';
-import { assertRestoreStartable } from '../storage/restore-recovery.js';
+import { assertRestoreStartable, recoverRestores } from '../storage/restore-recovery.js';
+import { openStorageRepository } from '../storage/repo.js';
+import { STORAGE_ERRORS } from '../storage/errors.js';
 import { recoverClones } from '../runtime/instance-clone.js';
 import { OperationService } from '../runtime/operations.js';
 import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
@@ -231,7 +233,7 @@ async function main() {
   processManager.reconcileOrdinaryProcesses();
   let runtimeServices = null;
   const storageProvider = async () => {
-    const { getStorageService } = await import('../storage/bootstrap.js');
+    const { getStorageService } = await import('../storage/bootstrap.js').catch(() => { throw STORAGE_ERRORS.MODULE_UNAVAILABLE(); });
     return getStorageService({ services: runtimeServices, config, bus });
   };
   const instanceMaintenance = new InstanceMaintenance();
@@ -365,10 +367,15 @@ async function main() {
     processManager, tokenStore, maintenance: instanceMaintenance, bus, isClosing: services.isClosing,
   });
   runtimeServices = services;
-  const restoreRecoveryLocks = new InstanceLocks({ db, staleGraceMs: 0 });
-  await (await storageProvider()).restores.recover((instanceId, recover) => restoreRecoveryLocks.withLock(instanceId, {
-    purpose: 'storage-write', waitMs: 0,
-  }, recover));
+  let restoreRecoveryLocks;
+  await recoverRestores({
+    repo: openStorageRepository(db), now: Date.now,
+    loadContext: async () => (await storageProvider()).restores,
+    withInstanceLock(instanceId, recover) {
+      restoreRecoveryLocks ??= new InstanceLocks({ db, staleGraceMs: 0 });
+      return restoreRecoveryLocks.withLock(instanceId, { purpose: 'storage-write', waitMs: 0 }, recover);
+    },
+  });
 
   let panelReady = false;
   if (panelTls !== null) {

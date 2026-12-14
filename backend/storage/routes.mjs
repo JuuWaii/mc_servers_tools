@@ -8,7 +8,11 @@
 import { ERRORS } from '../core/errors.js';
 import { getStorageService, publicHotBackupsEnabled, storageCapabilities, resetStorageServiceForTests } from './bootstrap.js';
 import { STORAGE_ERRORS } from './errors.js';
-import { downloadBackupArchive, importBackupArchive } from './archive.js';
+
+async function loadArchive() {
+  try { return await import('./archive.js'); }
+  catch { throw STORAGE_ERRORS.MODULE_UNAVAILABLE(); }
+}
 
 function resetForTests() {
   resetStorageServiceForTests();
@@ -240,6 +244,7 @@ export async function handle(ctx) {
   if ((resource === 'snapshots' || resource === 'backups') && resourceId) {
     if (resource === 'backups' && resourceId === 'import' && action === null && req.method === 'POST') {
       if (typeof services.instanceLocks?.withLock !== 'function') throw ERRORS.LOCK_UNAVAILABLE();
+      const { importBackupArchive } = await loadArchive();
       return withMaintenanceLock(services, instanceId, () => services.instanceLocks.withLock(instanceId,
         { purpose: 'storage-write', waitMs: 2_000 }, async () => {
           const snapshot = await importBackupArchive(service.snapshots, instanceId, url.searchParams.get('worldId'), req);
@@ -247,6 +252,7 @@ export async function handle(ctx) {
         }));
     }
     if (resource === 'backups' && action === 'download' && req.method === 'GET' && rest.length === 5) {
+      const { downloadBackupArchive } = await loadArchive();
       const handle = await acquireStorageWriteLock(services, instanceId);
       try {
         await downloadBackupArchive(service.snapshots, instanceId, resourceId, res);

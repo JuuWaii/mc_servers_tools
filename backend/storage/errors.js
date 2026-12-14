@@ -3,6 +3,7 @@
 import { ApiError } from '../core/errors.js';
 
 export const STORAGE_ERRORS = {
+  MODULE_UNAVAILABLE: () => new ApiError('STORAGE_MODULE_UNAVAILABLE', '存档组件无法加载，请检查应用安装并重启后台。', { status: 503 }),
   INVALID_INSTANCE: (msg = '实例不存在或状态不允许该存储操作') => new ApiError('STORAGE_INVALID_INSTANCE', msg, { status: 404 }),
   INVALID_WORLD: (msg = '世界不存在或未注册', details) => new ApiError('STORAGE_INVALID_WORLD', msg, { status: 404, details }),
   INVALID_SNAPSHOT: (msg = '快照不存在', details) => new ApiError('STORAGE_INVALID_SNAPSHOT', msg, { status: 404, details }),

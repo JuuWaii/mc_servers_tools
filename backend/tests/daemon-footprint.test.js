@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createTokenStore, generateToken } from '../auth/token.js';
 import { loadConfig } from '../core/config.js';
+import { openDatabase } from '../db/database.js';
 
 // Check work performed on the first request, not machine-dependent RSS or timing.
 // Keep the client on node:http too: fetch itself would initialize Undici.
@@ -22,7 +27,7 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
     import('../server/app.js'),
     import('../runtime/process-manager.js'),
     import('../runtime/managed-migration-operations.js'),
-    import('../storage/bootstrap.js'),
+    import('../storage/restore-recovery.js'),
   ]);
   const token = generateToken();
   const { server } = createApp({
@@ -52,6 +57,9 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
   assert.deepEqual(JSON.parse(list.body).items, [{ name: '松林' }]);
   assert.equal(denied.status, 401);
   assert.equal(websocket.mock.callCount(), 0);
+  for (const name of ['bootstrap', 'manifest', 'snapshot', 'restore', 'archive']) {
+    assert.equal(loaded.has(new URL('../storage/' + name + '.js', import.meta.url).href), false, name);
+  }
   const seen = name => loaded.has(new URL('../runtime/' + name + '.js', import.meta.url).href);
   assert.ok(seen('generation-launch'));
   for (const name of ['generation-postpublish-rollback', 'first-launch-config-cold-observation',
@@ -66,4 +74,88 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
     error => error.details?.code === 'GENERATION_LAUNCH_UNPROVEN' && error.details.reason === 'terminal');
   await Promise.all([reserve(), reserve()]);
   assert.ok(seen('start-attempt-ledger') && seen('generation-forward-terminal-db'));
+});
+
+test('empty recovery still reconciles orphan operations, and unresolved jobs require their recovery context', async t => {
+  const { openStorageRepository } = await import('../storage/repo.js');
+  const { recoverRestores } = await import('../storage/restore-recovery.js');
+  const db = openDatabase(':memory:', fileURLToPath(new URL('../db/migrations/', import.meta.url)));
+  t.after(() => db.close());
+  const repo = openStorageRepository(db);
+  db.exec(`INSERT INTO operation(id,kind,state,created_at_ms,updated_at_ms)
+    VALUES ('interrupted','storage.restore','running',1,1)`);
+  const unavailable = new Error('missing storage implementation');
+  const loadContext = t.mock.fn(async () => { throw unavailable; });
+  await recoverRestores({ repo, now: Date.now, loadContext });
+  assert.equal(loadContext.mock.callCount(), 0);
+  const row = db.prepare('SELECT state,error_json,cancellable FROM operation').get();
+  assert.equal(row.state, 'failed');
+  assert.equal(row.cancellable, 0);
+  assert.equal(JSON.parse(row.error_json).code, 'STORAGE_RESTORE_INTERRUPTED');
+  for (const job of [{ state: 'swapping', tracked: true }, { state: 'failed', tracked: false }]) {
+    repo.restoresToRecover = () => [job];
+    await assert.rejects(recoverRestores({ repo, now: Date.now, loadContext }), unavailable);
+  }
+  assert.equal(loadContext.mock.callCount(), 2);
+  assert.throws(() => openStorageRepository(null), { code: 'STORAGE_DB_NOT_MIGRATED' });
+});
+
+test('first storage readers share the scheduler service, and only an authorized archive request loads tar support', async t => {
+  const { createApp } = await import('../server/app.js');
+  const db = openDatabase(':memory:', fileURLToPath(new URL('../db/migrations/', import.meta.url)));
+  t.after(() => db.close());
+  const admin = generateToken(), reader = generateToken();
+  const tokenStore = createTokenStore([{ token: admin }, { token: reader, scopes: ['read'], instanceIds: ['other'] }]);
+  const services = { instances: { db } };
+  let archiveLoads = 0;
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url.endsWith('/storage/archive.js')) {
+        archiveLoads++;
+        throw Error('private backend path');
+      }
+      return next(url, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const config = loadConfig({});
+  const { server } = createApp({ config, tokenStore, services });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const get = (path, token = admin) => fetch('http://127.0.0.1:' + server.address().port + '/api/v1/storage/' + path, {
+    headers: { authorization: 'Bearer ' + token },
+  });
+  assert.equal((await get('capabilities', generateToken())).status, 401);
+  assert.equal(services.storage, undefined);
+  const [a, b, scheduled] = await Promise.all([
+    get('capabilities'), get('capabilities'),
+    import('../storage/bootstrap.js').then(m => m.getStorageService({ services, config })),
+  ]);
+  assert.equal(scheduled, services.storage);
+  for (const reply of [a, b]) {
+    assert.equal(reply.status, 200);
+    assert.equal((await reply.json()).storage.repo, 'sqlite');
+  }
+  const path = 'instances/one/backups/test/download';
+  assert.equal((await get(path, reader)).status, 403);
+  assert.equal(archiveLoads, 0);
+  const reply = await get(path);
+  assert.equal(archiveLoads, 1);
+  assert.equal(reply.status, 503);
+  const body = await reply.json();
+  assert.equal(body.error.code, 'STORAGE_MODULE_UNAVAILABLE');
+  assert.doesNotMatch(JSON.stringify(body), /private backend path/);
+  assert.equal((await get('capabilities')).status, 200);
+});
+
+test('on-demand hash workers agree with single-stream verification', async t => {
+  const { buildManifest } = await import('../storage/manifest.js');
+  const root = await mkdtemp(join(tmpdir(), 'manifest-workers-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await Promise.all(['one', 'two', 'three'].map(name => writeFile(join(root, name), name)));
+  const serial = await buildManifest(root);
+  const parallel = await buildManifest(root, { concurrency: 2 });
+  assert.equal(parallel.hashedCount, 3);
+  assert.equal(parallel.manifestHash, serial.manifestHash);
 });

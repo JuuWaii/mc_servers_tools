@@ -4,16 +4,15 @@
 // manifest 文件本身另有 sha256（压缩后）记录在 meta/DB。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { promisify } from 'node:util';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { scanTreeAsync, DEFAULT_CHUNK_BYTES } from './copy.js';
 import { STORAGE_ERRORS } from './errors.js';
 
+const gunzip = process.getBuiltinModule('node:util').promisify(zlib.gunzip);
 export const MANIFEST_FORMAT = 1;
 export const MANIFEST_FILE = 'manifest.jsonl.gz';
 export const META_FILE = 'meta.json';
@@ -38,6 +37,7 @@ export function hashFileStream(abs, { algo = 'sha256', chunkBytes = DEFAULT_CHUN
 }
 
 function hashesWithWorkers(files, { algo, concurrency, chunkBytes }) {
+  const { Worker } = process.getBuiltinModule('node:worker_threads');
   // 按字节数贪心均衡分片，每片一个 worker（有界：concurrency 已由调用方限制）。
   const shards = Array.from({ length: Math.min(concurrency, files.length) }, () => ({ files: [], bytes: 0 }));
   for (const file of [...files].sort((a, b) => b.size - a.size)) {
@@ -196,7 +196,7 @@ export async function readManifest(snapshotDir, { algo = 'sha256', maxBytes = 25
   const file = path.join(snapshotDir, MANIFEST_FILE);
   const gz = await fsp.readFile(file);
   if (gz.length > maxBytes) throw STORAGE_ERRORS.SNAPSHOT_VERIFY_FAILED({ reason: 'manifest-too-large', bytes: gz.length });
-  const raw = (await promisify(zlib.gunzip)(gz)).toString('utf8');
+  const raw = (await gunzip(gz)).toString('utf8');
   const entries = [];
   const lines = raw.split('\n');
   for (let i = 0; i < lines.length; i++) {

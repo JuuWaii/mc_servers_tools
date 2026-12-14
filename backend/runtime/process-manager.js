@@ -2,7 +2,6 @@
 // single-instance lock, PID + start identity, bounded logs, safe stop/kill.
 // Start is gated on explicit EULA consent and explicit JAR trust.
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,7 +41,9 @@ import {
 } from './isolation.js';
 
 const READY_PATTERN = /(^READY\b|Done \()/;
-const execFileAsync = promisify(execFile);
+// Node 22 initializes worker_threads and the argument parser when enumerating
+// the util ESM namespace. Only the child-process adapter is needed here.
+const execFileAsync = process.getBuiltinModule('node:util').promisify(execFile);
 const PLAYER_SAMPLE_INTERVAL_MS = 10000;
 const ROSTER_SAMPLE_INTERVAL_MS = 1800;
 const ROSTER_TIMEOUT_MS = 1400;

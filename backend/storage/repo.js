@@ -289,6 +289,17 @@ const JOB_PATCH_COLUMNS = {
   errorMessage: 'error_message',
 };
 
+// Use the same schema check on startup and at first use. Never fall back to
+// an in-memory registry when the production database is unavailable.
+export function openStorageRepository(db) {
+  if (!db) throw STORAGE_ERRORS.DB_NOT_MIGRATED({ reason: 'no-db' });
+  try {
+    return new SqliteStorageRepository(db);
+  } catch (error) {
+    throw STORAGE_ERRORS.DB_NOT_MIGRATED({ reason: 'schema-missing', detail: String(error?.message ?? error) });
+  }
+}
+
 export class SqliteStorageRepository extends StorageRepository {
   /** @param {import('node:sqlite').DatabaseSync} db */
   constructor(db) {

@@ -1,7 +1,7 @@
 // storage 服务单例装配：routes（HTTP）与 runtime 调度器（in-process）共用同一实例，
 // 这样 isBusy/active operation 对两边可见。storage 不建 HTTP server、不建库/迁移。
 import { ERRORS } from '../core/errors.js';
-import { SqliteStorageRepository } from './repo.js';
+import { openStorageRepository } from './repo.js';
 import { createStorageService } from './index.js';
 import { STORAGE_ERRORS } from './errors.js';
 import { hasUnresolvedGenerationLaunch } from '../runtime/generation-launch.js';
@@ -69,13 +69,7 @@ export function buildRuntimePort(services) {
 /** 生产：必须用 backend/db 的迁移表；缺表明确报错，不自动降级内存索引。 */
 function resolveRepository(services) {
   if (services.storageRepository) return { repo: services.storageRepository, kind: 'injected' };
-  const db = services.instances?.db;
-  if (!db) throw STORAGE_ERRORS.DB_NOT_MIGRATED({ reason: 'no-db' });
-  try {
-    return { repo: new SqliteStorageRepository(db), kind: 'sqlite' };
-  } catch (error) {
-    throw STORAGE_ERRORS.DB_NOT_MIGRATED({ reason: 'schema-missing', detail: String(error?.message ?? error) });
-  }
+  return { repo: openStorageRepository(services.instances?.db), kind: 'sqlite' };
 }
 
 export function publicHotBackupsEnabled(services, config) {

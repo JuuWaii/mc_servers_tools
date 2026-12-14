@@ -51,9 +51,12 @@ export async function convergeRestoreSwap(repo, job, paths, intent, io, now, ori
   return repo.finishRestore(job, { state: 'failed', finishedAtMs: now(), ...errorPatch(originalError) });
 }
 
-export async function recoverRestores({ repo, runtime, io, now, withInstanceLock }) {
+export async function recoverRestores({ repo, runtime, io, now, withInstanceLock, loadContext }) {
   const results = [];
   const pending = repo.restoresToRecover();
+  // Boot always scans the ledger and reconciles orphan operations below.
+  // Only pending jobs (including legacy failures) need the full storage stack.
+  if (pending.length && loadContext) ({ runtime, io } = await loadContext());
   const unsafeLegacyFailures = new Set();
   for (const job of pending) {
     // A pre-upgrade failure could have left the old directory behind. Its

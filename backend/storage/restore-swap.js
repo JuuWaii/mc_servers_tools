@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { buildManifest, fsyncDir } from './manifest.js';
 import { SNAPSHOT_ID_RE } from './paths.js';
 import { STORAGE_ERRORS } from './errors.js';
 
@@ -55,6 +54,7 @@ export function treeDigest(entries, root) {
 export async function verifyAndSyncTree(root, expected, signal) {
   // Hash the actual staged files, sync each file and all directory entries
   // before recording intent. Symlink entries must resolve within this tree.
+  const { buildManifest, fsyncDir } = await import('./manifest.js');
   const manifest = await buildManifest(root, { signal });
   if (treeDigest(manifest.entries, root) !== expected) throw Error('restore tree digest mismatch');
   const dirs = [];
