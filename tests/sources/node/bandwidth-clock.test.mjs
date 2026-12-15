@@ -107,9 +107,8 @@ test('partial group distribution survives cancellation, a switch to 1 KiB/s and 
 // One read per stream, then one write per grant as in fileBody(). Timer
 // callbacks run before same-tick write completions. No stalls or sleep on
 // the host machine, and no new take() until the preceding write finishes.
-async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = () => 1 }) {
+async function simulate(t, { cap = 4096, sizes = [[64]], width = [4, 1], write = 1, step = () => 1 }) {
   const { limiter, advance, clock } = setup(t);
-  const cap = 4096;
   const target = cap * KiB / 1000;
   limiter.setLimit(cap);
   const files = width.map(() => ({}));
@@ -147,6 +146,8 @@ async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = (
         request(lane);
       }
     }
+    // A returning writer can settle a queued pair in this same turn.
+    await Promise.resolve();
   }
   controller.abort();
   await Promise.resolve();
@@ -164,6 +165,46 @@ async function simulate(t, { sizes = [[64]], width = [4, 1], write = 1, step = (
   assert.ok(rates.every(n => n > equalShare * 0.8 && n < equalShare * 1.2));
   return total;
 }
+
+for (const [size, turn] of [[64, 50], [16, 14]]) {
+  test(`two four-lane files sustain a shared 8 MiB/s with ${size} KiB writes batched every ${turn} ms`, async t => {
+    // Each stream can finish just one write per turn. Together they can
+    // sustain the cap, but cannot afford another turn for an overdue timer.
+    const total = await simulate(t, { cap: 8192, width: [4, 4], sizes: [[size]], step: () => turn });
+    assert.ok(total > 8192 * 0.9);
+  });
+}
+
+test('late grants still require both multi-lane queues and spend the shared burst only once', async t => {
+  const { limiter, advance } = setup(t);
+  const files = [{}, {}];
+  const controller = new AbortController();
+  const { signal } = controller;
+  const grants = [0, 0];
+  const ask = (index, token = signal) => Promise.resolve(limiter.take(files[index], block, token))
+    .then(n => { grants[index] += n; });
+  advance(390);
+  const first = Array.from({ length: 4 }, () => ask(0));
+  const canceled = new AbortController();
+  const gone = assert.rejects(ask(1, canceled.signal), { name: 'AbortError' });
+  canceled.abort();
+  await gone;
+  first.push(ask(1));
+  await Promise.resolve();
+  assert.deepEqual(grants, [0, 0]);
+  first.push(ask(1), ask(1), ask(1));
+  await Promise.resolve();
+  assert.deepEqual(grants, [4 * block, 4 * block]);
+  const queued = [ask(0), ask(1)];
+  advance(1);
+  await Promise.resolve();
+  assert.deepEqual(grants, [4 * block, 4 * block]);
+  limiter.setLimit(1);
+  advance(50);
+  await Promise.all([...first, ...queued]);
+  assert.equal(grants[0] + grants[1], 8 * block + 51);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+});
 
 // Advance over 60 ms at each 120 ms boundary. Several scheduling windows
 // are late, but the two writers could consume far more than the shared cap.

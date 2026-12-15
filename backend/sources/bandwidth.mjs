@@ -127,7 +127,17 @@ export class Bandwidth {
       };
       group.add(request);
       signal.addEventListener('abort', abort, { once: true });
+      // Coalesced writes can drain both queues, then refill them a whole
+      // window later. Even a 1 ms timer may cost another I/O turn and lose
+      // refill at the burst ceiling. Settle the overdue turn once both
+      // files have a backlog. A lone writer or a pair of single-stream
+      // pack files must still leave time for the other files to join.
       if (group.size === 1) this.#schedule();
+      else if (this.#whole && this.#pending.size === 2 && now - this.#last >= this.#window &&
+          [...this.#pending.values()].every(queue => queue.size >= 2)) {
+        clearTimeout(this.#timer);
+        this.#distribute();
+      }
     });
   }
 

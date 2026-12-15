@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
+import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
 import { observeRates, withActivePair, fixture, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
 
@@ -184,24 +184,53 @@ test('preferences are partial, durable, strictly numeric and safe to load from 0
 // A sender can be ahead or behind the receiver because of TCP buffering.
 // Measure actual grants and how often at least one lane is waiting for the
 // limiter, independently of the source/write path. No per-chunk history.
-function observeBudget(limiter) {
+function observeBudget(limiter, a, b) {
   const take = limiter.take.bind(limiter);
   let bytes = 0, grants = 0, pending = 0, waitingSince = 0, waited = 0;
+  // Replay grants at the fixed test rate to estimate how much refill hit
+  // the 75 ms ceiling. Attribute it to the state at the gap, not a guessed
+  // cause: pending takes, outstanding writes, or neither (e.g. socket wait).
+  const bytesPerMs = limiter.limitKiBps * 1024 / 1000;
+  const spill = { queued: 0, writing: 0, idle: 0 };
+  let creditMs = 0, last = performance.now();
+  function account() {
+    const now = performance.now();
+    creditMs += now - last;
+    last = now;
+    if (creditMs > 75) {
+      const state = pending ? 'queued' : bytes > a.bytes + b.bytes ? 'writing' : 'idle';
+      spill[state] += creditMs - 75;
+      creditMs = 75;
+    }
+  }
+  for (const task of [a, b]) {
+    const measure = task.measure.bind(task);
+    task.measure = (...args) => {
+      account();
+      return measure(...args);
+    };
+  }
   const record = n => {
+    creditMs -= n / bytesPerMs;
     bytes += n;
     grants++;
     return n;
   };
   limiter.take = (...args) => {
+    account();
     const n = take(...args);
     if (typeof n === 'number') return record(n);
     if (!pending++) waitingSince = performance.now();
     const done = () => {
+      account();
       if (!--pending) waited += performance.now() - waitingSince;
     };
     return n.then(count => { done(); return record(count); }, error => { done(); throw error; });
   };
-  return () => ({ bytes, grants, waited: waited + (pending ? performance.now() - waitingSince : 0) });
+  return () => {
+    account();
+    return { bytes, grants, waited: waited + (pending ? performance.now() - waitingSince : 0), spill: { ...spill } };
+  };
 }
 
 test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', async t => {
@@ -209,7 +238,7 @@ test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', asy
   await f.center.configure({ limitKiBps: 8192, parallelism: 4 });
   const a = f.task();
   const b = f.task(f.center, 'runtime.provision', 'B');
-  const budget = observeBudget(f.center.bandwidth);
+  const budget = observeBudget(f.center.bandwidth, transferFor(a.op.controller.signal), transferFor(b.op.controller.signal));
   const both = Promise.all([a.start(), b.start()]);
   const stats = () => [performance.now(), a.view().bytes, b.view().bytes, f.sent()];
   await waitFor(() => a.view().bytes > 4 * MiB && b.view().bytes > 4 * MiB);
@@ -232,6 +261,7 @@ test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', asy
     serverMiBps: rate(z - zz), rates: [rate(x - xx), rate(y - yy)], totalMiBps: total,
     grantedMiBps: rate(after.bytes - before.bytes), grants: after.grants - before.grants,
     waitingForBudgetMs: Math.round(after.waited - before.waited),
+    estimatedSpillMs: Object.fromEntries(Object.keys(after.spill).map(k => [k, Math.round(after.spill[k] - before.spill[k])])),
     cpuPct: Math.round((usage.user + usage.system) / (stop - start) / 10),
     busyPct: Math.round(performance.eventLoopUtilization(loop).utilization * 100),
     loopP99Ms: Math.round(delay.percentile(99) / 1e6), loopMaxMs: Math.round(delay.max / 1e6) }));
