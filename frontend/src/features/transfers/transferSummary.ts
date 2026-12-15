@@ -32,6 +32,10 @@ export function measured(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+export function reassignmentNote({ reassignedSegments: count }: Transfer) {
+  return measured(count) && count > 0 ? "已向空闲连接分配 " + count + " 段" : undefined;
+}
+
 // A resumed offset may include data written earlier within this operation.
 export function resumedAt(item: Transfer) {
   if (item.kind !== "core.library.download" && item.kind !== "runtime.library.install") return;

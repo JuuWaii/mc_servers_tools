@@ -435,6 +435,7 @@ export async function downloadRanges(url, options, task) {
         if (!helpers.length) continue;
         handoffs -= helpers.length;
         pending.push(...helpers);
+        options.onReassign?.(helpers.length);
         launchOthers();
       }
     };

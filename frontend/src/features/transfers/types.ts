@@ -36,6 +36,8 @@ export interface Transfer {
   receivedBytes?: number;
   /** Received bytes written from an interrupted quota wait during a short retry. */
   retryWrittenBytes?: number;
+  /** Newly assigned tail subranges over this operation. Not a connection or success count. */
+  reassignedSegments?: number;
   /** Monotonic operation time, including queue time and pauses. */
   elapsedMs?: number;
   state: TransferState;

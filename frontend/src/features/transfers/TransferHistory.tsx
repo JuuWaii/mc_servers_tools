@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { Dialog } from "../../components/dialog";
 import { IconSearch } from "../../components/icons";
 import { Button } from "../../components/primitives";
-import { elapsed, measured, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
+import { elapsed, measured, reassignmentNote, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
 import type { SavedTransfer, Transfer } from "./types";
 import "./transfer-history.css";
 
@@ -52,6 +52,7 @@ function summary(item: Transfer) {
     measured(elapsedMs) && "总耗时 " + elapsedMs + " ms",
     resumed && "最近一次续传时已有 " + resumed + " B",
     recovered && "重试时从缓冲写入 " + recovered + " B（已计入本次接收）",
+    reassignmentNote(item),
     measured(slowRestarts) && slowRestarts > 0 && "慢速分段重连 " + slowRestarts + " 次",
     fallback && Object.hasOwn(fallbacks, fallback) && "改用单连接 · " + fallbacks[fallback],
   ].filter(Boolean).join("\n");

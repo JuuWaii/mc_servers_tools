@@ -1214,10 +1214,19 @@ it("copies a fixed summary without filenames, names, private identifiers or unkn
   expect(write).toHaveBeenCalledExactlyOnceWith((preview as HTMLTextAreaElement).value);
 });
 
+it("distinguishes reassignments in a task from reconnecting a slow segment", async () => {
+  show(client([transfer({ kind: "runtime.library.install", state: "succeeded", receivedBytes: MiB,
+    elapsedMs: 4370, reassignedSegments: 2, slowRestarts: 1 })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  const text = (screen.getByLabelText("可复制的统计内容") as HTMLTextAreaElement).value;
+  expect(text).toContain("本次接收 1048576 B");
+  expect(text).toContain("已向空闲连接分配 2 段\n慢速分段重连 1 次");
+});
+
 it("keeps the preview selectable if clipboard access fails and omits unsupported metrics", async () => {
   vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockRejectedValue(new Error("private text")) } });
   show(client([transfer({ state: "cancelled", kind: "__proto__", receivedBytes: -4, elapsedMs: 7200000,
-    fallback: "path" as Transfer["fallback"], slowRestarts: 0.1 })]));
+    fallback: "path" as Transfer["fallback"], slowRestarts: 0.1, reassignedSegments: -1 })]));
   fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
   expect(screen.getByLabelText("可复制的统计内容")).toHaveValue("方屿 · 下载文件 · 已取消\n总耗时 7200000 ms");
   expect(screen.getByText("2 小时")).toBeVisible();

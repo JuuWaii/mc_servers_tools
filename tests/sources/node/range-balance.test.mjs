@@ -111,6 +111,7 @@ test('a slow socket keeps a bounded prefix while free workers take its tail with
   const result = await file.start({ onProgress: bytes => progress.push(bytes) });
   assert.equal(result.attempts, 1);
   assert.ok(f.requests.length > 4 && f.requests.length <= 4 + MAX_HANDOFFS);
+  assert.equal(file.view().reassignedSegments, f.requests.length - 4);
   assert.ok(f.peak() <= 4);
   assert.ok(f.requests[4].start > 0 && f.requests[4].end <= f.requests[0].end);
   assert.equal(f.requests[4].guard, '"release1"');
@@ -232,6 +233,7 @@ test('a helper with a new representation forces a clean serial response; 429 pre
     const file = f.task();
     const result = await file.start();
     assert.equal(file.view().fallback, fallback);
+    assert.equal(file.view().reassignedSegments, 1, 'a refused helper was assigned work but is not counted twice on fallback');
     assert.equal(result.attempts, 2);
     assert.equal(f.requests[2].guard, '"release1"');
     assert.equal(Boolean(f.requests[3].range), fallback === 'limit');

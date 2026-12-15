@@ -86,6 +86,16 @@ it("drops every delta on a layout change or any backwards cursor, and never coun
   expect(intervalWrites(sample(assignment), sample(advanced()))?.deltas).toEqual([undefined, undefined, 0]);
 });
 
+it("reports new tail assignments only when this operation provides a valid measurement", () => {
+  const view = render(progress(file({ reassignedSegments: 3 })));
+  fireEvent.click(screen.getByText(/分段详情/));
+  expect(screen.getByText(/本次任务已向空闲连接分配 3 段/)).toBeVisible();
+  for (const reassignedSegments of [undefined, 0, -1, 0.2, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    view.rerender(progress(file({ reassignedSegments })));
+    expect(screen.queryByText(/已向空闲连接分配/)).toBeNull();
+  }
+});
+
 function progress(item: Transfer) {
   return <FileProgress item={item} label="下载" total={item.total!} size={size} />;
 }

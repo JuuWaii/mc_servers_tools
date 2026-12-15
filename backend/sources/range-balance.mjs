@@ -9,8 +9,9 @@ const PEER_MEAN_LIMIT = 192 * 1024;
 export const MAX_HANDOFFS = 4;
 
 // A fast request is not a promise that the next socket will be as fast.
-// Discount the slower of two peers by half. Keep at least a quarter
-// with the donor when relying on a single helper. With several helpers
+// With only one helper a sudden reversal can leave the new socket
+// responsible for most of the file. Lend no more than half of the
+// remaining interval, even at a large rate advantage. With more helpers
 // the risk is spread out; even then the donor keeps at least 512 KiB
 // (8 MiB to lend to three workers, divided into at most 16 shares).
 function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
@@ -26,7 +27,7 @@ function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
   const recent = 1000 * (lease.part.next - sample.next) / (window - local);
   const rate = Math.max(recent, 1000 * (lease.part.next - lease.from) / (age - lease.localMs));
   if (!(rate > 0 && peerRate >= rate * 3)) return normal;
-  const weight = Math.min(count === 1 ? 3 : 5, peerRate / rate / 2);
+  const weight = count === 1 ? Math.min(1, peerRate / rate / 4) : Math.min(5, peerRate / rate / 2);
   let keep = Math.ceil(remaining / (1 + count * weight));
   // Don't strand a trickle below SlowTail's evidence floor after its two
   // windows. If it can't finish within those windows, leave at least the

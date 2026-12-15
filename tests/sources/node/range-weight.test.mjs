@@ -46,11 +46,13 @@ function compare({ slots = 1, remaining = 10 * MiB, now = 6000, opened = 0,
 test('the slower peer sets a discounted, capped share without adding a helper or moving the cursor', () => {
   const pair = compare();
   assert.equal(pair.control.keep, 7 * MiB);
-  assert.equal(pair.measured.keep, 2.5 * MiB);
+  assert.equal(pair.measured.keep, 5 * MiB);
   for (const slower of ['first', 'latest']) {
-    // 2 MiB / 2 seconds measured against 256 KiB/s. Include handshake time.
-    const { measured } = compare({ [slower]: { from: 46 * MiB, opened: slower === 'first' ? 3600 : 4600 } });
-    assert.equal(measured.keep, Math.ceil(10 * MiB / 3));
+    // 2 MiB / 2 seconds against 2 MiB / 6 seconds. Include setup in
+    // the slower peer cost. At 3x the helper gets 3/7 of the work.
+    const { measured } = compare({ cursor: 2 * MiB,
+      [slower]: { from: 46 * MiB, opened: slower === 'first' ? 3600 : 4600 } });
+    assert.equal(measured.keep, Math.ceil(10 * MiB / 1.75));
   }
   const four = compare({ slots: 3, remaining: 8 * MiB });
   assert.equal(four.measured.keep, MiB / 2);
@@ -58,6 +60,16 @@ test('the slower peer sets a discounted, capped share without adding a helper or
   const three = compare({ slots: 3, remaining: 7 * MiB + 37 });
   assert.equal(three.measured.count, 2);
   assert.equal(three.measured.keep, Math.ceil((7 * MiB + 37) / 11));
+});
+
+test('a lone helper that turns slow cannot inherit more than half the remaining interval', () => {
+  for (const length of [4 * MiB, 5 * MiB + 123, 8 * MiB, 16 * MiB - 1, 40 * MiB]) {
+    for (const rate of [128, 256, 512, 1024]) {
+      const { measured, control } = compare({ remaining: length, cursor: 6 * rate * KiB, advance: rate * KiB * 1.25 });
+      assert.ok(measured.keep >= Math.ceil(length / 2));
+      assert.ok(measured.keep <= control.keep);
+    }
+  }
 });
 
 test('unconfirmed, stale, unrepresentative or busy samples retain the exact ordinary split', () => {
@@ -162,7 +174,8 @@ for (const change of ['none', 'limit', 'lanes', 'weak-tag', 'no-length', 'pause'
       assert.equal(last.end, firstCut);
       const gap = firstCut - cursor;
       const ordinary = ['limit', 'lanes', 'weak-tag', 'no-length'].includes(change);
-      assert.equal(last.start, ordinary ? firstCut - Math.floor(gap * 0.3) : cursor + Math.ceil(gap / 4));
+      assert.equal(last.start, ordinary ? firstCut - Math.floor(gap * 0.3) : cursor + Math.ceil(gap / 2));
+      assert.equal(file.view().reassignedSegments, 2);
       assert.ok(f.requests.every(r => r.guard === validator));
       const left = last.start - cursor;
       assert.equal(file.view().bytes, f.size - left);
@@ -186,6 +199,7 @@ for (const change of ['none', 'limit', 'lanes', 'weak-tag', 'no-length', 'pause'
         } else assert.equal(f.requests.length, 3);
         assert.equal(completed.attempts, 1);
         assert.equal(file.view().receivedBytes, f.size);
+        assert.equal(file.view().reassignedSegments, 2);
         assert.equal(file.view().slowRestarts, undefined);
         assert.equal(digest(await readFile(file.dest)), f.sha256);
       }

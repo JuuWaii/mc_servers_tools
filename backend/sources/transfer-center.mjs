@@ -64,6 +64,7 @@ class Task {
   #finishedAt;
   #receivedBytes;
   #retryWrittenBytes = 0;
+  #reassignedSegments = 0;
   #library;
   #freeze = () => { this.#finishedAt ??= performance.now(); };
   #held = false;
@@ -103,6 +104,12 @@ class Task {
   // a completed size nor a progress callback proves how much was downloaded.
   recordReceived(bytes) {
     if (this.#finishedAt === undefined) this.#receivedBytes = (this.#receivedBytes ?? 0) + bytes;
+  }
+
+  // Count newly assigned subranges, never bytes, sockets or completed
+  // transfers. Like retry statistics this belongs only to the live operation.
+  recordReassignment(count) {
+    if (this.#finishedAt === undefined && count > 0) this.#reassignedSegments += count;
   }
 
   // A subset of receivedBytes that survived an interrupted bandwidth wait
@@ -343,6 +350,7 @@ class Task {
       ...(running && state === 'paused' && !window && this.#pauseCheckpoint &&
         { pauseCheckpoint: pauseReceipt(this.#pauseCheckpoint) }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
+      ...(this.#reassignedSegments > 0 && { reassignedSegments: this.#reassignedSegments }),
       ...(this.#retryWrittenBytes > 0 && { retryWrittenBytes: this.#retryWrittenBytes }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };

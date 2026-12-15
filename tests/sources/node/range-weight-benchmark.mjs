@@ -36,13 +36,18 @@ const cases = {
   wide: [64, 4, 32, 64, 16],
   uniform: [24, 4, 64, 16, 16],
   reversal: [32, 2, 32, 100, 16],
+  // Include one incomplete chunk to test both rebalancing and exact length.
+  duo24: [24, 2, 16, 44, 14, 131],
+  quad48: [48, 4, 16, 57, 14, 131],
+  flip24: [24, 2, 16, 44, 14, 131],
 };
 for (const name of args.length ? args : Object.keys(cases)) {
-  const [size, parallelism, block, firstDelay, fastDelay] = cases[name];
+  const [size, parallelism, block, firstDelay, fastDelay, suffix = 0] = cases[name];
   test(name, async t => {
-    const f = await fixture(t, { size: size * MiB, policy: index => {
+    const f = await fixture(t, { size: size * MiB + suffix, policy: index => {
       if (!index) return { chunkBytes: block * 1024, delay: firstDelay };
       // After two good measurements, the next socket unexpectedly slows.
+      if (name === 'flip24' && index === 3) return { chunkBytes: 16 * 1024, delay: 63 };
       if (name === 'reversal' && index === 3) return { chunkBytes: 32 * 1024, delay: 125 };
       return { delay: fastDelay };
     } });
@@ -50,19 +55,25 @@ for (const name of args.length ? args : Object.keys(cases)) {
     const file = f.task();
     const grants = observeRates(t, f.center, [file]);
     const start = performance.now();
-    const result = await file.start();
+    let last = 0;
+    const result = await file.start({ onProgress: written => {
+      assert.ok(written >= last && written <= f.size);
+      last = written;
+    } });
+    assert.equal(last, f.size);
     const ms = Math.round(performance.now() - start);
-    const { receivedBytes, bytes, slowRestarts = 0 } = file.view();
+    const { receivedBytes, bytes, slowRestarts = 0, reassignedSegments = 0 } = file.view();
     const ranges = f.requests.map(r => +((r.end - r.start) / MiB).toFixed(3));
     t.diagnostic(JSON.stringify({ name, version: before ? baseline.slice(0, 12) : 'current',
-      size, parallelism, ms, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size }));
+      size, suffix, parallelism, ms, reassignedSegments, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size }));
     assert.equal(bytes, f.size);
     assert.equal(result.hashes.sha256, f.sha256);
     assert.equal(result.attempts, 1);
     assert.equal(grants.counts()[0], receivedBytes);
     assert.ok(f.sent() >= receivedBytes && receivedBytes >= bytes);
     assert.ok(f.peak() <= parallelism && slowRestarts <= 1);
-    const initial = parallelism * Math.ceil(size / (16 * parallelism));
+    const initial = parallelism * Math.ceil(f.size / (16 * MiB * parallelism));
+    if (!before && suffix) assert.equal(reassignedSegments, ranges.length - initial - slowRestarts);
     assert.ok(ranges.length <= initial + 4 + slowRestarts);
     if (name === 'uniform') assert.equal(ranges.length, initial);
     assert.deepEqual(await f.leftovers(), []);

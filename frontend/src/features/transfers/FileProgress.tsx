@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { intervalWrites, readSegments, writeSample } from "./fileSegments";
+import { reassignmentNote } from "./transferSummary";
 import type { Transfer } from "./types";
 import "./segments.css";
 
@@ -54,6 +55,7 @@ function SegmentDetails({ item, parts, size }: {
   const change = useWrites(item, parts, open);
   const canFilter = parts.length > 2 && item.state === "downloading";
   const filtered = canFilter && onlyActive;
+  const note = reassignmentNote(item);
   const complete = parts.filter(p => p.state === "complete").length;
   function writeLabel(bytes: number, ms: number) {
     if (!bytes) return "本次无新增";
@@ -83,6 +85,6 @@ function SegmentDetails({ item, parts, size }: {
         </span>
       </li>)}
     </ol>
-    <p>填色表示已经写入的部分。空闲连接接手后，分段数可能变化。写满后还要校验文件。</p>
+    <p>{note ? <>本次任务{note}。分段数可能随之变化。</> : "空闲连接接手后，分段数可能变化。"}填色表示已经写入的部分，写满后还要校验文件。</p>
   </details>;
 }

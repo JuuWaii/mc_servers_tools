@@ -43,6 +43,7 @@ export async function downloadWithRetries(url, options, packFile = null) {
       const request = { ...options, signal, onProgress,
         onReceived: bytes => owner.recordReceived(bytes),
         onRetryWrite: bytes => owner.recordRetryWrite(bytes),
+        onReassign: count => owner.recordReassignment(count),
         take: (bytes, streamSignal) => active.center.bandwidth.take(active, bytes, streamSignal),
         onVerifying: () => { active.status = 'verifying'; },
       };
