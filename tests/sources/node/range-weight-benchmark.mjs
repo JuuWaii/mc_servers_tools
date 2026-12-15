@@ -1,5 +1,6 @@
 // Manual comparison, Node 22.23.4, from the repository root:
 // node tests/sources/node/range-weight-benchmark.mjs --baseline
+// node tests/sources/node/range-weight-benchmark.mjs --before-opening duo24 flip24
 // node tests/sources/node/range-weight-benchmark.mjs
 // Optionally append case names. Uses only synthetic files and loopback HTTP.
 import assert from 'node:assert/strict';
@@ -7,9 +8,10 @@ import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 
-const baseline = '561947461f8bdf5409b53819813072a922875cfb';
 const args = process.argv.slice(2);
-const before = args[0] === '--baseline';
+const opening = args[0] === '--before-opening';
+const baseline = opening ? 'd3a4969f9c7315f3adba6bfe0cc631c5d5779eae' : '561947461f8bdf5409b53819813072a922875cfb';
+const before = opening || args[0] === '--baseline';
 if (before) {
   args.shift();
   // Compare just the planner and its caller on the same fixture and runtime.
@@ -56,16 +58,20 @@ for (const name of args.length ? args : Object.keys(cases)) {
     const grants = observeRates(t, f.center, [file]);
     const start = performance.now();
     let last = 0;
+    let quarter;
     const result = await file.start({ onProgress: written => {
       assert.ok(written >= last && written <= f.size);
       last = written;
+      if (written >= f.size * 0.75) quarter ??= performance.now();
     } });
     assert.equal(last, f.size);
-    const ms = Math.round(performance.now() - start);
+    const end = performance.now();
+    const ms = Math.round(end - start);
+    const lastQuarterMs = Math.round(end - quarter);
     const { receivedBytes, bytes, handoffOverlapBytes = 0, slowRestarts = 0, reassignedSegments = 0 } = file.view();
     const ranges = f.requests.map(r => +((r.end - r.start) / MiB).toFixed(3));
     t.diagnostic(JSON.stringify({ name, version: before ? baseline.slice(0, 12) : 'current',
-      size, suffix, parallelism, ms, reassignedSegments, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size,
+      size, suffix, parallelism, ms, lastQuarterMs, reassignedSegments, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size,
       ...(!before && { handoffOverlapBytes }) }));
     // In this fixture there is no previous progress, pause or failed request.
     // Don't infer an overlap from the total in a real download.
