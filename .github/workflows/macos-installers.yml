@@ -52,7 +52,7 @@ jobs:
             backend/tests/exit-diagnosis.test.js backend/tests/exit-triage.test.js \
             backend/tests/fabric-server.test.js backend/tests/transfers.test.js backend/tests/partials.test.js \
             backend/tests/java-library-architecture.test.js backend/tests/marketplace-recovery.test.js backend/tests/component-updates.test.js \
-            backend/tests/*audit*.test.js \
+            backend/tests/*audit*.test.js backend/tests/*clone.test.js \
             backend/tests/maintenance-countdown.test.js \
             backend/tests/instance-memory.test.js backend/tests/instance-memory-http.test.js \
             tests/sources/node/cache.test.mjs tests/sources/node/transfers.test.mjs tests/sources/node/range-balance.test.mjs \

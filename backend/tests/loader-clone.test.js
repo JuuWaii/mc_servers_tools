@@ -107,6 +107,22 @@ test('managed loader clone capability is a boolean and requires the runtime serv
 
 for (const spec of profiles) {
   const title = spec.source + ' ' + spec.gameVersion;
+  test(title + ' also clones a clean install before the first mod index is created', mac, async t => {
+    const { start, finish, instances, coreReceipts, file } = await fixture(t, spec);
+    assert.ok(!fs.existsSync(file('.mc-components')));
+    for (const hasDirectory of [false, true]) {
+      if (hasDirectory) fs.mkdirSync(file('.mc-components'), { mode: 0o700 });
+      const done = await finish(start({ name: hasDirectory ? 'Empty index directory' : 'First clone' }));
+      assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+      const target = instances.get(done.result.instanceId);
+      assert.ok(!fs.existsSync(path.join(target.rootDir, '.mc-components/index.json')));
+      assert.equal(fs.existsSync(file('.mc-components')), hasDirectory);
+      assert.equal(fs.existsSync(file('.mc-components/index.json')), false);
+      const verified = await verifyManagedLoaderLaunch(target, coreReceipts.getActive(target.id));
+      assert.equal(verified.javaMajor, spec.javaMajor);
+    }
+  });
+
   test(title + ' clones the sealed layout, rebinds Java, resets trust and keeps only managed settings and mods', mac, async t => {
     const ctx = await fixture(t, spec);
     const { id, db, instances, coreReceipts, bindings, file, rel, files, start, finish } = ctx;

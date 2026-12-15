@@ -126,7 +126,7 @@ async function acceptance(source) {
         return current.pid === daemon.pid ? current.port : null;
       } catch { return null; }
     });
-    const game = (await request('/instances', 'POST', { name: source + ' isolated QA', mcVersion: spec.gameVersion, core: source, port: gamePort }, 201)).instance;
+    const game = (await request('/instances', 'POST', { name: source === 'forge' ? '白桦林' : '落日峡谷', mcVersion: spec.gameVersion, core: source, port: gamePort }, 201)).instance;
     const peer = (await request('/instances', 'POST', { name: 'Unchanged peer', mcVersion: '26.3', core: 'vanilla', port: null }, 201)).instance;
     const peerMarker = path.join(data, 'instances', peer.id, 'no-change');
     fs.writeFileSync(peerMarker, 'protected peer\n');
@@ -435,6 +435,38 @@ async function acceptance(source) {
     assert.equal(final.state, 'stopped');
     assert.equal(final.stateReason, 'stop-save-confirmed');
     assert.ok(portHasNoListener(gamePort));
+    if (process.env.MC001_LOADER_CLONE === '1') {
+      const { prepareClone } = await import('./managed-loader-clone.mjs');
+      const clone = await prepareClone({ request, until, prefix, root, fixture, spec, game, launchInput,
+        manifest, manifestPath: MANAGED_LOADER_MANIFEST, apiPort, token, stage: phase => { info.phase = phase; } });
+      info.clone = clone.evidence;
+      prefix = clone.copy;
+      gamePort = clone.port;
+      info.phase = 'fresh consent, Java and receipt checks for cloned server';
+      await fixture.confirm(clone.id, daemon, token);
+      assert.equal((await request(prefix + '/startup-eligibility')).eligibility, 'ready');
+      const untrusted = await request(prefix + '/actions', 'POST', { ...clone.input, trustJar: false }, 409);
+      assert.equal(untrusted.error.code, 'JAR_TRUST_REQUIRED');
+      const foreign = await request(prefix + '/actions', 'POST', launchInput, 409);
+      assert.equal(foreign.error.details.code, 'CORE_RECEIPT_PAIR_INCONSISTENT');
+      info.clone.foreignReceiptRejected = true;
+      info.clone.freshTrust = true;
+      info.phase = 'clone readiness and save';
+      stopped = false;
+      gamePid = (await request(prefix + '/actions', 'POST', clone.input)).result.pid;
+      assert.ok(Number.isInteger(gamePid) && gamePid !== stop.pid);
+      const live = await waitForGame(0);
+      assert.equal(live.port, clone.port);
+      assert.equal((await request('/instances/' + game.id)).instance.state, 'stopped');
+      assert.ok(portHasNoListener(info.ready.port));
+      assert.equal((await request(prefix + '/actions', 'POST', { action: 'save' })).result.saved, true);
+      const { result } = await request(prefix + '/actions', 'POST', { action: 'stop', timeoutMs: 60_000 });
+      assert.ok(result.stopped && result.graceful && result.pid === gamePid && result.save === 'confirmed');
+      stopped = true;
+      assert.ok(portHasNoListener(clone.port));
+      clone.recheckSource();
+      Object.assign(info.clone, { sourceUnchanged: true, ready: true, manualSave: true, stopped: true, save: result.save });
+    }
     assert.equal(sha256(peerMarker), peerHash);
     assert.equal((await request('/instances/' + peer.id)).instance.state, 'stopped');
     info.peerUnchanged = true;

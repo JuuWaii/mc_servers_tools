@@ -38,7 +38,9 @@ async function stat(file, optional = false) {
   try { return await fs.lstat(file, { bigint: true }); }
   catch (error) { if (!optional || error.code !== 'ENOENT') throw error; return null; }
 }
-function stamp(s) { return s && [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(':'); }
+// The async inspection returns null for a missing optional path. The final
+// synchronous check returns undefined for the same absence.
+function stamp(s) { return s ? [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(':') : null; }
 
 function componentRecord(id, entry) {
   const dir = entry?.kind === 'plugin' ? 'plugins' : entry?.kind === 'mod' ? 'mods' : null;
