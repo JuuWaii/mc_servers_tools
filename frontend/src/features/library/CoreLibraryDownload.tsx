@@ -1,15 +1,18 @@
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
-import type { CoreLibraryPlan, CoreSource } from "../../api/types";
+import type { CoreLibraryEntry, CoreLibraryPlan, CoreSource } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { Button, EmptyState, ErrorState, Spinner } from "../../components/primitives";
 import { downloadSize } from "./downloadTracking";
 import { useLibraryDownload } from "./LibraryDownloadTask";
+import { OfflineCoreDialog, ReviewCachedSource, offlineStatus } from "./OfflineCoreDialog";
 import { ResourceFileActions } from "./ResourceFileActions";
 
 export function CoreLibraryDownload({ api, source, version, manage }: { api: ApiClient; source: CoreSource; version: string; manage?: boolean }) {
   const [records, reload] = useAsync(() => api.listCoreLibrary(), [api]);
   const task = useLibraryDownload(api, "core.library.download", records.data?.operationId, reload);
+  const [installing, setInstalling] = useState<CoreLibraryEntry | null>(null);
+  const [review, setReview] = useState<CoreLibraryEntry | null>(null);
   const [verifying, setVerifying] = useState("");
   const [verified, setVerified] = useState("");
   const [error, setError] = useState<unknown>(null);
@@ -42,10 +45,18 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
         {records.data?.items.map(item => <li className="library-file-row" key={item.key}>
           <div><strong>{item.source === "mojang" ? "Vanilla" : item.source} · Minecraft {item.gameVersion} · 构建 {item.build}</strong>
           <p className="field-hint">{item.fileName} · {downloadSize(item.size)}{item.available ? "" : " · 文件缺失或状态异常"}</p>
+          {records.data?.canInstallOffline === true && offlineStatus(item) === "unconfirmed" &&
+            <p className="field-hint">要离线安装，请先联网核对官方来源。</p>}
           <details className="library-details"><summary>文件校验</summary>
             <p>SHA-256 <code className="mono">{item.sha256}</code></p>
           </details></div>
           <div className="library-actions">
+          {records.data?.canInstallOffline === true && offlineStatus(item) === "unconfirmed" &&
+            <Button variant="secondary" disabled={Boolean(verifying) || task.busy}
+              onClick={() => setReview(item)}>联网核对来源</Button>}
+          {records.data?.canInstallOffline === true && offlineStatus(item) === "ready" &&
+            <Button variant="secondary" disabled={Boolean(verifying) || task.busy}
+              onClick={() => setInstalling(item)}>安装到实例</Button>}
           <Button variant="secondary" disabled={!item.available || Boolean(verifying)} onClick={() => void verify(item.key)}>重新校验</Button>
           {manage ? <ResourceFileActions api={api} resource={{ kind: "core-cache", id: item.key }} onRemoved={reload} /> : null}
           {verified === item.key ? <span role="status">校验通过</span> : null}
@@ -53,6 +64,16 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
         </li>)}
       </ul>
       {error ? <ErrorState error={error} compact /> : null}
+      {review && records.data?.canInstallOffline === true && (
+        <ReviewCachedSource api={api} entry={review} busy={task.busy} onClose={() => setReview(null)}
+          onConfirm={() => {
+            const { source, gameVersion, build, key } = review;
+            setReview(null);
+            void task.start(() => api.downloadCoreLibrary({ source, gameVersion, build }, key));
+          }} />
+      )}
+      {installing && records.data?.canInstallOffline === true &&
+        <OfflineCoreDialog api={api} entry={installing} onClose={() => { setInstalling(null); reload(); }} />}
     </section>
   </>;
 }

@@ -447,8 +447,15 @@ export class ApiClient extends ConsoleClient {
     return this.request("/sources/core-library", { method: "POST", body: JSON.stringify({ ...input, expectedKey, confirm: true }) });
   }
 
-  listCoreLibrary(): Promise<{ items: CoreLibraryEntry[]; operationId: string | null }> {
+  listCoreLibrary(): Promise<{ items: CoreLibraryEntry[]; operationId: string | null; canInstallOffline?: boolean }> {
     return this.request("/sources/core-library", { method: "GET" }, true);
+  }
+
+  installOfflineCore(key: string, input: { instanceId: string; expectedSha256: string; verifiedAtMs: number }): Promise<{ operation: OperationRecord }> {
+    const { instanceId, expectedSha256, verifiedAtMs } = input;
+    return this.request(`/sources/core-library/${encodeURIComponent(key)}/install-offline`, {
+      method: "POST", body: JSON.stringify({ instanceId, expectedSha256, verifiedAtMs }),
+    });
   }
 
   verifyCoreLibrary(key: string): Promise<{ sha256: string; verified: boolean }> {

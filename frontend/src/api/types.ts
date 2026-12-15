@@ -1069,6 +1069,8 @@ export interface JavaLibraryPlan {
 export interface CoreLibrarySelection { source: CoreSource; gameVersion: string; build: string }
 export interface CoreLibraryPlan extends CoreLibrarySelection { key: string; artifact: CoreArtifact }
 export interface CoreLibraryEntry extends CoreLibrarySelection {
+  /** An official source was verified on this host. The bytes are checked again before installation. */
+  offlineVerifiedAtMs?: number;
   key: string;
   fileName: string;
   size: number;
