@@ -190,16 +190,24 @@ const PEER_TTL_MS = 20_000;
 const PEER_STALL_MS = 12_500; // allow the normal fast-idle timeout to win
 const PEAK_RATE = 256 * 1024;
 const MIN_GAIN_SECONDS = 4;
+const QUIET_MS = 500;
+const BRIEF_WRITE_MS = 25;
 
-function worthReplacing(previous, current, peerRate, remaining) {
+function worthReplacing(previous, current, peerRate, remaining, quiet = 0) {
   // A burst crossing a sample boundary can make one window look fast.
   // Bound the peak as well as the time-weighted rate, so a real rebound
   // wins. Leave margin for a new request even at the measured peer rate.
   const peak = Math.max(previous.rate, current.rate);
   if (peak > PEAK_RATE || peak * 3 > peerRate) return false;
-  const mean = (previous.delta + current.delta) * 1000 / (previous.duration + current.duration);
-  return mean <= PEER_MEAN_LIMIT && mean * 4 <= peerRate &&
-    remaining / Math.max(mean, current.rate) - remaining / peerRate >= MIN_GAIN_SECONDS;
+  const bytes = previous.delta + current.delta;
+  const elapsed = previous.duration + current.duration;
+  const mean = bytes * 1000 / elapsed;
+  if (mean > PEER_MEAN_LIMIT || mean * 4 > peerRate) return false;
+  // Never dilute either window's rate/contrast tests. After a burst, only
+  // the ETA can use extra network wait observed at the very same cursor.
+  const rate = quiet ? Math.max(bytes * 1000 / (elapsed + quiet), current.delta * 1000 / (current.duration + quiet))
+    : Math.max(mean, current.rate);
+  return remaining / rate - remaining / peerRate >= MIN_GAIN_SECONDS;
 }
 
 export class SlowTail {
@@ -262,7 +270,10 @@ export class SlowTail {
     // Charge even a very short response at least two seconds. Use the
     // latest substantial completion, not a peak from an earlier wave.
     const rate = advance * 1000 / Math.max(2000, now - lease.since);
-    this.#peer = { origin: lease.origin, now, rate };
+    // A shortened donor can still inform the ordinary comparison, but
+    // only a fully consumed response can corroborate a burst recheck.
+    const validator = lease.part.next === lease.wireEnd ? lease.validator : null;
+    this.#peer = { origin: lease.origin, validator, now, rate };
   }
 
   helperRate(now, owner) {
@@ -330,23 +341,55 @@ export class SlowTail {
     if (!owner || this.#lanes < 2 || gap > 1250 || (!comparable && (state.peer || this.#reference < MAX_SLOW_RATE)) ||
         owner.retired || remaining < MIN_REMAINDER || (loansLeft && remaining >= MIN_RANGE) ||
         typeof owner.stream.destroy !== 'function' || owner.stream.destroyed ||
-        owner.stream.readableEnded || owner.stream.readableLength > 0) {
+        owner.stream.readableEnded) {
       state.sample = null;
       state.previous = null;
       return false;
     }
+    const sample = state.sample;
+    const verified = !state.peer && comparable && owner.validator && owner.validator === peer.validator &&
+      !owner.stream.complete && !owner.stream.errored;
+    // A tick can coincide with a short write in the middle of a burst.
+    // Allow one tick per window, only if the queue drains by the next
+    // tick and all intervening local work fits a tenth of a balance tick.
+    if (owner.stream.readableLength > 0 && verified && sample?.owner === owner && sample.backlog === undefined &&
+        owner.writing && now - owner.busySince <= BRIEF_WRITE_MS) {
+      sample.backlog = owner.localMs;
+      return false;
+    }
+    if (owner.stream.readableLength > 0 || (sample?.backlog != null &&
+        (!verified || owner.writing || owner.buffered || owner.busySince !== undefined ||
+         owner.localMs - sample.backlog > BRIEF_WRITE_MS))) {
+      state.sample = null;
+      state.previous = null;
+      return false;
+    }
+    if (sample?.backlog != null) sample.backlog = null;
     // The timer can see the stream during a local write or token grant.
     // Exclude those waits even if they fit entirely between timer ticks.
     if (owner.writing || owner.busySince !== undefined) return false;
     const time = now - owner.localMs;
     const { next, end } = owner.part;
-    if (state.sample?.owner !== owner) {
+    if (sample?.owner !== owner) {
       state.sample = { owner, now, time, next };
       state.previous = null;
       return false;
     }
-    const duration = time - state.sample.time;
-    const delta = next - state.sample.next;
+    const duration = time - sample.time;
+    const delta = next - sample.next;
+    const wall = now - sample.now;
+    if (verified) {
+      if (next !== (sample.cursor ?? sample.next)) {
+        sample.cursor = next;
+        sample.changed = time;
+      } else if (time - (sample.changed ?? sample.time) >= QUIET_MS) sample.intermittent = true;
+      // Two intermittent windows can end just after a burst, briefly
+      // understating the gain. Recheck it on the existing ticks for at
+      // most one second, without delaying or shifting the next window.
+      if (!delta && sample.recheck && gap <= QUIET_MS && duration >= QUIET_MS && wall <= 2 * QUIET_MS &&
+          duration >= wall * 0.75 && !owner.buffered &&
+          worthReplacing(sample.recheck, state.previous, peer.rate, remaining, duration)) return true;
+    }
     if (duration < SLOW_WINDOW_MS) {
       // Don't charge a fast prefix to the next two complete windows.
       // Discard an observation already too large for a slow window.
@@ -356,7 +399,6 @@ export class SlowTail {
       }
       return false;
     }
-    const wall = now - state.sample.now;
     // A delayed packet can disarm fileBody's fast-idle path. A genuinely
     // silent, small last lease still has to outwait that shorter timeout.
     if (!delta) return Boolean(!state.peer && comparable && duration >= PEER_STALL_MS && duration >= wall * 0.75);
@@ -369,7 +411,8 @@ export class SlowTail {
     if (duration < wall * 0.75) return false;
     const slow = this.#reference >= MAX_SLOW_RATE && rate <= MAX_SLOW_RATE && rate * 8 <= this.#reference &&
       rate * MIN_REMAINING_SECONDS <= end - next;
-    state.previous = { rate, delta, duration, slow };
+    state.previous = { rate, delta, duration, slow, intermittent: sample.intermittent };
+    if (verified && previous?.intermittent && sample.intermittent) state.sample.recheck = previous;
     if (!state.peer) return Boolean(previous && ((slow && previous.slow) ||
       (comparable && worthReplacing(previous, state.previous, peer.rate, remaining))));
 
