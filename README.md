@@ -33,6 +33,8 @@
 | Apple 芯片（M 系列） | [方屿 0.100.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.100.0/BlockIsle-0.100.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.100.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.100.0/BlockIsle-0.100.0-macos-x86_64.dmg) |
 
+**从 0.x 升级**　旧版更新器只识别两位以内的次版本号，因此方屿在 0.99 之后进入 1.x。先备份重要世界，再退出应用、替换原程序。新版继续使用原来的数据目录，无需重新创建实例。
+
 **只想加入朋友的服务器？** 无需安装管理器。第一次玩，直接把服主发来的 `.mrpack` 导入兼容的启动器。已经装好游戏和加载器，可以按需要保存下面的网页，用浏览器打开。
 
 | 我想做什么 | 保存到电脑 | 需要联网吗 |
