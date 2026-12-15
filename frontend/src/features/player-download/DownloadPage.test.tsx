@@ -325,6 +325,90 @@ it("retains the previous batch across cancellation and local file errors without
   expect(get).not.toHaveBeenCalled();
 });
 
+async function pausedPair() {
+  await load(pack([row(1234), row(2)]));
+  let reading = false;
+  const content = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(Uint8Array.of(49, 50)); },
+    pull() { reading = true; },
+  });
+  get.mockResolvedValueOnce(Object.defineProperties(new Response(content), {
+    url: { value: source(1234) }, type: { value: "cors" },
+  })).mockResolvedValueOnce(response(2));
+  press("下载并校验");
+  await waitFor(() => {
+    expect(reading).toBe(true);
+    expect(screen.getByText(/已验证/)).toHaveTextContent("1 / 2");
+  });
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  expect(screen.getByText(/已保留 2 B 未完成/)).toBeVisible();
+}
+
+it("explains the replacement cost before a full GET and does not redownload verified files", async () => {
+  await pausedPair();
+  fireEvent.click(screen.getByText("续传一直失败？"));
+  expect(screen.getByText(/可改为完整下载/)).toHaveTextContent("剩余 1 个文件（4 B）");
+  expect(screen.getByText(/可改为完整下载/)).toHaveTextContent("2 B");
+  fireEvent.click(screen.getByRole("checkbox", { name: "中断时自动续传" }));
+  expect(get).toHaveBeenCalledTimes(2);
+  let finish!: () => void;
+  get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(response(1234)); }));
+  press("从头下载未完成项");
+  expect(await screen.findByText(/本次从头下载未完成项/)).toBeVisible();
+  expect(screen.queryByText("已开启断线续传")).toBeNull();
+  expect(screen.queryByRole("button", { name: "从头下载未完成项" })).toBeNull();
+  expect(get.mock.calls[2]?.[1].headers).toBeUndefined();
+  finish();
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已按选择从头接收/)).toBeVisible();
+  expect(screen.queryByText(/下载源返回完整文件/)).toBeNull();
+  expect(screen.queryByText("续传一直失败？")).toBeNull();
+  expect(get.mock.calls.map(([url]) => url)).toEqual([1234, 2, 1234].map(source));
+  press("保存 2 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive([[row(1234).path, Buffer.from("1234")], [row(2).path, Buffer.from("2")]]));
+});
+
+it("pausing a full retry before any response leaves the original offset and retry choice intact", async () => {
+  await pausedPair();
+  fireEvent.click(screen.getByRole("checkbox", { name: "中断时自动续传" }));
+  get.mockImplementationOnce(() => new Promise(() => {}));
+  fireEvent.click(screen.getByText("续传一直失败？"));
+  press("从头下载未完成项");
+  expect(get.mock.calls[2]?.[1].headers).toBeUndefined();
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  expect(screen.getByRole("checkbox", { name: "中断时自动续传" })).toBeChecked();
+  expect(screen.getByText(/已保留 2 B 未完成/)).toBeVisible();
+  get.mockResolvedValueOnce(Object.defineProperties(new Response("34", {
+    status: 206, headers: { "Content-Range": "bytes 2-3/4", "Content-Length": "2" },
+  }), { url: { value: source(1234) }, type: { value: "cors" } }));
+  press("继续下载");
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls[3]?.[1].headers).toEqual({ Range: "bytes=2-" });
+  expect(screen.getByText(/续传复用 2 B/)).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(4);
+});
+
+it("a rejected full GET leaves its checkpoint usable locally, with both network choices disabled until allowed", async () => {
+  await pausedPair();
+  get.mockResolvedValueOnce(unavailable(1234, 429, "120"));
+  fireEvent.click(screen.getByText("续传一直失败？"));
+  press("从头下载未完成项");
+  await screen.findByText("下载源繁忙");
+  expect(screen.getByText(/已保留 2 B 未完成/)).toBeVisible();
+  fireEvent.click(screen.getByText("续传一直失败？"));
+  expect(button("从头下载未完成项")).toBeDisabled();
+  expect(button("继续下载 1 个文件")).toBeDisabled();
+  expect(button("保存下载进度")).toBeEnabled();
+  input(moreJars, fromDisk("1234"));
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText(/续传一直失败/)).toBeNull();
+  expect(get).toHaveBeenCalledTimes(3);
+});
+
 it.each([429, 503])("stops new file requests on %i, keeps verified files and only resumes on click", async status => {
   let finish!: () => void;
   get.mockResolvedValueOnce(unavailable(1, status))

@@ -8,6 +8,7 @@ export type SessionView = DownloadProgress & {
   reading: Reading;
   phase: "active" | "ready" | "stopped" | "finished" | "saving" | "exporting" | "matching";
   issue: string;
+  fullRun: boolean;
   localResult?: Awaited<ReturnType<DownloadBatch["addLocal"]>>;
 };
 
@@ -38,9 +39,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
   const first = batch.snapshot();
   const restored = start === "restored" ? first.receivedBytes : 0;
   let localResult: SessionView["localResult"];
+  let fromStart = false;
   let view: SessionView = { ...first,
     phase: start === "network" ? "active" : start === "local" ? "ready" : first.verified === first.items.length ? "finished" : "stopped",
-    issue: "", reading: pending };
+    issue: "", reading: pending, fullRun: false };
   let tick: ReturnType<typeof setInterval> | undefined;
   let measure: ReturnType<typeof createMeter> | undefined;
   function stopMeter() {
@@ -52,18 +54,21 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
   function update(phase: SessionView["phase"], progress = batch.snapshot(), issue = "") {
     if (closed) return;
     if (phase !== "active") stopMeter();
-    const remaining = progress.sourceBusy || progress.failed || progress.items.some(row => row.autoRetry === "waiting")
+    // Until a replacement body arrives, the previous bytes remain saved
+    // but will not count towards the size of this run's full responses.
+    const remaining = fromStart || progress.sourceBusy || progress.failed || progress.items.some(row => row.autoRetry === "waiting")
       ? null : progress.totalBytes - progress.receivedBytes;
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
-    view = { ...progress, phase, issue, reading, localResult };
+    view = { ...progress, phase, issue, reading, localResult, fullRun: fromStart && phase === "active" };
     for (const fn of listeners) fn();
   }
-  async function run(options?: DownloadOptions) {
+  async function run(options?: DownloadOptions, mode: "resume" | "full" = "resume") {
     if (closed || current) return;
     const controller = current = new AbortController();
     localResult = undefined;
+    fromStart = mode === "full";
     measure = createMeter(view.transferredBytes);
     // A quiet stream has no callbacks. Let the speed reach zero even then.
     tick = setInterval(() => {
@@ -71,7 +76,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
     }, 1000);
     update("active");
     try {
-      const result = await batch.run(controller.signal, p => update("active", p), options);
+      const result = await batch.run(controller.signal, p => update("active", p), options, mode);
       update("finished", result);
     } catch (e) {
       if (!closed) update("stopped", batch.snapshot(), controller.signal.aborted ? ""

@@ -22,7 +22,7 @@ const label: Record<DownloadItem["status"], string> = {
   queued: "等待", downloading: "正在下载", verifying: "校验中", verified: "校验通过", failed: "未通过",
 };
 
-const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted, autoRetry, local }: DownloadItem) {
+const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted, autoRetry, local, fullRestarted }: DownloadItem) {
   const partial = bytes > 0 && (status === "queued" || status === "failed");
   const inFlight = status === "downloading" || partial;
   return <li className="pd-file">
@@ -34,7 +34,8 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
         {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
         {autoRetry === "waiting" && " · 等待自动续传"}
         {autoRetry === "attempted" && " · 已尝试自动续传"}
-        {restarted && !partial && !resumedBytes && " · 下载源返回完整文件，已从头接收"}
+        {fullRestarted && !partial && !resumedBytes && " · 已按选择从头接收"}
+        {restarted && !fullRestarted && !partial && !resumedBytes && " · 下载源返回完整文件，已从头接收"}
       </small>
       {error && <p className="pd-error">{error}</p>}
     </div>
@@ -46,7 +47,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
   const complete = verified === items.length;
-  const { sourceBusy } = view;
+  const { sourceBusy, fullRun } = view;
   const { cooldown: { defer, waiting: cooling, time }, options } = network;
   useLayoutEffect(() => {
     if (sourceBusy && retryAtMs) defer(retryAtMs);
@@ -66,6 +67,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const missing = items.length - verified;
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
+  const fullSize = items.reduce((sum, row) => sum + (row.status === "verified" ? 0 : row.mod.size), 0);
   const fromDisk = items.filter(row => row.local).length;
   const justRestored = batch.restored > 0 && !view.transferredBytes && !fromDisk && phase === "stopped";
   const pending = active || saving || verified > saved || kept > 0;
@@ -136,6 +138,15 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     }
   }
 
+  function downloadMissing(mode: "resume" | "full") {
+    if (active || saving || cooling || complete || (mode === "full" && !kept)) return;
+    setIntent(null);
+    setProblem("");
+    showPage(0);
+    setSavedProgress(0);
+    void batch.resume(network.options, mode);
+  }
+
   function leave(action: "next" | "back") {
     if (action === "next" && cooling) return;
     if (intent !== action && (verified > saved || kept > 0 || (action === "next" && !complete))) {
@@ -161,9 +172,11 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         {transferring && bytesPerSecond === 0 && <span>近 5 秒没有收到新数据</span>}
         {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
       </div>}
-      {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live disabled={false} change={next => {
-        if (batch.setConnections(next.connections)) network.change({ ...options, connections: next.connections });
-      }} />}
+      {fullRun && <p className="pd-kept" role="status">本次从头下载未完成项，不自动续传。收到新数据后，原有的进度可能下降。</p>}
+      {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live
+        options={fullRun ? { ...options, retryInterrupted: false } : options} disabled={false} change={next => {
+          if (batch.setConnections(next.connections)) network.change({ ...options, connections: next.connections });
+        }} />}
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving} />}
       {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR。</p>}
@@ -180,13 +193,8 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         </p>
         <div className="pd-actions">
           {active && <button type="button" onClick={batch.stop}>暂停下载</button>}
-          {!active && !complete && <button type="button" className="pd-primary" disabled={saving || cooling} onClick={() => {
-            setIntent(null);
-            setProblem("");
-            showPage(0);
-            setSavedProgress(0);
-            void batch.resume(network.options);
-          }}>{phase === "ready" ? "下载剩余 " + missing + " 个" : sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
+          {!active && !complete && <button type="button" className="pd-primary" disabled={saving || cooling}
+            onClick={() => downloadMissing("resume")}>{phase === "ready" ? "下载剩余 " + missing + " 个" : sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
           {!active && !complete && receivedBytes > 0 &&
             <button type="button" disabled={saving} onClick={() => void save(true)}>保存下载进度</button>}
           {!active && verified > 0 && <button type="button" className={complete ? "pd-primary" : undefined} disabled={saving} onClick={() => void save()}>
@@ -195,6 +203,13 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           <a hidden ref={anchor} rel="noreferrer" />
         </div>
       </div>
+      {!active && !complete && kept > 0 && <details className="pd-progress-help pd-full-help">
+        <summary>续传一直失败？</summary>
+        <p id="pd-full-note">可改为完整下载剩余 {missing} 个文件（{size(fullSize)}），其中约 {size(kept)} 需要重新接收。已通过校验的文件不会重下。
+          收到新数据后才会替换对应断点。本次不自动续传。</p>
+        <button type="button" disabled={saving || cooling} aria-describedby="pd-full-note"
+          onClick={() => downloadMissing("full")}>从头下载未完成项</button>
+      </details>}
       {!active && !complete && <div className="pd-split pd-local" {...drop}>
         <p id="pd-local-help">拖入已下载的 JAR，按大小和 SHA-512 核对本批未完成项。文件只在本机读取。</p>
         {matching ? <button type="button" onClick={batch.stop}>取消核对</button> :

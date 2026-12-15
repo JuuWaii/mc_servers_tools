@@ -188,6 +188,7 @@
 .pd-progress-help { font-size: 14px; }
 .pd-progress-help summary { cursor: pointer; color: var(--color-accent); }
 .pd-progress-help[open] summary { margin-bottom: 6px; }
+.pd-full-help button { margin-top: 9px; }
 .pd-total, .pd-rate, .pd-kept { font-variant-numeric: tabular-nums; }
 .pd-rate {
   display: flex;
