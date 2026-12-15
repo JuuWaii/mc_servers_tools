@@ -68,7 +68,7 @@
 | 创建模组服 | [按模组版本选核心和 Java](docs/USER_GUIDE.md#选择-forge-或-neoforge)。支持 Forge 1.20.1 和 NeoForge 1.21.1，也可选择两者的 26.3 构建。 |
 | 开服前检查模组 | 在「组件」里为 [Fabric](docs/USER_GUIDE.md#开服前检查-fabric-模组)、[Forge 和 NeoForge](docs/USER_GUIDE.md#开服前检查-forge-和-neoforge-模组) 检查前置依赖和版本。缺少前置时可把 ID 带到安装窗口。 |
 | 找模组和插件 | 从资源市场浏览，或在「组件」按当前核心与游戏版本筛选。可[选择兼容版本](docs/USER_GUIDE.md#选择模组或插件版本)、[逐项补齐前置](docs/USER_GUIDE.md#安装缺少的前置)、[检查兼容更新](docs/USER_GUIDE.md#检查模组和插件更新)，或用中文和原字段名对照编辑[插件设置](docs/PLUGIN_SETTINGS.md)。 |
-| 调整规则、管理玩家 | 在「服务器属性」编辑 `server.properties`，在「玩家与终端」看日志、管理在线玩家或按 Tab 补全命令。 |
+| 调整规则、管理玩家 | 在「服务器属性」编辑 `server.properties`，在「玩家与终端」[搜索和回看日志](docs/USER_GUIDE.md#搜索和回看日志)、管理在线玩家或按 Tab 补全命令。 |
 | 服务器意外退出 | 在实例「概览」看[排查建议](docs/USER_GUIDE.md#服务器意外退出)，跳到对应日志行，或复制不含原始日志的摘要。 |
 | 切换网络后状态不再更新 | 在底部点[立即重连](docs/USER_GUIDE.md#恢复实时状态和日志)。如果只有日志中断，可以在「玩家与终端」单独重连日志。 |
 | 游戏中只想看一眼 | 在 Mac 的「窗口」菜单[切换到轻量看板](docs/USER_GUIDE.md#用轻量看板查看本机)，查看服务器状态、在线人数和下载速度。 |
