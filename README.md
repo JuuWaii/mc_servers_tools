@@ -33,7 +33,7 @@
 | Apple 芯片（M 系列） | [方屿 0.87.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.87.0/BlockIsle-0.87.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.87.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.87.0/BlockIsle-0.87.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容的启动器即可。已有游戏实例时，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.87.0/BlockIsle-Mods.html) 并在浏览器中打开，选择服主发来的清单。工具能[复用之前保存的模组 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip)，或[核对本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，只下载缺少的模组。
+**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容的启动器即可。已有游戏实例时，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.87.0/BlockIsle-Mods.html) 并在浏览器中打开，选择服主发来的清单。工具能[一次复用最多 8 份旧模组 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip)，或[核对本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，只下载缺少的模组。
 
 <details>
 <summary>调整下载顺序、暂停和续传</summary>

@@ -24,7 +24,7 @@ export function LocalJars({ label, disabled, onChoose, description, offerArchive
       <IconImport size={17} />{label}
     </button>
     {offerArchive && <>
-      <input ref={archive} type="file" accept=".zip" hidden disabled={disabled}
+      <input ref={archive} type="file" accept=".zip" multiple hidden disabled={disabled}
         aria-label="选择方屿模组 ZIP" onChange={event => choose(event.currentTarget)} />
       <button type="button" disabled={disabled} aria-describedby={description} onClick={() => archive.current?.click()}>
         <IconArchive size={17} />复用模组 ZIP

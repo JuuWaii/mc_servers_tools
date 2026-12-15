@@ -11,6 +11,7 @@ export type SessionView = DownloadProgress & {
   fullRun: boolean;
   extendedRun: boolean;
   reordered: boolean;
+  archiveCheck?: { index: number; total: number };
   localResult?: Awaited<ReturnType<DownloadBatch["addLocal"]>>;
 };
 
@@ -40,6 +41,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
   let current: AbortController | undefined;
   const first = batch.snapshot();
   const restored = start === "restored" ? first.receivedBytes : 0;
+  let archiveCheck: SessionView["archiveCheck"];
   let localResult: SessionView["localResult"];
   let fromStart = false;
   let extended = false;
@@ -65,7 +67,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
-    view = { ...progress, phase, issue, reading, localResult,
+    view = { ...progress, phase, issue, reading, localResult, archiveCheck: phase === "matching" ? archiveCheck : undefined,
       fullRun: fromStart && phase === "active", extendedRun: extended && phase === "active",
       reordered: reordered && phase === "active" };
     for (const fn of listeners) fn();
@@ -113,9 +115,14 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     const controller = current = new AbortController();
     const before = view.phase;
     localResult = undefined;
+    archiveCheck = undefined;
     update("matching");
     try {
-      const result = await batch.addLocal(files, controller.signal);
+      const result = await batch.addLocal(files, controller.signal, (index, total) => {
+        if (closed || current !== controller || controller.signal.aborted) return;
+        archiveCheck = { index, total };
+        update("matching");
+      });
       if (closed) return;
       localResult = result;
       const snapshot = batch.snapshot();

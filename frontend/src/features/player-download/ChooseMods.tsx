@@ -179,7 +179,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         {plan.groups.length > 1 && <p>分 {plan.groups.length} 批，每批最多 128 MiB。每批单独保存，可跳过失败项。</p>}
         {network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
         <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>
-        <p id="pd-offline">已有本地 JAR 或方屿保存的模组 ZIP？先核对，再下载缺少的文件。</p>
+        <p id="pd-offline">先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，重复的模组只保留一份。</p>
       </div>
       <div className="pd-actions pd-order-buttons">
         <LocalJars label="先用本地 JAR" offerArchive disabled={disabled || !plan.groups.length} description="pd-offline"

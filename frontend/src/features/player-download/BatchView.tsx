@@ -98,7 +98,10 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     items.some(row => row.status === "queued" && !row.autoRetry && row.mod.project !== view.nextProject);
   const waiting = active && items.some(row => row.autoRetry === "waiting");
   const attempts = items.filter(row => row.autoRetry === "attempted").length;
-  const state = matching ? "正在核对本机 JAR" : phase === "ready" ? "还差 " + missing + " 个模组" : phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
+  const matchingText = view.archiveCheck
+    ? "正在核对模组 ZIP · " + view.archiveCheck.index + " / " + view.archiveCheck.total
+    : "正在核对本机 JAR";
+  const state = matching ? matchingText : phase === "ready" ? "还差 " + missing + " 个模组" : phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
     : sourceBusy ? "下载源繁忙" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
   const query = search.trim().toLowerCase();
@@ -242,12 +245,14 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           onClick={() => downloadMissing("full")}>从头下载未完成项</button>
       </details>}
       {!active && !complete && <div className="pd-split pd-local" {...drop}>
-        <p id="pd-local-help">拖入 JAR 或一份方屿模组 ZIP，按大小和 SHA-512 核对本批未完成项。文件只在本机读取。</p>
+        <p id="pd-local-help">拖入 JAR 或最多 8 份方屿模组 ZIP，请分开选择两种格式。只在本机核对本批需要的文件。</p>
         {matching ? <button type="button" onClick={batch.stop}>取消核对</button> :
           <LocalJars label="从本机补齐" description="pd-local-help" disabled={saving} onChoose={files => void addLocal(files)} />}
       </div>}
       {localResult && <p className={localResult.added ? "pd-saved" : "pd-warning"} role="status">
-        {localResult.archive && <>已核对模组 ZIP。</>}
+        {localResult.archive && (localResult.archives
+          ? <>已核对 {localResult.archives} 份模组 ZIP。</>
+          : <>已核对模组 ZIP。</>)}
         {localResult.added ? <>本次补齐 {localResult.added} 个（{size(localResult.bytes)}）。</> : "没有找到本批可补齐的文件。"}
         {localResult.skipped > 0 && <>已跳过 {localResult.skipped} 个重复或不匹配的文件。</>}
       </p>}
@@ -310,7 +315,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           <button type="button" disabled={intent === "next" && cooling} onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : "跳过并下载下一批"}</button>
         </div>
       </div>}
-      {nextGroup && complete && saved === verified && <small id="pd-next-local">下一批也可以先选本地 JAR 或方屿模组 ZIP。</small>}
+      {nextGroup && complete && saved === verified && <small id="pd-next-local">下一批也可以先选本地 JAR 或最多 8 份方屿模组 ZIP。</small>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
         {nextGroup && complete && saved === verified &&

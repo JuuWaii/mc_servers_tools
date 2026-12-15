@@ -286,11 +286,73 @@ const savedMods = (...ids: number[]) => new File([Uint8Array.from(
   storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))]))
 )], "my-private-previous-partial.ZIP");
 
+it("combines previous ZIPs offline and writes just the matching JARs in new manifest order", async () => {
+  await load(pack([row(3), row(1), row(2), row(4, "optional")]));
+  expect(button("复用模组 ZIP")).toHaveAccessibleDescription(/8 份 ZIP/);
+  input(pickZip, savedMods(2, 5, 4), savedMods(3, 2), savedMods(1));
+  await screen.findByText("全部通过校验");
+  const summary = screen.getByText(/已核对 3 份模组 ZIP/);
+  expect(summary).toHaveTextContent("本次补齐 3 个");
+  expect(summary).toHaveTextContent("已跳过 3 个");
+  expect(document.body.textContent).not.toContain("my-private");
+  expect(get).not.toHaveBeenCalled();
+  press("保存 3 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  const read = (file: Blob) => readLocalFile(file, new AbortController().signal);
+  expect(new Uint8Array(await read(save.mock.calls[0]![0]))).toEqual(new Uint8Array(await read(savedMods(3, 1, 2))));
+});
+
+it("keeps the pre-existing batch on a damaged ZIP and cancels while reading a later directory", async () => {
+  await load(pack([row(1), row(2), row(3)]));
+  input(firstJars, fromDisk("1"));
+  await screen.findByText("还差 2 个模组");
+  input(moreJars, savedMods(2), new File(["invalid"], "PRIVATE-bad.zip"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/ZIP/);
+  expect(document.body.textContent).not.toContain("PRIVATE");
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  const slow = savedMods(3);
+  const slice = slow.slice.bind(slow);
+  vi.spyOn(slow, "slice").mockImplementation((...args) =>
+    Object.defineProperty(slice(...args), "arrayBuffer", { value: () => new Promise(() => {}) }));
+  input(moreJars, savedMods(2), slow);
+  await screen.findByText("正在核对模组 ZIP · 2 / 2");
+  expect(button("保存 1 个模组 ZIP")).toBeDisabled();
+  press("取消核对");
+  await screen.findByText(/已取消本机核对/);
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  const area = button("从本机补齐").closest(".pd-local")!;
+  fireEvent.drop(area, { dataTransfer: { types: ["Files"], files: [savedMods(3), savedMods(2)] } });
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已核对 2 份模组 ZIP/)).toHaveTextContent("本次补齐 2 个");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("keeps the source cooldown while combining ZIPs and rejects a ninth before opening files", async () => {
+  await load(pack([row(1), row(2), row(3)]));
+  chooseLanes(1);
+  get.mockResolvedValueOnce(unavailable(1, 429, "120"));
+  press("下载并校验");
+  await screen.findByText("下载源繁忙");
+  const files = Array.from({ length: 9 }, () => savedMods(1));
+  const slice = vi.spyOn(files[0]!, "slice");
+  input(moreJars, ...files);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/8/);
+  expect(slice).not.toHaveBeenCalled();
+  input(moreJars, savedMods(2, 3), savedMods(1));
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已核对 2 份模组 ZIP/)).toHaveTextContent("本次补齐 3 个");
+  press("返回选择");
+  press("放弃并返回");
+  expect(button("下载并校验")).toBeDisabled();
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
 it("reuses ZIP entries offline and asks before requesting just the missing selection", async () => {
   await load(pack([row(1), row(2), row(3), row(4, "optional")]));
   expect(button("复用模组 ZIP")).toHaveAccessibleDescription(/方屿保存的模组 ZIP/);
   expect(screen.getByLabelText(pickZip)).toHaveAttribute("accept", ".zip");
-  expect(screen.getByLabelText(pickZip)).not.toHaveAttribute("multiple");
+  expect(screen.getByLabelText(pickZip)).toHaveAttribute("multiple");
   expect(screen.getByLabelText(firstJars)).toHaveAttribute("accept", ".jar");
   input(pickZip, savedMods(3, 4, 5, 1));
   await screen.findByText("还差 1 个模组");
