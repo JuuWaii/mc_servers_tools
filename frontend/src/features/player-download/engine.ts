@@ -13,7 +13,12 @@ class AttemptError extends DownloadError {
 }
 
 export const extendedSeconds = { response: 90, body: 120 } as const;
-export type DownloadOptions = { connections: 1 | 2 | 4; retryInterrupted: boolean; extendedWait?: boolean };
+export type DownloadOptions = {
+  connections: 1 | 2 | 4;
+  retryInterrupted: boolean;
+  extendedWait?: boolean;
+  largeFirst?: boolean;
+};
 
 export interface DownloadItem {
   mod: ExpectedMod;
@@ -435,16 +440,41 @@ function validConnections(n: unknown): n is DownloadOptions["connections"] {
 
 function settings(options?: DownloadOptions): Required<DownloadOptions> {
   if (options && typeof options === "object" && !Array.isArray(options) &&
-      Object.keys(options).every(key => key === "connections" || key === "retryInterrupted" || key === "extendedWait") &&
+      Object.keys(options).every(key => key === "connections" || key === "retryInterrupted" || key === "extendedWait" || key === "largeFirst") &&
       Object.hasOwn(options, "connections") && Object.hasOwn(options, "retryInterrupted")) {
     const { connections, retryInterrupted } = options;
     const extendedWait = Object.hasOwn(options, "extendedWait") ? options.extendedWait : undefined;
+    const largeFirst = Object.hasOwn(options, "largeFirst") ? options.largeFirst : undefined;
     if (validConnections(connections) && typeof retryInterrupted === "boolean" &&
-        (extendedWait === undefined || typeof extendedWait === "boolean")) {
-      return { connections, retryInterrupted, extendedWait: extendedWait === true };
+        (extendedWait === undefined || typeof extendedWait === "boolean") &&
+        (largeFirst === undefined || typeof largeFirst === "boolean")) {
+      return { connections, retryInterrupted, extendedWait: extendedWait === true, largeFirst: largeFirst === true };
     }
   }
-  return { connections: 2, retryInterrupted: false, extendedWait: false };
+  return { connections: 2, retryInterrupted: false, extendedWait: false, largeFirst: false };
+}
+
+function pendingBytes(item: DownloadItem, full: boolean) {
+  return full ? item.mod.size : item.mod.size - item.bytes;
+}
+
+// Only a later, strictly larger request can change a stable descending order.
+function changesOrder(items: readonly DownloadItem[], { largeFirst, connections }: Required<DownloadOptions>, full: boolean) {
+  if (!largeFirst || connections === 1 || items.length <= connections) return false;
+  let count = 0, previous = Infinity, changed = false;
+  for (const item of items) {
+    if (item.status === "verified") continue;
+    const bytes = pendingBytes(item, full);
+    if (bytes > previous) changed = true;
+    previous = bytes;
+    if (++count > connections && changed) return true;
+  }
+  return false;
+}
+
+/** Preview the effect on a pre-run snapshot with the options for that run. */
+export function willReorderDownloads(items: readonly DownloadItem[], options?: DownloadOptions, mode: "resume" | "full" = "resume") {
+  return changesOrder(items, settings(options), mode === "full");
 }
 
 // A delay never occupies a download lane. At most four such timers can be
@@ -554,11 +584,18 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     async run(signal, onProgress, options, mode = "resume") {
       ready(signal);
       const full = mode === "full";
-      const { connections, retryInterrupted, extendedWait } = options === undefined ? defaults : settings(options);
+      const config = options === undefined ? defaults : settings(options);
+      const { connections, retryInterrupted, extendedWait } = config;
       if (downloading) throw new DownloadError(busyBatch);
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
       }
+      // Freeze only the first-attempt order. Resizing never rebuilds it, and
+      // due retries still take priority. Keep rows in manifest order for ZIPs,
+      // checkpoints and progress, including when requests finish out of order.
+      const queue = changesOrder(rows, config, full)
+        ? rows.filter(row => !row.jar).sort((a, b) => pendingBytes(b, full) - pendingBytes(a, full))
+        : rows;
       fresh = false;
       busy = downloading = true;
       // Even a request supplied at batch creation only applies to the first run.
@@ -606,7 +643,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       function fill() {
         if (filling || running !== batch) return;
         filling = true;
-        while (!batch.signal.aborted && !sourceBusy && workers < limit && (cursor < rows.length || waiting.length)) {
+        while (!batch.signal.aborted && !sourceBusy && workers < limit && (cursor < queue.length || waiting.length)) {
           workers++;
           jobs.push(worker());
         }
@@ -616,9 +653,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
         // Retire excess workers only between files, after verification. The
         // synchronous decrement lets exactly the new limit keep taking work.
         while (!batch.signal.aborted && !sourceBusy && workers <= limit) {
-          while (cursor < rows.length && rows[cursor]!.jar) cursor++;
+          while (cursor < queue.length && queue[cursor]!.jar) cursor++;
           const next = waiting[0];
-          if (!next?.ready && cursor >= rows.length) {
+          if (!next?.ready && cursor >= queue.length) {
             if (!next) break;
             await next.delay;
             continue;
@@ -626,7 +663,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           // Every worker rechecks the shared queue after waking. Only the
           // worker removing this row may issue its single automatic Range.
           const retry = next?.ready ? waiting.shift() : undefined;
-          const row = retry ? retry.row : rows[cursor]!;
+          const row = retry ? retry.row : queue[cursor]!;
           row.status = "downloading";
           delete row.resumedBytes;
           delete row.restarted;

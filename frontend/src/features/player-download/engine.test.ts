@@ -6,7 +6,8 @@ import { readLocalFile } from "../client-pack/compare";
 import { readPlayerManifest, type ExpectedMod } from "../client-pack/verify";
 import { readCheckpoint, writeCheckpoint } from "./checkpoint";
 import {
-  createDownloadBatch, DownloadError, MAX_BATCH_BYTES, modrinthVersionPage, type DownloadOptions, type DownloadProgress,
+  createDownloadBatch, DownloadError, MAX_BATCH_BYTES, modrinthVersionPage, willReorderDownloads,
+  type DownloadOptions, type DownloadProgress,
 } from "./engine";
 
 const fresh = () => new AbortController().signal;
@@ -366,6 +367,157 @@ describe("validated selection, fixed public requests and deterministic ZIP", () 
     expect(await retry).toMatchObject({ verified: 3, failed: 0, receivedBytes: 27, transferredBytes: 36 });
     expect(get).toHaveBeenCalledTimes(4);
     expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3));
+  });
+});
+
+describe("optional largest remaining file first", () => {
+  const options: DownloadOptions = { connections: 2, retryInterrupted: false, largeFirst: true };
+  const ids = [1, 2, 3, 4, 5, 6];
+  const bodies = [12, 28, 28, 15, 45, 60].map((size, i) => Buffer.alloc(size, i + 1));
+  const body = (n: number) => bodies[n - 1]!;
+  const mods = ids.map(n => ({ ...mod(n), size: body(n).length, sha512: hash(body(n)) }));
+  const piece = (n: number, length: number) => ({
+    project: mod(n).project, bytes: Uint8Array.from(body(n).subarray(0, length)), tagHash: null,
+  });
+  const archive = storedArchive(ids.map(n => ["mods/Project" + n + "-Version" + n + ".jar", body(n)]));
+  const calls = () => get.mock.calls.map(([address]) => address);
+  const serve = async (address: string, init: RequestInit) => {
+    const data = body(ids.find(n => address === url(n))!);
+    const start = Number(new Headers(init.headers).get("range")?.match(/^bytes=(\d+)-$/)?.[1] ?? 0);
+    return start ? reply(address, data.subarray(start), { status: 206,
+      headers: { "content-range": "bytes " + start + "-" + (data.length - 1) + "/" + data.length } })
+      : reply(address, data);
+  };
+
+  it.each([2, 4] as const)("starts the largest tail first on %i lanes, retaining ties, views and ZIP order", async connections => {
+    get.mockImplementation(serve);
+    const config = { ...options, connections };
+    const batch = createDownloadBatch(mods, config);
+    expect(willReorderDownloads(batch.snapshot().items, config)).toBe(true);
+    expect(get).not.toHaveBeenCalled();
+    config.largeFirst = false;
+    const views: DownloadProgress[] = [];
+    const pending = batch.run(fresh(), p => views.push(p));
+    const order = [6, 5, 2, 3, 4, 1].map(url);
+    expect(calls()).toEqual(order.slice(0, connections));
+    expect(await pending).toMatchObject({ verified: 6, transferredBytes: 188 });
+    expect(calls()).toEqual(order);
+    for (const view of views) expect(view.items.map(item => item.mod)).toEqual(mods);
+    expect(willReorderDownloads(batch.snapshot().items, options)).toBe(false);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(archive);
+  });
+
+  it("requires an explicit own boolean, multiple initial lanes, a backlog and an actual inversion", async () => {
+    get.mockImplementation(serve);
+    const old = { connections: 2, retryInterrupted: false } as const;
+    const inherited = Object.assign(Object.create({ get largeFirst() { throw new Error("inherited"); } }), old);
+    for (const config of [undefined, old, inherited, { ...old, largeFirst: false }, { ...old, largeFirst: "true" },
+      { ...options, extra: true }, { ...options, connections: 1 }]) {
+      get.mockClear();
+      const batch = createDownloadBatch(mods, config);
+      expect(willReorderDownloads(batch.snapshot().items, config)).toBe(false);
+      const pending = batch.run(fresh());
+      expect(batch.setConnections(4)).toBe(true);
+      expect((await pending).verified).toBe(6);
+      expect(calls()).toEqual(ids.map(url));
+    }
+    const sorted = createDownloadBatch([6, 5, 2, 3, 4, 1].map(n => mods[n - 1]!));
+    expect(willReorderDownloads(sorted.snapshot().items, options)).toBe(false);
+    await sorted.restore([piece(6, 57)], fresh());
+    expect(willReorderDownloads(sorted.snapshot().items, options)).toBe(true);
+    expect(willReorderDownloads(sorted.snapshot().items, options, "full")).toBe(false);
+  });
+
+  it.each(["resume", "extended", "full", "no backlog"])("orders only missing files on %s, skipping local and verified entries", async scenario => {
+    get.mockImplementation(serve);
+    const batch = createDownloadBatch(mods);
+    await batch.restore([piece(2, 28), piece(3, 5), piece(5, 36)], fresh());
+    await batch.addLocal([new File([Uint8Array.from(body(6))], "renamed.jar")], fresh());
+    const config: DownloadOptions = { ...options, connections: scenario === "no backlog" ? 4 : 2, extendedWait: scenario === "extended" };
+    const full = scenario === "full";
+    const mode = full ? "full" : "resume";
+    const order = scenario === "no backlog" ? [1, 3, 4, 5] : full ? [5, 3, 4, 1] : [3, 4, 1, 5];
+    expect(willReorderDownloads(batch.snapshot().items, config, mode)).toBe(scenario !== "no backlog");
+    const result = await batch.run(fresh(), undefined, config, mode);
+    expect(calls()).toEqual(order.map(url));
+    expect(get.mock.calls.map(([, init]) => init.headers)).toEqual(order.map(n =>
+      full ? undefined : n === 3 ? { Range: "bytes=5-" } : n === 5 ? { Range: "bytes=36-" } : undefined));
+    expect(result).toMatchObject({ verified: 6, receivedBytes: 188, transferredBytes: full ? 100 : 59 });
+    expect(result.items[5]?.local).toBe(true);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(archive);
+  });
+
+  it("keeps the queue through live resizing and saves an interrupted run in manifest order without the preference", async () => {
+    const stop = new AbortController();
+    const batch = createDownloadBatch(mods);
+    const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    get.mockImplementation(async address => reply(address, new ReadableStream({
+      start(controller) { streams.set(address, controller); },
+    })));
+    const pending = batch.run(stop.signal, undefined, options);
+    try {
+      expect(calls()).toEqual([6, 5].map(url));
+      expect(batch.setConnections(4)).toBe(true);
+      expect(calls()).toEqual([6, 5, 2, 3].map(url));
+      expect(batch.setConnections(1)).toBe(true);
+      streams.get(url(6))!.enqueue(body(6).subarray(0, 55));
+      for (const n of [5, 2, 3]) {
+        streams.get(url(n))!.enqueue(body(n));
+        streams.get(url(n))!.close();
+      }
+      await vi.waitFor(() => expect(batch.snapshot()).toMatchObject({ verified: 3, receivedBytes: 156 }));
+      expect(get).toHaveBeenCalledTimes(4);
+      expect(batch.setConnections(2)).toBe(true);
+      expect(calls()).toEqual([6, 5, 2, 3, 4].map(url));
+    } finally {
+      stop.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    }
+    const versionId = "a".repeat(64);
+    const saved = await writeCheckpoint(versionId, [mods], 0, await batch.savePieces(fresh()), fresh());
+    const restored = await readCheckpoint(new File([saved], "order.biresume"),
+      { versionId, dependencies: { minecraft: "1.21.4" }, mods }, fresh());
+    expect(restored.pieces.map(p => p.project)).toEqual([2, 3, 5, 6].map(n => mod(n).project));
+    const next = createDownloadBatch(restored.groups[0]!);
+    await next.restore(restored.pieces, fresh());
+    get.mockClear().mockImplementation(serve);
+    expect(await next.run(fresh())).toMatchObject({ verified: 6, transferredBytes: 32 });
+    expect(calls()).toEqual([1, 4, 6].map(url));
+    expect(await blobBytes(await next.zip(fresh()))).toEqual(archive);
+  });
+
+  it("admits a due automatic Range before queued files and cancels all lanes without extra GETs", async () => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch(mods);
+    const stop = new AbortController();
+    get.mockResolvedValueOnce(reply(url(6), interrupted(body(6).subarray(0, 59))))
+      .mockImplementation(() => new Promise(() => {}));
+    const pending = batch.run(stop.signal, undefined, { ...options, retryInterrupted: true });
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(calls()).toEqual([6, 5, 2].map(url));
+      expect(batch.setConnections(4)).toBe(true);
+      expect(calls()).toEqual([6, 5, 2, 6, 3].map(url));
+      expect(get.mock.calls[3]![1].headers).toEqual({ Range: "bytes=59-" });
+    } finally {
+      stop.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    expect(get).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([429, 503])("stops admission on %i and uses the next explicit run's original defaults", async status => {
+    const batch = createDownloadBatch(mods);
+    get.mockResolvedValueOnce(reply(url(6), null, { status, headers: { "Retry-After": "10" } })).mockImplementation(serve);
+    const result = await batch.run(fresh(), undefined, { ...options, retryInterrupted: true });
+    expect(result).toMatchObject({ sourceBusy: status, retryAtMs: expect.any(Number), verified: 1, failed: 1 });
+    expect(calls()).toEqual([6, 5].map(url));
+    expect(batch.setConnections(4)).toBe(false);
+    expect(result.items.slice(0, 4).every(item => item.status === "queued")).toBe(true);
+    get.mockClear();
+    expect((await batch.run(fresh())).verified).toBe(6);
+    expect(calls()).toEqual([1, 2, 3, 4, 6].map(url));
   });
 });
 
