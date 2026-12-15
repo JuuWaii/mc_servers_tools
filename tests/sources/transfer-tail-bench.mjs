@@ -39,7 +39,7 @@ async function sample(t, name, version, transport) {
   const end = Math.floor(size / lanes);
   const tail = name === 'small' ? 192 * KiB : 1_380_000;
   const cut = Math.floor((end - tail) / chunkBytes) * chunkBytes;
-  let tailAt, replacementAt;
+  let tailAt, replacementAt, firstEnd = 0;
   const policy = n => {
     if (n >= lanes) {
       replacementAt = performance.now();
@@ -52,6 +52,9 @@ async function sample(t, name, version, transport) {
       // does not straddle the fast prefix according to timer jitter.
       chunkBytes, delay: slow ? 62 : 0,
       mapChunk(chunk, offset) {
+        // Track exactly how far the old response got on the server. Its
+        // last write can already be in flight when the client closes it.
+        firstEnd = offset + chunk.length;
         if (offset >= cut - chunkBytes) {
           tailAt ??= performance.now();
           if (name === 'silence') {
@@ -75,24 +78,31 @@ async function sample(t, name, version, transport) {
   const finish = performance.now();
   const row = file.view();
   assert.equal(digest(await readFile(file.dest)), f.sha256);
-  assert.equal(f.sent(), size);
   assert.equal(row.receivedBytes, size);
   assert.equal(row.bytes, size);
   assert.ok(f.peak() <= lanes);
   assert.equal(f.requests.length, lanes + Number(Boolean(replacementAt)));
+  let inFlight = 0;
   if (replacementAt) {
     const last = f.requests.at(-1);
     assert.equal(last.guard, '"release1"');
     assert.equal(last.end, end);
     assert.ok(last.start >= cut && last.start < end);
+    assert.equal(f.requests[0].start, 0);
+    assert.equal(f.requests[0].end, end);
+    // Only the slow first response can have queued bytes that the client
+    // never consumed. A burst sends at most twelve chunks in one tick group.
+    inFlight = firstEnd - last.start;
+    assert.ok(inFlight >= 0 && inFlight <= (name === 'bursts' ? 12 : 1) * chunkBytes);
   }
+  assert.equal(f.sent(), size + inFlight);
   if (['uniform', 'small', 'slow-source'].includes(name)) assert.equal(f.requests.length, lanes);
   assert.deepEqual(await f.leftovers(), []);
   const ms = Math.round(finish - start);
   t.diagnostic(JSON.stringify({ name, version, ms, tailMs: tailAt && Math.round(finish - tailAt),
     replacementMs: replacementAt && Math.round(replacementAt - tailAt), peak: f.peak(),
     requests: f.requests.length, attempts: result.attempts, slowRestarts: row.slowRestarts ?? 0,
-    bytes: row.receivedBytes, extraBytes: f.sent() - size }));
+    bytes: row.receivedBytes, extraBytes: row.receivedBytes - size, serverBytes: f.sent(), inFlight }));
 }
 
 const old = await baseline();
