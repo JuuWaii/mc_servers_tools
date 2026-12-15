@@ -89,6 +89,10 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res) {
     fileCount: manifest.fileCount, totalBytes: manifest.totalBytes,
     sourceCreatedAtMs: meta.source === 'imported' ? meta.sourceCreatedAtMs : row.createdAtMs,
   });
+  // tar-stream defaults to the time of each download, which makes unchanged
+  // exports impossible to compare. Its mtime field uses signed 32-bit seconds.
+  const seconds = Math.floor(row.createdAtMs / 1000);
+  const mtime = new Date(Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 0x7fffffff ? seconds * 1000 : 0);
   const pack = tar.pack();
   res.writeHead(200, {
     'Content-Type': MIME, 'Content-Disposition': `attachment; filename="mc001-backup-${id}.tar.gz"`,
@@ -97,12 +101,12 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res) {
   const output = pipeline(pack, createGzip(), limitBytes(MAX_WIRE, () => ERRORS.PAYLOAD_TOO_LARGE()), res);
   output.catch(() => {});
   try {
-    pack.entry({ name: 'backup.json', type: 'file', mode: 0o600 }, JSON.stringify(descriptor));
+    pack.entry({ mtime, name: 'backup.json', type: 'file', mode: 0o600 }, JSON.stringify(descriptor));
     for (const row of manifest.entries) {
       const file = path.join(dataDir, ...parseRelative(row.path));
       const name = `data/${row.path}`;
       if (row.kind === 'dir') {
-        pack.entry({ name, type: 'directory', mode: 0o700 });
+        pack.entry({ mtime, name, type: 'directory', mode: 0o700 });
         continue;
       }
       if (await fsp.realpath(file) !== file) throw invalidArchive();
@@ -113,7 +117,7 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res) {
         const hash = createHash('sha256');
         const source = handle.createReadStream({ autoClose: false });
         const verify = new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } });
-        await pipeline(source, verify, pack.entry({ name, size: row.size, type: 'file', mode: 0o600 }));
+        await pipeline(source, verify, pack.entry({ mtime, name, size: row.size, type: 'file', mode: 0o600 }));
         if (hash.digest('hex') !== row.sha256 || !sameFile(before, await handle.stat())) throw invalidArchive();
       } finally {
         await handle.close();

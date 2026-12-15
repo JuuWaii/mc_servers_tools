@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { createGzip } from 'node:zlib';
+import { createGzip, gunzipSync } from 'node:zlib';
 import { bootTestBackend, startApp, closeApp, httpJson, pollOperation } from './http-boot.mjs';
 import { buildLevelDat } from '../lib/nbt.mjs';
 import { buildManifest } from '../../../backend/storage/manifest.js';
@@ -23,6 +23,40 @@ async function fixture(env, name) {
   await fs.writeFile(path.join(world, 'region', 'r.0.0.mca'), `isolated-${name}`);
   return { instance, world };
 }
+
+test('exporting the same backup reuses its creation time for every tar entry and keeps the bytes stable', async t => {
+  const env = bootTestBackend('repeat-export');
+  t.after(() => closeApp(env));
+  const { instance, world } = await fixture(env, 'Stable-archive');
+  await fs.writeFile(path.join(world, '中文目录标记.txt'), '独立测试数据');
+  const { base, token } = await startApp(env);
+  const storage = getStorageService(env);
+  const worldId = storage.listWorlds(instance.id).items[0].id;
+  const read = async id => {
+    const res = await fetch(`${base}/api/v1/instances/${instance.id}/backups/${id}/download`, {
+      headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(res.status, 200);
+    return Buffer.from(await res.arrayBuffer());
+  };
+  for (const created of [1_700_000_000_123, 2_200_000_000_000]) {
+    storage.snapshots.now = () => created;
+    const snapshot = await storage.createSnapshot(instance.id, { worldId, mode: 'stopped', clone: false });
+    const first = await read(snapshot.id);
+    storage.snapshots.now = () => created + 30_000;
+    assert.deepEqual(await read(snapshot.id), first);
+    const extract = tar.extract();
+    const names = new Set();
+    extract.on('entry', (header, stream, next) => {
+      names.add(header.name);
+      assert.equal(header.mtime.getTime(), created === 1_700_000_000_123 ? 1_700_000_000_000 : 0);
+      stream.once('end', next);
+      stream.resume();
+    });
+    await new Promise((resolve, reject) => extract.once('finish', resolve).once('error', reject).end(gunzipSync(first)));
+    for (const key of ['backup.json', 'data/empty', 'data/region/r.0.0.mca', 'data/中文目录标记.txt']) assert.ok(names.has(key));
+  }
+});
 
 function malformedBackup(entry, bytes = Buffer.from('altered')) {
   const pack = tar.pack();
