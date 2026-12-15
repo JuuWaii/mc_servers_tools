@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { ERRORS } from '../core/errors.js';
 import { isUuid } from '../core/ids.js';
 import { verifyActiveConsent } from './eula-consent.js';
-import { openGenerationDirectoryMover } from './generation-native-move.js';
+import { managedPublishAvailable, openGenerationDirectoryMover } from './generation-native-move.js';
 import { MigrationRuntimeBinding } from './migration-runtime-binding.js';
 import { abandonUnstartedManagedCandidate, isManagedCandidate } from './managed-candidate-abandon.js';
 import { readPostpublishRollback } from './new-instance-generation-db-evidence.js';
@@ -75,12 +75,15 @@ function safeFailure(error, staged) {
 }
 
 export function createManagedMigrationOperations({
-  db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, dataDir, migrationService,
+  db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, dataDir, expectedRoot, migrationService,
   resolve = async input => (await import('../sources/index.mjs')).resolveComponent(input),
   download = async input => (await import('../sources/download.mjs')).downloadArtifact(input),
   nativeExecutable,
 }) {
   dataDir = fs.realpathSync(dataDir);
+  if (expectedRoot !== undefined && dataDir !== expectedRoot) {
+    throw fail('MANAGED_MIGRATION_CACHE_UNSAFE', '后台数据目录发生变更，请重新核对');
+  }
   const scope = { db, instances, dataDir };
   const runtimeBinding = new MigrationRuntimeBinding({ db, instances, bindings, runtimes, locks: instanceLocks });
   const cacheRoot = path.join(dataDir, 'cache', 'artifacts');
@@ -123,11 +126,7 @@ export function createManagedMigrationOperations({
     return downloaded;
   }
 
-  function isAvailable() {
-    if (process.platform !== 'darwin' || process.arch !== 'arm64') return false;
-    try { openGenerationDirectoryMover(nativeExecutable); return true; }
-    catch { return false; }
-  }
+  const isAvailable = () => managedPublishAvailable(nativeExecutable);
 
   return {
     isAvailable,

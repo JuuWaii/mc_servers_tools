@@ -27,8 +27,7 @@ import { OperationService } from '../runtime/operations.js';
 import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
 import { JavaInstaller } from '../runtime/java-installer.js';
 import { JavaProvisioner } from '../runtime/java-provisioner.js';
-import { createManagedMigrationOperations } from '../runtime/managed-migration-operations.js';
-import { MigrationService } from '../runtime/migration-service.js';
+import { createMigrationAccess } from '../runtime/migration-access.js';
 import { ConfigService } from '../runtime/config-service.js';
 import { InstanceLocks } from '../runtime/instance-locks.js';
 import { CoreReceiptStore } from '../runtime/core-receipts.js';
@@ -200,9 +199,17 @@ async function main() {
     },
   });
   const coreReceipts = new CoreReceiptStore({ db, locks: instanceLocks, installerVersion: VERSION });
-  const migrationService = new MigrationService({ db, instances, bindings, audit, bus, dataDir: config.dataDir, locks: instanceLocks, legacyDirectoryConfirm: false });
   const configService = new ConfigService({ instances, audit, bus, locks: instanceLocks });
-  await configService.recoverPendingPortChanges(new InstanceLocks({ db, staleGraceMs: 0 }));
+  // Keep the zero-grace recovery gate separate. An empty recovery queue
+  // needs neither a lock owner nor another process identity probe.
+  let recoveryLocks;
+  const recoveryGate = {
+    withLock(...args) {
+      recoveryLocks ??= new InstanceLocks({ db, staleGraceMs: 0 });
+      return recoveryLocks.withLock(...args);
+    },
+  };
+  await configService.recoverPendingPortChanges(recoveryGate);
   const transfers = new TransferCenter(config.dataDir);
   // A damaged checkpoint directory must not block access to existing worlds.
   // An unavailable store leaves the normal verified single stream enabled.
@@ -218,8 +225,8 @@ async function main() {
   operations.reconcileInterruptedJavaProvision();
   operations.reconcileInterruptedLibraryDownloads();
   await recoverClones(db, config.dataDir);
-  const managedMigrations = createManagedMigrationOperations({
-    db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, dataDir: config.dataDir, migrationService,
+  const migrationAccess = createMigrationAccess({
+    db, instances, bindings, runtimes, coreReceipts, instanceLocks, operations, audit, bus, dataDir: config.dataDir,
   });
   const jdkArchiveRoots = (process.env.MC001_JDK_ARCHIVE_ROOTS ?? '')
     .split(':')
@@ -354,7 +361,11 @@ async function main() {
   }
 
   const downloadManagement = createDownloadManagement({ dataDir: config.dataDir, db, instances, runtimes, coreReceipts, audit, operations });
-  const services = { instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks, coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationService, managedMigrations, configService, translator, scheduler, instanceMaintenance, downloadManagement, isClosing: () => closing };
+  const services = {
+    instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks,
+    coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationAccess, configService, translator, scheduler,
+    instanceMaintenance, downloadManagement, isClosing: () => closing,
+  };
   const sampling = new WatchSampling({ instances, processManager, closing: () => closing,
     demand: () => services.watch.samplingPlan() });
   services.watch = new WatchService({ instances, processManager, onIssue: () => sampling.wake() });
@@ -362,13 +373,11 @@ async function main() {
     processManager, tokenStore, maintenance: instanceMaintenance, bus, isClosing: services.isClosing,
   });
   runtimeServices = services;
-  let restoreRecoveryLocks;
   await recoverRestores({
     repo: openStorageRepository(db), now: Date.now,
     loadContext: async () => (await storageProvider()).restores,
     withInstanceLock(instanceId, recover) {
-      restoreRecoveryLocks ??= new InstanceLocks({ db, staleGraceMs: 0 });
-      return restoreRecoveryLocks.withLock(instanceId, { purpose: 'storage-write', waitMs: 0 }, recover);
+      return recoveryGate.withLock(instanceId, { purpose: 'storage-write', waitMs: 0 }, recover);
     },
   });
 
@@ -459,7 +468,7 @@ async function main() {
   console.error('[mc001] SQLite via node:sqlite is EXPERIMENTAL in Node 22; see docs/adr/0002.');
   console.error(`[mc001] data dir: ${config.dataDir}`);
   try {
-    const lstart = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+    const lstart = instanceLocks.ownerStartText ?? execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
     const identity = {
       pid: process.pid,
       cwd: process.cwd(),

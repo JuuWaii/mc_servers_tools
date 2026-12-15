@@ -17,6 +17,12 @@ function canonicalDirectory(dir) {
   return st;
 }
 
+export function managedPublishAvailable(nativeExecutable) {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') return false;
+  try { openGenerationDirectoryMover(nativeExecutable); return true; }
+  catch { return false; }
+}
+
 export function openGenerationDirectoryMover(executable = bundledHelper) {
   if (process.platform !== 'darwin') throw failure('GENERATION_MOVE_UNAVAILABLE', '当前平台无受管排他换位');
   function helperIdentity() {
