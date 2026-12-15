@@ -1,6 +1,6 @@
 // Run explicitly with node tests/sources/node/bandwidth-benchmark.mjs [case ...].
-// The isolated benchmark process adds latency only to positioned writes. Both
-// caps use the same fixture, payload and middle 40 MiB of actual writes.
+// Delay the source, positioned writes or loop turns in this process only.
+// Both caps use the same fixture, payload and middle 40 MiB of actual writes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { open } from 'node:fs/promises';
@@ -13,6 +13,7 @@ const cases = {
   steady: {},
   disk: { writeMs: 54 },
   jitter: { stallMs: 90, intervalMs: 225, delay: 8 },
+  coalesced: { turnMs: 49 },
   upstream: { delay: 90 },
 };
 const block = new Int32Array(new SharedArrayBuffer(4));
@@ -39,6 +40,13 @@ for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys
     };
     const delays = monitorEventLoopDelay({ resolution: 10 });
     const stall = mode.stallMs ? setInterval(() => Atomics.wait(block, 0, 0, mode.stallMs), mode.intervalMs) : null;
+    // Batch due timers and I/O callbacks into the same turns. Sleep rather
+    // than spin, and only during the measured part of this loopback run.
+    let turn;
+    function batchCallbacks() {
+      Atomics.wait(block, 0, 0, mode.turnMs);
+      turn = setImmediate(batchCallbacks);
+    }
     const snapshot = () => ({ time: performance.now(), bytes: tasks.map(t => t.bytes),
       sent: f.sent(), writes, cpu: process.cpuUsage(), rss: process.memoryUsage.rss() });
     let from, to, peak = 0;
@@ -50,11 +58,13 @@ for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys
         if (!from && bytes >= 8 * MiB) {
           from = snapshot();
           delays.enable();
+          if (mode.turnMs) turn = setImmediate(batchCallbacks);
         }
         if (!to && bytes >= 48 * MiB) {
           to = snapshot();
           delays.disable();
           clearInterval(stall);
+          clearImmediate(turn);
           f.center.bandwidth.setLimit(0);
         }
         if (from && !to && writes % 16 === 0) peak = Math.max(peak, process.memoryUsage.rss());
@@ -79,6 +89,7 @@ for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys
     } finally {
       delays.disable();
       clearInterval(stall);
+      clearImmediate(turn);
       for (const file of files) file.op.controller.abort();
       await Promise.allSettled(pending);
       proto.write = write;
