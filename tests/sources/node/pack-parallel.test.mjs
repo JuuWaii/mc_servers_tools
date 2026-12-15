@@ -324,6 +324,10 @@ test('a real transfer already holding a slot prevents borrowing; a new waiter ge
     assert.equal(view().pack.parallelFiles, undefined);
     oldGate.resolve();
     await old.done;
+    // The first mod is still stalled. The default two-lane window should
+    // use the released slot without waiting for an unrelated body chunk.
+    await waitFor(() => view().pack?.parallelFiles === 2 && responses.has(1));
+    assert.equal(f.events.length, 2);
     responses.get(0)();
     await waitFor(() => view().pack?.parallelFiles === 2 && responses.has(2));
     const waiting = peer();
@@ -340,8 +344,8 @@ test('a real transfer already holding a slot prevents borrowing; a new waiter ge
     assert.equal(view().connections, 1);
     newGate.resolve();
     await waiting.done;
+    await waitFor(() => view().pack?.parallelFiles === 2 && responses.has(4));
     responses.get(3)();
-    await waitFor(() => responses.has(4));
     responses.get(4)();
     await done();
     assert.equal(f.events.length, 5);

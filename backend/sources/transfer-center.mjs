@@ -898,9 +898,9 @@ export class TransferCenter {
       return;
     }
     this.#active--;
-    if (this.#active === 1 && contested && this.parallelism === 4) {
-      // The remaining file might be slow. Reconsider borrowing now instead
-      // of waiting for it to finish. This never creates a speculative waiter.
+    if (this.#active === 1 && contested && this.parallelism > 1) {
+      // Even a two-lane window may be asleep behind one slow response.
+      // Wake after FIFO handoff; borrowFile still checks actual availability.
       for (const task of this.#recent.values()) task.window?.wake?.();
     }
   }
