@@ -7,6 +7,7 @@
 import type { IssuedPackShare, PackShare } from "./pack-share-admin";
 import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { ConsoleClient } from "./console-client";
+import { readSourceResult, sourceIds, type DownloadSource, type SourceResult } from "./source-checks";
 import { bindClientPack, checkedVersions } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
@@ -941,6 +942,15 @@ export class ApiClient extends ConsoleClient {
 
   getTransfers(signal?: AbortSignal): Promise<TransferList> {
     return this.request("/transfers", { method: "GET", signal }, true);
+  }
+
+  async checkDownloadSource(source: DownloadSource, signal: AbortSignal): Promise<SourceResult> {
+    if (!sourceIds.includes(source)) throw new Error("请选择内置下载源");
+    const reply = await this.request<unknown>("/transfers/check-source", {
+      method: "POST", body: JSON.stringify({ source }), signal,
+      cache: "no-store", mode: "same-origin", redirect: "error",
+    });
+    return readSourceResult(reply, source);
   }
 
   setTransferParallelism(parallelism: Parallelism): Promise<{ parallelism: Parallelism }> {

@@ -94,6 +94,7 @@ export interface SavedTransferList {
 }
 
 export interface TransferList {
+  canCheckSources?: true;
   canManageHistory?: true;
   items: Transfer[];
   canConfigure: boolean;

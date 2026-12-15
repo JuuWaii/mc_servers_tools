@@ -8,6 +8,7 @@ import { resumedAt, size, transferContext, transferHint, transferTitle } from ".
 import { TransferHistory, TransferReceipt } from "./TransferHistory";
 import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedTransfers } from "./SavedTransfers";
+import { SourceChecks } from "./SourceChecks";
 import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
@@ -385,7 +386,10 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         <h1 id="transfers-title" className="page__title" tabIndex={-1}>下载中心</h1>
         <p className="page__subtitle">已提交的下载会在离开后继续。{canArchive ? "想在重启后查看下载结果，可在下方打开「保存的记录」。" : "任务列表只显示本次后台启动后的记录。"}</p>
       </div>
-      <Button onClick={reload}>刷新</Button>
+      <div className="transfer-tools">
+        {data?.canCheckSources === true && data.canConfigure === true && <SourceChecks client={client} />}
+        <Button onClick={reload}>刷新</Button>
+      </div>
     </header>
     {!data && state.status === "loading" && <Spinner label="正在读取下载队列" />}
     {state.status === "error" && (state.error instanceof ApiError && state.error.status === 404
