@@ -826,7 +826,9 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | GET | `/api/v1/instances/{id}/backups/{backupId}/restore` | read | 检查 `review` 的目标、差异、空间、`blockers` 和 `canRestore`。可恢复时将 `review.revision` 作为覆盖请求的 `expectedRevision`。 |
 | GET / POST | `/api/v1/instances/{id}/schedules` | read / operate | 查询计划，或用 `{kind,rrule,timezone,enabled,snapshotOptions}` 创建保存（`save`）或备份（`snapshot`）计划。 |
 | PATCH / DELETE | `/api/v1/instances/{id}/schedules/{scheduleId}` | operate | 调整计划、暂停或删除，暂停使用 `{enabled:false}`。 |
-| POST | `/api/v1/instances/{id}/retention/preview`、`/retention/apply` | operate | 在同一实例路径下先预览再应用保留规则，返回 `{retention}`。 |
+| POST | `/api/v1/instances/{id}/retention/preview`、`/retention/apply` | operate | 通用策略分别预览、执行，每次独立计算，返回 `{retention}`。 |
+| POST | `/api/v1/instances/{id}/retention/scheduled-preview` | read + operate | 只读检查一个世界的自动备份，返回 `{review}`。 |
+| POST | `/api/v1/instances/{id}/retention/scheduled-apply` | read + operate | 按一次性清单核对再执行，返回 `{cleanup}`。 |
 | GET | `/api/v1/storage/instances/{id}/capabilities` | read | 当前实例能力 `{hotBackup: boolean}` |
 | POST | `/api/v1/instances/{id}/backups` | operate | 手动快照 → HTTP 202 `{operation}`。停服可省略 `mode` 或使用 `"stopped"`，符合条件的运行中实例可显式使用 `"hot"` |
 | GET | `/api/v1/instances/{instanceId}/backups/{backupId}` | read | 详情 + 清单摘要 |
@@ -836,6 +838,20 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 恢复预检后源或目标变化会返回 `409 STORAGE_RESTORE_REVIEW_CHANGED`，请重新核对。`STORAGE_RESTORE_RECOVERY_REQUIRED` 表示世界状态待确认。请保留世界和暂存目录，查询任务结果。`startup-eligibility` 的 `STORAGE_RESTORE_CLEAR` 未通过时禁止开服和克隆。
 
 备份列表和详情包含 `deleteProtection`。`null` 表示当前无保护，仍需检查快照可用状态和删除响应。保护原因 `pre-restore` 表示恢复前保全，`referenced-by-restore` 表示已有恢复作业引用，`latest` 表示同一世界最新的可用快照。删除时重新计算，并在保护错误的 `details.reason` 中返回相同原因。
+
+#### 自动备份清理
+
+在 `meta.capabilities.scheduledCleanup === true` 时使用两条专用路由。两步都要求同一有效会话、实例访问权和 `read`、`operate`，提交 JSON，不能附加查询参数。不要在不支持这些接口的后台回退到通用的 `retention/apply`。
+
+1. 向 `POST /api/v1/instances/{id}/retention/scheduled-preview` 提交 `{worldId, policy}`。世界编号为该实例的已登记 UUID。只计算该世界已就绪的 `scheduled` 备份，包含该世界其他计划生成的自动备份。无论是否有正在运行的计划，预览和一次性清理都不修改计划。
+2. 将 `review.items` 完整呈现给操作者。只有收到明确确认时，向同实例的 `POST /api/v1/instances/{id}/retention/scheduled-apply` 提交原 `worldId`、原 `policy`、`token: review.token` 和 `confirm: true`。不要记录或持久化令牌。
+3. 核对 `cleanup.worldId` 以及 `cleanup.deletedIds`、`cleanup.skipped`。每个跳过项仅含 `snapshotId` 和 `code`。两份列表应准确覆盖清单中的待删项。部分成功不会回滚已完成的删除。遇到断线、异常或不完整回执，刷新历史再决定是否需要新预览。
+
+`policy.keepLast` 必填，`maxAgeMs` 和 `maxTotalBytes` 可省略或为 `null`。数值用非负安全整数的十进制表示。可选 `protectIds` 为不重复的备份 UUID 数组。按天保留时明确传 `keepLast: 0`。同时提供份数和时间窗口时先保留任一窗口内的备份，再按容量上限淘汰不受保护的旧备份。最新自动备份、恢复引用与指定保护始终保留。每个请求最多 256 KiB，保护列表最多 4096 项。超过 4096 份可用自动备份时返回 `413 STORAGE_RETENTION_LIMIT`，不允许截断清理。
+
+`review` 含 `worldId`、`evaluatedAtMs`、`expiresAtMs`、`token`、`items`。每项只有 `snapshotId`、`createdAtMs`、`totalBytes`、`action`、`reason`。逻辑大小不能直接当作可回收磁盘空间。保留原因为 `latest`、`referenced-by-restore`、`protected`、`keep-last` 或 `within-age`，删除原因为 `expired`、`over-capacity` 或 `excess-count`。
+
+令牌只在当前后台内有效，最长 5 分钟。开始执行时消费一次。在锁内重新计算，发现清单、规则或保护变化，或令牌已过期、失效、重放时，返回 `409 STORAGE_RETENTION_STALE`。执行时仍逐份检查状态和保护。后台只在内存中保存有限数量的待确认信息，超出容量会淘汰最早的一条。
 
 ### AI 文件翻译与撤销（R7）
 

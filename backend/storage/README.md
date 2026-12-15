@@ -57,7 +57,10 @@ runtime.stop(instanceId, { graceful: boolean, timeoutMs: number }): Promise<{ st
 | POST | `/instances/{id}/snapshots/{snapId}/restore`（别名 `/backups/{id}/restore`） | operate |
 | POST | `/instances/{id}/restores`（body: `snapshotId/mode/confirmVersionChange/preRestoreSnapshot`） | operate |
 | GET | `/instances/{id}/restores` / `/restores/{jobId}` | read |
-| POST | `/instances/{id}/retention`（body: `policy`, `apply`） | operate |
+| POST | `/instances/{id}/retention`、`/retention/preview`、`/retention/apply`（通用规则，执行时重新计算） | operate |
+| POST | `/api/v1/instances/{id}/retention/scheduled-preview`、`/retention/scheduled-apply`（仅规范路由，单世界自动备份） | read + operate |
+
+[自动备份清理契约](../../docs/API.md#自动备份清理)要求执行前核对一次性清单，禁止降级到通用接口。存储排他期间检查同一批快照和删除保护。
 
 实例 ACL 用 `session.instanceIds`；scope 用 `session.scopes`（GET=read，写=operate）。
 

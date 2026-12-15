@@ -89,6 +89,12 @@ echo "$test_data"
 MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 ```
 
+## 世界备份和清理
+
+- [存档操作](docs/BACKUPS.md)与[接口契约](docs/API.md#自动备份清理)使用同一组世界、实例和会话标识。只在 `scheduledCleanup` 开启时显示新入口。定时计划试算只读，执行必须使用已确认的完整清单。清单失效或回执不全时只允许重新核对。
+- [清理后端](backend/storage/scheduled-cleanup.js)与调度器共用评估逻辑，范围是指定世界的可用自动备份。保持会话权限复查、存储互斥、单次令牌、每份删除保护和异常回执。禁止降级到通用 `retention/apply`。测试使用 [HTTP 隔离用例](tests/storage/integration/scheduled-cleanup.test.mjs) 和 [清理对话框测试](frontend/src/features/archive/ScheduledCleanupDialog.test.tsx)。
+- [归档下载](backend/storage/archive.js)使用固定快照时间戳和流式校验。测试重复导出、历史归档导入和恢复前保全时使用独立数据根。
+
 ## 从 MC-001 升级
 
 先阅读[停服、离线备份与退回](docs/USER_GUIDE.md#从旧版升级或退回)。用独立临时目录运行测试，每套服务独占数据根和端口。不要移除仍在使用的数据库、锁、令牌或世界目录。Mac 的「退出界面」会保留后台，`GET /api/v1/meta` 反映当前后台版本。若版本不同，先在原控制台完整停服，再切换应用。
