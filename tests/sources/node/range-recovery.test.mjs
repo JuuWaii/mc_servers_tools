@@ -84,6 +84,85 @@ async function controlled(t, { size = 8 * MiB + 17, prefix = 128 * KiB,
   return { f, file, result, tick, streams, push, feed };
 }
 
+test('an observed faster sibling can recover a 1.38 MB hole even above 64 KiB/s, using only its exact remaining range', async t => {
+  const { f, file, result, feed, streams } = await controlled(t, { prefix: 4 * MiB - 1_380_000 });
+  const first = streams[0];
+  await feed(19, 26 * KiB);
+  assert.equal(first.stream.destroyed, false);
+  assert.equal(f.requests.length, 1);
+  await feed(1, 26 * KiB);
+  const completed = await result;
+  assert.equal(first.stream.destroyed, true);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].range, 'bytes=' + first.next + '-' + (first.end - 1));
+  assert.equal(f.requests[1].guard, '"release1"');
+  assert.equal(f.sent() + first.next, f.size);
+  assert.equal(file.view().receivedBytes, f.size);
+  assert.equal(file.view().slowRestarts, 1);
+  assert.equal(completed.attempts, 1);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('a fully silent small tail after a late packet yields only after the normal quick idle deadline', async t => {
+  const { f, file, result, push, tick, streams } = await controlled(t, { prefix: 3 * MiB });
+  const first = streams[0];
+  for (let i = 0; i < 13; i++) tick();
+  await push(16 * KiB);
+  tick();
+  for (let i = 0; i < 49; i++) tick();
+  assert.equal(first.stream.destroyed, false);
+  tick();
+  assert.equal(first.stream.destroyed, true);
+  const completed = await result;
+  assert.equal(completed.attempts, 1);
+  assert.equal(file.view().slowRestarts, 1);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].start, first.next);
+  assert.equal(f.sent() + first.next, f.size);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
+});
+
+test('a cap or lane revision between ticks invalidates the measured sibling as well as the slow windows', async t => {
+  for (const change of ['temporary-cap', 'lane-count']) {
+    await t.test(change, async t => {
+      const { f, file, result, feed, streams, push } = await controlled(t);
+      await feed(19, 26 * KiB);
+      if (change === 'temporary-cap') {
+        await f.center.configure({ limitKiBps: 256 });
+        await f.center.configure({ limitKiBps: 0 });
+      } else await f.center.configure({ parallelism: 4 });
+      await feed(24, 26 * KiB);
+      assert.equal(file.view().slowRestarts, undefined);
+      assert.equal(f.requests.length, 1);
+      await push(streams[0].end - streams[0].next);
+      assert.equal((await result).hashes.sha256, f.sha256);
+    });
+  }
+});
+
+test('pausing before a decision keeps the written prefix but not a fast sibling from the previous round', async t => {
+  const { f, file, result, streams, feed, tick } = await controlled(t, { prefix: 2 * MiB, slowReplacement: true });
+  await feed(19, 26 * KiB);
+  const cursor = streams[0].next;
+  file.control('pause');
+  await waitFor(() => file.view().pauseCheckpoint?.state === 'saved');
+  for (let i = 0; i < 10; i++) tick();
+  assert.equal(streams.length, 1);
+  file.control('resume');
+  await waitFor(() => streams.length === 2);
+  assert.equal(streams[1].start, cursor);
+  assert.equal(streams[1].guard, '"release1"');
+  await feed(22, 26 * KiB);
+  assert.equal(file.view().slowRestarts, undefined);
+  assert.equal(streams.length, 2);
+  assert.equal(f.requests.length, 1);
+  file.op.controller.abort();
+  await assert.rejects(result, { code: 'CANCELED' });
+  assert.ok(streams.every(lane => lane.stream.destroyed));
+  assert.deepEqual(await f.leftovers(), []);
+});
+
 test('one exhausted loan budget still permits one small-hole recovery with no skipped or repeated offsets', async t => {
   const { f, file, streams, result, feed } = await controlled(t, { size: 32 * MiB });
   const first = streams[0];
@@ -285,6 +364,44 @@ test('individual progress packets five seconds apart can recover; a fast second 
       assert.equal(monitor.observe(step * 250, bytes, owner), step === 41 && recover);
     }
   }
+});
+
+test('peer-assisted recovery requires recent comparable 206 bytes, sustained contrast and useful time left', () => {
+  const origin = 'https://piston-data.mojang.com';
+  function observe({ first = 240, second = 280, left = 850, peerAge = 0, peerOrigin = origin,
+    duration = 2000, advance = 2 * MiB, retired = false, busy = 0, buffered = 0, lanes = 4 } = {}) {
+    // Include large saved islands. Only network bytes from the finished
+    // lease can prove a strong sibling, not its absolute ending position.
+    const from = 40 * MiB;
+    const monitor = new SlowTail(0, from, lanes);
+    const peer = { part: { next: from + advance, end: from + advance }, from,
+      origin: peerOrigin, since: 0, retired };
+    monitor.completed(duration, peer);
+    const part = { next: 0, end: (first + second + left) * KiB };
+    const owner = { part, origin, stream: { destroy() {}, readableLength: buffered }, localMs: 0 };
+    const tick = now => monitor.observe(now, peer.part.next + part.next, owner);
+    let now = duration + peerAge;
+    monitor.observe(now - 250, peer.part.next, null);
+    assert.equal(tick(now), false);
+    for (const amount of [first, second]) {
+      for (let step = 0; step < 10; step++) {
+        now += 250 + busy;
+        owner.localMs += busy;
+        if (step === 5) part.next += amount * KiB;
+        if (tick(now)) return true;
+      }
+    }
+    return false;
+  }
+  assert.equal(observe(), true);
+  assert.equal(observe({ first: 384, second: 192 }), true); // uneven packets
+  assert.equal(observe({ first: 192, second: 384 }), true);
+  for (const negative of [
+    { peerAge: 16000 }, { peerOrigin: 'https://different.example' }, { retired: true },
+    { advance: MiB - 1 }, { duration: 6000 }, { duration: 5200 }, // slow or <4x
+    { second: 660 }, { first: 500, second: 500 }, { first: 90, second: 500, left: 720 },
+    { left: 511 }, { left: 4096 }, { lanes: 1 }, { buffered: 1 }, { busy: 100 },
+  ]) assert.equal(observe(negative), false, JSON.stringify(negative));
 });
 
 test('live user limits and switching to serial each suppress recovery', async t => {

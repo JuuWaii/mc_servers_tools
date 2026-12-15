@@ -95,13 +95,30 @@ export function lendTail(parts, lease, slots, now) {
   return helpers;
 }
 
-// A small hole can outlive all four ordinary loans. A trickle is different
-// from an idle socket: require actual progress in two slow windows before
-// asking the worker to replace its connection. No stream history is retained.
+// A small hole can outlive all four ordinary loans. For a moving socket
+// require actual progress in two slow windows. Silence is handled separately.
 const SLOW_WINDOW_MS = 2500;
 const MIN_REMAINDER = 256 * 1024;
 const MAX_SLOW_RATE = 64 * 1024;
 const MIN_REMAINING_SECONDS = 20;
+// A completed sibling is stronger evidence than the file's peak. Require
+// a recent, substantial transfer from the same validated final origin.
+const PEER_MIN_RATE = 384 * 1024;
+const PEER_TTL_MS = 20_000;
+const PEER_STALL_MS = 12_500; // allow the normal fast-idle timeout to win
+const PEAK_RATE = 256 * 1024;
+const MIN_GAIN_SECONDS = 4;
+
+function worthReplacing(previous, current, peerRate, remaining) {
+  // A burst crossing a sample boundary can make one window look fast.
+  // Bound the peak as well as the time-weighted rate, so a real rebound
+  // wins. Leave margin for a new request even at the measured peer rate.
+  const peak = Math.max(previous.rate, current.rate);
+  if (peak > PEAK_RATE || peak * 3 > peerRate) return false;
+  const mean = (previous.delta + current.delta) * 1000 / (previous.duration + current.duration);
+  return mean <= 192 * 1024 && mean * 4 <= peerRate &&
+    remaining / Math.max(mean, current.rate) - remaining / peerRate >= MIN_GAIN_SECONDS;
+}
 
 export class SlowTail {
   #start;
@@ -109,12 +126,23 @@ export class SlowTail {
   #lanes;
   #reference = 0;
   #sample;
-  #slow = false;
+  #previous;
+  #peer;
 
   constructor(now, bytes, lanes) {
     this.#start = { now, bytes };
     this.#last = now;
     this.#lanes = lanes;
+  }
+
+  completed(now, lease) {
+    if (!lease.origin || lease.retired || lease.part.next !== lease.part.end) return;
+    const advance = lease.part.next - lease.from;
+    if (advance < MiB) return;
+    // Charge even a very short response at least two seconds. Use the
+    // latest substantial completion, not a peak from an earlier wave.
+    const rate = advance * 1000 / Math.max(2000, now - lease.since);
+    this.#peer = { origin: lease.origin, now, rate };
   }
 
   // bytes is the sum of real file cursors; the starting point includes
@@ -132,12 +160,15 @@ export class SlowTail {
     if (elapsed >= 4000) this.#start = { now, bytes };
 
     const remaining = owner && owner.part.end - owner.part.next;
-    if (!owner || this.#lanes < 2 || gap > 1250 || this.#reference < MAX_SLOW_RATE ||
+    const peer = this.#peer;
+    const comparable = peer && peer.origin === owner?.origin && now - peer.now <= PEER_TTL_MS &&
+      peer.rate >= PEER_MIN_RATE && remaining >= MiB / 2 && remaining < MIN_RANGE;
+    if (!owner || this.#lanes < 2 || gap > 1250 || (!comparable && this.#reference < MAX_SLOW_RATE) ||
         owner.retired || remaining < MIN_REMAINDER || (loansLeft && remaining >= MIN_RANGE) ||
         typeof owner.stream.destroy !== 'function' || owner.stream.destroyed ||
         owner.stream.readableEnded || owner.stream.readableLength > 0) {
       this.#sample = null;
-      this.#slow = false;
+      this.#previous = null;
       return false;
     }
     // The timer can see the stream during a local write or token grant.
@@ -147,21 +178,35 @@ export class SlowTail {
     const { next, end } = owner.part;
     if (this.#sample?.owner !== owner) {
       this.#sample = { owner, now, time, next };
-      this.#slow = false;
+      this.#previous = null;
       return false;
     }
     const duration = time - this.#sample.time;
     const delta = next - this.#sample.next;
-    if (duration < SLOW_WINDOW_MS || !delta) return false;
+    if (duration < SLOW_WINDOW_MS) {
+      // Don't charge a fast prefix to the next two complete windows.
+      // Discard an observation already too large for a slow window.
+      if (comparable && delta > PEAK_RATE * SLOW_WINDOW_MS / 1000) {
+        this.#sample = { owner, now, time, next };
+        this.#previous = null;
+      }
+      return false;
+    }
     const wall = now - this.#sample.now;
+    // A delayed packet can disarm fileBody's fast-idle path. A genuinely
+    // silent, small last lease still has to outwait that shorter timeout.
+    if (!delta) return Boolean(comparable && duration >= PEER_STALL_MS && duration >= wall * 0.75);
     this.#sample = { owner, now, time, next };
     const rate = delta * 1000 / duration;
     // Require network wait to dominate. Heavy local backpressure can also
     // make the sender go idle, even after subtracting the write time.
-    const slow = duration >= wall * 0.75 && rate <= MAX_SLOW_RATE && rate * 8 <= this.#reference &&
+    const previous = this.#previous;
+    this.#previous = null;
+    if (duration < wall * 0.75) return false;
+    const slow = this.#reference >= MAX_SLOW_RATE && rate <= MAX_SLOW_RATE && rate * 8 <= this.#reference &&
       rate * MIN_REMAINING_SECONDS <= end - next;
-    const restart = slow && this.#slow;
-    this.#slow = slow;
-    return restart;
+    this.#previous = { rate, delta, duration, slow };
+    return Boolean(previous && ((slow && previous.slow) ||
+      (comparable && worthReplacing(previous, this.#previous, peer.rate, remaining))));
   }
 }

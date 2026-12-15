@@ -206,6 +206,7 @@ export async function downloadRanges(url, options, task) {
       if (tag) headers['if-range'] = tag;
     }
     options.onReceived?.(0);
+    const since = performance.now();
     const response = await safeGet(url, {
       allowedHosts: options.allowedHosts, resolver: options.resolver, requestImpl: options.requestImpl,
       timeoutMs: options.timeoutMs, userAgent: options.userAgent, signal: group, headers, streamingBody: true,
@@ -237,13 +238,14 @@ export async function downloadRanges(url, options, task) {
         receipt = { finalUrl: response.finalUrl, chain: response.chain };
         if (status === 206) onValidatedRange();
       }
-      const lease = { part, stream, localMs: 0 };
+      const lease = { part, stream, localMs: 0, since, from: part.next,
+        origin: status === 206 ? new URL(response.finalUrl).origin : null };
       if (status === 206) owners.add(lease);
       try {
         const earlyResume = budget.attempt === 1 && status === 206
           ? () => !task.center.bandwidth.limitKiBps : undefined;
         await consume(stream, file, part, group, idleTimeoutMs, report, lease, options, earlyResume);
-        return lease.restart;
+        return lease;
       } finally { owners.delete(lease); }
     } finally {
       stream.destroy?.();
@@ -309,12 +311,13 @@ export async function downloadRanges(url, options, task) {
         // shifting the next interval and dropping the permit are synchronous.
         while (pending.length && task.connections <= lanes && !group.aborted) {
           const part = pending.shift();
-          let restart;
+          let lease;
           assigned.add(part);
           try {
-            restart = await fetchPart(part, group, first, onValidatedRange, owners);
+            lease = await fetchPart(part, group, first, onValidatedRange, owners);
           } finally { assigned.delete(part); }
-          if (restart && !group.aborted) {
+          recovery?.completed(performance.now(), lease);
+          if (lease.restart && !group.aborted) {
             // The old response has drained, no other worker owns a hole.
             // Keep the same permit, cursor, If-Range and retry budget. Only
             // now can a replacement safely use the first-response 200 path.
@@ -350,7 +353,15 @@ export async function downloadRanges(url, options, task) {
       if (bandwidth.limitKiBps || task.center.parallelism === 1) return;
       if (!task.slowRestarts) {
         const bytes = received(parts);
-        recovery ??= new SlowTail(now, bytes, lanes);
+        if (!recovery) {
+          recovery = new SlowTail(now, bytes, lanes);
+          // Existing leases can provide new evidence, never credit bytes
+          // transferred under a previous lane count or bandwidth policy.
+          for (const owner of owners) {
+            owner.since = now;
+            owner.from = owner.part.next;
+          }
+        }
         const last = !pending.length && task.connections === 1 && owners.size === 1
           ? owners.values().next().value : null;
         if (last) last.observing = true;
