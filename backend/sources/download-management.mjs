@@ -237,10 +237,17 @@ export function createDownloadManagement({ dataDir, db, instances, runtimes, cor
         try {
           fs.fchmodSync(handle, 0o700);
           if (!matches(directory)) throw ERRORS.PRECONDITION_FAILED("缓存目录已变化，请重新核对。");
+          const receipts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='core_library_receipt'").get();
           fs.renameSync(directory, retired);
           try {
+            if (receipts) {
+              db.exec("BEGIN IMMEDIATE");
+              db.prepare("DELETE FROM core_library_receipt WHERE sha256=?").run(target.sha256);
+            }
             audit.append({ actor: session.actor, instanceId: target.instanceId, action: "downloads.cache.remove", detail: { sha256: target.sha256 } });
+            if (receipts) db.exec("COMMIT");
           } catch (error) {
+            if (receipts && db.isTransaction) db.exec("ROLLBACK");
             if (matches(retired)) fs.renameSync(retired, directory);
             throw error;
           }
