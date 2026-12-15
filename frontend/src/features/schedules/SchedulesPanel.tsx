@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta, ScheduleRecord, ScheduleRun, WorldRecord } from "../../api/types";
 import { useVisibleRead } from "../../app/useVisibleRead";
+import { ScheduledCleanupDialog, ScheduledRulePreview } from "../archive/ScheduledCleanupDialog";
 import { Dialog } from "../../components/dialog";
 import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
 
@@ -46,8 +47,10 @@ function retentionLabel(options: ScheduleRecord["snapshotOptions"]) {
   const terms = [];
   if (policy && (policy.keepLast ?? 24) > 0) terms.push(`最近 ${policy.keepLast ?? 24} 份`);
   if (policy?.maxAgeMs != null) terms.push(`最近 ${Math.ceil(policy.maxAgeMs / DAY_MS)} 天`);
-  if (policy?.maxTotalBytes != null) terms.push(`容量上限 ${formatBytes(policy.maxTotalBytes)}`);
-  return terms.join(" · ") || (policy ? "保留最新一份" : "全部保留");
+  const labels = [terms.join(" 或 ") || (policy ? "保留最新一份" : "全部保留")];
+  if (policy?.maxTotalBytes != null) labels.push(`容量上限 ${formatBytes(policy.maxTotalBytes)}`);
+  if (policy?.protectIds?.length) labels.push(`指定保护 ${policy.protectIds.length} 份`);
+  return labels.join(" · ");
 }
 
 function ruleFields(raw: string) {
@@ -82,12 +85,13 @@ function planName(kind: ScheduleKind) {
   return kind === "save" ? "自动保存" : "自动备份";
 }
 
-export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
+export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [], onCleanup }: {
   api: ApiClient;
   meta: Meta | null;
   instance: InstanceDetail;
   onNotify: (message: string) => void;
   worlds?: WorldRecord[];
+  onCleanup?: () => void;
 }) {
   const cap = meta?.capabilities.schedules;
   const shutdownOnly = instance.saveRestriction === "folia-shutdown-only";
@@ -97,6 +101,8 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   const [list, reload] = useVisibleRead(signal => api.listSchedules(instance.id, signal), [api, instance.id],
     { enabled, interval: 30_000 });
   const [editor, setEditor] = useState<ScheduleRecord | "new" | null>(null);
+  const [cleanup, setCleanup] = useState<ScheduleRecord | null>(null);
+  const selectedPolicy = cleanup?.snapshotOptions?.retention;
   const [deleting, setDeleting] = useState<ScheduleRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -156,6 +162,8 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
             </details> : null}
           </div>
           <div className="archive-record__actions">
+            {onCleanup && canBackup && item.kind === "snapshot" && item.snapshotOptions?.retention && target ?
+              <Button disabled={busy} onClick={() => setCleanup(item)}>按计划预览清理</Button> : null}
             <Button disabled={busy || blocked} onClick={() => setEditor(item)}>编辑计划</Button>
             <Button disabled={busy || (blocked && !item.enabled)} onClick={() => void change(item)}>{item.enabled ? "暂停" : "启用"}</Button>
             <Button variant="ghost" disabled={busy} onClick={() => { setError(null); setDeleting(item); }}>删除计划…</Button>
@@ -163,8 +171,12 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
         </article>;
       })}
     </div> : null}
+    {cleanup && selectedPolicy && onCleanup ? <ScheduledCleanupDialog
+      api={api} instanceId={instance.id} initialWorldId={cleanup.snapshotOptions?.worldId} worlds={worlds}
+      preset={{ policy: { ...selectedPolicy, keepLast: selectedPolicy.keepLast ?? 24 }, label: retentionLabel(cleanup.snapshotOptions) }}
+      onClose={() => setCleanup(null)} onRefresh={onCleanup} /> : null}
     {editor ? <ScheduleEditor key={editor === "new" ? "new" : editor.id} api={api} instanceId={instance.id}
-      item={editor === "new" ? null : editor} canSave={canSave} canBackup={canBackup} worlds={worlds}
+      item={editor === "new" ? null : editor} canSave={canSave} canBackup={canBackup} canPreview={Boolean(onCleanup)} worlds={worlds}
       onClose={() => setEditor(null)} onSaved={() => { setEditor(null); reload(); onNotify("计划已保存"); }} /> : null}
     {deleting ? <Dialog open title="删除定时计划" description="计划将停止执行。现有备份会继续保留。" destructive
       onClose={() => { if (!busy) setDeleting(null); }}
@@ -175,12 +187,13 @@ export function SchedulesPanel({ api, meta, instance, onNotify, worlds = [] }: {
   </section>;
 }
 
-function ScheduleEditor({ api, instanceId, item, canSave, canBackup, worlds, onClose, onSaved }: {
+function ScheduleEditor({ api, instanceId, item, canSave, canBackup, canPreview, worlds, onClose, onSaved }: {
   api: ApiClient;
   instanceId: string;
   item: ScheduleRecord | null;
   canSave: boolean;
   canBackup: boolean;
+  canPreview: boolean;
   worlds: WorldRecord[];
   onClose: () => void;
   onSaved: () => void;
@@ -207,7 +220,15 @@ function ScheduleEditor({ api, instanceId, item, canSave, canBackup, worlds, onC
   const [error, setError] = useState<unknown>(null);
   const target = !item && worlds.length === 1 ? worlds[0]!.id : worldId;
   const needsWorld = kind === "snapshot" && (!item || worldChanged);
-  const invalid = kind === "save" ? !canSave : !canBackup || (needsWorld && !worlds.some(world => world.id === target));
+  const remainingPolicy = { maxTotalBytes: oldPolicy?.maxTotalBytes, protectIds: oldPolicy?.protectIds };
+  const policy = retention === "count" ? { ...remainingPolicy, keepLast: Number(quantity) }
+    : retention === "age" ? { ...remainingPolicy, keepLast: 0, maxAgeMs: Number(age) * DAY_MS }
+    : null;
+  const selectedPolicy = retentionChanged || !item ? policy : oldPolicy;
+  const proposed = selectedPolicy ? { ...selectedPolicy, keepLast: selectedPolicy.keepLast ?? 24 } : null;
+  const badRule = retention !== "all" && (retention === "count" ? !/^\d+$/.test(quantity) || !Number.isSafeInteger(Number(quantity))
+    : !/^\d+$/.test(age) || Number(age) > 36500);
+  const invalid = kind === "save" ? !canSave : !canBackup || badRule || (needsWorld && !worlds.some(world => world.id === target));
   const knownWorld = worlds.some(world => world.id === target);
   const clockRule = frequency === "DAILY" || frequency === "WEEKLY";
 
@@ -221,14 +242,10 @@ function ScheduleEditor({ api, instanceId, item, canSave, canBackup, worlds, onC
       const weekday = frequency === "WEEKLY" ? `;BYDAY=${day}` : "";
       const rule = item && !ruleChanged ? originalRule
         : frequency === "custom" ? rrule : `FREQ=${frequency};INTERVAL=${Number(interval)}${clock}${weekday}`;
-      const remainingPolicy = { maxTotalBytes: oldPolicy?.maxTotalBytes, protectIds: oldPolicy?.protectIds };
-      const policy = retention === "count" ? { ...remainingPolicy, keepLast: Number(quantity) }
-        : retention === "age" ? { ...remainingPolicy, keepLast: 0, maxAgeMs: Number(age) * DAY_MS }
-        : null;
       const snapshotOptions = kind === "snapshot" ? {
         ...previous, mode: previous?.mode ?? "auto" as const,
         ...(needsWorld ? { worldId: target, worldRelPath: undefined } : {}),
-        retention: retentionChanged || !item ? policy : oldPolicy,
+        retention: selectedPolicy,
       } : undefined;
       if (item) await api.updateSchedule(instanceId, item.id, { rrule: rule, timezone, snapshotOptions });
       else await api.createSchedule(instanceId, { kind, rrule: rule, timezone, enabled: true, snapshotOptions });
@@ -295,6 +312,10 @@ function ScheduleEditor({ api, instanceId, item, canSave, canBackup, worlds, onC
         </div>
         <p className="field-hint">清理仅作用于该世界的自动备份，至少保留最近一份。无法在线备份时，本次计划会延期。</p>
         {item && !retentionChanged && oldPolicy ? <p className="field-hint">现有策略 · {retentionLabel(previous)}</p> : null}
+        {badRule ? <p className="field-hint" role="alert">份数需为非负整数，天数需为 0 到 36500 之间的整数。</p> : null}
+        {canPreview && canBackup && knownWorld && proposed && !badRule ? <ScheduledRulePreview
+          key={JSON.stringify([instanceId, target, proposed])} api={api} instanceId={instanceId} worldId={target}
+          policy={proposed} disabled={busy} /> : null}
       </> : null}
       <details className="archive-details">
         <summary>时间设置 · {timezone}</summary>

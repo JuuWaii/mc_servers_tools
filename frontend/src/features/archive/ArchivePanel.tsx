@@ -8,6 +8,7 @@ import { ApiError } from "../../api/errors";
 import { Banner, Button, EmptyState, ErrorState, Spinner, formatBytes, formatRelative } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
 import { SchedulesPanel } from "../schedules/SchedulesPanel";
+import { ScheduledCleanupDialog } from "./ScheduledCleanupDialog";
 import { RestoreBackupDialog } from "./RestoreBackupDialog";
 import { useBackupHistory } from "./useBackupHistory";
 
@@ -224,6 +225,8 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   const [importFile, setImportFile] = useState<File | null>(null);
   const [category, setCategory] = useState<BackupCategory | "all">("all");
   const [historyWorld, setHistoryWorld] = useState("");
+  const [cleaning, setCleaning] = useState(false);
+  const canClean = backupsEnabled && meta?.capabilities.scheduledCleanup === true && meta.canOperateInstances !== false && !restoreBlocked;
   const backups = useBackupHistory(api, instance.id, backupsEnabled, historyWorld, category);
   const importInput = useRef<HTMLInputElement>(null);
   const protectionNotice = useRef<HTMLElement>(null);
@@ -452,7 +455,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
 
   if (view === "schedules" && schedulesEnabled) return <div className="archive">
     {navigation}
-    <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} />
+    <SchedulesPanel api={api} meta={meta} instance={instance} onNotify={notify} worlds={currentWorlds} onCleanup={canClean ? refreshBackups : undefined} />
   </div>;
 
   if (!backupsEnabled) return <div className="archive">
@@ -513,8 +516,15 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
       <section className="archive-section" aria-labelledby="archive-history">
         <header className="archive-section__header">
           <h2 id="archive-history">备份历史</h2>
-          <Button variant="ghost" disabled={busy} onClick={refreshBackups}>刷新备份</Button>
+          <div className="archive-actions">
+            {canClean ? <Button disabled={busy || !!savingBackup || !worlds.data?.items.length}
+              onClick={() => setCleaning(true)}>清理自动备份…</Button> : null}
+            <Button variant="ghost" disabled={busy} onClick={refreshBackups}>刷新备份</Button>
+          </div>
         </header>
+        {cleaning && canClean ? <ScheduledCleanupDialog api={api} instanceId={instance.id}
+          worlds={worlds.data?.items ?? []} initialWorldId={historyWorld}
+          onRefresh={refreshBackups} onClose={() => setCleaning(false)} /> : null}
         <div className="archive-filters">
           <label className="field"><span className="field__label">历史世界</span>
             <select className="field__input" value={historyWorld} onChange={event => setHistoryWorld(event.target.value)}>

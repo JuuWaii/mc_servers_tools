@@ -227,6 +227,7 @@ export interface Capabilities {
   config: boolean;
   serverProperties?: boolean;
   backups: boolean;
+  scheduledCleanup?: boolean;
   runtimes: boolean;
   javaBinding: boolean;
   remote: boolean;
@@ -964,6 +965,35 @@ export interface WorldRecord {
 
 export type BackupDeleteProtectionReason = "latest" | "pre-restore" | "referenced-by-restore";
 export type BackupCategory = "manual" | "scheduled" | "imported" | "pre_restore" | "pre_upgrade" | "post_stop" | "unknown";
+export type ScheduledCleanupPolicy = {
+  keepLast: number;
+  maxAgeMs?: number | null;
+  maxTotalBytes?: number | null;
+  protectIds?: string[];
+};
+export interface ScheduledCleanupInput {
+  worldId: string;
+  policy: ScheduledCleanupPolicy;
+}
+export interface ScheduledCleanupItem {
+  snapshotId: string;
+  createdAtMs: number;
+  totalBytes: number;
+  action: "keep" | "delete";
+  reason: "latest" | "referenced-by-restore" | "protected" | "keep-last" | "within-age" | "expired" | "over-capacity" | "excess-count";
+}
+export interface ScheduledCleanupReview {
+  worldId: string;
+  evaluatedAtMs: number;
+  expiresAtMs: number;
+  token: string;
+  items: ScheduledCleanupItem[];
+}
+export interface ScheduledCleanupResult {
+  worldId: string;
+  deletedIds: string[];
+  skipped: { snapshotId: string; code: string }[];
+}
 export interface BackupHistoryQuery {
   cursor?: string;
   worldId?: string;

@@ -83,6 +83,9 @@ import type {
   WorldRecord,
   BackupRecord,
   BackupHistoryQuery,
+  ScheduledCleanupInput,
+  ScheduledCleanupReview,
+  ScheduledCleanupResult,
   RestoreReview,
   BackupVerifyResult,
   LogsPage,
@@ -503,6 +506,18 @@ export class ApiClient extends ConsoleClient {
   /** R4 世界列表（reindex 后真实数据）。 */
   listWorlds(instanceId: string): Promise<{ items: WorldRecord[]; warnings?: unknown[] }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/worlds`, { method: "GET" }, true);
+  }
+
+  previewScheduledCleanup(instanceId: string, input: ScheduledCleanupInput, signal?: AbortSignal): Promise<{ review: ScheduledCleanupReview }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/retention/scheduled-preview`, {
+      method: "POST", body: JSON.stringify(input), signal,
+    });
+  }
+
+  applyScheduledCleanup(instanceId: string, input: ScheduledCleanupInput, token: string): Promise<{ cleanup: ScheduledCleanupResult }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/retention/scheduled-apply`, {
+      method: "POST", body: JSON.stringify({ ...input, token, confirm: true }),
+    });
   }
 
   /** R4 备份列表。 */
