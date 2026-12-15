@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clientArchive, storedArchive } from "../../../../backend/runtime/client-pack/archive.js";
 import { readLocalFile } from "../client-pack/compare";
 import { readPlayerManifest, type ExpectedMod } from "../client-pack/verify";
+import { readCheckpoint, writeCheckpoint } from "./checkpoint";
 import {
   createDownloadBatch, DownloadError, MAX_BATCH_BYTES, modrinthVersionPage, type DownloadOptions, type DownloadProgress,
 } from "./engine";
@@ -43,6 +44,219 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("explicit local completion", () => {
+  const local = (n: number, name = "private-" + n + ".jar") => new File([Uint8Array.from(jar(n))], name);
+  const piece = (n: number, size = 3) => ({
+    project: mod(n).project, bytes: Uint8Array.from(jar(n).subarray(0, size)), tagHash: null,
+  });
+  const serial = { connections: 1, retryInterrupted: false } as const;
+
+  it("matches only selected hashes and sizes, snapshots the input and creates a canonical ZIP fully offline", async () => {
+    vi.stubGlobal("fetch", undefined);
+    const batch = createDownloadBatch([mod(1), mod(2)]);
+    const other = new File(["x"], "mod-1.jar");
+    const read = vi.fn().mockRejectedValue(new Error("should not be read"));
+    Object.defineProperty(other, "arrayBuffer", { value: read });
+    const files = [local(3, "mod-1.jar"), local(2, "../../private.JaR"), local(2), other, local(1, "重命名.jar")];
+    const pending = batch.addLocal(files, fresh());
+    files.length = 0;
+    expect(await pending).toEqual({ added: 2, skipped: 3, bytes: 18 });
+    expect(read).not.toHaveBeenCalled();
+    expect(batch.snapshot()).toEqual({
+      receivedBytes: 18, totalBytes: 18, transferredBytes: 0, verified: 2, failed: 0,
+      items: [1, 2].map(n => ({ mod: mod(n), bytes: 9, status: "verified", local: true })),
+    });
+    expect(await batch.addLocal([local(1), local(2)], fresh())).toEqual({ added: 0, skipped: 2, bytes: 0 });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2));
+    await expect(batch.restore([piece(1)], fresh())).rejects.toThrow(DownloadError);
+  });
+
+  it("checks a private copy across blocks and stores the CRC of exactly those bytes", async () => {
+    const content = Buffer.alloc(1024 ** 2 + 3, 0x3b);
+    content[content.length - 1] = 0x3a;
+    const selected = { ...mod(1), sha512: hash(content), size: content.length };
+    const file = new File([Uint8Array.from(content)], "renamed.jar");
+    const slices = vi.spyOn(file, "slice");
+    const batch = createDownloadBatch([selected]);
+    expect(await batch.addLocal([file], fresh())).toEqual({ added: 1, skipped: 0, bytes: content.length });
+    expect(slices.mock.calls).toEqual([[0, 1024 ** 2], [1024 ** 2, content.length]]);
+    const archive = storedArchive([["mods/Project1-Version1.jar", content]]);
+    expect(hash(await blobBytes(await batch.zip(fresh())))).toBe(hash(archive));
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("keeps unmatched checkpoints and previously verified JARs through save, reopen and explicit Range", async () => {
+    const mods = [mod(1), mod(2), mod(3)];
+    const batch = createDownloadBatch(mods);
+    await batch.restore([piece(1), piece(2, 9), piece(3)], fresh());
+    const first = batch.snapshot();
+    expect(await batch.addLocal([local(9), local(2)], fresh())).toEqual({ added: 0, skipped: 2, bytes: 0 });
+    expect(batch.snapshot()).toEqual(first);
+    expect(await batch.addLocal([local(1)], fresh())).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(batch.snapshot().items.slice(1)).toEqual(first.items.slice(1));
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2));
+    const versionId = "b".repeat(64);
+    const progress = await writeCheckpoint(versionId, [mods], 0, await batch.savePieces(fresh()), fresh());
+    const { pieces } = await readCheckpoint(new File([progress], "test.biresume"),
+      { versionId, dependencies: { minecraft: "1.21.4" }, mods }, fresh());
+    expect(pieces).toEqual([piece(1, 9), piece(2, 9), piece(3)]);
+    const reopened = createDownloadBatch(mods);
+    await reopened.restore(pieces, fresh());
+    expect(reopened.snapshot().items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9 });
+    expect(get).not.toHaveBeenCalled();
+    get.mockResolvedValueOnce(reply(url(3), jar(3).subarray(3), { status: 206, headers: { "content-range": "bytes 3-8/9" } }));
+    expect(await reopened.run(fresh())).toMatchObject({ transferredBytes: 6, verified: 3 });
+    expect(get).toHaveBeenCalledOnce();
+    expect(get.mock.calls[0]![1].headers).toEqual({ Range: "bytes=3-" });
+    expect(await blobBytes(await reopened.zip(fresh()))).toEqual(expected(1, 2, 3));
+  });
+
+  it("replaces only the failed row, clearing retry/resume details without adding local bytes to traffic", async () => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch([mod(1)], { ...serial, retryInterrupted: true });
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(0, 3))))
+      .mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(3, 5)),
+        { status: 206, headers: { "content-range": "bytes 3-8/9" } }));
+    const running = batch.run(fresh());
+    await vi.advanceTimersByTimeAsync(2050);
+    const failed = await running;
+    expect(failed.items[0]).toMatchObject({ status: "failed", autoRetry: "attempted", resumedBytes: 3, bytes: 5 });
+    vi.useRealTimers();
+    await batch.addLocal([local(1)], fresh());
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), bytes: 9, local: true, status: "verified" });
+    expect(await batch.run(fresh())).toMatchObject({ verified: 1, transferredBytes: 5, receivedBytes: 9, failed: 0 });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+  });
+
+  it.each([429, 503])("preserves the %i deadline, including when all remaining files are supplied offline", async status => {
+    const batch = createDownloadBatch([mod(1), mod(2), mod(3)], serial);
+    get.mockResolvedValueOnce(reply(url(1), jar(1)))
+      .mockResolvedValueOnce(reply(url(2), null, { status, headers: { "retry-after": "120" } }));
+    const { retryAtMs } = await batch.run(fresh());
+    expect(retryAtMs).toBeGreaterThan(Date.now());
+    expect(await batch.addLocal([local(1), local(2)], fresh())).toEqual({ added: 1, skipped: 1, bytes: 9 });
+    expect(batch.snapshot()).toMatchObject({ sourceBusy: status, retryAtMs, verified: 2, failed: 0, transferredBytes: 9 });
+    expect(batch.snapshot().items[0]).not.toHaveProperty("local");
+    await batch.addLocal([local(3)], fresh());
+    expect(batch.snapshot()).not.toHaveProperty("sourceBusy");
+    expect(batch.snapshot()).toMatchObject({ retryAtMs, verified: 3, transferredBytes: 9 });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3));
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["error", "short", "abort", "dispose"])("keeps staging private on a later read: %s", async mode => {
+    const batch = createDownloadBatch([mod(1), mod(2), mod(3)]);
+    await batch.restore([piece(1), piece(3, 9)], fresh());
+    const before = batch.snapshot();
+    const abort = new AbortController();
+    let finish!: (b: ArrayBuffer) => void;
+    const second = local(2);
+    const wait = vi.fn(() => new Promise<ArrayBuffer>((resolve, reject) => {
+      if (mode === "short") resolve(new ArrayBuffer(1));
+      else if (mode === "error") reject(new Error("PRIVATE local path"));
+      else finish = resolve;
+    }));
+    Object.defineProperty(second, "arrayBuffer", { value: wait });
+    const pending = batch.addLocal([local(1), second], abort.signal);
+    if (mode === "abort" || mode === "dispose") {
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+      expect(batch.snapshot()).toEqual(before);
+      if (mode === "abort") abort.abort("PRIVATE"); else batch.dispose();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      finish(Uint8Array.from(jar(2)).buffer);
+    } else await expect(pending).rejects.toThrow(/^无法读取或校验所选 JAR/);
+    if (mode === "dispose") expect(batch.snapshot().items).toEqual([]);
+    else {
+      expect(batch.snapshot()).toEqual(before);
+      expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(3));
+    }
+    const next = createDownloadBatch([mod(2)]);
+    expect((await next.addLocal([local(2)], fresh())).added).toBe(1);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("shares the page permit with active downloads, releases on pause and blocks overlapping local work", async () => {
+    const a = createDownloadBatch([mod(1)]), b = createDownloadBatch([mod(2)]);
+    const cancel = new AbortController();
+    get.mockResolvedValueOnce(reply(url(1), new ReadableStream({ start(c) { c.enqueue(jar(1).subarray(0, 3)); } })));
+    const running = a.run(cancel.signal);
+    await vi.waitFor(() => expect(a.snapshot().receivedBytes).toBe(3));
+    await expect(a.addLocal([local(1)], fresh())).rejects.toThrow(DownloadError);
+    await expect(b.addLocal([local(2)], fresh())).rejects.toThrow(DownloadError);
+    cancel.abort();
+    await expect(running).rejects.toMatchObject({ name: "AbortError" });
+    const pending = a.addLocal([local(1)], fresh());
+    expect(a.setConnections(4)).toBe(false);
+    await expect(a.zip(fresh())).rejects.toThrow(DownloadError);
+    await expect(a.savePieces(fresh())).rejects.toThrow(DownloadError);
+    await expect(b.addLocal([local(2)], fresh())).rejects.toThrow(DownloadError);
+    await expect(b.run(fresh())).rejects.toThrow(DownloadError);
+    expect(await pending).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(a.snapshot()).toMatchObject({ transferredBytes: 3, verified: 1, receivedBytes: 9 });
+    expect(get).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a bad selection without accepting earlier matches or consuming the fresh restore slot", async () => {
+    const batch = createDownloadBatch([mod(1)]);
+    const good = local(1);
+    for (const bad of [[], Array(513).fill(good), [good, null], [good, new Blob()], [good, local(1, "x.jar.txt")]]) {
+      await expect(batch.addLocal(bad as File[], fresh())).rejects.toThrow(DownloadError);
+    }
+    expect(batch.snapshot().verified).toBe(0);
+    await batch.restore([piece(1)], fresh());
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("bounds count and candidate volume before any read and ignores unrelated sizes", async () => {
+    const batch = createDownloadBatch([{ ...mod(1), size: MAX_BATCH_BYTES }]);
+    const probe = vi.fn(() => { throw new Error("private path"); });
+    const files = [1, 2, 3].map(i => Object.defineProperties(local(i), {
+      size: { value: MAX_BATCH_BYTES }, slice: { value: probe },
+    }));
+    await expect(batch.addLocal(files, fresh())).rejects.toThrow(/256 MiB/);
+    expect(probe).not.toHaveBeenCalled();
+    expect(await batch.addLocal(Array(512).fill(local(1)), fresh())).toEqual({ added: 0, skipped: 512, bytes: 0 });
+    await expect(batch.addLocal([files[0]!, files[1]!, files[0]!], fresh())).rejects.toThrow(/^无法读取/);
+    expect(probe).toHaveBeenCalledOnce();
+    expect(batch.snapshot().receivedBytes).toBe(0);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("serializes verification, ignores late digest completion and releases the permit on abort", async () => {
+    const a = createDownloadBatch([mod(1), mod(2)]);
+    const cancel = new AbortController();
+    let finish!: (value: ArrayBuffer) => void;
+    const digest = vi.spyOn(webcrypto.subtle, "digest").mockImplementationOnce(() =>
+      new Promise<ArrayBuffer>(resolve => { finish = resolve; }));
+    const second = local(2);
+    const read = vi.fn(() => Promise.resolve(Uint8Array.from(jar(2)).buffer));
+    Object.defineProperty(second, "arrayBuffer", { value: read });
+    const pending = a.addLocal([local(1), second], cancel.signal);
+    await vi.waitFor(() => expect(digest).toHaveBeenCalledOnce());
+    expect(read).not.toHaveBeenCalled();
+    cancel.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    finish(Uint8Array.from(Buffer.from(hash(jar(1)), "hex")).buffer);
+    expect(await a.addLocal([second], fresh())).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(read).toHaveBeenCalledOnce();
+    expect(await blobBytes(await a.zip(fresh()))).toEqual(expected(2));
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("an explicit network run after partial local completion requests only missing projects", async () => {
+    const batch = createDownloadBatch([mod(1), mod(2), mod(3)]);
+    await batch.addLocal([local(3), local(1)], fresh());
+    expect(get).not.toHaveBeenCalled();
+    get.mockResolvedValueOnce(reply(url(2), jar(2)));
+    const result = await batch.run(fresh());
+    expect(get.mock.calls.map(([address]) => address)).toEqual([url(2)]);
+    expect(result.items.map(item => item.local)).toEqual([true, undefined, true]);
+    expect(result).toMatchObject({ receivedBytes: 27, transferredBytes: 9, verified: 3 });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3));
+  });
 });
 
 describe("validated selection, fixed public requests and deterministic ZIP", () => {

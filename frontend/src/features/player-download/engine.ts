@@ -1,9 +1,10 @@
-import { active, digestHex, MAX_MODS } from "../client-pack/compare";
+import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compare";
 import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
 import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
+const MAX_LOCAL_READ = 2 * MAX_BATCH_BYTES;
 export class DownloadError extends Error {}
 class InterruptedBody extends DownloadError {}
 
@@ -13,6 +14,8 @@ export interface DownloadItem {
   mod: ExpectedMod;
   status: "queued" | "downloading" | "verifying" | "verified" | "failed";
   bytes: number;
+  /** Verified against the manifest from a local selection in this session. */
+  local?: boolean;
   /** Bytes kept from earlier attempts once this attempt actually appends a 206 body. */
   resumedBytes?: number;
   /** The CDN answered this attempt's Range with a full 200. */
@@ -37,6 +40,8 @@ export interface DownloadProgress {
 
 export interface DownloadBatch {
   snapshot(): DownloadProgress;
+  /** Verify explicit local choices without issuing a request or resuming a run. */
+  addLocal(files: readonly File[], signal: AbortSignal): Promise<{ added: number; skipped: number; bytes: number }>;
   /** Restore only into a fresh batch. This does not grant permission to run. */
   restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
@@ -54,6 +59,7 @@ const wrongSize = "文件大小与清单不符，请核对版本或向服主索�
 const wrongRange = "无法核对续传范围或文件已变化。";
 const network = "连接中断或浏览器无法读取官方文件。请检查网络后重试，或到 Modrinth 版本页下载。";
 const busySource = "下载源繁忙，请稍后重试。";
+const busyBatch = "已有一批模组正在处理，请等它结束或先取消。";
 const id = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9]{8}$/.test(s);
 type Prefix = { data: Uint8Array<ArrayBuffer>; crc: number } &
   ({ tag: string | null; tagHash?: never } | { tagHash: string | null; tag?: never });
@@ -316,6 +322,86 @@ async function keepPieces(rows: Row[], signal: AbortSignal) {
   return pieces;
 }
 
+// Copy into private storage before hashing. Neither the selected File nor
+// its name is retained by the ZIP, even if the file on disk changes later.
+async function localJar(file: File, size: number, signal: AbortSignal) {
+  try {
+    const data = new Uint8Array(size);
+    let crc = 0;
+    const block = 1024 ** 2;
+    for (let pos = 0; pos < size; pos += block) {
+      active(signal);
+      const end = Math.min(size, pos + block);
+      const part = size <= block ? file : file.slice(pos, end);
+      if (part.size !== end - pos) throw new Error();
+      const bytes = await readLocalFile(part, signal);
+      active(signal);
+      if (bytes.byteLength !== end - pos) throw new Error();
+      data.set(new Uint8Array(bytes), pos);
+      crc = updateCrc(crc, data.subarray(pos, end));
+    }
+    const hash = await digestHex("SHA-512", data, signal);
+    active(signal);
+    return { data, crc, hash };
+  } catch {
+    active(signal);
+    throw new DownloadError("无法读取或校验所选 JAR。请检查文件是否可用，再重新选择。");
+  }
+}
+
+async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal) {
+  if (!Array.isArray(files) || !files.length || files.length > MAX_MODS) {
+    throw new DownloadError("请一次选择 1 至 512 个 JAR 文件。");
+  }
+  // plan() guarantees a unique digest. Keep the old rows, including all
+  // prefixes, intact until every candidate has been checked successfully.
+  const staged = rows.slice();
+  const missing = new Map<number, Map<string, number>>();
+  rows.forEach(({ mod, jar }, i) => {
+    if (jar) return;
+    const hashes = missing.get(mod.size) ?? new Map<string, number>();
+    hashes.set(mod.sha512, i);
+    missing.set(mod.size, hashes);
+  });
+  // Capture the selection and bound all candidate reads before touching
+  // a file. Unrelated sizes and repeated references cost no read budget.
+  const count = files.length;
+  const selected = new Map<File, number>();
+  let planned = 0;
+  for (let i = 0; i < count; i++) {
+    const file = files[i];
+    if (!(file instanceof File) || !/^.+\.jar$/i.test(file.name)) {
+      throw new DownloadError("请只选择本机的 .jar 模组文件。");
+    }
+    const size = file.size;
+    if (!Number.isSafeInteger(size) || size < 0) throw new DownloadError("文件大小无效，请重新选择。");
+    if (!missing.has(size) || selected.has(file)) continue;
+    if (size > MAX_LOCAL_READ - planned) throw new DownloadError("一次最多核对 256 MiB 本地文件。请分次选择。");
+    planned += size;
+    selected.set(file, size);
+  }
+  if (planned && typeof globalThis.crypto?.subtle?.digest !== "function") {
+    throw new DownloadError("浏览器无法安全校验文件。请在新版浏览器中打开工具。");
+  }
+  let added = 0, bytes = 0;
+  for (const [file, size] of selected) {
+    active(signal);
+    const candidates = missing.get(size);
+    if (!candidates?.size) continue;
+    const result = await localJar(file, size, signal);
+    active(signal);
+    const index = candidates.get(result.hash);
+    if (index === undefined) continue;
+    const { mod, url, transferred } = rows[index]!;
+    const jar = { project: mod.project, version: mod.version, crc: result.crc, blob: new Blob([result.data]) };
+    staged[index] = { mod, url, transferred, jar, local: true, bytes: size, status: "verified" };
+    candidates.delete(result.hash);
+    added++;
+    bytes += size;
+  }
+  return { staged, summary: { added, skipped: count - added, bytes } };
+}
+
 function validConnections(n: unknown): n is DownloadOptions["connections"] {
   return n === 1 || n === 2 || n === 4;
 }
@@ -343,7 +429,7 @@ function delayedRetry(row: Row) {
   return { row, delay, cancel, get ready() { return ready; } };
 }
 
-// Only one batch may use the page's connections at a time.
+// Local verification and network runs share the page's batch permit.
 let downloading = false;
 
 export function createDownloadBatch(mods: readonly ExpectedMod[], options?: DownloadOptions): DownloadBatch {
@@ -359,13 +445,13 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
-    const items = rows.map(({ mod, status, bytes, transferred, resumedBytes, restarted, autoRetry, error }) => {
+    const items = rows.map(({ mod, status, bytes, local, transferred, resumedBytes, restarted, autoRetry, error }) => {
       receivedBytes += bytes;
       transferredBytes += transferred;
       totalBytes += mod.size;
       if (status === "verified") verified++;
       if (status === "failed") failed++;
-      return { mod, status, bytes, ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
+      return { mod, status, bytes, ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
         ...(autoRetry && { autoRetry }), ...(error && { error }) };
     });
     return { items, receivedBytes, transferredBytes, totalBytes, verified, failed,
@@ -382,6 +468,35 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     snapshot,
     setConnections(n) {
       return validConnections(n) && !!resize && resize(n);
+    },
+    async addLocal(files, signal) {
+      ready(signal);
+      if (downloading) throw new DownloadError(busyBatch);
+      const batch = new AbortController();
+      const stop = () => batch.abort();
+      signal.addEventListener("abort", stop, { once: true });
+      busy = downloading = true;
+      running = batch;
+      try {
+        const { staged, summary } = await completeLocal(rows, files, batch.signal);
+        active(batch.signal);
+        if (summary.added) {
+          rows = staged;
+          fresh = false;
+          // Keep the CDN deadline for other batches even after completing
+          // this one without any further GETs.
+          if (rows.every(row => row.jar)) sourceBusy = undefined;
+        }
+        return summary;
+      } catch (error) {
+        active(batch.signal);
+        if (error instanceof DownloadError) throw error;
+        throw new DownloadError("未能核对本地文件，请重新选择。");
+      } finally {
+        signal.removeEventListener("abort", stop);
+        running = undefined;
+        busy = downloading = false;
+      }
     },
     async restore(pieces, signal) {
       ready(signal);
@@ -409,7 +524,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     async run(signal, onProgress, options) {
       ready(signal);
       const { connections, retryInterrupted } = options === undefined ? defaults : settings(options);
-      if (downloading) throw new DownloadError("已有一批模组正在下载，请等它结束或先取消。");
+      if (downloading) throw new DownloadError(busyBatch);
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
       }
