@@ -33,7 +33,7 @@
 | Apple 芯片（M 系列） | [方屿 0.66.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.66.0/BlockIsle-0.66.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.66.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.66.0/BlockIsle-0.66.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.66.0/BlockIsle-Mods.html)，用浏览器打开。可[同时下载 1、2 或 4 个模组，按需开启断线重连](docs/CLIENT_PACK.md#调整同时下载的文件数)。也可以暂停、查看剩余时间或[保存进度，关掉浏览器后继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 无需安装管理器。把服主发来的 `.mrpack` 导入兼容启动器即可。如果已有游戏实例，只想补齐模组，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.66.0/BlockIsle-Mods.html)，用浏览器打开。下载中可[随时切换同时下载的文件数](docs/CLIENT_PACK.md#调整同时下载的文件数)，遇到限流时可[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。也可以开启断线重连、查看剩余时间或[保存进度，关掉浏览器后继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 
