@@ -7,8 +7,17 @@ import {
 import type { DownloadItem } from "./engine";
 
 export const MIN_DUAL_BYTES = 4 * 1024 * 1024;
+// A checkpoint may carry exactly one hole. The second run always starts
+// halfway through the declared file, never at a user-supplied offset.
+export function validTail(size: number, received: number, tail: number, tagged: boolean) {
+  if (tail === 0) return true;
+  const middle = Math.floor(size / 2);
+  return tagged && size >= MIN_DUAL_BYTES && Number.isSafeInteger(tail) &&
+    tail > 0 && tail <= size - middle && tail <= received && received - tail < middle;
+}
+
 export type SecondLane = () => "start" | "serial" | "closed";
-type BufferState = { data: Uint8Array<ArrayBuffer>; tag: string; crc: number };
+type BufferState = { data: Uint8Array<ArrayBuffer>; tag: string; crc: number; tailBytes?: number };
 type Transfer = DownloadItem & { url: string; transferred: number; buffered?: number };
 const mismatch = "无法核对双路分段或文件标识。请关闭「大文件双路」后重试。";
 
@@ -112,13 +121,14 @@ export async function readPair(
   }
 
   const jobs: Promise<void>[] = [];
-  // Data from the far end is visible in progress while in flight, but can
-  // only enter a resumable checkpoint once there is no gap before it.
-  function joinPrefix() {
-    if (row.bytes === middle && row.buffered) {
-      prefix.crc = updateCrc(prefix.crc, prefix.data.subarray(middle, middle + row.buffered));
-      row.bytes += row.buffered;
-    }
+  // CRC follows file order. Until the gap is filled, count both runs for
+  // progress but keep the second out of the CRC and mark its exact length.
+  function settleParts() {
+    const tail = row.buffered ?? 0;
+    if (tail && row.bytes === middle) {
+      prefix.crc = updateCrc(prefix.crc, prefix.data.subarray(middle, middle + tail));
+    } else if (tail) prefix.tailBytes = tail;
+    row.bytes += tail;
     delete row.buffered;
   }
 
@@ -132,14 +142,14 @@ export async function readPair(
     report(true);
     await Promise.all(jobs);
     active(parent);
-    joinPrefix();
+    settleParts();
     if (row.bytes !== size) throw new DownloadError(wrongSize);
     return prefix;
   } catch (error) {
     stop();
     await Promise.allSettled(jobs);
     const resumable = error instanceof AttemptError || parent.aborted;
-    if (resumable) joinPrefix();
+    if (resumable) settleParts();
     if (resumable && row.bytes > 0 && row.bytes < size) {
       keep(prefix);
     } else row.bytes = 0;

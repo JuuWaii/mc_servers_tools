@@ -641,7 +641,7 @@ it("offers dual mode only for selected large files and makes its single connecti
   chooseLanes(1);
   expect(toggle()).toHaveAccessibleDescription(/只有一条连接/);
   chooseLanes(4);
-  expect(toggle()).toHaveAccessibleDescription(/暂停后只保存/);
+  expect(toggle()).toHaveAccessibleDescription(/暂停后可保存两段/);
   fireEvent.click(screen.getByRole("checkbox", { name: "public-2.jar" }));
   expect(toggle()).toBeNull();
   expect(get).not.toHaveBeenCalled();

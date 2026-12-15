@@ -107,7 +107,7 @@ describe("borrowing a spare player connection", () => {
     expect(ranges()).toEqual(both);
   });
 
-  it.each([false, true])("saves only continuous progress through pause, disk restore and single resume (first finished %s)", async done => {
+  it.each([false, true])("saves both ranges through pause, disk restore and serial repair (first finished %s)", async done => {
     const a = stream(), b = stream(), signal = new AbortController();
     const end = done ? middle : 32768;
     const tail = 65536;
@@ -121,7 +121,7 @@ describe("borrowing a spare player connection", () => {
     signal.abort();
     await expect(run).rejects.toMatchObject({ name: "AbortError" });
     expect(b.cancel).toHaveBeenCalledOnce();
-    const count = done ? middle + tail : end;
+    const count = end + tail;
     expect(first.snapshot()).toMatchObject({ receivedBytes: count, transferredBytes: end + tail });
     const versionId = "b".repeat(64);
     const pieces = await first.savePieces(fresh());
@@ -131,9 +131,15 @@ describe("borrowing a spare player connection", () => {
       { versionId, dependencies: { minecraft: "1.21.4" }, mods: [mod] }, fresh());
     const next = batch();
     await next.restore(restored.pieces, fresh());
-    get.mockResolvedValueOnce(piece(count, total));
+    expect(restored.pieces[0]!.tailBytes).toBe(done ? undefined : tail);
+    if (!done) get.mockResolvedValueOnce(piece(end, middle));
+    get.mockResolvedValueOnce(piece(middle + tail, total));
     expect(await next.run(fresh())).toMatchObject({ verified: 1, transferredBytes: total - count, items: [{ resumedBytes: count }] });
-    expect(ranges()).toEqual([...both, "bytes=" + count + "-"]);
+    expect(ranges()).toEqual([...both, ...(done ? [] : [range(end, middle)]), "bytes=" + (middle + tail) + "-"]);
+    const solo = batch({ ...options, dual: false });
+    get.mockResolvedValueOnce(reply(data));
+    expect(await solo.run(fresh())).toMatchObject({ verified: 1 });
+    expect(await archive(next)).toBe(await archive(solo));
   });
 
   it.each(['W/"weak"', "", "malformed"])("rejects a weak or invisible first validator %s before using a second slot", async etag => {
@@ -181,23 +187,23 @@ describe("borrowing a spare player connection", () => {
     await expect(b.savePieces(fresh())).rejects.toThrow("还没有可保存的进度");
   });
 
-  it("resumes an interrupted head once with a single validated suffix, without joining across a gap", async () => {
+  it("requests only the missing head bytes when the second half is complete", async () => {
     vi.useFakeTimers();
     const head = stream();
     const count = 64000;
     head.controller.enqueue(data.slice(0, count));
-    get.mockResolvedValueOnce(piece(0, middle, head.body)).mockResolvedValueOnce(right()).mockResolvedValueOnce(piece(count, total));
+    get.mockResolvedValueOnce(piece(0, middle, head.body)).mockResolvedValueOnce(right()).mockResolvedValueOnce(piece(count, middle));
     const b = batch({ ...options, retryInterrupted: true });
     const run = b.run(fresh());
     await vi.advanceTimersByTimeAsync(300);
     expect(b.snapshot().receivedBytes).toBe(total - middle + count);
     head.controller.error(new Error("network error"));
     await vi.advanceTimersByTimeAsync(500);
-    expect(b.snapshot()).toMatchObject({ receivedBytes: count, items: [{ autoRetry: "waiting" }] });
+    expect(b.snapshot()).toMatchObject({ receivedBytes: count + total - middle, items: [{ autoRetry: "waiting" }] });
     await vi.advanceTimersByTimeAsync(2000);
-    expect(await run).toMatchObject({ verified: 1, transferredBytes: total + (total - middle),
-      items: [{ resumedBytes: count, autoRetry: "attempted" }] });
-    expect(ranges()).toEqual([...both, "bytes=" + count + "-"]);
+    expect(await run).toMatchObject({ verified: 1, transferredBytes: total,
+      items: [{ resumedBytes: count + total - middle, autoRetry: "attempted" }] });
+    expect(ranges()).toEqual([...both, range(count, middle)]);
   });
 
   it("stops after a late 200 or a short or overlong 206 body instead of combining or starting more requests", async () => {
@@ -253,5 +259,132 @@ describe("borrowing a spare player connection", () => {
     await vi.advanceTimersByTimeAsync(stage === "response" ? 29000 : 59000);
     expect(await run).toMatchObject({ failed: 1, receivedBytes: 2048, items: [{ timeout: stage }] });
     expect(head.cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("repairing a saved split transfer", () => {
+  const start = 8179;
+  const count = 1271;
+  const offset = middle + count;
+  const tagHash = createHash("sha256").update(tag).digest("hex");
+  async function opened(head = start, tail = count, original = data) {
+    const bytes = new Uint8Array(head + tail);
+    bytes.set(original.subarray(0, head));
+    bytes.set(original.subarray(middle, middle + tail), head);
+    const b = batch({ ...options, dual: false, connections: 1 });
+    await b.restore([{ project: mod.project, tagHash, bytes, tailBytes: tail }], fresh());
+    return b;
+  }
+
+  it("supports a saved tail with no leading data, requests exactly the hole, and returns to v1", async () => {
+    const b = await opened(0, total - middle);
+    get.mockResolvedValueOnce(left());
+    expect(await b.run(fresh())).toMatchObject({ verified: 1, transferredBytes: middle, items: [{ resumedBytes: total - middle }] });
+    expect(ranges()).toEqual([range(0, middle)]);
+    const saved = await b.savePieces(fresh());
+    expect(saved[0]?.tailBytes).toBeUndefined();
+    expect(saved[0]?.tagHash).toBeNull();
+    const checkpoint = await writeCheckpoint("1".repeat(64), [[mod]], 0, saved, fresh());
+    const header = new DataView(await readLocalFile(checkpoint.slice(0, 16), fresh()));
+    expect(header.getUint16(8, true)).toBe(1);
+  });
+
+  it("retains disjoint bytes across another pause and collapses them before suffix recovery", async () => {
+    const a = await opened();
+    const part = stream(), stop = new AbortController(), advanced = 718;
+    get.mockResolvedValueOnce(piece(start, middle, part.body));
+    const run = a.run(stop.signal);
+    part.controller.enqueue(data.slice(start, start + advanced));
+    await vi.waitFor(() => expect(a.snapshot().receivedBytes).toBe(start + count + advanced));
+    stop.abort();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    const [saved] = await a.savePieces(fresh());
+    expect(saved?.tailBytes).toBe(count);
+    const b = batch();
+    await b.restore([{ project: mod.project, tagHash: saved!.tagHash, tailBytes: saved!.tailBytes,
+      bytes: new Uint8Array(await readLocalFile(saved!.blob, fresh())) }], fresh());
+    const pending = stream(), again = new AbortController();
+    get.mockResolvedValueOnce(piece(start + advanced, middle)).mockResolvedValueOnce(piece(offset, total, pending.body));
+    const second = b.run(again.signal);
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+    again.abort();
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+    expect(b.snapshot().receivedBytes).toBe(offset);
+    const [joined] = await b.savePieces(fresh());
+    expect(joined?.tailBytes).toBeUndefined();
+    expect(joined?.blob.size).toBe(offset);
+    expect(sha(new Uint8Array(await readLocalFile(joined!.blob, fresh())))).toBe(sha(data.subarray(0, offset)));
+    get.mockResolvedValueOnce(piece(offset, total));
+    expect(await b.run(fresh())).toMatchObject({ verified: 1, items: [{ resumedBytes: offset }] });
+    expect(ranges()).toEqual([range(start, middle), range(start + advanced, middle), "bytes=" + offset + "-", "bytes=" + offset + "-"]);
+  });
+
+  it.each([true, false])("allows only a complete 200 replacement when the source ignores Range (first request %s)", async first => {
+    const b = await opened();
+    if (!first) get.mockResolvedValueOnce(piece(start, middle));
+    get.mockResolvedValueOnce(reply(data));
+    const done = await b.run(fresh());
+    expect(done).toMatchObject({ receivedBytes: total, verified: 1, items: [{ restarted: true }] });
+    expect(done.items[0]?.resumedBytes).toBeUndefined();
+    expect(done.items[0]?.tailBytes).toBeUndefined();
+    expect(get).toHaveBeenCalledTimes(first ? 1 : 2);
+  });
+
+  it("an explicit full restart never requests a gap and only replaces the saved runs after receiving data", async () => {
+    const b = await opened();
+    get.mockResolvedValueOnce(reply("unavailable", 503));
+    expect(await b.run(fresh(), undefined, options, "full")).toMatchObject({ receivedBytes: start + count, sourceBusy: 503 });
+    expect((await b.savePieces(fresh()))[0]?.tailBytes).toBe(count);
+    get.mockResolvedValueOnce(reply(data));
+    expect(await b.run(fresh(), undefined, options, "full")).toMatchObject({ verified: 1, items: [{ fullRestarted: true }] });
+    expect(ranges()).toEqual([null, null]);
+  });
+
+  it.each([true, false])("rejects an ETag change while filling the hole or its suffix (first request %s)", async first => {
+    const b = await opened();
+    if (!first) get.mockResolvedValueOnce(piece(start, middle));
+    const response = first ? piece(start, middle) : piece(offset, total);
+    response.headers.set("etag", '"different"');
+    get.mockResolvedValueOnce(response);
+    expect(await b.run(fresh())).toMatchObject({ receivedBytes: 0, failed: 1 });
+    await expect(b.savePieces(fresh())).rejects.toThrow(DownloadError);
+    await expect(b.zip(fresh())).rejects.toThrow(DownloadError);
+  });
+
+  it("rejects an oversize or unbounded response to the hole without overwriting the stored tail", async () => {
+    for (const response of [piece(start, total), piece(start, middle, data.slice(start, middle + 1))]) {
+      const b = await opened();
+      get.mockResolvedValueOnce(response);
+      expect(await b.run(fresh())).toMatchObject({ receivedBytes: 0, failed: 1 });
+      await expect(b.zip(fresh())).rejects.toThrow(DownloadError);
+    }
+    expect(ranges()).toEqual([range(start, middle), range(start, middle)]);
+  });
+
+  it("does not fetch a suffix after another file receives 429 while the gap is being filled", async () => {
+    const b = createDownloadBatch([mod, { ...mod, project: "Project2", version: "Version2", size: 4, sha512: sha(data.slice(0, 4)) }], options);
+    const saved = await (await opened()).savePieces(fresh());
+    await b.restore([{ project: mod.project, bytes: new Uint8Array(await readLocalFile(saved[0]!.blob, fresh())), tagHash, tailBytes: count }], fresh());
+    const pending = stream();
+    get.mockResolvedValueOnce(piece(start, middle, pending.body));
+    get.mockImplementationOnce(async url => reply("busy", 429, { "retry-after": "30" }, url));
+    const run = b.run(fresh());
+    await vi.waitFor(() => expect(b.snapshot().sourceBusy).toBe(429));
+    pending.controller.enqueue(data.slice(start, middle));
+    pending.controller.close();
+    expect(await run).toMatchObject({ sourceBusy: 429, receivedBytes: offset, failed: 2 });
+    expect(ranges()).toEqual([range(start, middle), null]);
+    const [joined] = await b.savePieces(fresh());
+    expect(joined?.tailBytes).toBeUndefined();
+    expect(joined?.blob.size).toBe(offset);
+  });
+
+  it("verifies the full SHA-512 after repair even when locally rebuilt piece hashes look valid", async () => {
+    const fake = data.slice();
+    fake[middle] = 17;
+    const b = await opened(start, count, fake);
+    get.mockResolvedValueOnce(piece(start, middle)).mockResolvedValueOnce(piece(offset, total));
+    expect(await b.run(fresh())).toMatchObject({ failed: 1, verified: 0, items: [{ error: expect.stringContaining("SHA-512") }] });
+    await expect(b.zip(fresh())).rejects.toThrow(DownloadError);
   });
 });

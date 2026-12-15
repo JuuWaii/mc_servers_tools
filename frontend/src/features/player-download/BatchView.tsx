@@ -47,6 +47,7 @@ const FileRow = memo(function FileRow({
       <small className={status === "verified" ? "pd-good" : ""}>
         {status === "verified" && <IconCheck size={14} />}
         {local ? "本机补齐 · 校验通过" : partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
+        {tailBytes !== undefined && !dual && (partial ? " · 已保留后段" : " · 正在补齐前段")}
         {dual === "parallel" && (status === "verified" ? " · 已用双路下载" : " · 双路分段")}
         {dual === "serial" && " · 已调至单路"}
         {dual === "single" && " · 来源返回完整文件，使用单路"}
@@ -214,7 +215,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
       </div>}
       {transferring && items.some(item => item.status === "downloading" && item.dual === "parallel") &&
-        <p className="pd-kept" role="status">正在用空闲连接分段下载。暂停只保留连续部分，未接上的尾段需重新接收。</p>}
+        <p className="pd-kept" role="status">正在用空闲连接分段下载。暂停后两段都能保留，继续时只请求缺少的部分。</p>}
       {extendedRun && !sourceBusy && <p className="pd-kept" role="status">本次已延长等待。最多等 {extendedSeconds.response} 秒响应，连续 {extendedSeconds.body} 秒没收到数据才中断。</p>}
       {timedOut > 0 && <div className="pd-warning pd-split pd-timeout">
         <div>
@@ -283,6 +284,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         已从本机读取 {size(batch.restored)}。{!complete && "请核对本批文件，再点「继续下载」。"}
       </p>}
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
+      {!active && items.some(item => item.tailBytes) && <p className="pd-kept">已保留后段数据。保存后请使用支持双段进度的新版工具打开，继续下载时会先补齐前段。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
       {phase === "finished" && !sourceBusy && !complete && timedOut === 0 && <p className="pd-warning">还有 {missing} 个模组未通过校验。{verified > 0 && "ZIP 中只包含已验证的文件。"}可以重试，或到对应版本页手动下载。</p>}
       {timedOut > 0 && verified > 0 && <p>当前 ZIP 只包含已验证的 {verified} 个文件。</p>}

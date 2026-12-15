@@ -62,7 +62,7 @@ export function NetworkOptions({ options, change, disabled, live, batchSize = 0,
     </div>
     {!live && dualEligible && options.dual && <small id={dualHint}>
       {options.connections === 1 ? "当前只有一条连接。选择同时下载 2 个或 4 个后才能分段。"
-        : "有空闲连接时，尝试将至少 4 MiB 的新文件分成两段。暂停后只保存从头连续收到的部分，继续时用单路。"}
+        : "有空闲连接时，尝试将至少 4 MiB 的新文件分成两段。暂停后可保存两段进度，继续时用单路补齐。"}
     </small>}
     {canQueue && options.largeFirst && <small id={order}>
       {options.connections === 1 ? "单个下载按清单顺序。选择同时下载 2 个或 4 个后，可优先下载大文件。"

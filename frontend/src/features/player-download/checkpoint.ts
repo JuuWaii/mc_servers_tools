@@ -1,10 +1,11 @@
 import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compare";
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 import { MAX_BATCH_BYTES } from "./engine";
+import { validTail } from "./dual";
 import { planBatches } from "./selection";
 
-export type SavedPiece = { project: string; blob: Blob; tagHash: string | null };
-export type RestoredPiece = { project: string; bytes: Uint8Array<ArrayBuffer>; tagHash: string | null };
+export type SavedPiece = { project: string; blob: Blob; tagHash: string | null; tailBytes?: number };
+export type RestoredPiece = { project: string; bytes: Uint8Array<ArrayBuffer>; tagHash: string | null; tailBytes?: number };
 
 const messages = {
   FORMAT: "下载进度文件格式或大小不符。请选择方屿保存的 .biresume 文件，每批最多 128 MiB。",
@@ -23,11 +24,14 @@ export class CheckpointError extends Error {
   }
 }
 
-// .biresume v1, little-endian. No strings other than the magic and the
+// .biresume v1 and v2, little-endian. No strings other than the magic and the
 // selected public project IDs. All digests are binary.
 //   52-byte header: magic[8], version/count/batch/pieces (u16), total (u32), manifest[32].
-//   112 bytes per selection: project[8], length/hasTag (u32), tag SHA-256[32], data SHA-512[64].
+//   112 bytes per selection: project[8], length/flags (u32), tag SHA-256[32], data SHA-512[64].
 //   SHA-256[32] over header + table, then nonempty bodies in selection order.
+// Bit 0 marks a tag. In v2 the upper bits count bytes starting at floor(size/2)
+// packed after the prefix. The gap is never serialized. Emit v1 whenever every
+// piece is contiguous, including older checkpoints and fully assembled files.
 // A record without data must be zero after its ID. Only the manifest can
 // authenticate a completed file. A prefix digest detects corruption only.
 const MAGIC = "BIRESUME";
@@ -89,9 +93,10 @@ function selection(mods: ExpectedMod[], projects: string[], index: number) {
   return { groups, ordered, positions, current: new Set(groups[index]!.map(mod => mod.project)) };
 }
 
-function checkPiece(mod: ExpectedMod, length: number, tag: string | null) {
+function checkPiece(mod: ExpectedMod, length: number, tag: string | null, tailBytes: number) {
   check(Number.isSafeInteger(length) && length > 0 && length <= mod.size);
   check(tag === null || (length < mod.size && hex256(tag)));
+  check(validTail(mod.size, length, tailBytes, tag !== null));
 }
 
 export async function writeCheckpoint(
@@ -122,18 +127,19 @@ export async function writeCheckpoint(
 
     // Snapshot the immutable Blobs and all comparison values before any await.
     let previous = -1, received = 0;
-    const entries = pieces.map(({ project, blob, tagHash }) => {
+    const entries = pieces.map(({ project, blob, tagHash, tailBytes = 0 }) => {
       const pos = planned.positions.get(project);
       check(pos !== undefined && pos > previous && planned.current.has(project) && blob instanceof Blob);
       previous = pos;
       const mod = mods[pos]!;
-      checkPiece(mod, blob.size, tagHash);
+      checkPiece(mod, blob.size, tagHash, tailBytes);
+      if (tailBytes) view.setUint16(8, 2, true);
       received += blob.size;
       check(received <= MAX_BATCH_BYTES);
       const at = HEADER + pos * ROW;
       view.setUint32(at + 8, blob.size, true);
       if (tagHash !== null) {
-        view.setUint32(at + 12, 1, true);
+        view.setUint32(at + 12, 1 + tailBytes * 2, true);
         table.set(unpack(tagHash), at + 16);
       }
       return { at, blob, expected: blob.size === mod.size ? mod.sha512 : null };
@@ -165,7 +171,8 @@ export async function readCheckpoint(
     const header = await readBytes(file, 0, HEADER, signal);
     const view = new DataView(header.buffer);
     check(String.fromCharCode(...header.subarray(0, 8)) === MAGIC);
-    check(view.getUint16(8, true) === 1, "VERSION");
+    const format = view.getUint16(8, true);
+    check(format === 1 || format === 2, "VERSION");
     const count = view.getUint16(10, true), index = view.getUint16(12, true), numPieces = view.getUint16(14, true);
     check(count > 0 && count <= MAX_MODS && index < count && numPieces > 0 && numPieces <= count);
     const start = HEADER + ROW * count + SEAL;
@@ -193,20 +200,24 @@ export async function readCheckpoint(
       }
       const flag = records.getUint32(at + 12, true);
       const tag = table.subarray(at + 16, at + 48);
-      check(current.has(mod.project) && length <= size - offset && (flag === 1 || (flag === 0 && !tag.some(Boolean))));
+      const tailBytes = flag >>> 1;
+      check(current.has(mod.project) && length <= size - offset);
+      check((format === 2 || !tailBytes) && ((flag & 1) || (flag === 0 && !tag.some(Boolean))));
       const tagHash = flag ? hex(tag) : null;
-      checkPiece(mod, length, tagHash);
+      checkPiece(mod, length, tagHash, tailBytes);
       const digest = hex(table.subarray(at + 48, at + ROW));
       check(length < mod.size || digest === mod.sha512, "INTEGRITY");
-      entries.push({ project: mod.project, offset, length, tagHash, digest });
+      entries.push({ project: mod.project, offset, length, tagHash, tailBytes, digest });
       offset += length;
     }
     check(entries.length === numPieces && offset === size);
+    check(format !== 2 || entries.some(entry => entry.tailBytes > 0));
     const pieces: RestoredPiece[] = [];
     for (const entry of entries) {
       const bytes = await readBytes(file, entry.offset, entry.length, signal);
       check(await digestHex("SHA-512", bytes, signal) === entry.digest, "INTEGRITY");
-      pieces.push({ project: entry.project, bytes, tagHash: entry.tagHash });
+      pieces.push({ project: entry.project, bytes, tagHash: entry.tagHash,
+        ...(entry.tailBytes > 0 && { tailBytes: entry.tailBytes }) });
     }
     return { groups, index, pieces };
   });

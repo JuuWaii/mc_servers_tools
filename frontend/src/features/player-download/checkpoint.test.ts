@@ -253,3 +253,46 @@ describe("portable local progress", () => {
     expect(hash).toHaveBeenCalledOnce();
   });
 });
+
+describe("portable split progress", () => {
+  const big = mod(7, 4 * 1024 * 1024 + 1);
+  const middle = Math.floor(big.size / 2);
+  const isolated = { ...piece(7, "abcXYZ", tag), tailBytes: 3 };
+  it("uses v2 only when a gap remains, preserving ordinary v1 rows in a mixed batch", async () => {
+    const v1 = await raw(await write([[big]], 0, [piece(7, "abc", tag)]));
+    expect(v1.readUInt16LE(8)).toBe(1);
+    const bytes = await raw(await write([[mod(1), big]], 0, [piece(1), isolated]));
+    expect(bytes.readUInt16LE(8)).toBe(2);
+    expect(bytes.readUInt32LE(row(1) + 12)).toBe(7);
+    expect(bytes.toString("ascii", bytes.length - 6)).toBe("abcXYZ");
+    expect(bytes.includes("private-etag")).toBe(false);
+    const restored = await read(bytes, [mod(1), big]);
+    expect(restored.pieces[0]!.tailBytes).toBeUndefined();
+    expect(restored.pieces[1]).toMatchObject({ project: big.project, tagHash: tag, tailBytes: 3 });
+    expect(Buffer.from(restored.pieces[1]!.bytes).toString()).toBe("abcXYZ");
+  });
+
+  it("accepts a tail with no prefix but rejects tagless data, crossing the midpoint or unsupported flags", async () => {
+    const input = [{ ...isolated, tailBytes: 6 }];
+    const bytes = await raw(await write([[big]], 0, input));
+    expect((await read(bytes, [big])).pieces[0]!.tailBytes).toBe(6);
+    for (const tailBytes of [-1, 7, 0.5, NaN, Infinity, 2 ** 32]) {
+      await expect(write([[big]], 0, [{ ...isolated, tailBytes }])).rejects.toMatchObject({ code: "FORMAT" });
+    }
+    await expect(write([[big]], 0, [{ ...isolated, tagHash: null }])).rejects.toMatchObject({ code: "FORMAT" });
+    await expect(write([[mod(7)]], 0, [isolated])).rejects.toMatchObject({ code: "FORMAT" });
+    const blob = new Blob([new Uint8Array(middle + 2)]);
+    await expect(write([[big]], 0, [{ ...isolated, blob, tailBytes: 2 }])).rejects.toMatchObject({ code: "FORMAT" });
+    await expect(write([[big]], 0, [{ ...isolated, blob, tailBytes: middle + 2 }])).rejects.toMatchObject({ code: "FORMAT" });
+    for (const flag of [1, 2, 4, 15, 0xffffffff]) {
+      const modified = Buffer.from(bytes);
+      modified.writeUInt32LE(flag, row(0) + 12);
+      await expect(read(reseal(modified), [big])).rejects.toMatchObject({ code: "FORMAT" });
+    }
+    const wrongVersion = Buffer.from(bytes);
+    wrongVersion.writeUInt16LE(1, 8);
+    await expect(read(reseal(wrongVersion), [big])).rejects.toMatchObject({ code: "FORMAT" });
+    bytes[bytes.length - 1] = 5;
+    await expect(read(bytes, [big])).rejects.toMatchObject({ code: "INTEGRITY" });
+  });
+});
