@@ -196,15 +196,47 @@ try {
     const originalBackup = history.getByRole('article').filter({
       has: page.getByText('手动备份', { exact: true }),
     });
+    // A direct-to-disk save does not emit a browser download event. Simulate
+    // the choice of destination in an isolated origin, then check the real
+    // writable stream before exercising the separate browser fallback.
+    const filename = `mc001-backup-${snapshot.id}.tar.gz`;
+    const save = originalBackup.getByRole('button', { name: '下载备份', exact: true });
+    await page.evaluate(() => {
+      window.showSaveFilePicker = async ({ suggestedName }) => {
+        const directory = await navigator.storage.getDirectory();
+        return directory.getFileHandle(suggestedName, { create: true });
+      };
+    });
+    await save.click();
+    await until(() => page.evaluate(async ({ filename, size }) => {
+      const root = await navigator.storage.getDirectory();
+      try {
+        const file = await (await root.getFileHandle(filename)).getFile();
+        return file.size === size;
+      } catch (error) {
+        if (error.name === 'NotFoundError') return false;
+        throw error;
+      }
+    }, { filename, size: bytes.length }), 'browser streaming save');
+    const streamed = await page.evaluate(async filename => {
+      const root = await navigator.storage.getDirectory();
+      const file = await (await root.getFileHandle(filename)).getFile();
+      const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+    }, filename);
+    assert.equal(streamed, digest(file));
+    report('stream', { scriptedSaveSelection: true, bytes: bytes.length, identical: true });
+    await page.evaluate(() => { window.showSaveFilePicker = undefined; });
     const [browserFile] = await Promise.all([
       page.waitForEvent('download'),
-      originalBackup.getByRole('button', { name: '下载备份', exact: true }).click(),
+      save.click(),
     ]);
-    assert.equal(browserFile.suggestedFilename(), `mc001-backup-${snapshot.id}.tar.gz`);
+    assert.equal(browserFile.suggestedFilename(), filename);
     const local = path.join(data, 'browser-download.tar.gz');
     await browserFile.saveAs(local);
     assert.equal(fs.readFileSync(local).subarray(0, 3).toString('hex'), '1f8b08');
-    report('browser', { downloaded: true, bytes: fs.statSync(local).size });
+    assert.equal(digest(local), digest(file));
+    report('browser', { downloaded: true, bytes: fs.statSync(local).size, identical: true });
   }
 } catch (error) {
   report('failure', { message: error.message });
