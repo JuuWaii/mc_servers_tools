@@ -97,6 +97,17 @@ describe("ArchivePanel historical snapshot UX", () => {
 });
 
 describe("ArchivePanel native backup save", () => {
+  it("reports native resume only after a successful save", async () => {
+    const postMessage = vi.fn(async () => ({ state: "saved", resumedBytes: "3145728", savedBytes: "8388608" }));
+    const api = Object.assign(makeApi(), { openBackupArchive: vi.fn() });
+    const onNotify = vi.fn();
+    vi.stubGlobal("webkit", { messageHandlers: { saveBackupArchive: { postMessage } } });
+    render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "下载备份" }))[0]!);
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith(expect.stringMatching(/备份已保存，续传复用了 3.*MiB/)));
+    expect(api.openBackupArchive).not.toHaveBeenCalled();
+  });
+
   for (const [state, message] of [["saved", "备份已保存"], ["cancelled", "已取消保存备份"]] as const) {
     it(`shows ${state} after the native reply and never starts a browser download`, async () => {
       let reply: (result: { state: typeof state }) => void = () => {};

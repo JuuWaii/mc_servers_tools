@@ -4,7 +4,7 @@ import { openArchiveStream, type ExportControls } from "./backup-resume";
 export type { BackupProgress } from "./backup-resume";
 
 type BackupRequest = { instanceId: string; backupId: string };
-type NativeReply = { state: "saved" | "cancelled" | "error"; reason?: string };
+type NativeReply = { state: "saved" | "cancelled" | "error"; reason?: string; resumedBytes?: string; savedBytes?: string };
 type BackupHost = Window & { webkit?: { messageHandlers?: {
   saveBackupArchive?: { postMessage(request: BackupRequest): Promise<NativeReply> };
 } } };
@@ -80,7 +80,15 @@ export async function exportBackup(api: ApiClient, instanceId: string, backupId:
   const bridge = (window as BackupHost).webkit?.messageHandlers?.saveBackupArchive;
   if (typeof bridge?.postMessage === "function") {
     const result = await bridge.postMessage({ instanceId, backupId });
-    if (result?.state === "saved" || result?.state === "cancelled") return result.state;
+    if (result?.state === "saved" || result?.state === "cancelled") {
+      const reused = Number(result.resumedBytes);
+      const saved = Number(result.savedBytes);
+      if (result.state === "saved" && Number.isSafeInteger(reused) && reused > 0
+        && Number.isSafeInteger(saved) && saved >= reused && saved <= 2 * 1024 ** 3) {
+        controls.update({ received: saved, total: saved, finishing: true, resumedFrom: reused });
+      }
+      return result.state;
+    }
     throw new Error(SAVE_ERRORS[result?.reason ?? ""] ?? "未能保存备份，请重新选择保存位置后再试。");
   }
 

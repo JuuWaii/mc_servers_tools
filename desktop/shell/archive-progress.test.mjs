@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -53,9 +54,22 @@ private enum Check {
         let archive = ArchiveExport(action: action, body: ids)!
         let destination = try ExportDestination(path)
         let (replies, reply) = AsyncStream<[String: String]>.makeStream()
-        let download = NativeArchiveDownload(request: request, archive: archive, destination: destination) { result in
+        let download = NativeArchiveDownload(request: request, archive: archive, destination: destination,
+                                             mayResume: { mode != "resume-owner" }) { result in
             reply.yield(result)
             reply.finish()
+        }
+        if mode == "empty-suffix" {
+            let stream = try WorldArchiveStream(maximum: archive.maxBytes)
+            let input = try Data(contentsOf: root.appendingPathComponent("input"))
+            try stream.append(input)
+            let ack = try WorldArchiveStream.checkpoint(fd: stream.fd, count: stream.count)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                WorldArchiveStream.header: ack, "Cache-Control": "no-store", "Content-Length": "0",
+            ])!
+            try stream.accept(response, expected: ack)
+            precondition(stream.total == Int64(input.count) && stream.gzip.complete)
+            return
         }
         if mode == "accessory" {
             NSApplication.shared.setActivationPolicy(.prohibited)
@@ -97,6 +111,25 @@ private enum Check {
                 precondition(["copy", "before"].contains(mode) && download.progress.phase == .cancelling)
             } catch ExportError.destinationExists {
                 precondition(mode == "collision")
+            }
+            return
+        }
+
+        if mode.hasPrefix("resume-") {
+            download.start()
+            if mode == "resume-cancel" {
+                for _ in 0..<250 {
+                    if download.progress.reconnecting != nil || download.progress.phase == .finished { break }
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                let progress = download.progress
+                print(progress.canCancel && progress.detail.contains("重连") && progress.received > 0 ? "waiting" : "unexpected")
+                download.cancel()
+            }
+            for await result in replies {
+                precondition(download.progress.phase == .finished && !download.progress.canCancel)
+                print(result["reason"] ?? result["state"] ?? "?")
+                print(result["resumedBytes"] ?? "0")
             }
             return
         }
@@ -164,17 +197,64 @@ test('native archive progress and exclusive publication', { skip: process.platfo
   assert.ok(production);
   const check = path.join(dir, 'check.swift');
   const binary = path.join(dir, 'check');
-  fs.writeFileSync(check, 'import AppKit\nimport CryptoKit\n' + production + swift);
+  fs.writeFileSync(check, 'import AppKit\nimport CryptoKit\nimport zlib\n' + production + swift);
   execFileSync('/usr/bin/xcrun', ['swiftc', '-swift-version', '5', '-parse-as-library', check,
     fileURLToPath(new URL('./ConsoleFilePurpose.swift', import.meta.url)), '-o', binary], { timeout: 60_000 });
 
-  const world = Buffer.alloc(1024 * 1024, 42);
-  world.set([0x1f, 0x8b, 8]);
+  const world = gzipSync(Buffer.alloc(1024 * 1024 - 512, 42), { level: 0 });
   const pack = Buffer.alloc(1024 * 1024, 30);
   pack.set([0x50, 0x4b, 3, 4]);
   const kit = Buffer.concat([pack, Buffer.alloc(3 * 1024 * 1024 + 1)]);
   fs.writeFileSync(path.join(dir, 'input'), world);
   const files = { known: pack, large: kit, kit, corrupt: pack, changed: pack };
+  const mib = 1024 * 1024;
+  const longer = gzipSync(Buffer.alloc(3 * mib + 17, 99), { level: 0 });
+  const resumeHeader = 'x-blockisle-backup-resume';
+  const requestLog = new Map();
+  function prefix(offset) {
+    const outer = createHash('sha256');
+    for (let i = 0; i < offset; i += mib) {
+      outer.update(createHash('sha256').update(longer.subarray(i, Math.min(offset, i + mib))).digest());
+    }
+    return 'v1 ' + offset + ' ' + outer.digest('hex');
+  }
+  function resumeFixture(request, response, mode) {
+    const list = requestLog.get(mode) ?? [];
+    const turn = list.length;
+    const offset = turn === 0 ? 0 : (mode === 'resume-eof' ? longer.length : turn === 1 ? mib + 37 : 2 * mib);
+    const header = request.headers[resumeHeader];
+    list.push({ match: header === (turn ? prefix(offset) : undefined), range: request.headers.range });
+    requestLog.set(mode, list);
+    response.setHeader('Cache-Control', 'no-store');
+    if (mode !== 'resume-old') response.setHeader(resumeHeader, turn ? header ?? 'missing' : 'v1');
+    if (mode === 'resume-crc') {
+      const bad = Buffer.from(longer);
+      bad[bad.length - 8] ^= 1;
+      return response.end(bad);
+    }
+    if (mode === 'resume-junk') return response.end(Buffer.concat([longer, Buffer.from('junk')]));
+    if (turn && mode === 'resume-refused') return response.writeHead(429).end();
+    if (turn && mode === 'resume-changed') return response.writeHead(409).end();
+    if (turn && mode === 'resume-full') {
+      response.setHeader(resumeHeader, 'v1');
+      return response.end(longer);
+    }
+    if (turn && mode === 'resume-missing') response.removeHeader(resumeHeader);
+    if (turn && mode === 'resume-wrong') response.setHeader(resumeHeader, prefix(18));
+    if (turn && mode === 'resume-range') response.setHeader('Content-Range', 'bytes 0-19/20');
+    if (mode === 'resume-sized' || mode === 'resume-length') {
+      response.setHeader('Content-Length', longer.length - offset + Number(turn > 0 && mode === 'resume-length'));
+    }
+    // Interrupt the HTTP body after an exact prefix, without a terminating
+    // chunk. This also exercises a zero-byte suffix and two non-identical cuts.
+    if (!turn || (turn === 1 && mode === 'resume-chunked') || mode === 'resume-exhausted') {
+      const end = mode === 'resume-eof' ? longer.length : turn === 0 ? mib + 37 : turn === 1 ? 2 * mib : 2 * mib + 271;
+      response.write(longer.subarray(offset, end), () => setTimeout(() => response.destroy(), 35));
+      return;
+    }
+    if (mode === 'resume-eof') response.setHeader('Content-Length', '0');
+    response.end(longer.subarray(offset));
+  }
   const pending = new Map();
   const requests = [];
   const server = http.createServer((request, response) => {
@@ -190,6 +270,7 @@ test('native archive progress and exclusive publication', { skip: process.platfo
         'mc001-backup-22222222-2222-4222-8222-222222222222.tar.gz';
     response.setHeader('Content-Type', files[mode] ? 'application/zip' : 'application/gzip');
     response.setHeader('Content-Disposition', 'attachment; filename="' + name + '"');
+    if (mode.startsWith('resume-')) return resumeFixture(request, response, mode);
     if (!['chunked', 'cancel'].includes(mode)) response.setHeader('Content-Length', content.length);
     if (files[mode]) {
       response.setHeader('ETag', '"' + (mode === 'changed' ? 'b' : 'a').repeat(64) + '"');
@@ -208,7 +289,7 @@ test('native archive progress and exclusive publication', { skip: process.platfo
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   const origin = 'http://127.0.0.1:' + server.address().port;
-  for (const mode of ['accessory', 'quick', 'known', 'chunked', 'cancel', 'close', 'copy', 'before', 'after',
+  for (const mode of ['accessory', 'empty-suffix', 'quick', 'known', 'chunked', 'cancel', 'close', 'copy', 'before', 'after',
     'collision', 'kit', 'large', 'corrupt', 'changed', 'redirect']) {
     await t.test(mode, async () => {
       const child = spawn(binary, [dir, mode, origin], { timeout: 12_000, cwd: dir,
@@ -232,5 +313,46 @@ test('native archive progress and exclusive publication', { skip: process.platfo
       assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.partial')), []);
     });
   }
+  const checks = [
+    ['chunked', 3, 'saved', 2 * mib],
+    ['sized', 2, 'saved', mib + 37],
+    ['eof', 2, 'saved', longer.length],
+    ['old', 1, 'BACKUP_TRANSFER_FAILED'],
+    ['crc', 1, 'BACKUP_RESPONSE_INVALID'],
+    ['junk', 1, 'BACKUP_RESPONSE_INVALID'],
+    ['cancel', 1, 'cancelled'],
+    ['owner', 1, 'BACKUP_DAEMON_UNAVAILABLE'],
+    ['full', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['missing', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['wrong', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['range', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['length', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['refused', 2, 'BACKUP_UNAVAILABLE'],
+    ['changed', 2, 'BACKUP_UNAVAILABLE'],
+    ['exhausted', 3, 'BACKUP_TRANSFER_FAILED'],
+  ];
+  for (let i = 0; i < checks.length; i += 4) {
+    await Promise.all(checks.slice(i, i + 4).map(async ([scenario, count, result, reused = 0]) => {
+      const mode = 'resume-' + scenario;
+      const child = spawn(binary, [dir, mode, origin], { timeout: 18_000, cwd: dir,
+        env: { PATH: '/usr/bin:/bin', TMPDIR: dir + '/', HOME: dir, CFFIXED_USER_HOME: dir } });
+      let error = '';
+      child.stderr.on('data', (data) => { error += data; });
+      const lines = [];
+      createInterface({ input: child.stdout }).on('line', (line) => lines.push(line));
+      const [code, signal] = await once(child, 'close');
+      assert.equal(code, 0, error || signal || mode);
+      // With a complete gzip and only the HTTP terminator lost, Foundation
+      // can either report success or ask us to retry. In both cases require
+      // the exact file. The empty suffix is also exercised directly above.
+      const fullBody = scenario === 'eof' && requestLog.get(mode)?.length === 1;
+      assert.deepEqual(lines, [...(scenario === 'cancel' ? ['waiting'] : []), result, String(fullBody ? 0 : reused)], mode);
+      assert.deepEqual(requestLog.get(mode), Array.from({ length: fullBody ? 1 : count }, () => ({ match: true, range: undefined })), mode);
+      const output = path.join(dir, mode);
+      if (result === 'saved') assert.ok(fs.readFileSync(output).equals(longer), mode);
+      else assert.equal(fs.existsSync(output), false, mode);
+    }));
+  }
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.partial')), []);
   assert.ok(!requests.includes('not-allowed'));
 });

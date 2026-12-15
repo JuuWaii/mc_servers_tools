@@ -196,6 +196,24 @@ describe("流式世界备份续传", () => {
     expect(t.close).not.toHaveBeenCalled();
   });
 
+  it.each(["truncated", "crc"])("异常连接被当作正常结束时仍拒绝不完整归档 %s", async kind => {
+    const damaged = data.slice(0, kind === "truncated" ? data.length - 2 : data.length);
+    if (kind === "crc") damaged[damaged.length - 8] = damaged[damaged.length - 8]! ^ 1;
+    const t = start([() => reply([damaged], { ack: "v1" })]);
+    await expect(t.job).rejects.toMatchObject({ code: "BACKUP_RESPONSE_INVALID" });
+    expect(t.abort).toHaveBeenCalledOnce();
+    expect(t.close).not.toHaveBeenCalled();
+    expect(t.fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("不支持解压流时仍可按明确的文件长度保存", async () => {
+    vi.stubGlobal("DecompressionStream", undefined);
+    const t = start([() => reply([data], { size: data.length })]);
+    await expect(t.job).resolves.toBe("saved");
+    expect(t.close).toHaveBeenCalledOnce();
+    expect(Buffer.concat(t.chunks).equals(data)).toBe(true);
+  });
+
   it("请求前检查偏移量和摘要格式", () => {
     const sha256 = "ab".repeat(32);
     for (const offset of [-1, 0, 1.1, Infinity, archiveLimit + 1]) expect(() => resumeHeader({ offset, sha256 })).toThrow();

@@ -58,6 +58,47 @@ class PrefixDigest {
   }
 }
 
+// Some network stacks can signal clean EOF on a broken chunked response.
+// Verify the gzip checksum where native streaming decompression is available.
+// Drain to a counter only. Never retain another, expanded copy of the world.
+class GzipCheck {
+  private readonly writer: WritableStreamDefaultWriter<BufferSource>;
+  private readonly verified: Promise<boolean>;
+
+  constructor() {
+    const inflater = new DecompressionStream("gzip");
+    let expanded = 0;
+    this.verified = inflater.readable.pipeTo(new WritableStream({
+      write(bytes) {
+        expanded += bytes.byteLength;
+        if (expanded > 8 * 1024 ** 3 + 128 * 1024 ** 2) throw invalidArchive();
+      },
+    })).then(() => true, () => false);
+    this.writer = inflater.writable.getWriter();
+  }
+
+  async append(bytes: Uint8Array, signal: AbortSignal) {
+    // Limit the output burst even when a server sends a very compressible
+    // world in one large fetch chunk.
+    for (let from = 0; from < bytes.length; from += 16 * 1024) {
+      signal.throwIfAborted();
+      const chunk = bytes.subarray(from, from + 16 * 1024);
+      try { await this.writer.write(chunk as Uint8Array<ArrayBuffer>); }
+      catch { throw invalidArchive(); }
+    }
+  }
+
+  async finish() {
+    try { await this.writer.close(); }
+    catch { throw invalidArchive(); }
+    if (!await this.verified) throw invalidArchive();
+  }
+
+  cancel() {
+    void this.writer.abort().catch(() => {});
+  }
+}
+
 function wait(seconds: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     signal.throwIfAborted();
@@ -83,6 +124,13 @@ function interrupted(error: unknown) {
 export async function openArchiveStream(api: ApiClient, instanceId: string, backupId: string,
   { signal, update }: ExportControls) {
   const initial = await api.openBackupArchive(instanceId, backupId, signal);
+  let gzip: GzipCheck | undefined;
+  try {
+    if (typeof DecompressionStream === "function") gzip = new GzipCheck();
+  } catch {
+    await initial.body.cancel().catch(() => {});
+    throw invalidArchive();
+  }
   let reader = initial.body.getReader();
   let total = initial.total;
   let count = 0;
@@ -123,6 +171,7 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
   function stop() {
     signal.removeEventListener("abort", stop);
     operation.abort();
+    gzip?.cancel();
     void reader.cancel().catch(() => {});
   }
 
@@ -149,6 +198,8 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
         local.throwIfAborted();
         if (chunk.done) {
           if (count < 18 || (total !== null && count !== total)) throw invalidArchive();
+          await gzip?.finish();
+          local.throwIfAborted();
           signal.removeEventListener("abort", stop);
           reader.releaseLock();
           controller.close();
@@ -158,6 +209,10 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
         if (count + bytes.byteLength > (total ?? archiveLimit)) throw invalidArchive();
         for (let i = 0; i < bytes.length && count + i < magic.length; i++) {
           if (bytes[i] !== magic[count + i]) throw invalidArchive();
+        }
+        if (gzip) {
+          await gzip.append(bytes, local);
+          local.throwIfAborted();
         }
         if (digest && attempts < retryAfter.length) {
           await digest.append(bytes, local);

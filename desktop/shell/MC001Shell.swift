@@ -6,6 +6,7 @@ import AppKit
 import WebKit
 import Darwin
 import CryptoKit
+import zlib
 import UniformTypeIdentifiers
 
 let env = ProcessInfo.processInfo.environment
@@ -127,6 +128,7 @@ private struct ArchiveExport {
 
 private enum ExportError: String, Error, LocalizedError {
     case changed = "CLIENT_PACK_CHANGED"
+    case daemonUnavailable = "BACKUP_DAEMON_UNAVAILABLE"
     case cancelled = "BACKUP_SAVE_CANCELLED"
     case destinationExists = "BACKUP_DESTINATION_EXISTS"
     case destinationUnavailable = "BACKUP_DESTINATION_UNAVAILABLE"
@@ -187,6 +189,13 @@ private final class ExportDestination {
         let source = open(downloaded.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard source >= 0 else { throw ExportError.transferFailed }
         defer { close(source) }
+        try save(source: source, length: length, clientDigest: clientDigest, kit: kit,
+                 cancelled: cancelled, writing: writing, commit: commit)
+    }
+
+    func save(source: Int32, length: Int64, clientDigest: String? = nil, kit: Bool = false,
+              cancelled: () -> Bool, writing: (_ copied: Int64, _ received: Int64) -> Void,
+              commit: (() throws -> Void) throws -> Void) throws {
         var st = stat()
         // World backups may be chunked. A client pack must be length-delimited,
         // bounded, a ZIP and exactly the bytes hashed by the authenticated service.
@@ -220,7 +229,7 @@ private final class ExportDestination {
         var copied: Int64 = 0
         while true {
             if cancelled() { throw ExportError.cancelled }
-            let count = read(source, &bytes, bytes.count)
+            let count = pread(source, &bytes, bytes.count, copied)
             if count < 0 && errno == EINTR { continue }
             guard count >= 0 else { throw ExportError.transferFailed }
             if count == 0 { break }
@@ -267,25 +276,186 @@ private final class ExportPanelDelegate: NSObject, NSOpenSavePanelDelegate {
     }
 }
 
+// Foundation can finish a chunked transfer without an error after a TCP
+// close. Check the gzip trailer and CRC independently before publishing.
+// The inflater continues across retries and never keeps decompressed files.
+private final class ArchiveGzip {
+    private let stream: UnsafeMutablePointer<z_stream>
+    private var scratch = [UInt8](repeating: 0, count: 64 * 1024)
+    private(set) var complete = false
+
+    init() throws {
+        let pointer = UnsafeMutablePointer<z_stream>.allocate(capacity: 1)
+        pointer.initialize(to: z_stream())
+        guard inflateInit2_(pointer, MAX_WBITS + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            pointer.deinitialize(count: 1)
+            pointer.deallocate()
+            throw ExportError.transferFailed
+        }
+        stream = pointer
+    }
+
+    deinit {
+        inflateEnd(stream)
+        stream.deinitialize(count: 1)
+        stream.deallocate()
+    }
+
+    func consume(_ data: Data) throws {
+        if data.isEmpty { return }
+        guard !complete else { throw ExportError.invalidResponse }
+        try data.withUnsafeBytes { raw in
+            guard let input = raw.bindMemory(to: Bytef.self).baseAddress else { throw ExportError.invalidResponse }
+            stream.pointee.next_in = UnsafeMutablePointer(mutating: input)
+            stream.pointee.avail_in = uInt(raw.count)
+            defer { stream.pointee.next_in = nil; stream.pointee.next_out = nil }
+            try scratch.withUnsafeMutableBytes { destination in
+                repeat {
+                    stream.pointee.next_out = destination.bindMemory(to: Bytef.self).baseAddress
+                    stream.pointee.avail_out = uInt(destination.count)
+                    let code = inflate(stream, Z_NO_FLUSH)
+                    // Same decompressed tar limit as the import route.
+                    guard stream.pointee.total_out <= 8_724_152_320 else { throw ExportError.invalidResponse }
+                    if code == Z_STREAM_END {
+                        guard stream.pointee.avail_in == 0 else { throw ExportError.invalidResponse }
+                        complete = true
+                        break
+                    }
+                    if code == Z_BUF_ERROR && stream.pointee.avail_in == 0 { break }
+                    guard code == Z_OK else { throw ExportError.invalidResponse }
+                } while stream.pointee.avail_in > 0 || stream.pointee.avail_out == 0
+            }
+        }
+    }
+}
+
+// URLSession does not expose the prefix of a failed chunked download. Keep
+// world data in an anonymous private file owned by this one export. There is
+// no resumable file on disk after quitting and no second archive in memory.
+private final class WorldArchiveStream {
+    static let header = "X-BlockIsle-Backup-Resume"
+    private let file: UnsafeMutablePointer<FILE>
+    let gzip: ArchiveGzip
+    let fd: Int32
+    private(set) var count: Int64 = 0
+    private(set) var total: Int64?
+    private(set) var resumable = false
+    private let maximum: Int64
+    var attempts = 0
+
+    init(maximum: Int64) throws {
+        gzip = try ArchiveGzip()
+        guard let file = tmpfile() else { throw ExportError.diskError(errno) }
+        let fd = fileno(file)
+        var info = stat()
+        guard fd >= 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              fstat(fd, &info) == 0, info.st_nlink == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              (info.st_mode & 0o077) == 0 else {
+            fclose(file)
+            throw ExportError.destinationUnavailable
+        }
+        self.file = file
+        self.fd = fd
+        self.maximum = maximum
+    }
+
+    deinit { fclose(file) }
+
+    func accept(_ response: HTTPURLResponse, expected: String?) throws {
+        func field(_ key: String) -> String? { response.value(forHTTPHeaderField: key) }
+        let ack = field(Self.header)
+        guard field("Content-Range") == nil,
+              expected.map({ ack == $0 }) ?? (count == 0 && (ack == nil || ack == "v1")) else {
+            throw ExportError.invalidResponse
+        }
+        if ack != nil {
+            let cache = field("Cache-Control")?.lowercased().split(separator: ",")
+            guard cache?.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "no-store" }) == true else {
+                throw ExportError.invalidResponse
+            }
+        }
+        if let text = field("Content-Length") {
+            guard field("Transfer-Encoding") == nil, let length = Int64(text), text == String(length),
+                  length >= 0, length <= maximum - count, count + length >= 18,
+                  total == nil || total == count + length else { throw ExportError.invalidResponse }
+            total = count + length
+        } else if !["identity", "chunked"].contains(field("Transfer-Encoding")?.lowercased() ?? "") {
+            // Foundation may present a de-chunked response as Identity.
+            // It still owns HTTP framing and reports interrupted chunks.
+            throw ExportError.invalidResponse
+        }
+        resumable = ack != nil
+    }
+
+    func append(_ data: Data) throws {
+        guard data.count <= (total ?? maximum) - count else { throw ExportError.invalidResponse }
+        try gzip.consume(data)
+        try data.withUnsafeBytes { raw in
+            guard let start = raw.baseAddress else { return }
+            var cursor = 0
+            while cursor < raw.count {
+                let n = write(fd, start.advanced(by: cursor), raw.count - cursor)
+                if n == -1 && errno == EINTR { continue }
+                guard n > 0 else { throw ExportError.diskError(errno) }
+                cursor += n
+            }
+        }
+        count += Int64(data.count)
+    }
+
+    // Read exactly the committed compressed prefix on an interrupt. Do no
+    // extra disk reads on successful uninterrupted downloads. pread keeps
+    // the append position intact, including after a second interruption.
+    static func checkpoint(fd: Int32, count: Int64) throws -> String {
+        let size = 1024 * 1024
+        var block = [UInt8](repeating: 0, count: size)
+        var position: Int64 = 0
+        var result = SHA256()
+        while position < count {
+            try Task.checkCancellation()
+            let length = min(size, Int(count - position))
+            try block.withUnsafeMutableBytes { raw in
+                guard let start = raw.baseAddress else { throw ExportError.transferFailed }
+                var read = 0
+                while read < length {
+                    let n = pread(fd, start.advanced(by: read), length - read, position + Int64(read))
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { throw ExportError.transferFailed }
+                    read += n
+                }
+                var hash = SHA256()
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: start, count: length))
+                hash.finalize().withUnsafeBytes { result.update(bufferPointer: $0) }
+            }
+            position += Int64(length)
+        }
+        let hex = result.finalize().map { String(format: "%02x", $0) }.joined()
+        return "v1 \(count) " + hex
+    }
+}
+
 private struct ArchiveProgress: Equatable {
     enum Phase { case receiving, writing, publishing, cancelling, finished }
     var phase: Phase = .receiving
     var received: Int64 = 0
     var total: Int64?
     var written: Int64 = 0
+    var reconnecting: String?
+    var resumedFrom: Int64 = 0
 
     var canCancel: Bool { phase == .receiving || phase == .writing }
     var fraction: Double? {
-        guard canCancel, let total, total > 0 else { return nil }
+        guard canCancel, reconnecting == nil, let total, total > 0 else { return nil }
         return Double(phase == .writing ? written : received) / Double(total)
     }
     var detail: String {
         func size(_ bytes: Int64) -> String {
             bytes == 0 ? "0 字节" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         }
-        let amount = "已接收 " + size(received)
+        let amount = (resumedFrom > 0 && phase == .receiving ? "续传中，已接收 " : "已接收 ") + size(received)
         switch phase {
         case .receiving:
+            if let reconnecting { return reconnecting + "  ·  " + amount }
             if received == 0 { return "正在等待数据…" }
             if let total, let fraction { return "\(amount) / \(size(total))  ·  \(Int(fraction * 100))%" }
             return amount
@@ -297,24 +467,30 @@ private struct ArchiveProgress: Equatable {
     }
 }
 
-/// URLSession downloads to its own temporary file. Only complete, verified HTTP
-/// responses are copied to the selected directory, without buffering the archive.
-private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// Client packs use a system download task. The chunked world stream keeps
+/// a private prefix for in-flight recovery. Both publish through the same
+/// exclusive, cancellable destination after the response completes.
+private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let request: URLRequest
     private let archive: ArchiveExport
     private let destination: ExportDestination
     private let completion: @Sendable ([String: String]) -> Void
     private let guardLock = NSLock()
     private var reading = ArchiveProgress()
-    private var task: URLSessionDownloadTask?
+    private let mayResume: @MainActor @Sendable () -> Bool
+    private var task: URLSessionTask?
+    private var retry: Task<Void, Never>?
+    private var world: WorldArchiveStream?
     // Only the serial URLSession delegate queue touches these fields.
     private var checkedHeaders = false
     private var outcome: [String: String]?
 
     init(request: URLRequest, archive: ArchiveExport, destination: ExportDestination,
+         mayResume: @escaping @MainActor @Sendable () -> Bool = { false },
          completion: @escaping @Sendable ([String: String]) -> Void) {
         self.request = request
         self.archive = archive
+        self.mayResume = mayResume
         self.destination = destination
         self.completion = completion
     }
@@ -331,7 +507,7 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        let task = session.downloadTask(with: request)
+        let task: URLSessionTask = archive.isClient ? session.downloadTask(with: request) : session.dataTask(with: request)
         guardLock.withLock { self.task = task }
         task.resume()
     }
@@ -355,10 +531,11 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     }
 
     func cancel() {
-        let pending: URLSessionDownloadTask? = guardLock.withLock {
+        let pending: URLSessionTask? = guardLock.withLock {
             guard reading.canCancel else { return nil }
             // During local copying, the delegate owns the temporary file.
             // It checks cancellation between blocks and again before rename.
+            retry?.cancel()
             let pending = reading.phase == .receiving ? task : nil
             reading.phase = .cancelling
             return pending
@@ -445,11 +622,131 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         }
     }
 
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        do {
+            guard !archive.isClient, !checkedHeaders, !isCancelled(),
+                  let http = response as? HTTPURLResponse, http.url == request.url else {
+                throw ExportError.invalidResponse
+            }
+            _ = try archive.validate(http)
+            let stream = try world ?? WorldArchiveStream(maximum: archive.maxBytes)
+            let expected = dataTask.originalRequest?.value(forHTTPHeaderField: WorldArchiveStream.header)
+            guard (stream.count > 0) == (expected != nil) else { throw ExportError.invalidResponse }
+            try stream.accept(http, expected: expected)
+            world = stream
+            checkedHeaders = true
+            guardLock.withLock {
+                reading.total = stream.total
+                reading.reconnecting = nil
+                reading.resumedFrom = stream.count
+            }
+            completionHandler(.allow)
+        } catch {
+            failed(error)
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard outcome == nil, !isCancelled() else { return }
+        do {
+            guard checkedHeaders, let world else { throw ExportError.invalidResponse }
+            try world.append(data)
+            guardLock.withLock { reading.received = world.count }
+        } catch {
+            failed(error)
+            dataTask.cancel()
+        }
+    }
+
+    private func failed(_ error: Error) {
+        let reason = (error as? ExportError) ?? .transferFailed
+        outcome = ["state": "error", "reason": reason.rawValue]
+    }
+
+    // Only retry an interrupted body, never an HTTP refusal, failed header
+    // check, credential change or disk failure. At most one task owns the
+    // file descriptor. While waiting, the only owner is the checkpoint task.
+    private func scheduleRetry(_ session: URLSession, error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code,
+              [.networkConnectionLost, .timedOut, .notConnectedToInternet].contains(code),
+              checkedHeaders, let world, world.resumable, world.count > 0, world.attempts < 2 else { return false }
+        world.attempts += 1
+        let attempt = world.attempts, delay = attempt == 1 ? 1 : 3
+        let fd = world.fd, saved = world.count
+        return guardLock.withLock {
+            guard reading.phase == .receiving else { return false }
+            reading.reconnecting = "连接中断，\(delay) 秒后重连（\(attempt)/2）"
+            task = nil
+            retry = Task.detached(priority: .userInitiated) { [self] in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+                    guardLock.withLock { reading.reconnecting = "核对备份中（\(attempt)/2）" }
+                    let header = try WorldArchiveStream.checkpoint(fd: fd, count: saved)
+                    try Task.checkCancellation()
+                    guard await mayResume() else { throw ExportError.daemonUnavailable }
+                    session.delegateQueue.addOperation { [self] in
+                        resumeWorld(session, header: header)
+                    }
+                } catch {
+                    session.delegateQueue.addOperation { [self] in
+                        failed(error)
+                        finish(session)
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    private func resumeWorld(_ session: URLSession, header: String) {
+        var next = request
+        // Replaying a large compressed prefix can precede any response bytes.
+        next.timeoutInterval = 600
+        next.setValue(header, forHTTPHeaderField: WorldArchiveStream.header)
+        checkedHeaders = false
+        let started = guardLock.withLock {
+            retry = nil
+            guard reading.phase == .receiving else { return false }
+            let nextTask = session.dataTask(with: next)
+            task = nextTask
+            nextTask.resume()
+            return true
+        }
+        if !started { finish(session) }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if !archive.isClient, outcome == nil, !isCancelled() {
+            let earlyEOF = world?.gzip.complete == false && checkedHeaders
+            if let error = error ?? (earlyEOF ? URLError(.networkConnectionLost) : nil) {
+                if scheduleRetry(session, error: error) { return }
+                failed(error)
+            } else {
+                do {
+                    guard checkedHeaders, let world, world.gzip.complete else { throw ExportError.invalidResponse }
+                    try destination.save(source: world.fd, length: world.total ?? -1,
+                                         cancelled: isCancelled, writing: writing, commit: commit)
+                    outcome = ["state": "saved"]
+                    let reused = progress.resumedFrom
+                    if reused > 0 {
+                        outcome?["resumedBytes"] = String(reused)
+                        outcome?["savedBytes"] = String(world.count)
+                    }
+                } catch { failed(error) }
+            }
+        }
+        finish(session)
+    }
+
+    private func finish(_ session: URLSession) {
+        world = nil
         let result = guardLock.withLock {
             let cancelled = reading.phase == .cancelling
             reading.phase = .finished
             self.task = nil
+            self.retry = nil
             return cancelled ? ["state": "cancelled"] :
                 (outcome ?? ["state": "error", "reason": ExportError.transferFailed.rawValue])
         }
@@ -2024,7 +2321,14 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 if let tag = archive.etag { request.setValue(tag, forHTTPHeaderField: "If-Match") }
                 archive.reference?.apply(to: &request)
                 request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                let download = NativeArchiveDownload(request: request, archive: archive, destination: destination) { result in
+                let ownerPort = daemonPort
+                let originalToken = self.token
+                let download = NativeArchiveDownload(request: request, archive: archive, destination: destination,
+                    mayResume: { [weak self] in
+                        guard let self, lifetime.isCurrent, !self.quitting, !self.stopInProgress,
+                              self.token == originalToken, daemonPort == ownerPort else { return false }
+                        return self.recoveryOwnerMatches(identity, port: ownerPort)
+                    }) { result in
                     DispatchQueue.main.async {
                         self.finishArchiveSave(result, replyHandler)
                     }
