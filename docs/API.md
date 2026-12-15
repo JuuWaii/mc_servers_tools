@@ -570,6 +570,19 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
 | `/api/v1/instances/{id}/client-pack/kit` | 仅在 `meta.capabilities.clientPackKit=true` 时使用，无查询参数。返回最多 8 MiB 的 [玩家套件](CLIENT_PACK.md#一次发给玩家所需的文件)。沿用清单的 `If-Match`、`ETag`，套件字节以独立的 `X-BlockIsle-SHA256` 和长度核对。离线工具无法安全读取时返回 503。 |
 
+#### 识别未登记的模组
+
+仅当 `meta.localSession=true` 且 `meta.capabilities.clientPackDiscovery=true`，本机完整管理员可在用户主动操作后调用 `POST /api/v1/instances/{id}/client-pack/discover`。路径为小写 UUID，不带查询参数。使用 Bearer 令牌和 `application/json`，正文最多 512 字节。不能传入文件、摘要、URL 或额外字段。
+
+| 发送的 JSON | 返回的 `discovery` 对象 |
+| --- | --- |
+| `{"action":"preview"}` | `{"count":8,"snapshot":"…"}`。只读本机清单，统计缺少来源的模组。数量为 0 时直接结束。 |
+| `{"action":"lookup","snapshot":"…","consent":true}` | `{"count":8,"versions":["Ab12Cd34"],"unmatched":7}`。仅在用户看到本次范围并同意后调用。返回已匹配的公开版本编号，未匹配的文件保留计数。 |
+
+`snapshot` 为 64 位小写十六进制随机串，绑定当前后台、会话、实例与扫描结果。5 分钟内仅能使用一次。查询前后会复核身份和文件状态。每个后台每分钟最多接受 24 次扫描、4 次查询，与导出和分享共用并发限制。查询失败后需要重新扫描和确认。409 表示预览过期、记录不一致、当前忙碌或文件无法检查，429 表示限流，502 表示上游查询未成功。避免自动重试。
+
+查询按每批最多 40 个 SHA-512，向 [Modrinth](https://docs.modrinth.com/api/operations/versionsfromhashes/) 发送这些摘要与算法名。仅接受已公开且文件大小、SHA-512、SHA-1 和公开下载地址都能核对的唯一结果。候选编号仍须经用户填入，再走下方的 `reference` 接口。常规检查、导出、分享、领取均不会触发这次摘要查询。
+
 #### 用公开版本编号核对手工模组
 
 当 `meta.capabilities.clientPackReference=true`，管理端可在用户主动选择后调用以下三个 POST。三者都需要 read、operate 和该实例的访问权，读取请求后和返回前会复核同一会话。原 GET 和普通的 `pack-shares` 请求仍只使用已登记来源。用补充来源签发时，须显式提交同一组编号。

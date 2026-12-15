@@ -12,16 +12,30 @@
 
 ## 为手动放入的模组补充来源
 
-如果你直接把 JAR 复制到了服务器的 `mods` 文件夹，方屿可能不知道玩家应该下载哪一个版本。可以用以前发给朋友的包来查找。无需先删除或重装这些模组。
+把 JAR 直接放进服务器的 `mods` 文件夹后，方屿可能不知道该给玩家哪个版本。打开「概览 → 玩家客户端 → 手动放入过模组？补充来源」。如果之前的核对发现来源缺失，这一栏会自动展开。可以任选一种办法，也可以把结果合在一起。
 
-1. 在「概览 → 玩家客户端」点「手动放入过模组？补充来源」。发现来源缺失时，这一栏也会自动展开。
-2. 拖入方屿导出的旧 `.mrpack` 或玩家套件 ZIP。也可以粘贴 Modrinth **版本编号**，每行一个。支持含 8 位版本编号的模组版本页或官方 JAR 链接。不要填项目编号、发布版本名或带查询参数的链接。
-3. 展开编号列表，确认无误后点「核对补充来源」。方屿会向 Modrinth 查询公开资料，逐个比对服务器上的文件。旧包里多出的模组不会被添加。旧包漏掉的服务端专用模组也要补上版本编号，核验后再从玩家清单中排除。
-4. 核对匹配数量、玩家模组和排除原因。点「下载客户端包」或「导出玩家套件」保存文件。若换过模组，点「更换来源」调整编号再核对。
+### 没有旧包时，从本机识别
+
+1. 在本机用管理员会话点「在本机扫描」。方屿统计 Fabric、Forge 或 NeoForge 实例中缺少来源的启用模组。这一步只读本机文件。
+2. 核对数量。愿意向 Modrinth 查询时，点「发送 … 个摘要并查询」。每次预览只可用一次，5 分钟后失效。**摘要是文件指纹，Modrinth 可能据此识别已安装的模组。** 如果装有私人模组，建议选「暂不发送」，改用下面的旧包或版本编号。
+3. 展开「查看识别结果」，点「填入识别到的编号」。没有匹配的文件会单独计数。补齐后点「核对补充来源」。识别结果是候选编号，方屿还要检查游戏版本、加载器、许可和依赖。
+4. 如果扫描后更换了文件，重新扫描并确认。中止可以取消后续查询，已发送的摘要无法撤回。此功能不会运行、覆盖或重装模组。
+
+![本机扫描出 8 个模组，联网前可查看发送内容并选择暂不发送](images/discover-mods.png)
+
+查询只向 [Modrinth 的文件识别接口](https://docs.modrinth.com/api/operations/versionsfromhashes/)发送这次确认的 SHA-512 摘要和算法名。不会附上 JAR、文件名、目录、实例名或会话凭据。已登记的组件和原整合包内的文件沿用原有记录。远程会话没有此入口。
+
+### 已有旧包或公开版本编号
+
+拖入方屿以前导出的 `.mrpack` 或玩家套件 ZIP，也可以粘贴 Modrinth **版本编号**，每行一个。支持含 8 位版本编号的模组版本页或官方 JAR 链接。请勿填写项目编号、发布版本名或带查询参数的链接。方屿在当前页面读取旧包，粘贴的链接只用于提取编号。
 
 ![方屿从旧包读取了八个版本编号，等待用户核对](images/reference-versions.png)
 
-**哪些内容会发送？** 旧包在当前页面读取。提交的候选信息只有公开版本编号，最多 512 个。管理器用文件大小、SHA-1 和 SHA-512 与公开记录匹配，不上传文件、文件名、路径或校验值，也不会打开粘贴的链接。已登记组件和原整合包仍按原记录核验。
+### 核对后导出
+
+展开编号列表，确认无误后点「核对补充来源」。方屿按去重后的公开编号查询，最多 512 个。这一步不发送文件或校验值。管理器在本机逐个比对大小、SHA-1 和 SHA-512。旧包多出的模组会被忽略。即使是仅服务端使用的模组，也需要先核明来源才能从玩家包排除。
+
+核对匹配数量、玩家模组和排除原因，点「下载客户端包」或「导出玩家套件」。要更换模组，可以点「更换来源」调整编号再核对。
 
 **仍然无法导出？** 请确认版本与游戏、加载器对应，所有手动 JAR 都有唯一匹配，依赖齐全且允许分享。修改版、私有版和缺少公开资料的文件可能无法核对。未通过时不会生成不完整的包。网络中断后可在本页重试。
 
@@ -189,7 +203,7 @@
 | Forge、NeoForge | Minecraft 与 `forge` 或 `neoforge`。已安装受管核心须匹配项目支持的确切安装器与启动清单 |
 
 - 有活动安装收据时重新检查核心文件或启动清单的 SHA-256、大小和版本。没有收据且没有对应核心文件时，可按实例明确配置的版本生成方案，清单标注尚未核验安装；加载器缺失或只有 `latest` 时拒绝猜测。检查针对磁盘上的配置和文件，未证明正在运行的进程已加载这些内容。
-- 启用的模组必须能追溯到组件安装记录或原始整合包。先核对本地文件及其记录，再经项目现有的受限 HTTPS 适配器向 Modrinth 批量查询[公开版本](https://docs.modrinth.com/api/operations/getversions/)与[公开项目](https://docs.modrinth.com/api/operations/getprojects/)。只发送记录中的项目和版本 ID，不上传文件、未知 JAR 的摘要、实例标识或本机凭据。
+- 导出时，启用的模组必须能追溯到组件安装记录、原始整合包或经核对的补充来源。先核对本地文件及其记录，再经项目现有的受限 HTTPS 适配器向 Modrinth 批量查询[公开版本](https://docs.modrinth.com/api/operations/getversions/)与[公开项目](https://docs.modrinth.com/api/operations/getprojects/)。核对和导出只发送记录中的项目和版本 ID。只有单独确认「发送 … 个摘要并查询」才会向 Modrinth 发送待识别文件的摘要。
 - 精确匹配游戏、加载器、项目类型、发布状态、文件大小及两种摘要。仅采用公开版本记录中经校验的 `cdn.modrinth.com` 文件地址。排除服务端专用项，额外检查已安装 Fabric 模组的环境声明。双端兼容性不明、来源不可信、授权缺失或显式保留所有权利、依赖缺失、版本冲突、重复项目和文件变更均中止生成。必需项目依赖的可选项目会提升为必需。仅核对公开记录中的依赖关系，无法保证模组作者未声明的依赖、运行期行为或所有启动器的兼容性。
 - 原包把某个模组同时标为客户端和服务端必需时，只有在磁盘上已实际安装、原包和公开版本的文件大小及 SHA-1、SHA-512 一致、公开下载地址与发布文件匹配、授权和版本核验通过，且 Modrinth 项目明确声明客户端不支持、服务端必需时，才会纠正该标记并从玩家包排除。服务端文件和原包保持不变。单凭文件名、Fabric 通用环境标记或缺失的项目记录无法纠正标记。若玩家包里的其他模组依赖被排除项，仍会中止导出并提示相关项目。
 - 导入过 `.mrpack` 的模组服从校验过的原始缓存或导入收件箱读取清单，保留原包仅客户端和可选的模组。原包缺失时恢复原始下载缓存或将相同字节的原包按原名放回收件箱。手工 JAR 可按上文补充来源，或在组件页安装相符的公开版本。不要通过修改索引绕过检查。
@@ -202,6 +216,7 @@
 - `GET /api/v1/instances/{uuid}/client-pack` 返回 `ready`。不可用时包含 `code` 与可操作的 `message`。可用时返回 `dependencies`、`mods`、`downloadBytes`、`excluded`、`configuredOnly`、`imported` 和 `versionId`。`mods` 中的 `project`、`version`、`size`、`sha512` 和 `client` 用于本地比对。`excluded` 为数量，`exclusions` 逐项列出公开名称、版本 ID、原因（`modrinth`、`fabric` 或 `pack`）以及是否纠正了原包的客户端必需标记（`corrected`）。
 - `GET /api/v1/instances/{uuid}/client-pack/download` 重新核验文件和会话。预览后使用带双引号的 `If-Match` 绑定 64 位小写十六进制 `versionId`。方案变更或无法验证时返回 409。成功返回 `application/zip`、`Content-Length`、`Content-Disposition`、`Cache-Control: no-store`、带双引号的 `ETag` 及 `x-blockisle-sha256`。ETag 表示清单方案，后者校验整个 ZIP 文件。为兼容旧版客户端，直接请求下载接口时响应头中的文件名仍含实例 UUID。界面校验响应头后另拟分享文件名。
 - 用已核对的编号生成一次性领取码时，请检查 `clientPackReferenceShare` 并使用 `pack-shares/reference`，不得自动改用普通签发接口。
+- [可选的本机识别](API.md#识别未登记的模组)需要完整本机管理员权限。扫描和查询分开确认。
 - [补充来源的三个 POST](API.md#用公开版本编号核对手工模组)可在实例的 `client-pack/reference` 下预览及下载。下载前必须重新检查来源与 `If-Match`。
 - WebKit 消息 `saveClientPack` 和 `saveClientKit` 通常传 `instanceId` 和可选的 `versionId`。补充来源时必须传 `versionId`，另用 `referenceVersions` 传逗号分隔的版本编号，原生端校验后构造请求。客户端处理 `saved`、`cancelled` 或 `error`，出现 `CLIENT_PACK_CHANGED` 时要求重新检查。原生取消或失败后不会触发第二次浏览器下载。
 - 前端入口为 `<ClientPack instance={instance} />`。使用 `ApiClient.getInstance` 返回的原始实例详情对象，保留其与当前会话请求的关联。组件不会自动联网扫描。
@@ -209,7 +224,7 @@
 在仓库根目录运行以下离线回归。
 
 ```sh
-node --test backend/tests/client-pack.test.js backend/tests/api.test.js backend/tests/import.test.js
+node --test backend/tests/client-pack.test.js backend/tests/client-pack-discovery.test.js backend/tests/api.test.js backend/tests/import.test.js
 npm --prefix frontend run typecheck
 npm --prefix frontend test -- src/features/client-pack src/api/client.test.ts
 ```
