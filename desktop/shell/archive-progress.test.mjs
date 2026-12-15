@@ -89,6 +89,40 @@ private enum Check {
             precondition(stream.total == Int64(input.count) && stream.gzip.complete)
             return
         }
+        if mode == "meter" {
+            let mib: Int64 = 1_048_576
+            var meter = ArchiveRate()
+            var p = ArchiveProgress(received: 48 * mib)
+            precondition(meter.sample(p, now: 0) == nil)
+            p.received += mib
+            precondition(meter.sample(p, now: 0.5) == nil)
+            let perSecond = ByteCountFormatter.string(fromByteCount: mib, countStyle: .file) + "/s"
+            p.rateLabel = meter.sample(p, now: 1)
+            precondition(p.rateLabel == perSecond && p.detail.contains(perSecond) && !p.detail.contains("约剩"))
+            p.total = 60 * mib
+            p.received += mib
+            precondition(meter.sample(p, now: 2) == perSecond + "  ·  约剩 10 秒")
+            precondition(meter.sample(p, now: 7) == "等待新数据…")
+            p.received += mib
+            precondition(meter.sample(p, now: 7.5)?.contains("/s") == true)
+            precondition(meter.sample(p, now: 15) == nil)
+            p.reconnecting = "核对备份中"
+            precondition(meter.sample(p, now: 16) == nil)
+            p.reconnecting = nil
+            p.resumedFrom = p.received
+            precondition(meter.sample(p, now: 18) == nil)
+            p.received += mib
+            precondition(meter.sample(p, now: 19) == nil)
+            p.received += mib
+            precondition(meter.sample(p, now: 20) == perSecond)
+            p.resumedFrom = p.received - 1
+            precondition(meter.sample(p, now: 21) == nil)
+            for phase in [ArchiveProgress.Phase.pausing, .paused, .writing, .publishing, .cancelling, .finished] {
+                p.phase = phase
+                precondition(meter.sample(p, now: 22) == nil)
+            }
+            return
+        }
         if mode == "accessory" {
             NSApplication.shared.setActivationPolicy(.prohibited)
             let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 460),
@@ -406,7 +440,7 @@ test('native archive progress and exclusive publication', { skip: process.platfo
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   const origin = 'http://127.0.0.1:' + server.address().port;
-  for (const mode of ['accessory', 'empty-suffix', 'quick', 'known', 'chunked', 'cancel', 'close', 'copy', 'before', 'after',
+  for (const mode of ['accessory', 'meter', 'empty-suffix', 'quick', 'known', 'chunked', 'cancel', 'close', 'copy', 'before', 'after',
     'collision', 'kit', 'large', 'corrupt', 'changed', 'redirect']) {
     await t.test(mode, async () => {
       const child = spawn(binary, [dir, mode, origin], { timeout: 12_000, cwd: dir,

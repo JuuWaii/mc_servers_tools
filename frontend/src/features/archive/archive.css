@@ -390,6 +390,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+.archive-export__rate {
+  font-variant-numeric: tabular-nums;
+  font-size: inherit;
+}
+
 .archive-export progress {
   width: min(8rem, 100%);
   height: .5rem;

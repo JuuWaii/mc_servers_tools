@@ -262,12 +262,15 @@ function AppShell({
   }, [instancesState.error, onAuthExpired]);
 
   const notify = useCallback((message: string, tone: Tone = "info") => {
-    setToast({ message, tone });
+    const notice = { message, tone };
+    setToast(notice);
+    // Allow a new export to dismiss only its own previous result.
+    return () => setToast(current => current === notice ? null : current);
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 4000);
+    const timer = setTimeout(() => setToast(current => current === toast ? null : current), 4000);
     return () => clearTimeout(timer);
   }, [toast]);
 

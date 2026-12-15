@@ -450,6 +450,7 @@ private struct ArchiveProgress: Equatable {
     var resumedFrom: Int64 = 0
 
     var resumable = false
+    var rateLabel: String?
     var canCancel: Bool { phase == .receiving || phase == .pausing || phase == .paused || phase == .writing }
     var canPause: Bool {
         phase == .receiving && resumable && reconnecting == nil && received > resumedFrom &&
@@ -468,8 +469,9 @@ private struct ArchiveProgress: Equatable {
         case .receiving:
             if let reconnecting { return reconnecting + "  ·  " + amount }
             if received == 0 { return "正在等待数据…" }
-            if let total, let fraction { return "\(amount) / \(size(total))  ·  \(Int(fraction * 100))%" }
-            return amount
+            let pace = rateLabel.map { "  ·  " + $0 } ?? ""
+            if let total, let fraction { return "\(amount) / \(size(total))  ·  \(Int(fraction * 100))%" + pace }
+            return amount + pace
         case .pausing: return "正在暂停…  ·  " + amount
         case .paused: return "已暂停  ·  " + amount
         case .writing: return "正在校验并写入  ·  \(amount)  ·  已写入 \(size(written))"
@@ -477,6 +479,51 @@ private struct ArchiveProgress: Equatable {
         case .cancelling: return "正在取消保存…"
         case .finished: return ""
         }
+    }
+}
+
+// Limit the window to five seconds of samples from the current response.
+// Use the observer's monotonic clock rather than timing delegate callbacks.
+// A restored prefix, a paused minute, and local disk copying never count.
+private struct ArchiveRate {
+    private var samples: [(at: TimeInterval, bytes: Int64)] = []
+    private var resumedFrom: Int64 = 0
+    private var changed: TimeInterval = 0
+
+    mutating func sample(_ progress: ArchiveProgress, now: TimeInterval) -> String? {
+        let count = progress.received
+        guard progress.phase == .receiving, progress.reconnecting == nil,
+              count > progress.resumedFrom, progress.total.map({ count < $0 }) ?? true else {
+            samples.removeAll(keepingCapacity: true)
+            return nil
+        }
+        guard resumedFrom == progress.resumedFrom, let last = samples.last,
+              count >= last.bytes, now >= last.at, now - last.at <= 5 else {
+            resumedFrom = progress.resumedFrom
+            samples = [(now, count)]
+            changed = now
+            return nil
+        }
+        if count != last.bytes { changed = now }
+        samples.append((now, count))
+        while samples.count > 1 && now - samples[1].at >= 5 { samples.removeFirst() }
+        if now - changed >= 5 { return "等待新数据…" }
+        guard let first = samples.first, now - first.at >= 1, count > first.bytes else { return nil }
+        let elapsed = now - first.at
+        let speed = Double(count - first.bytes) / elapsed
+        let label = ByteCountFormatter.string(fromByteCount: max(1, Int64(speed.rounded())), countStyle: .file) + "/s"
+        guard elapsed >= 2, let total = progress.total else { return label }
+        let seconds = Int(ceil(Double(total - count) / speed))
+        let remaining: String
+        switch seconds {
+        case ..<60: remaining = "\(seconds) 秒"
+        case ..<3600: remaining = "\((seconds + 59) / 60) 分钟"
+        case ..<86400:
+            let minutes = (seconds + 59) / 60
+            remaining = "\(minutes / 60) 小时" + (minutes % 60 == 0 ? "" : " \(minutes % 60) 分")
+        default: remaining = "一天以上"
+        }
+        return label + "  ·  约剩 " + remaining
     }
 }
 
@@ -534,9 +581,11 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     func observeProgress(_ show: (ArchiveProgress) -> Void) async {
         try? await Task.sleep(nanoseconds: 600_000_000)
         var previous: ArchiveProgress?
+        var meter = ArchiveRate()
         while !Task.isCancelled {
-            let value = progress
+            var value = progress
             guard value.phase != .finished else { return }
+            value.rateLabel = meter.sample(value, now: ProcessInfo.processInfo.systemUptime)
             if value != previous {
                 show(value)
                 previous = value
@@ -901,6 +950,7 @@ private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController 
     func render(_ progress: ArchiveProgress) {
         guard progress.phase != .finished else { return }
         label.stringValue = name + "  ·  " + progress.detail
+        label.toolTip = label.stringValue
         cancelButton.isEnabled = progress.canCancel
         let paused = progress.phase == .paused
         let pausing = progress.phase == .pausing

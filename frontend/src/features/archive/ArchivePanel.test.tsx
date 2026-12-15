@@ -175,6 +175,30 @@ describe("ArchivePanel native backup save", () => {
     });
   }
 
+  it("dismisses only the earlier export notice before starting the next save", async () => {
+    const first = vi.fn(), second = vi.fn();
+    const onNotify = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const postMessage = vi.fn()
+      .mockResolvedValueOnce({ state: "saved" })
+      .mockResolvedValueOnce({ state: "cancelled" })
+      .mockResolvedValueOnce({ state: "error", reason: "BACKUP_DESTINATION_EXISTS" });
+    vi.stubGlobal("webkit", { messageHandlers: { saveBackupArchive: { postMessage } } });
+    render(<ArchivePanel api={makeApi()} meta={meta} instance={instance} onNotify={onNotify} />);
+    const save = async () => fireEvent.click((await screen.findAllByRole("button", { name: "下载备份" }))[0]!);
+    await save();
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("备份已保存"));
+    expect(first).not.toHaveBeenCalled();
+    await save();
+    expect(first).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("已取消保存备份"));
+    expect(second).not.toHaveBeenCalled();
+    await save();
+    expect(await screen.findByText(/该位置已有同名文件/)).toBeVisible();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(onNotify).toHaveBeenCalledTimes(2);
+  });
+
   it("surfaces an existing-file error without retrying in the WebView", async () => {
     const postMessage = vi.fn().mockResolvedValue({ state: "error", reason: "BACKUP_DESTINATION_EXISTS" });
     const api = Object.assign(makeApi(), { openBackupArchive: vi.fn() });

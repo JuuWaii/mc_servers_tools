@@ -11,6 +11,7 @@ import { SchedulesPanel } from "../schedules/SchedulesPanel";
 import { ScheduledCleanupDialog } from "./ScheduledCleanupDialog";
 import { RestoreBackupDialog } from "./RestoreBackupDialog";
 import { useBackupHistory } from "./useBackupHistory";
+import { BackupRate } from "./BackupRate";
 
 const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const VERIFY_SAMPLE_LIMIT = 20;
@@ -188,7 +189,7 @@ type ArchiveProps = {
   api: ApiClient;
   meta: Meta | null;
   instance: InstanceDetail;
-  onNotify: (message: string) => void;
+  onNotify: (message: string) => void | (() => void);
 };
 
 export function ArchivePanel(props: ArchiveProps) {
@@ -268,6 +269,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   const [verifyMode, setVerifyMode] = useState<VerifyMode>("sample");
   const [verifyStates, setVerifyStates] = useState<Record<string, VerifyRowState>>({});
   const active = useRef(false);
+  const dismissPreviousExport = useRef<(() => void) | null>(null);
   const verifyTokens = useRef(new Map<string, number>());
   const verifyTokenSeq = useRef(0);
 
@@ -278,7 +280,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
       if (!exporting.current?.finishing) exporting.current?.controller.abort();
     };
   }, []);
-  const notify = (message: string) => { if (active.current) onNotify(message); };
+  const notify = (message: string) => active.current ? onNotify(message) : undefined;
   const verifyKey = (backupId: string) => `${instance.id}:${backupId}`;
 
   function refreshBackups() {
@@ -401,6 +403,8 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     await runAction(async () => {
       const operation = { controller: new AbortController(), finishing: false };
       exporting.current = operation;
+      dismissPreviousExport.current?.();
+      dismissPreviousExport.current = null;
       setSavingBackup(backup.id);
       setDownloadError(null);
       setDownloadProgress(null);
@@ -416,7 +420,8 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
           },
         });
         const message = result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载";
-        notify(result !== "cancelled" && resumed ? `${message}，续传复用了 ${formatBytes(resumed)}` : message);
+        const dismiss = notify(result !== "cancelled" && resumed ? `${message}，续传复用了 ${formatBytes(resumed)}` : message);
+        if (typeof dismiss === "function") dismissPreviousExport.current = dismiss;
       } catch (failure) {
         if (active.current) setDownloadError({ id: backup.id, error: failure });
       } finally {
@@ -623,6 +628,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                 {transfer ? <div className="archive-export" role="status" aria-label="备份下载进度">
                   <span>{transferLabel(transfer)}</span>
                   {transfer.received > 0 ? <strong>{formatBytes(transfer.received)}{transfer.total != null ? " / " + formatBytes(transfer.total) : ""}</strong> : null}
+                  <BackupRate progress={transfer} />
                   {transfer.total != null ? <progress max={transfer.total} value={transfer.received} aria-label="接收归档" /> : null}
                   {transfer.control?.state === "paused" && !transfer.cancelling &&
                     <small>离开此页、刷新或取消下载会清除进度。原备份会保留。</small>}
