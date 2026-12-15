@@ -41,7 +41,7 @@ test('native installer transfer, cancellation, quarantine and exclusive publicat
   }
   t.diagnostic('Verified ' + modes.length + ' independent SIGKILL/relaunch scenarios');
   // Use real backoff delays. Keep each suite within the original per-process timeout.
-  for (const stage of ['ranges', 'reconnect', 'reconnect-boundaries']) {
+  for (const stage of ['ranges', 'reconnect', 'reconnect-boundaries', 'parallel', 'parallel-policy', 'parallel-recovery']) {
     await exec(bin, [stage], { cwd: dir, env, timeout: 15_000 });
     t.diagnostic('Verified ' + stage);
   }

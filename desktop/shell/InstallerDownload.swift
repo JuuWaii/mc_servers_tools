@@ -38,9 +38,10 @@ enum InstallerDownload {
         }
     }
 
-    static func receive(_ release: MacRelease, to destination: URL, progress: @escaping Progress,
+    static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
-        try await receive(release, to: destination, configuration: .ephemeral, progress: progress, reconnect: reconnect)
+        try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel,
+                          progress: progress, reconnect: reconnect)
     }
 
     static func discard(_ release: MacRelease, at destination: URL) async throws {
@@ -54,7 +55,8 @@ enum InstallerDownload {
 
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
-                        progress: @escaping Progress, reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
+                        parallel: Bool = false, progress: @escaping Progress,
+                        reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try Task.checkCancellation()
         let folder = try InstallerFolder(release, destination)
         try folder.requireVacant()
@@ -67,21 +69,27 @@ enum InstallerDownload {
             if !part.complete {
                 var url = release.downloadURL
                 var fresh = false
+                var allowParallel = parallel
                 let delays = [1, 3]
                 var retries = 0
                 while true {
                     try Task.checkCancellation()
                     try part.validateRequest()
-                    let transfer = InstallerRequest(part: part, url: url, fresh: fresh, progress: progress)
+                    let transfer = InstallerRequest(part: part, url: url, fresh: fresh,
+                                                    parallel: allowParallel, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
-                    case .restart: fresh = true; continue
+                    case .restart: fresh = true; allowParallel = false; continue
                     case .interrupted:
                         guard retries < delays.count else { throw Failure.network }
                         let saved = try part.checkpointForReconnect()
                         try Task.checkCancellation()
                         let delay = delays[retries]
                         retries += 1
+                        // Once an asset request drops, do not spend another
+                        // retry on a stalled look-ahead lane. Keep If-Range
+                        // for the contiguous prefix, but ask for one suffix.
+                        if url != release.downloadURL { allowParallel = false }
                         // Signed asset URLs expire. Re-enter via the exact release
                         // endpoint, with the same locked file and operation budget.
                         url = release.downloadURL
@@ -495,26 +503,43 @@ private final class InstallerPartial {
     }
 }
 
-// One request, one serial URLSession delegate queue. The delegate owns the
-// file until didCompleteWithError; cancellation waits for all writes to drain.
+// One serial URLSession delegate queue per origin. Only the first lane may
+// write. A completed second lane keeps its slot until the gap closes, bounding
+// the out-of-order buffer to one segment even if the first request stalls.
 private final class InstallerRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     enum Result { case redirect(URL), restart, interrupted, finished }
 
+    private final class Lane {
+        let task: URLSessionDataTask
+        var range: Range<Int64>?
+        var received: Int64 = 0
+        var buffered = Data()
+        var accepted = false
+        var done = false
+
+        init(_ task: URLSessionDataTask, range: Range<Int64>?) {
+            self.task = task
+            self.range = range
+        }
+    }
+
+    private static let segment: Int64 = 4 * 1024 * 1024
     private let part: InstallerPartial
     private let url: URL
     private let origin: String
-    private let validator: String?
+    private var validator: String?
+    private var splitTotal: Int64?
     private let progress: InstallerDownload.Progress
     private let lock = NSLock()
     private var cancelled = false
-    private var task: URLSessionDataTask?
+    private var lanes: [Lane] = []
     private var continuation: CheckedContinuation<Result, Error>?
-    private var decision: Result?
-    private var failure: Failure?
+    private var outcome: Swift.Result<Result, Failure>?
     private var lastProgress: TimeInterval = 0
-    private var bodyStart: Int64 = 0
+    private var bodyStart: Int64?
 
-    init(part: InstallerPartial, url: URL, fresh: Bool, progress: @escaping InstallerDownload.Progress) {
+    init(part: InstallerPartial, url: URL, fresh: Bool, parallel: Bool,
+         progress: @escaping InstallerDownload.Progress) {
         self.part = part
         self.url = url
         // Release asset signatures expire. Only the fixed object identity
@@ -523,6 +548,13 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         self.origin = origin
         self.validator = fresh ? nil : part.validator(for: origin)
         self.progress = progress
+        // Resolve the signed asset through the normal release GET. Never
+        // probe an unknown size or try to splice a prefix of another object.
+        let release = part.folder.release
+        if parallel, !fresh, url != release.downloadURL, let size = release.size,
+           size - part.count >= 2 * Self.segment, part.empty || validator != nil {
+            splitTotal = size
+        }
     }
 
     func run(protocols: [AnyClass]?) async throws -> Result {
@@ -537,30 +569,54 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         config.timeoutIntervalForResource = 6 * 3600
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.httpShouldHandleCookies = false
-        request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if let validator {
-            request.setValue("bytes=\(part.count)-", forHTTPHeaderField: "Range")
-            request.setValue(validator, forHTTPHeaderField: "If-Range")
-        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
                 lock.lock()
                 defer { lock.unlock() }
                 guard !cancelled else { reply.resume(throwing: CancellationError()); return }
                 continuation = reply
-                task = session.dataTask(with: request)
-                task?.resume()
+                start(session, at: part.count)
             }
         } onCancel: {
-            self.lock.lock()
-            self.cancelled = true
-            let running = self.task
-            self.lock.unlock()
-            running?.cancel()
+            self.lock.withLock { self.cancelled = true }
+            // Task creation, buffering and completion all live on the same
+            // serial delegate queue after the initial request above.
+            session.delegateQueue.addOperation { self.cancelPending() }
         }
+    }
+
+    private func start(_ session: URLSession, at offset: Int64) {
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let range = splitTotal.map { offset..<min($0, offset + Self.segment) }
+        if let range {
+            request.setValue("bytes=\(offset)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        } else if validator != nil {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        }
+        if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
+        let lane = Lane(session.dataTask(with: request), range: range)
+        lanes.append(lane)
+        lane.task.resume()
+    }
+
+    private func fill(_ session: URLSession) throws {
+        guard let total = splitTotal, validator != nil else { return }
+        while lanes.count < 2 {
+            let offset = lanes.last?.range?.upperBound ?? part.count
+            guard offset < total else { return }
+            try part.validateRequest()
+            lock.lock()
+            defer { lock.unlock() }
+            guard !cancelled else { return }
+            start(session, at: offset)
+        }
+    }
+
+    private func cancelPending() {
+        for lane in lanes where !lane.done { lane.task.cancel() }
     }
 
     private var stopped: Bool {
@@ -581,21 +637,29 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
                           ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
     }
 
-    private func accept(_ response: URLResponse) throws -> Result {
+    private static func refusal(_ response: URLResponse?) -> Failure? {
+        guard let http = response as? HTTPURLResponse else { return nil }
+        switch http.statusCode {
+        case 403, 429: return .limited
+        case 404: return .unavailable
+        case 500...599: return .network
+        default: return nil
+        }
+    }
+
+    private func accept(_ response: URLResponse, lane: Lane) throws -> Result? {
         guard let http = response as? HTTPURLResponse, http.url?.absoluteString == url.absoluteString else {
             throw Failure.invalid
         }
         func header(_ field: String) -> String? { http.value(forHTTPHeaderField: field) }
+        if let failure = Self.refusal(http) { throw failure }
         switch http.statusCode {
         case 302, 307:
             guard url == part.folder.release.downloadURL, let location = header("Location"),
                   let asset = try? MacRelease.storageLocation(location),
                   asset.absoluteString == location else { throw Failure.invalid }
             return .redirect(asset)
-        case 403, 429: throw Failure.limited
-        case 404: throw Failure.unavailable
-        case 500...599: throw Failure.network
-        case 416 where validator != nil: return .restart
+        case 416 where bodyStart == nil && (validator != nil || lane.range != nil): return .restart
         case 200, 206: break
         default: throw Failure.invalid
         }
@@ -605,43 +669,99 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
               let length = Int64(field), length > 0, String(length) == field else { throw Failure.invalid }
         let tag = header("ETag")
         if http.statusCode == 206 {
-            guard let validator, length == part.total - part.count,
-                  header("Content-Range") == "bytes \(part.count)-\(part.total - 1)/\(part.total)" else {
-                throw Failure.invalid
+            if let range = lane.range, let total = splitTotal {
+                guard length == range.upperBound - range.lowerBound,
+                      header("Content-Range") == "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(total)" else {
+                    throw Failure.invalid
+                }
+                // The first bounded GET on an empty file establishes identity.
+                // After that even a 200 or a missing ETag must fail closed.
+                guard let strong = InstallerPartial.strong(tag) else {
+                    if bodyStart == nil { return .restart }
+                    throw Failure.invalid
+                }
+                guard validator == nil || validator == strong else { throw Failure.invalid }
+                if bodyStart != nil { return nil }
+                validator = strong
+                try part.begin(total: total, origin: origin, tag: strong, fresh: false)
+            } else {
+                guard let validator, length == part.total - part.count,
+                      header("Content-Range") == "bytes \(part.count)-\(part.total - 1)/\(part.total)" else {
+                    throw Failure.invalid
+                }
+                if validator != tag { return .restart }
+                try part.begin(total: part.total, origin: origin, tag: tag, fresh: false)
             }
-            if validator != tag { return .restart }
-            try part.begin(total: part.total, origin: origin, tag: tag, fresh: false)
         } else {
-            guard header("Content-Range") == nil, sizeLimit.contains(length),
+            guard bodyStart == nil, header("Content-Range") == nil, sizeLimit.contains(length),
                   part.folder.release.size.map({ $0 == length }) ?? true else { throw Failure.invalid }
+            // Range ignored on the initial request: stream this same body.
+            splitTotal = nil
+            lane.range = nil
             try part.begin(total: length, origin: origin, tag: tag, fresh: true)
         }
         bodyStart = part.count
         progress(part.count, part.total)
-        return .finished
+        return nil
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard !stopped, decision == nil, failure == nil else { completionHandler(.cancel); return }
-        do { decision = try accept(response) }
-        catch { failure = error as? Failure ?? .invalid }
-        if case .finished = decision { completionHandler(.allow) }
-        else { completionHandler(.cancel) }
+        // An explicit refusal from a sibling outranks a transport error,
+        // even if its headers were queued while cancellation was in flight.
+        if case .success(.interrupted) = outcome, let failure = Self.refusal(response) {
+            outcome = .failure(failure)
+        }
+        guard !stopped, outcome == nil,
+              let lane = lanes.first(where: { $0.task === dataTask && !$0.done }) else {
+            completionHandler(.cancel)
+            return
+        }
+        do {
+            guard !lane.accepted else { throw Failure.invalid }
+            if let result = try accept(response, lane: lane) {
+                outcome = .success(result)
+            } else {
+                lane.accepted = true
+                try fill(session)
+            }
+        } catch { outcome = .failure(error as? Failure ?? .invalid) }
+        if outcome == nil && !stopped { completionHandler(.allow) }
+        else {
+            completionHandler(.cancel)
+            cancelPending()
+        }
+    }
+
+    private func append(_ data: Data) throws {
+        try part.append(data)
+        let now = ProcessInfo.processInfo.systemUptime
+        if !stopped && (part.complete || now - lastProgress >= 0.1) {
+            lastProgress = now
+            progress(part.count, part.total)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard case .finished = decision, failure == nil, !stopped else { return }
+        guard !stopped, outcome == nil else { return }
         do {
-            try part.append(data)
-            let now = ProcessInfo.processInfo.systemUptime
-            if part.complete || now - lastProgress >= 0.1 {
-                lastProgress = now
-                progress(part.count, part.total)
+            guard let lane = lanes.first(where: { $0.task === dataTask && $0.accepted && !$0.done }) else {
+                throw Failure.invalid
             }
+            if let range = lane.range {
+                let offset = range.lowerBound + lane.received
+                guard data.count <= range.upperBound - offset else { throw Failure.invalid }
+                lane.received += Int64(data.count)
+                if lane !== lanes.first {
+                    lane.buffered.append(data)
+                    return
+                }
+                guard offset == part.count else { throw Failure.invalid }
+            }
+            try append(data)
         } catch {
-            failure = error as? Failure ?? .destination
-            dataTask.cancel()
+            outcome = .failure(error as? Failure ?? .destination)
+            cancelPending()
         }
     }
 
@@ -656,26 +776,61 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         }
     }
 
+    private func advance(_ session: URLSession, lane: Lane, error: Error?) throws {
+        if let error {
+            guard !part.complete, Self.transient(error) else { throw Failure.network }
+            outcome = .success(.interrupted)
+            return
+        }
+        guard lane.accepted, let bodyStart else { throw Failure.network }
+        // Only a real short body qualifies for reconnect on clean EOF.
+        if let range = lane.range {
+            if lane.received != range.upperBound - range.lowerBound {
+                guard lane.received > 0 else { throw Failure.network }
+                outcome = .success(.interrupted)
+                return
+            }
+        } else if !part.complete {
+            guard part.count > bodyStart else { throw Failure.network }
+            outcome = .success(.interrupted)
+            return
+        }
+
+        // Promote buffered bytes only after the preceding response completed
+        // successfully. The next callback can then stream straight to disk.
+        while let first = lanes.first, !stopped {
+            if !first.buffered.isEmpty {
+                guard first.range?.lowerBound == part.count else { throw Failure.invalid }
+                try part.validateRequest()
+                try append(first.buffered)
+                first.buffered = Data()
+            }
+            guard first.done else { break }
+            lanes.removeFirst()
+        }
+        try fill(session)
+        if lanes.isEmpty && part.complete { outcome = .success(.finished) }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let reply = continuation
+        guard let lane = lanes.first(where: { $0.task === task && !$0.done }) else { return }
+        lane.done = true
+        if outcome == nil && !stopped {
+            do { try advance(session, lane: lane, error: error) }
+            catch { outcome = .failure(error as? Failure ?? .network) }
+        }
+        // Do not give the file back to the caller (or a reconnect) until
+        // every task has drained, including a slower or cancelled sibling.
+        if outcome != nil || stopped { cancelPending() }
+        guard lanes.allSatisfy(\.done), let reply = continuation else { return }
         continuation = nil
-        self.task = nil
-        let aborted = cancelled
-        lock.unlock()
-        if aborted { reply?.resume(throwing: CancellationError()) }
-        else if let failure { reply?.resume(throwing: failure) }
-        else if case .redirect(let next) = decision { reply?.resume(returning: .redirect(next)) }
-        else if case .restart = decision { reply?.resume(returning: .restart) }
-        else if let error {
-            if !part.complete && Self.transient(error) { reply?.resume(returning: .interrupted) }
-            else { reply?.resume(throwing: Failure.network) }
-        } else if case .finished = decision, part.complete {
-            reply?.resume(returning: .finished)
-        } else if case .finished = decision, part.count > bodyStart {
-            // A valid, length-delimited 200/206 can hit EOF without an
-            // NSError. Only a real, short prefix qualifies for reconnect.
-            reply?.resume(returning: .interrupted)
-        } else { reply?.resume(throwing: Failure.network) }
+        if case .success(.interrupted) = outcome,
+           let failure = lanes.lazy.compactMap({ Self.refusal($0.task.response) }).first {
+            outcome = .failure(failure)
+        }
+        lanes.removeAll()
+        if stopped { reply.resume(throwing: CancellationError()) }
+        else if let outcome { reply.resume(with: outcome) }
+        else { reply.resume(throwing: Failure.network) }
     }
 }

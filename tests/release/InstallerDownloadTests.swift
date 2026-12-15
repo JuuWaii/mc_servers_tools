@@ -19,11 +19,19 @@ private func release(chip: MacChip = .native, size: Int64? = Int64(bytes.count),
                       downloadURL: URL(string: MacRelease.project + "/releases/download/v0.27.0/" + name + suffix)!)
 }
 
-private final class MockGitHub: URLProtocol {
-    static var steps: [(MockGitHub) -> Void] = []
+private final class MockGitHub: URLProtocol, @unchecked Sendable {
+    // URLProtocol can start two asset tasks on different threads.
+    private final class Script: @unchecked Sendable {
+        let lock = NSLock()
+        var steps: [(MockGitHub) -> Void] = []
+    }
+    private static let queue = Script()
+    static var idle: Bool { queue.lock.withLock { queue.steps.isEmpty } }
     static func script(_ steps: [(MockGitHub) -> Void]) {
-        precondition(self.steps.isEmpty, "missed expected request")
-        self.steps = steps
+        queue.lock.withLock {
+            precondition(queue.steps.isEmpty, "missed expected request")
+            queue.steps = steps
+        }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -34,10 +42,16 @@ private final class MockGitHub: URLProtocol {
         for key in ["Authorization", "Cookie", "Referer", "Proxy-Authorization"] {
             precondition(request.value(forHTTPHeaderField: key) == nil)
         }
-        precondition(!Self.steps.isEmpty, "unexpected request")
-        Self.steps.removeFirst()(self)
+        let step = Self.queue.lock.withLock {
+            precondition(!Self.queue.steps.isEmpty, "unexpected request")
+            return Self.queue.steps.removeFirst()
+        }
+        step(self)
     }
-    override func stopLoading() {}
+    private let stateLock = NSLock()
+    private var stopped = false
+    var cancelled: Bool { stateLock.withLock { stopped } }
+    override func stopLoading() { stateLock.withLock { stopped = true } }
 
     func fail(_ code: URLError.Code) {
         client!.urlProtocol(self, didFailWithError: URLError(code))
@@ -78,9 +92,11 @@ private func redirect(_ url: String = asset, status: Int = 302) -> (MockGitHub) 
 private final class Progress: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [Int64] = []
+    private let expected: Int
+    init(_ expected: Int = bytes.count) { self.expected = expected }
     var values: [Int64] { lock.lock(); defer { lock.unlock() }; return events }
     func add(_ n: Int64, _ total: Int64) {
-        precondition(total == bytes.count && (0...total).contains(n))
+        precondition(total == expected && (0...total).contains(n))
         lock.lock()
         events.append(n)
         lock.unlock()
@@ -88,17 +104,18 @@ private final class Progress: @unchecked Sendable {
 }
 
 private func download(_ file: URL, release: MacRelease = source, log: Progress = Progress(),
+                      parallel: Bool = false,
                       reconnect: @escaping InstallerDownload.Reconnect = { _, _, _ in
                           fatalError("unexpected reconnect")
                       }) async throws {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [MockGitHub.self]
     config.httpAdditionalHeaders = ["Authorization": "must-not-be-used", "Cookie": "a=b"]
-    try await InstallerDownload.receive(release, to: file, configuration: config,
+    try await InstallerDownload.receive(release, to: file, configuration: config, parallel: parallel,
                                         progress: { log.add($0, $1) }, reconnect: reconnect)
 }
 
-private func expect(_ error: Failure, _ fn: () async throws -> Void,
+private func expect(_ error: Failure, _ fn: @Sendable () async throws -> Void,
                     line: UInt = #line) async {
     do { try await fn(); fatalError("expected failure at \(line)") }
     catch let actual as Failure {
@@ -107,7 +124,7 @@ private func expect(_ error: Failure, _ fn: () async throws -> Void,
     } catch { fatalError("unexpected failure at \(line)") }
 }
 
-private let fs = FileManager.default
+private var fs: FileManager { .default }
 private func target() throws -> URL {
     let dir = URL(fileURLWithPath: fs.currentDirectoryPath).appendingPathComponent(UUID().uuidString)
     try fs.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -120,8 +137,8 @@ private func partial(_ file: URL) throws -> URL {
     return items[0]
 }
 
-private func verified(_ file: URL) async throws {
-    try await source.verify(file)
+private func verified(_ file: URL, release: MacRelease = source) async throws {
+    try await release.verify(file)
     let info = try file.resourceValues(forKeys: [.quarantinePropertiesKey])
     precondition(info.quarantineProperties?["LSQuarantineAgentName"] as? String == "BlockIsle")
     precondition(getxattr(file.path, "local.blockisle.installer", nil, 0, 0, 0) < 0)
@@ -137,7 +154,7 @@ private final class ReconnectLog: @unchecked Sendable {
 
     // Observe the actual checkpoint *before* the delay begins, not just
     // the progress callback or whatever is flushed on final failure.
-    func record(_ file: URL, _ attempt: Int, _ count: Int64, _ seconds: Int) {
+    func record(_ file: URL, _ attempt: Int, _ count: Int64, _ seconds: Int, payload: Data = bytes) {
         let path = try! partial(file)
         let raw = try! marker(path)
         let meta = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
@@ -145,7 +162,7 @@ private final class ReconnectLog: @unchecked Sendable {
         let text = String(decoding: raw, as: UTF8.self)
         precondition(!text.contains("PRIVATE") && !text.contains("https:") && !text.contains(file.path))
         let onDisk = try! Data(contentsOf: path)
-        precondition(onDisk.count == count && onDisk == bytes.prefix(Int(count)))
+        precondition(onDisk.count == count && onDisk == payload.prefix(Int(count)))
         if count > 0 {
             let hash = SHA256.hash(data: onDisk).map { String(format: "%02x", $0) }.joined()
             precondition(meta["digest"] as? String == hash)
@@ -200,7 +217,7 @@ private func reconnectTests() async throws {
             server.body(bytes.prefix(cut), hang: true)
             // Deliver a real URL loading error only *after* the serial
             // delegate has committed the data handed to it.
-            _ = Task {
+            _ = Task { @Sendable in
                 for _ in 0..<200 where log.values.last != Int64(cut) {
                     try await Task.sleep(nanoseconds: 5_000_000)
                 }
@@ -239,7 +256,7 @@ private func reconnectTests() async throws {
         { $0.expectRange(true); $0.body(bytes[cut..<last], status: 206) },
     ])
     await expect(.network) { try await download(stopped) { budget.record(stopped, $0, $1, $2) } }
-    precondition(budget.values == [0, Int64(cut)] && MockGitHub.steps.isEmpty)
+    precondition(budget.values == [0, Int64(cut)] && MockGitHub.idle)
     let prefix = try Data(contentsOf: partial(stopped))
     precondition(prefix == bytes.prefix(last))
 
@@ -357,6 +374,282 @@ private func rangeTests() async throws {
     MockGitHub.script([redirect(), { $0.body(Data(), status: 206, fields: ["ETag": "\"changed\""]) },
                       { $0.expectRange(false); $0.body(Data(), status: 206) }])
     await expect(.invalid) { try await download(file) }
+}
+
+// Make each MiB different so a well-sized reorder or duplicated block cannot
+// pass the actual release digest. Only our URLProtocol serves this object.
+private let segment = 4 * mib
+private let image: Data = {
+    var data = Data()
+    for i in 0..<9 { data.append(Data(repeating: UInt8(i), count: mib)) }
+    data.append(bytes.prefix(313))
+    return data
+}()
+private let imageSHA = SHA256.hash(data: image).map { String(format: "%02x", $0) }.joined()
+private let large = release(size: Int64(image.count), hash: imageSHA)
+
+private extension MockGitHub {
+    func checkSegment(_ start: Int, signed: String = asset) {
+        let end = min(start + segment, image.count)
+        precondition(request.url?.absoluteString == signed)
+        precondition(request.value(forHTTPHeaderField: "Range") == "bytes=\(start)-\(end - 1)")
+        precondition(request.value(forHTTPHeaderField: "If-Range") == (start == 0 ? nil : tag))
+    }
+
+    func slice(_ start: Int, count: Int? = nil, fields: [String: String] = [:], hang: Bool = false) {
+        let end = min(start + segment, image.count)
+        var headers = ["Content-Type": "application/octet-stream", "ETag": tag,
+                       "Content-Length": String(end - start), "Content-Encoding": "identity",
+                       "Content-Range": "bytes \(start)-\(end - 1)/\(image.count)"]
+        headers.merge(fields, uniquingKeysWith: { _, new in new })
+        reply(206, fields: headers, data: image[start..<(start + (count ?? end - start))], hang: hang)
+    }
+
+    func finish(_ rest: Range<Int>) {
+        client!.urlProtocol(self, didLoad: image[rest])
+        client!.urlProtocolDidFinishLoading(self)
+    }
+
+    func fullImage() {
+        reply(200, fields: ["Content-Type": "application/x-apple-diskimage", "ETag": tag,
+                            "Content-Length": String(image.count)], data: image)
+    }
+
+    func remaining(_ offset: Int, count: Int? = nil) {
+        expectRange(true, offset: offset)
+        reply(206, fields: ["Content-Type": "application/octet-stream", "ETag": tag,
+                            "Content-Range": "bytes \(offset)-\(image.count - 1)/\(image.count)",
+                            "Content-Length": String(image.count - offset)],
+              data: image[offset..<(offset + (count ?? image.count - offset))])
+    }
+}
+
+// Hold a real in-flight URLProtocol task at the test's chosen boundary.
+// Waiting for a second task while the first has not finished proves overlap.
+private final class PendingAsset: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: MockGitHub?
+    func hold(_ server: MockGitHub) {
+        lock.withLock { precondition(pending == nil); pending = server }
+    }
+    var started: Bool { lock.withLock { pending != nil } }
+    func request(_ offset: Int, signed: String = asset) async throws -> MockGitHub {
+        for _ in 0..<500 {
+            if let server = lock.withLock({ pending }) {
+                server.checkSegment(offset, signed: signed)
+                return server
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        fatalError("missing ranged request at \(offset)")
+    }
+}
+
+private func checkSavedImage(_ file: URL, _ count: Int) throws {
+    let path = try partial(file)
+    let data = try Data(contentsOf: path)
+    let raw = try marker(path)
+    let meta = try JSONSerialization.jsonObject(with: raw) as! [String: Any]
+    precondition(data == image.prefix(count) && meta["length"] as? Int == count)
+    precondition(meta["inFlight"] as? Bool == false && meta["validator"] as? String == tag)
+    let text = String(decoding: raw, as: UTF8.self)
+    precondition(!text.contains("PRIVATE") && !text.contains("https:"))
+}
+
+private func parallelTests() async throws {
+    for fast in [true, false] {
+        let file = try target(), log = Progress(image.count)
+        let a = PendingAsset(), b = PendingAsset(), c = PendingAsset()
+        MockGitHub.script([redirect(), a.hold, b.hold, c.hold])
+        let run = Task { try await download(file, release: large, log: log, parallel: true) }
+        let first = try await a.request(0)
+        first.slice(0, count: cut, hang: true)
+        let second = try await b.request(segment)
+        second.slice(segment, count: fast ? segment : cut, hang: !fast)
+        for _ in 0..<200 where log.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        let prefix = try Data(contentsOf: partial(file))
+        precondition(!c.started && prefix == image.prefix(cut) && log.values.last == Int64(cut))
+        first.finish(cut..<segment)
+        let last = try await c.request(2 * segment)
+        last.slice(2 * segment)
+        if !fast { second.finish((segment + cut)..<(2 * segment)) }
+        try await run.value
+        let events = log.values
+        precondition(events.first == 0 && events.last == Int64(image.count) && events == events.sorted())
+        try await verified(file, release: large)
+    }
+
+    for mode in ["default", "unknown", "ignored", "weak", "unsupported"] {
+        let file = try target()
+        let build = mode == "unknown" ? release(size: nil, hash: imageSHA) : large
+        var steps = [redirect()]
+        if mode == "weak" || mode == "unsupported" {
+            steps.append {
+                $0.checkSegment(0)
+                if mode == "weak" { $0.slice(0, count: 0, fields: ["ETag": "W/" + tag]) }
+                else { $0.reply(416) }
+            }
+        }
+        steps.append {
+            if mode == "ignored" { $0.checkSegment(0) }
+            else { $0.expectRange(false) }
+            $0.fullImage()
+        }
+        MockGitHub.script(steps)
+        try await download(file, release: build, log: Progress(image.count), parallel: mode != "default")
+        try await verified(file, release: large)
+    }
+    let small = try target()
+    MockGitHub.script([redirect(), { $0.expectRange(false); $0.body() }])
+    try await download(small, parallel: true)
+    try await verified(small)
+}
+
+private func parallelPolicyTests() async throws {
+    let cases: [(Failure, (MockGitHub) -> Void)] = [
+        (.limited, { $0.reply(403) }), (.limited, { $0.reply(429) }), (.network, { $0.reply(503) }),
+        (.invalid, { $0.reply(302, fields: ["Location": asset]) }),
+        (.invalid, { $0.reply(416) }),
+        (.invalid, { $0.reply(200, fields: ["Content-Length": String(image.count), "Content-Type": "application/octet-stream"]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["Content-Range": "bytes 0-4194303/\(image.count)"]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["Content-Range": "bytes 4194304-8388607/9999999"]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["Content-Length": "123"]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["Content-Encoding": "gzip"]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["ETag": "\"different\""]) }),
+        (.invalid, { $0.slice(segment, count: 0, fields: ["ETag": "W/" + tag]) }),
+        (.invalid, { $0.slice(segment, count: segment + 1) }),
+    ]
+    for (failure, action) in cases {
+        let file = try target(), log = Progress(image.count), pending = PendingAsset()
+        MockGitHub.script([redirect(), { $0.checkSegment(0); $0.slice(0, count: cut, hang: true) }, pending.hold])
+        let job = Task { try await download(file, release: large, log: log, parallel: true) }
+        let second = try await pending.request(segment)
+        for _ in 0..<200 where log.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
+        precondition(log.values.last == Int64(cut))
+        action(second)
+        await expect(failure) { try await job.value }
+        try checkSavedImage(file, cut)
+        try await InstallerDownload.discard(large, at: file)
+    }
+    let file = try target()
+    let serve: (MockGitHub) -> Void = { server in
+        // Either task can reach the protocol first once the window rolls.
+        let range = server.request.value(forHTTPHeaderField: "Range")!
+        let start = range.hasPrefix("bytes=\(segment)-") ? segment : 2 * segment
+        server.checkSegment(start)
+        server.slice(start)
+    }
+    MockGitHub.script([redirect(), { $0.checkSegment(0); $0.slice(0) }, serve, serve])
+    await expect(.mismatch) {
+        try await download(file, release: release(size: Int64(image.count), hash: sha), log: Progress(image.count), parallel: true)
+    }
+    let remaining = try fs.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+    precondition(remaining.isEmpty)
+}
+
+private func parallelRecoveryTests() async throws {
+    let file = try target(), log = Progress(image.count)
+    let a = PendingAsset(), b = PendingAsset()
+    MockGitHub.script([redirect(), a.hold, b.hold])
+    let run = Task { try await download(file, release: large, log: log, parallel: true) }
+    let first = try await a.request(0)
+    first.slice(0, count: cut, hang: true)
+    let second = try await b.request(segment)
+    second.slice(segment, count: cut, hang: true)
+    for _ in 0..<200 where log.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
+    precondition(log.values.last == Int64(cut))
+    await expect(.busy) { try await InstallerDownload.discard(large, at: file) }
+    await expect(.busy) { try await download(file, release: large, parallel: true) }
+    run.cancel()
+    do { try await run.value; fatalError("parallel pause was ignored") } catch is CancellationError {}
+    for _ in 0..<200 where !first.cancelled || !second.cancelled { try await Task.sleep(nanoseconds: 5_000_000) }
+    precondition(first.cancelled && second.cancelled)
+    try checkSavedImage(file, cut)
+
+    // An inexact resume may not borrow a second lane or overwrite the old prefix.
+    MockGitHub.script([redirect(), {
+        $0.checkSegment(cut)
+        $0.slice(cut, count: 0, fields: ["ETag": "\"different\""])
+    }])
+    await expect(.invalid) { try await download(file, release: large, log: Progress(image.count), parallel: true) }
+    try checkSavedImage(file, cut)
+
+    // One budget across both lanes. First the look-ahead lane drops, then
+    // the single-stream retry gets a clean short EOF. Each retry needs a
+    // new redirect, and neither may re-open the second lane.
+    let retries = ReconnectLog(), events = Progress(image.count)
+    let x = PendingAsset()
+    let protectedAsset = asset + "?sig=PRIVATE"
+    let rotated = asset + "?sig=rotated"
+    let start2 = cut * 2, start3 = cut * 3
+    MockGitHub.script([
+        redirect(protectedAsset), {
+            $0.checkSegment(cut, signed: protectedAsset)
+            $0.slice(cut, count: cut, hang: true)
+        }, x.hold,
+        { retries.checkDelay(1); redirect(rotated)($0) },
+        { precondition($0.request.url?.absoluteString == rotated); $0.remaining(start2, count: cut) },
+        { retries.checkDelay(2); redirect()($0) },
+        { $0.expectRange(true, offset: start3); $0.fail(.timedOut) },
+    ])
+    let reconnecting = Task {
+        try await download(file, release: large, log: events, parallel: true) {
+            retries.record(file, $0, $1, $2, payload: image)
+        }
+    }
+    let lookahead = try await x.request(cut + segment, signed: protectedAsset)
+    for _ in 0..<200 where events.values.last != Int64(start2) { try await Task.sleep(nanoseconds: 5_000_000) }
+    precondition(events.values.last == Int64(start2))
+    lookahead.fail(.networkConnectionLost)
+    await expect(.network) { try await reconnecting.value }
+    precondition(retries.values == [Int64(start2), Int64(start3)] && MockGitHub.idle)
+    try checkSavedImage(file, start3)
+
+    // Crossing below 8 MiB remaining switches to a normal open-ended
+    // conditional resume, even though the original image is large enough.
+    let last = image.count - 8 * mib + 1
+    let next = PendingAsset(), waiting = PendingAsset()
+    let resumed = Progress(image.count)
+    MockGitHub.script([redirect(), next.hold, waiting.hold])
+    let pause = Task { try await download(file, release: large, log: resumed, parallel: true) }
+    try await next.request(start3).slice(start3, count: last - start3, hang: true)
+    _ = try await waiting.request(start3 + segment)
+    for _ in 0..<200 where resumed.values.last != Int64(last) { try await Task.sleep(nanoseconds: 5_000_000) }
+    pause.cancel()
+    do { try await pause.value; fatalError("pause ignored") } catch is CancellationError {}
+    try checkSavedImage(file, last)
+    MockGitHub.script([redirect(), { $0.remaining(last) }])
+    try await download(file, release: large, log: Progress(image.count), parallel: true)
+    try await verified(file, release: large)
+
+    // A progressing head and an idle second request. More than 8 MiB
+    // still remain, so only an explicit downgrade will request the suffix.
+    let slow = try target(), head = PendingAsset(), tail = PendingAsset()
+    let history = Progress(image.count), retry = ReconnectLog()
+    MockGitHub.script([
+        redirect(), head.hold, tail.hold,
+        { retry.checkDelay(1); redirect(rotated)($0) },
+        { precondition($0.request.url?.absoluteString == rotated); $0.remaining(start2) },
+    ])
+    let recovering = Task {
+        try await download(slow, release: large, log: history, parallel: true) {
+            retry.record(slow, $0, $1, $2, payload: image)
+        }
+    }
+    let active = try await head.request(0)
+    active.slice(0, count: cut, hang: true)
+    let stalled = try await tail.request(segment)
+    stalled.slice(segment, count: 0, hang: true)
+    for _ in 0..<200 where history.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
+    try await Task.sleep(nanoseconds: 110_000_000)
+    active.client!.urlProtocol(active, didLoad: image[cut..<start2])
+    for _ in 0..<200 where history.values.last != Int64(start2) { try await Task.sleep(nanoseconds: 5_000_000) }
+    precondition(history.values.last == Int64(start2))
+    stalled.fail(.timedOut)
+    try await recovering.value
+    precondition(retry.values == [Int64(start2)] && history.values == history.values.sorted())
+    try await verified(slow, release: large)
 }
 
 private func policyTests() async throws {
@@ -550,7 +843,7 @@ private func crash(_ file: URL, point: String) async throws {
     MockGitHub.script([redirect(asset + "?sig=PRIVATE"), { server in
         server.body(bytes.prefix(point == "timer" ? cut : length), hang: true)
         if point == "timer" {
-            _ = Task {
+            _ = Task { @Sendable in
                 while progress.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 10_000_000) }
                 try await Task.sleep(nanoseconds: 5_100_000_000)
                 server.client?.urlProtocol(server, didLoad: bytes[cut..<length])
@@ -594,9 +887,8 @@ private func recover(_ file: URL, mode: String) async throws {
         server.body(bytes.dropFirst(checkpoint), status: checkpoint == 0 ? 200 : 206, offset: checkpoint)
     }
     if ["wrongPrefix", "wrongTail", "moved", "metadata", "oversize", "quarantine", "conflict"].contains(mode) {
-        var location = file
+        let location = mode == "moved" ? try target() : file
         if mode == "moved" {
-            location = try target()
             try fs.moveItem(at: path, to: location.deletingLastPathComponent().appendingPathComponent(path.lastPathComponent))
         } else if mode == "metadata" {
             var edited = meta
@@ -666,6 +958,9 @@ private struct InstallerTests {
         if let stage = CommandLine.arguments.dropFirst().first {
             let file = URL(fileURLWithPath: fs.currentDirectoryPath).appendingPathComponent(source.fileName)
             switch stage {
+            case "parallel": try await parallelTests()
+            case "parallel-policy": try await parallelPolicyTests()
+            case "parallel-recovery": try await parallelRecoveryTests()
             case "reconnect": try await reconnectTests()
             case "reconnect-boundaries": try await reconnectBoundaries()
             case "ranges": try await rangeTests()
@@ -683,7 +978,7 @@ private struct InstallerTests {
                 else if stage.hasPrefix("recover-") { try await recover(file, mode: String(stage.dropFirst(8))) }
                 else { fatalError("unexpected step") }
             }
-            precondition(MockGitHub.steps.isEmpty)
+            precondition(MockGitHub.idle)
             return
         }
         let file = try target()
@@ -718,7 +1013,7 @@ private struct InstallerTests {
         print("Source and payload policy passed")
         try await diskTests()
         try await closedTests()
-        precondition(MockGitHub.steps.isEmpty)
+        precondition(MockGitHub.idle)
         print("Installer offline checks passed")
     }
 }
