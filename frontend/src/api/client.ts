@@ -9,7 +9,7 @@ import type { Invitation, IssuedInvitation, WatchDuration } from "./watch";
 import { ConsoleClient } from "./console-client";
 import { readSourceResult, sourceIds, type DownloadSource, type SourceResult } from "./source-checks";
 import { bindClientPack, checkedVersions } from "./client-pack";
-import { apiErrorFromResponse, NetworkError } from "./errors";
+import { ApiError, apiErrorFromResponse } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
 import type { DailyLimit, PackCache, Parallelism, PartialList, ResumePlan, SavedTransferList, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
@@ -554,13 +554,22 @@ export class ApiClient extends ConsoleClient {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}`, { method: "DELETE" });
   }
 
-  async downloadBackup(instanceId: string, backupId: string): Promise<Blob> {
+  async openBackupArchive(instanceId: string, backupId: string, signal: AbortSignal) {
     const response = await this.fetchImpl(`${this.baseUrl}/instances/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(backupId)}/download`, {
-      method: "GET", headers: { Accept: "application/gzip", ...this.authHeadersInternal() }, cache: "no-store", redirect: "error",
+      method: "GET", headers: { Accept: "application/gzip", ...this.authHeadersInternal() }, cache: "no-store", redirect: "error", signal,
     });
     if (!response.ok) throw await apiErrorFromResponse(response);
-    if (response.headers.get("content-type") !== "application/gzip") throw new NetworkError("收到的内容不是备份文件");
-    return response.blob();
+    const encoding = response.headers.get("content-encoding");
+    const length = response.headers.get("content-length");
+    const total = length === null ? null : Number(length);
+    if (response.status !== 200 || !response.body || response.redirected || response.headers.has("content-range")
+      || response.headers.get("content-type") !== "application/gzip" || (encoding !== null && encoding !== "identity")
+      || response.headers.get("content-disposition") !== `attachment; filename="mc001-backup-${backupId}.tar.gz"`
+      || (total !== null && (!Number.isSafeInteger(total) || String(total) !== length || total < 18 || total > 2 * 1024 ** 3))) {
+      await response.body?.cancel().catch(() => {});
+      throw new ApiError({ status: response.status, code: "BACKUP_RESPONSE_INVALID", message: "收到的文件与所选备份不符，已停止下载。" });
+    }
+    return { body: response.body, total };
   }
 
   importBackup(instanceId: string, worldId: string, file: File): Promise<{ snapshot: BackupRecord }> {

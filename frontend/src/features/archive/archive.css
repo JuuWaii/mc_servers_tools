@@ -375,3 +375,23 @@
   margin-top: var(--space-1);
   color: var(--color-text-secondary);
 }
+
+.archive-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.archive-export strong {
+  color: var(--color-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-export progress {
+  width: min(8rem, 100%);
+  height: .5rem;
+  accent-color: var(--color-accent);
+}

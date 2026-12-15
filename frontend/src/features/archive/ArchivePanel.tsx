@@ -1,6 +1,6 @@
 import "./archive.css";
 import { useEffect, useRef, useState } from "react";
-import { exportBackup } from "./backup-export";
+import { BackupDestinationError, exportBackup, type BackupProgress } from "./backup-export";
 import type { ApiClient } from "../../api/client";
 import type { BackupCategory, BackupDeleteProtectionReason, BackupRecord, InstanceDetail, Meta, OperationRecord, WorldRecord } from "../../api/types";
 import { useAsync } from "../../app/hooks";
@@ -205,6 +205,8 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   const [opLabel, setOpLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [savingBackup, setSavingBackup] = useState<string | null>(null);
+  const exporting = useRef<{ controller: AbortController; finishing: boolean } | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<(BackupProgress & { cancelling?: boolean }) | null>(null);
   const [downloadError, setDownloadError] = useState<{ id: string; error: unknown } | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [restore, setRestore] = useState<BackupRecord | null>(null);
@@ -271,7 +273,10 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
 
   useEffect(() => {
     active.current = true;
-    return () => { active.current = false; };
+    return () => {
+      active.current = false;
+      if (!exporting.current?.finishing) exporting.current?.controller.abort();
+    };
   }, []);
   const notify = (message: string) => { if (active.current) onNotify(message); };
   const verifyKey = (backupId: string) => `${instance.id}:${backupId}`;
@@ -377,19 +382,42 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     });
   }
 
-  async function download(backup: ArchiveBackup) {
+  async function download(backup: ArchiveBackup, browser = false) {
+    if (exporting.current) return;
     await runAction(async () => {
+      const operation = { controller: new AbortController(), finishing: false };
+      exporting.current = operation;
       setSavingBackup(backup.id);
       setDownloadError(null);
+      setDownloadProgress(null);
       try {
-        const result = await exportBackup(api, instance.id, backup.id);
+        const result = await exportBackup(api, instance.id, backup.id, {
+          signal: operation.controller.signal, browser,
+          update(progress) {
+            if (!active.current || operation.controller.signal.aborted || exporting.current !== operation) return;
+            operation.finishing = progress.finishing;
+            setDownloadProgress(progress);
+          },
+        });
         notify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
       } catch (failure) {
-        setDownloadError({ id: backup.id, error: failure });
+        if (active.current) setDownloadError({ id: backup.id, error: failure });
       } finally {
-        setSavingBackup(null);
+        exporting.current = null;
+        if (active.current) {
+          setSavingBackup(null);
+          setDownloadProgress(null);
+        }
       }
     });
+  }
+
+  function cancelDownload() {
+    const op = exporting.current;
+    if (op && !op.finishing && !op.controller.signal.aborted) {
+      op.controller.abort();
+      setDownloadProgress(progress => progress ? { ...progress, cancelling: true } : null);
+    }
   }
 
   function openDelete(backup: ArchiveBackup) {
@@ -527,7 +555,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
           onRefresh={refreshBackups} onClose={() => setCleaning(false)} /> : null}
         <div className="archive-filters">
           <label className="field"><span className="field__label">历史世界</span>
-            <select className="field__input" value={historyWorld} onChange={event => setHistoryWorld(event.target.value)}>
+            <select className="field__input" value={historyWorld} disabled={!!savingBackup} onChange={event => setHistoryWorld(event.target.value)}>
               <option value="">全部世界</option>
               {(worlds.data?.items ?? []).map(item => <option key={item.id} value={item.id}>
                 {item.levelName && item.levelName !== item.relPath ? `${item.levelName}（${item.relPath}）` : item.relPath}{item.present === false ? "（当前缺失）" : ""}
@@ -535,7 +563,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
             </select>
           </label>
           <label className="field"><span className="field__label">备份分类</span>
-            <select className="field__input" value={category} onChange={event => setCategory(event.target.value as BackupCategory | "all")}>
+            <select className="field__input" value={category} disabled={!!savingBackup} onChange={event => setCategory(event.target.value as BackupCategory | "all")}>
               <option value="all">全部备份</option>
               {Object.entries(backupCategories).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
@@ -559,6 +587,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
             const protection = reason ? protectionMessage(reason, backup) : null;
             const verify = verifyStates[verifyKey(backup.id)];
             const verification = verify?.summary;
+            const transfer = savingBackup === backup.id ? downloadProgress : null;
             return <article className="archive-record" key={backup.id}>
               <div className="archive-record__description">
                 <h3>{world?.levelName ?? world?.relPath ?? "历史世界名称未记录"}</h3>
@@ -574,15 +603,25 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                   backupStatus(backup),
                 ].filter(Boolean).join(" · ")}</p>
                 {protection ? <p className="archive-record__protection">{protection.title}</p> : null}
-                {downloadError?.id === backup.id ? <ErrorState error={downloadError.error} compact /> : null}
+                {transfer ? <div className="archive-export" role="status" aria-label="备份下载进度">
+                  <span>{transfer.cancelling ? "正在取消…" : transfer.finishing ? "正在完成保存…" : transfer.received ? "已接收" : "正在准备备份…"}</span>
+                  {transfer.received > 0 ? <strong>{formatBytes(transfer.received)}{transfer.total != null ? " / " + formatBytes(transfer.total) : ""}</strong> : null}
+                  {transfer.total != null ? <progress max={transfer.total} value={transfer.received} aria-label="接收归档" /> : null}
+                </div> : null}
+                {downloadError?.id === backup.id ? <>
+                  <ErrorState error={downloadError.error} compact />
+                  {downloadError.error instanceof BackupDestinationError ? <Button disabled={busy} onClick={() => void download(backup, true)}>改用浏览器下载</Button> : null}
+                </> : null}
                 {verify?.status === "ok" && verification ? <p className="field-hint" role="status">通过（{verifyModeLabel(verify.mode)}）· {verification.checkedCount}/{verification.fileCount} 个文件</p> : null}
                 {verify?.status === "failed" && verification ? <p className="field-hint" role="status">未通过（{verifyModeLabel(verify.mode)}）· 缺失 {verification.missingCount} / 不匹配 {verification.mismatchCount}</p> : null}
                 {verify?.status === "unknown" ? <p className="field-hint" role="alert">{verify.error ?? "校验结果未确认。"}</p> : null}
               </div>
               <div className="archive-record__actions">
-                <Button disabled={!ready || busy} onClick={() => void download(backup)}>
-                  {savingBackup === backup.id ? "正在保存备份…" : "下载备份"}
-                </Button>
+                {transfer && !transfer.finishing ?
+                  <Button disabled={transfer.cancelling} onClick={cancelDownload}>{transfer.cancelling ? "正在取消…" : "取消下载"}</Button> :
+                  <Button disabled={!ready || busy} onClick={() => void download(backup)}>
+                    {savingBackup === backup.id ? "正在保存备份…" : "下载备份"}
+                  </Button>}
                 <Button disabled={!ready || busy} onClick={() => { setRestoreError(null); setRestore(backup); }}>恢复…</Button>
                 <Button variant="ghost" disabled={!ready || busy || verify?.status === "checking"} onClick={() => void verifyBackup(backup)}>
                   {verify?.status === "checking" ? "校验中…" : "校验"}

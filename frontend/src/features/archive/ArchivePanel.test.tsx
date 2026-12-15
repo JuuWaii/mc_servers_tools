@@ -101,7 +101,7 @@ describe("ArchivePanel native backup save", () => {
     it(`shows ${state} after the native reply and never starts a browser download`, async () => {
       let reply: (result: { state: typeof state }) => void = () => {};
       const postMessage = vi.fn(() => new Promise<{ state: typeof state }>(resolve => { reply = resolve; }));
-      const api = Object.assign(makeApi(), { downloadBackup: vi.fn() });
+      const api = Object.assign(makeApi(), { openBackupArchive: vi.fn() });
       const onNotify = vi.fn();
       vi.stubGlobal("webkit", { messageHandlers: { saveBackupArchive: { postMessage } } });
       render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />);
@@ -111,20 +111,20 @@ describe("ArchivePanel native backup save", () => {
       expect(onNotify).not.toHaveBeenCalled();
       await act(() => reply({ state }));
       expect(onNotify).toHaveBeenCalledExactlyOnceWith(message);
-      expect(api.downloadBackup).not.toHaveBeenCalled();
+      expect(api.openBackupArchive).not.toHaveBeenCalled();
     });
   }
 
   it("surfaces an existing-file error without retrying in the WebView", async () => {
     const postMessage = vi.fn().mockResolvedValue({ state: "error", reason: "BACKUP_DESTINATION_EXISTS" });
-    const api = Object.assign(makeApi(), { downloadBackup: vi.fn() });
+    const api = Object.assign(makeApi(), { openBackupArchive: vi.fn() });
     const onNotify = vi.fn();
     vi.stubGlobal("webkit", { messageHandlers: { saveBackupArchive: { postMessage } } });
     render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />);
     fireEvent.click((await screen.findAllByRole("button", { name: "下载备份" }))[0]!);
     expect(await screen.findByText("该位置已有同名文件，请换一个文件名。")).toBeVisible();
     expect(onNotify).not.toHaveBeenCalled();
-    expect(api.downloadBackup).not.toHaveBeenCalled();
+    expect(api.openBackupArchive).not.toHaveBeenCalled();
   });
 });
 
