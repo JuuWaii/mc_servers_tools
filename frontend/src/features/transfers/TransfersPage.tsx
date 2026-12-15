@@ -7,6 +7,7 @@ import { Button, EmptyState, ErrorState, Spinner } from "../../components/primit
 import { resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
 import { TransferHistory, TransferReceipt } from "./TransferHistory";
 import { PackCacheSettings } from "./PackCacheSettings";
+import { SavedTransfers } from "./SavedTransfers";
 import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
@@ -376,11 +377,13 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
   const paused = active.filter(item => item.state === "paused").length;
 
   const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
+  const recent = history.length > 0 && <TransferHistory history={history} renderRow={renderRow} />;
+  const canArchive = data?.canManageHistory === true && data.canConfigure === true;
   return <section className="page transfers" aria-labelledby="transfers-title">
     <header className="page__header">
       <div>
         <h1 id="transfers-title" className="page__title" tabIndex={-1}>下载中心</h1>
-        <p className="page__subtitle">已提交的下载会在离开后继续。任务列表只显示本次后台启动后的记录。</p>
+        <p className="page__subtitle">已提交的下载会在离开后继续。{canArchive ? "想在重启后查看下载结果，可在下方打开「保存的记录」。" : "任务列表只显示本次后台启动后的记录。"}</p>
       </div>
       <Button onClick={reload}>刷新</Button>
     </header>
@@ -433,7 +436,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
-      {history.length > 0 && <TransferHistory history={history} renderRow={renderRow} />}
+      {canArchive ? <SavedTransfers client={client}>{recent}</SavedTransfers> : recent}
     </>}
   </section>;
 }

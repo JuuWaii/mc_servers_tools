@@ -3,11 +3,11 @@ import { Dialog } from "../../components/dialog";
 import { IconSearch } from "../../components/icons";
 import { Button } from "../../components/primitives";
 import { elapsed, measured, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
-import type { Transfer } from "./types";
+import type { SavedTransfer, Transfer } from "./types";
 import "./transfer-history.css";
 
 const COMPACT_COUNT = 8;
-const results = { succeeded: "已完成", failed: "未完成", cancelled: "已取消" } as const;
+export const results = { succeeded: "已完成", failed: "未完成", cancelled: "已取消" } as const;
 const fallbacks = { range: "分段不可用", network: "网络不稳定", limit: "来源限流或繁忙" } as const;
 const progressNote = "接收量只统计本次受管下载读到的文件数据，含重试时重复接收的部分。已有断点和本地复用的内容不计入。总耗时包括排队、暂停、校验和安装。";
 
@@ -71,7 +71,7 @@ export function TransferReceipt({ item }: { item: Transfer }) {
   </div>;
 }
 
-function total(items: Transfer[]) {
+function total(items: Pick<Transfer, "receivedBytes">[]) {
   // Never infer traffic from file offsets or pack progress. Servers may
   // report only elapsed time or have no measurements at all.
   let count = 0;
@@ -85,28 +85,30 @@ function total(items: Transfer[]) {
   return count && measured(bytes) ? { count, bytes } : null;
 }
 
-export function TransferHistory({ history, renderRow }: {
-  history: Transfer[];
-  renderRow: (item: Transfer) => ReactNode;
+export function TransferHistory<T extends Transfer | SavedTransfer>({ history, renderRow, saved = false }: {
+  history: T[];
+  renderRow: (item: T) => ReactNode;
+  saved?: boolean;
 }) {
+  const title = saved ? "已保存的下载" : "最近结束";
   const [query, setQuery] = useState("");
   const [state, setState] = useState("");
   const [expanded, setExpanded] = useState(false);
   const needle = query.trim().toLowerCase();
   const items = history.filter(item => (!state || state === item.state) &&
-    (!needle || [transferContext(item), item.label, transferTitle(item), transferHint(item)]
+    (!needle || [transferContext(item), item.label, transferTitle(item), transferHint(item, saved)]
       .some(value => value?.toLowerCase().includes(needle))));
   const first = expanded ? items : items.slice(0, COMPACT_COUNT);
   const known = total(items);
   const filtering = Boolean(state || query);
 
-  return <section className="transfer-history" aria-label="最近结束">
+  return <section className="transfer-history" aria-label={title}>
     <div className="transfer-history__bar">
-      <h2>最近结束 <span>{filtering ? items.length + " / " : ""}{history.length}</span></h2>
-      {(history.length > 4 || filtering) && <div className="transfer-history__filters">
+      <h2>{title} <span>{filtering ? items.length + " / " : ""}{history.length}</span></h2>
+      {((saved && history.length > 0) || history.length > 4 || filtering) && <div className="transfer-history__filters">
         <label>
           <IconSearch size={15} />
-          <input type="search" aria-label="搜索下载记录" placeholder="实例、文件或任务" maxLength={128}
+          <input type="search" aria-label="搜索下载记录" placeholder={saved ? "实例、版本或任务尾号" : "实例、文件或任务"} maxLength={128}
             value={query} onChange={e => { setQuery(e.currentTarget.value); setExpanded(false); }} />
         </label>
         <select aria-label="下载结果" value={state} onChange={e => { setState(e.currentTarget.value); setExpanded(false); }}>

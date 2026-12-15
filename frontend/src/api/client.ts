@@ -10,7 +10,7 @@ import { ConsoleClient } from "./console-client";
 import { bindClientPack, checkedVersions } from "./client-pack";
 import { apiErrorFromResponse, NetworkError } from "./errors";
 import type { AiProviderChange, AiProviderStatus } from "./ai-settings";
-import type { DailyLimit, PackCache, Parallelism, PartialList, ResumePlan, TransferList } from "../features/transfers/types";
+import type { DailyLimit, PackCache, Parallelism, PartialList, ResumePlan, SavedTransferList, TransferList } from "../features/transfers/types";
 import type { PlayerActionInput, PlayerRoster } from "../features/players/player-types";
 import type { PluginSettingChange, PluginSettingsView } from "../features/components/plugin-settings-types";
 import type { MarketplaceInstallLookup, MarketplacePackImportRequest, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse } from "../features/marketplace/types";
@@ -893,6 +893,24 @@ export class ApiClient extends ConsoleClient {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
     return this.request("/transfers/partials/" + id, {
       method: "DELETE", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  getTransferHistory(signal?: AbortSignal): Promise<SavedTransferList> {
+    return this.request("/transfers/history", {
+      method: "GET", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  setTransferHistory(enabled: boolean, signal?: AbortSignal): Promise<SavedTransferList> {
+    return this.request("/transfers/history", {
+      method: "PUT", body: JSON.stringify({ enabled }), cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
+  clearTransferHistory(signal?: AbortSignal): Promise<SavedTransferList> {
+    return this.request("/transfers/history/clear", {
+      method: "POST", body: "{}", cache: "no-store", mode: "same-origin", redirect: "error", signal,
     });
   }
 

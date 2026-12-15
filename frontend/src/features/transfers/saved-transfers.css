@@ -1,0 +1,63 @@
+.saved-transfers {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+.saved-transfers h2 { color: var(--color-text-primary); }
+.saved-transfers__bar,
+.saved-transfers__start,
+.saved-transfers__actions,
+.saved-transfers__switch,
+.saved-transfers__switch button {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+.saved-transfers__bar,
+.saved-transfers__start { justify-content: space-between; }
+.saved-transfers__switch {
+  padding: 3px;
+  gap: 2px;
+  background: var(--color-surface-subtle);
+  border-radius: var(--radius-md);
+}
+.saved-transfers__switch button {
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+.saved-transfers__switch button[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-surface);
+  border-color: var(--color-divider);
+  font-weight: var(--weight-semibold);
+}
+.saved-transfers__switch button:disabled { cursor: default; opacity: .65; }
+.saved-transfers__switch button:hover:not(:disabled) { color: var(--color-accent); }
+.saved-transfers__start {
+  padding: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+}
+.saved-transfers__start > div { flex: 1 1 31em; }
+.saved-transfers__start p { margin-top: var(--space-1); }
+.saved-transfers__actions { gap: var(--space-1); }
+.saved-transfers [role="alert"] { color: var(--color-danger); }
+.saved-transfer { padding: var(--space-3) 0; }
+@media (max-width: 620px) {
+  .saved-transfers__switch { width: 100%; }
+  .saved-transfers__switch button { min-height: 38px; flex: 1 1 auto; padding: 0 var(--space-1); }
+  .saved-transfers__actions .btn { padding-inline: var(--space-2); }
+  .saved-transfers__start { padding: var(--space-3); gap: var(--space-3); }
+  .saved-transfers__start .btn { width: 100%; }
+}

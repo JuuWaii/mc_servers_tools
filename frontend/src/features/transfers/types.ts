@@ -79,7 +79,20 @@ export interface DailyLimit {
   limitKiBps: number;
 }
 
+export interface SavedTransfer extends Pick<Transfer, "kind" | "id" | "instanceId" | "instanceName" |
+  "createdAtMs" | "updatedAtMs" | "receivedBytes" | "elapsedMs"> {
+  state: "succeeded" | "cancelled" | "failed";
+  label?: string | null;
+  resumedBytes?: number;
+}
+
+export interface SavedTransferList {
+  enabled: boolean;
+  items: SavedTransfer[];
+}
+
 export interface TransferList {
+  canManageHistory?: true;
   items: Transfer[];
   canConfigure: boolean;
   // Absent when connected to an older backend.

@@ -9,16 +9,16 @@ const names: Record<string, string> = {
   "components.install": "安装组件", "components.upgrade": "更新组件", "import.commit": "导入整合包",
 };
 
-export function transferTitle({ kind }: Transfer) {
+export function transferTitle({ kind }: Pick<Transfer, "kind">) {
   return Object.hasOwn(names, kind) ? names[kind] : "下载文件";
 }
 
-export function transferContext(item: Transfer) {
+export function transferContext(item: Pick<Transfer, "kind" | "instanceName">) {
   return item.instanceName || (item.kind === "import.commit" ? "新实例" : "全局资源库");
 }
 
-export function transferHint(item: Transfer) {
-  return item.kind === "import.commit" ? importTaskHint(item.id) : "";
+export function transferHint(item: Pick<Transfer, "id" | "kind">, saved = false) {
+  return saved || item.kind === "import.commit" ? importTaskHint(item.id) : "";
 }
 
 export function size(bytes: number) {
