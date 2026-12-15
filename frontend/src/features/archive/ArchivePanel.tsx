@@ -385,6 +385,9 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
   function transferLabel(transfer: BackupProgress & { cancelling?: boolean }) {
     if (transfer.cancelling) return "正在取消…";
     if (transfer.finishing) return "正在完成保存…";
+    if (transfer.control?.state === "pausing") return "正在暂停…";
+    if (transfer.control?.state === "paused") return "已暂停 · 保留在当前页面";
+    if (transfer.control?.state === "checking") return "正在核对已接收的部分";
     if (transfer.reconnect) {
       const { attempt, delay } = transfer.reconnect;
       return delay ? `连接中断，${delay} 秒后重连（${attempt}/2）` : `正在核对已接收的部分（${attempt}/2）`;
@@ -621,6 +624,8 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                   <span>{transferLabel(transfer)}</span>
                   {transfer.received > 0 ? <strong>{formatBytes(transfer.received)}{transfer.total != null ? " / " + formatBytes(transfer.total) : ""}</strong> : null}
                   {transfer.total != null ? <progress max={transfer.total} value={transfer.received} aria-label="接收归档" /> : null}
+                  {transfer.control?.state === "paused" && !transfer.cancelling &&
+                    <small>离开此页、刷新或取消下载会清除进度。原备份会保留。</small>}
                 </div> : null}
                 {downloadError?.id === backup.id ? <>
                   <ErrorState error={downloadError.error} compact />
@@ -631,6 +636,10 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                 {verify?.status === "unknown" ? <p className="field-hint" role="alert">{verify.error ?? "校验结果未确认。"}</p> : null}
               </div>
               <div className="archive-record__actions">
+                {transfer?.control?.state === "ready" && !transfer.cancelling &&
+                  <Button onClick={transfer.control.pause}>暂停下载</Button>}
+                {transfer?.control?.state === "paused" && !transfer.cancelling &&
+                  <Button variant="primary" onClick={transfer.control.resume}>继续下载</Button>}
                 {transfer && !transfer.finishing ?
                   <Button disabled={transfer.cancelling} onClick={cancelDownload}>{transfer.cancelling ? "正在取消…" : "取消下载"}</Button> :
                   <Button disabled={!ready || busy} onClick={() => void download(backup)}>

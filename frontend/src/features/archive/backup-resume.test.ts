@@ -18,12 +18,13 @@ function prefix(count: number) {
   return `v1 ${count} ${root.digest("hex")}`;
 }
 
-function reply(chunks: Uint8Array[], options: { ack?: string; size?: number; error?: unknown; cancel?: () => void } = {}) {
+function reply(chunks: Uint8Array[], options: { ack?: string; size?: number; error?: unknown; hang?: boolean; cancel?: () => void } = {}) {
   let index = 0;
   const body = new ReadableStream({
     pull(controller) {
       if (index < chunks.length) controller.enqueue(chunks[index++]!);
       else if (options.error) controller.error(options.error);
+      else if (options.hang) return new Promise<void>(() => {});
       else controller.close();
     },
     cancel: options.cancel,
@@ -73,12 +74,116 @@ beforeEach(() => {
   vi.stubGlobal("crypto", webcrypto);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 async function advance(transfer: ReturnType<typeof start>, delay: number) {
   await vi.waitFor(() => expect(transfer.updates.at(-1)?.reconnect?.delay).toBe(delay), { interval: 1 });
   await vi.advanceTimersByTimeAsync(delay * 1000);
 }
+
+async function pause(transfer: ReturnType<typeof start>) {
+  await vi.waitFor(() => expect(transfer.updates.at(-1)?.control?.state).toBe("ready"), { interval: 2 });
+  const ready = transfer.updates.at(-1)!.control!;
+  if (ready.state !== "ready") throw new Error();
+  ready.pause();
+  ready.pause();
+  await vi.waitFor(() => expect(transfer.updates.at(-1)?.control?.state).toBe("paused"), { interval: 2 });
+  const stopped = transfer.updates.at(-1)!.control!;
+  if (stopped.state !== "paused") throw new Error();
+  return { pause: ready.pause, resume: stopped.resume };
+}
+
+describe("手动暂停世界备份", () => {
+  it("立即断开请求，重复暂停后仍沿用同一写入目标，过期按钮不会触发新请求", async () => {
+    const one = mib - 7, two = mib + 151;
+    const closed = vi.fn(), calls: (string | null)[] = [];
+    const t = start([
+      ack => { calls.push(ack); return reply([data.slice(0, one)], { ack: "v1", hang: true, cancel: closed }); },
+      ack => { calls.push(ack); return reply([data.slice(one, two)], { ack: ack!, hang: true, cancel: closed }); },
+      ack => { calls.push(ack); return reply([data.slice(two)], { ack: ack!, size: data.length - two }); },
+    ]);
+    const a = await pause(t);
+    expect(closed).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(calls).toEqual([null]);
+    expect(t.close).not.toHaveBeenCalled();
+    a.resume();
+    a.resume();
+    const b = await pause(t);
+    expect(closed).toHaveBeenCalledTimes(2);
+    a.pause();
+    a.resume();
+    expect(t.updates.at(-1)).toMatchObject({ received: two, control: { state: "paused" } });
+    b.resume();
+    await expect(t.job).resolves.toBe("saved");
+    expect(calls).toEqual([null, prefix(one), prefix(two)]);
+    expect(t.picker).toHaveBeenCalledOnce();
+    expect(t.close).toHaveBeenCalledOnce();
+    expect(t.abort).not.toHaveBeenCalled();
+    expect(Buffer.concat(t.chunks).equals(data)).toBe(true);
+    expect(t.updates.filter(p => p.control?.state === "checking").map(p => p.received)).toEqual([one, two]);
+    expect(t.updates.every(p => !p.reconnect)).toBe(true);
+    b.resume();
+    b.pause();
+    expect(t.fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("等待继续时取消会解除文件占用，不落成品也不再发请求", async () => {
+    const t = start([() => reply([data.slice(0, 321)], { ack: "v1", hang: true })]);
+    const pending = await pause(t);
+    t.control.abort();
+    pending.resume();
+    await expect(t.job).resolves.toBe("cancelled");
+    expect(t.close).not.toHaveBeenCalled();
+    expect(t.abort).toHaveBeenCalledOnce();
+    expect(t.fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("继续时只接受已核对的后缀，拒绝旧后台或前缀不一致的完整响应", async () => {
+    const t = start([
+      () => reply([data.slice(0, 439)], { ack: "v1", hang: true }),
+      () => reply([data], { ack: "v1" }),
+    ]);
+    const job = expect(t.job).rejects.toMatchObject({ code: "BACKUP_RESPONSE_INVALID" });
+    (await pause(t)).resume();
+    await job;
+    expect(t.abort).toHaveBeenCalledOnce();
+    expect(t.close).not.toHaveBeenCalled();
+    expect(Buffer.concat(t.chunks)).toHaveLength(439);
+    expect(t.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("已自动重连两次后仍可手动暂停，继续也不会重置自动次数", async () => {
+    const t = start([
+      first,
+      ack => reply([data.slice(20, 90)], { ack: ack!, error: interrupted }),
+      ack => reply([data.slice(90, 303)], { ack: ack!, hang: true }),
+      ack => { expect(ack).toBe(prefix(303)); return reply([data.slice(303, 804)], { ack: ack!, error: interrupted }); },
+    ]);
+    const job = expect(t.job).rejects.toThrow("备份下载未完成");
+    await advance(t, 1);
+    await advance(t, 3);
+    await vi.waitFor(() => expect(t.updates.at(-1)?.received).toBe(303), { interval: 2 });
+    (await pause(t)).resume();
+    await job;
+    expect(t.abort).toHaveBeenCalledOnce();
+    expect(t.close).not.toHaveBeenCalled();
+    expect(t.fetchImpl).toHaveBeenCalledTimes(4);
+    expect(Buffer.concat(t.chunks)).toHaveLength(804);
+  });
+
+  it.each(["old", "no-crypto", "insecure", "no-gzip"])("条件不满足时不显示手动暂停 %s", async kind => {
+    if (kind === "no-crypto") vi.stubGlobal("crypto", {});
+    if (kind === "insecure") {
+      vi.stubGlobal("isSecureContext", false);
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    }
+    if (kind === "no-gzip") vi.stubGlobal("DecompressionStream", undefined);
+    const t = start([() => reply([data.slice(0, 37), data.slice(37)], { ack: kind === "old" ? undefined : "v1" })]);
+    await expect(t.job).resolves.toBe(kind === "insecure" ? "browser" : "saved");
+    expect(t.updates.every(p => !p.control)).toBe(true);
+  });
+});
 
 describe("流式世界备份续传", () => {
   it.each([[1, mib], [mib + 79, 2 * mib + 12]])("两次中断，按压缩字节核对整块和余块 %i / %i", async (one, two) => {

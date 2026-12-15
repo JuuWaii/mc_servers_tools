@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { webcrypto } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ArchivePanel } from "./ArchivePanel";
 import type { ApiClient } from "../../api/client";
@@ -93,6 +95,53 @@ describe("ArchivePanel historical snapshot UX", () => {
     expect(onNotify).not.toHaveBeenCalledWith(expect.stringContaining("失败"));
     await waitFor(() => expect(onNotify).toHaveBeenCalledWith("备份完成"));
     expect(api.listBackups).toHaveBeenCalledTimes(2); // initial + reload after true terminal
+  });
+});
+
+describe("ArchivePanel 浏览器备份下载", () => {
+  it.each(["continue", "cancel", "leave"])("暂停后可以继续、取消或离开存档页 %s", async action => {
+    const zip = new Uint8Array(gzipSync(Buffer.from("archive")));
+    const cancel = vi.fn(), close = vi.fn(), abort = vi.fn(), write = vi.fn();
+    const open = vi.fn()
+      .mockResolvedValueOnce({ resumable: true, total: zip.length, body: new ReadableStream({
+        start(controller) { controller.enqueue(zip.slice(0, 11)); }, cancel,
+      }) })
+      .mockResolvedValueOnce({ resumable: true, total: zip.length, body: new ReadableStream({
+        start(controller) { controller.enqueue(zip.slice(11)); controller.close(); },
+      }) });
+    vi.stubGlobal("isSecureContext", true);
+    vi.stubGlobal("crypto", webcrypto);
+    vi.stubGlobal("showSaveFilePicker", async () => ({
+      name: "archive.tar.gz", getFile: async () => ({ size: 0, lastModified: 21 }),
+      createWritable: async () => new WritableStream({ write, close, abort }),
+    }));
+    const api = Object.assign(makeApi(), { openBackupArchive: open });
+    const onNotify = vi.fn();
+    const view = render(<ArchivePanel api={api} meta={meta} instance={instance} onNotify={onNotify} />);
+    fireEvent.click((await screen.findAllByRole("button", { name: "下载备份" }))[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "暂停下载" }));
+    expect(await screen.findByText(/已暂停 · 保留在当前页面/)).toBeVisible();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.getByText(/离开此页、刷新或取消下载/)).toBeVisible();
+    if (action === "continue") {
+      fireEvent.click(screen.getByRole("button", { name: "继续下载" }));
+      await waitFor(() => expect(onNotify).toHaveBeenCalledWith(expect.stringContaining("备份已保存，续传复用了")));
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(open.mock.calls[1]?.[3]).toMatchObject({ offset: 11, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(close).toHaveBeenCalledOnce();
+      expect(abort).not.toHaveBeenCalled();
+      expect(Buffer.concat(write.mock.calls.map(([part]) => part)).equals(zip)).toBe(true);
+    } else {
+      if (action === "leave") view.unmount();
+      else fireEvent.click(screen.getByRole("button", { name: "取消下载" }));
+      await waitFor(() => expect(abort).toHaveBeenCalledOnce());
+      expect(close).not.toHaveBeenCalled();
+      expect(open).toHaveBeenCalledOnce();
+      if (action === "leave") expect(onNotify).not.toHaveBeenCalled();
+      else expect(onNotify).toHaveBeenCalledWith("已取消保存备份");
+    }
   });
 });
 

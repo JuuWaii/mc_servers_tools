@@ -1,7 +1,13 @@
 import type { ApiClient } from "../../api/client";
 import { archiveLimit, invalidArchive } from "../../api/backup-response";
 
+type BackupControl =
+  | { state: "ready"; pause: () => void }
+  | { state: "paused"; resume: () => void }
+  | { state: "pausing" | "checking" };
+
 export type BackupProgress = {
+  control?: BackupControl;
   received: number;
   total: number | null;
   finishing: boolean;
@@ -141,19 +147,33 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
   const operation = new AbortController();
   const local = operation.signal;
 
-  function progress(reconnect?: BackupProgress["reconnect"]) {
-    update({ received: count, total, finishing: false, ...(resumedFrom && { resumedFrom }), ...(reconnect && { reconnect }) });
+  let ended = false;
+  let automatic = false;
+  let manual: BackupControl | undefined;
+  let wake: (() => void) | undefined;
+
+  function canPause() {
+    return !!digest && !!gzip && !ended && !automatic && !manual && !local.aborted &&
+      count > resumedFrom && (total === null || count < total);
   }
 
-  async function reconnect(error: unknown) {
-    const delay = retryAfter[attempts];
-    if (!digest || !count || delay === undefined || !interrupted(error)) throw error;
-    reader.releaseLock();
-    attempts++;
-    progress({ attempt: attempts, delay });
-    await wait(delay, local);
-    progress({ attempt: attempts, delay: 0 });
+  function progress(reconnect?: BackupProgress["reconnect"]) {
+    const current = reader;
+    const control = manual ?? (canPause() ? { state: "ready" as const, pause: () => {
+      if (current !== reader || !canPause()) return;
+      // Release the backend's storage lock instead of leaving a response
+      // open. An already accepted chunk finishes hashing before we stop.
+      manual = { state: "pausing" };
+      void current.cancel().catch(() => {});
+      progress();
+    } } : undefined);
+    update({ received: count, total, finishing: false, ...(resumedFrom && { resumedFrom }),
+      ...(reconnect && { reconnect }), ...(control && { control }) });
+  }
+
+  async function openSuffix() {
     local.throwIfAborted();
+    if (!digest || !count) throw invalidArchive();
     const sha256 = await digest.checkpoint();
     local.throwIfAborted();
     const next = await api.openBackupArchive(instanceId, backupId, local, { offset: count, sha256 });
@@ -165,10 +185,46 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
     if (!next.resumable || (next.total !== null && total !== null && next.total !== total)) throw invalidArchive();
     total ??= next.total;
     resumedFrom = count;
+    sentAt = -Infinity;
+  }
+
+  async function reconnect(error: unknown) {
+    const delay = retryAfter[attempts];
+    if (!digest || !count || delay === undefined || !interrupted(error)) throw error;
+    automatic = true;
+    reader.releaseLock();
+    attempts++;
+    progress({ attempt: attempts, delay });
+    await wait(delay, local);
+    progress({ attempt: attempts, delay: 0 });
+    await openSuffix();
+    automatic = false;
+    progress();
+  }
+
+  async function waitForContinue() {
+    reader.releaseLock();
+    await new Promise<void>(resolve => {
+      wake = resolve;
+      manual = { state: "paused", resume: () => {
+        if (wake !== resolve || local.aborted) return;
+        wake = undefined;
+        manual = { state: "checking" };
+        resolve();
+        progress();
+      } };
+      progress();
+    });
+    await openSuffix();
+    manual = undefined;
     progress();
   }
 
   function stop() {
+    ended = true;
+    wake?.();
+    wake = undefined;
+    manual = undefined;
     signal.removeEventListener("abort", stop);
     operation.abort();
     gzip?.cancel();
@@ -185,10 +241,19 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
         local.throwIfAborted();
         let chunk;
         while (!chunk) {
+          if (manual) {
+            await waitForContinue();
+            local.throwIfAborted();
+            continue;
+          }
           try {
-            chunk = await reader.read();
+            const next = await reader.read();
+            // Cancelling the current reader resolves a pending read with
+            // done=true. Never publish this intentional EOF as a backup.
+            if (!next.done || !manual) chunk = next;
           } catch (error) {
             local.throwIfAborted();
+            if (manual && interrupted(error)) continue;
             // Deliberately retry only a broken response body. Header, policy,
             // checksum, writer and picker errors are terminal.
             await reconnect(error);
@@ -197,6 +262,7 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
         }
         local.throwIfAborted();
         if (chunk.done) {
+          ended = true;
           if (count < 18 || (total !== null && count !== total)) throw invalidArchive();
           await gzip?.finish();
           local.throwIfAborted();
@@ -214,7 +280,7 @@ export async function openArchiveStream(api: ApiClient, instanceId: string, back
           await gzip.append(bytes, local);
           local.throwIfAborted();
         }
-        if (digest && attempts < retryAfter.length) {
+        if (digest && (gzip || attempts < retryAfter.length)) {
           await digest.append(bytes, local);
           local.throwIfAborted();
         }
