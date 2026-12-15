@@ -1,11 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { ERRORS } from '../core/errors.js';
+import { ALL_SCOPES, generateToken } from '../auth/token.js';
+import { SessionStore } from '../auth/sessions.js';
+import { openDatabase } from '../db/database.js';
+import { InstanceRepository } from '../db/repositories.js';
+import { OperationService } from '../runtime/operations.js';
+import { JavaProvisioner } from '../runtime/java-provisioner.js';
+import { saveCoreLibraryDownload } from '../sources/core-library.mjs';
+import { removeCached } from '../sources/cache.mjs';
+import { MarketplaceAttempts } from '../sources/marketplace-attempts.mjs';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
 import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
@@ -451,4 +462,395 @@ test('daily cap, server time and effective policy are global-admin only, includi
   assert.equal(center.bandwidth.limitKiBps, 1024);
   assert.equal(Object.hasOwn(await read(), 'dailyLimit'), false);
   assert.equal((await read()).packReuse, true);
+});
+
+async function historyFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-history-'));
+  const migrations = fileURLToPath(new URL('../db/migrations/', import.meta.url));
+  const admin = generateToken(), limited = generateToken(), reader = generateToken();
+  const instanceId = randomUUID();
+  const origin = 'https://paired.example';
+  let current;
+  async function close() {
+    if (!current) return;
+    const { operations, server, db } = current;
+    current = null;
+    await Promise.all(operations.beginShutdown().map(op => op.done));
+    await new Promise(resolve => server.close(resolve));
+    db.close();
+  }
+  t.after(async () => { await close(); await rm(root, { recursive: true, force: true }); });
+  async function open(token = admin) {
+    await close();
+    const db = openDatabase(join(root, 'data.sqlite'), migrations);
+    const instances = new InstanceRepository(db);
+    if (!instances.get(instanceId)) instances.insert({ id: instanceId, name: 'original-name', mcVersion: '1.21.4',
+      core: 'paper', rootDir: join(root, instanceId), state: 'stopped', createdAtMs: 1, updatedAtMs: 1 });
+    const tokenStore = new SessionStore({ db, staticToken: [{ token }, { token: limited, instanceIds: [instanceId] },
+      { token: reader, scopes: ['read', 'admin'] }] });
+    const bus = new EventBus();
+    const transfers = new TransferCenter(root);
+    await transfers.initialize();
+    const operations = new OperationService({ db, bus, transfers, ownsLocalAttempt: tokenStore.staticStore.canMaintain });
+    const marketplaceAttempts = new MarketplaceAttempts({ db, instances, operations });
+    const { server } = createApp({ config: { dataDir: root, remoteEnabled: true, remoteOrigins: [origin],
+      limits: { authFailuresPerMinute: 100 } }, services: { instances, operations, marketplaceAttempts }, tokenStore, bus });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    async function request(path = '/history', method = 'GET', body, bearer = token, headers) {
+      const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/v1/transfers' + path, {
+        method, headers: { ...(bearer && { authorization: 'Bearer ' + bearer }), 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      return { status: res.status, body: await res.json() };
+    }
+    async function history(action) {
+      const result = action === 'clear' ? await request('/history/clear', 'POST', {})
+        : action === undefined ? await request() : await request('/history', 'PUT', { enabled: action });
+      assert.equal(result.status, 200);
+      return result.body;
+    }
+    function start(run, kind = 'core.install', target = instanceId) {
+      const op = operations.create({ kind, instanceId: target });
+      return operations.start(op, ctx => run(transferFor(ctx.signal), ctx));
+    }
+    current = { root, db, instances, instanceId, server, operations, transfers, marketplaceAttempts, tokenStore,
+      admin: token, limited, reader, origin, request, history, start, open };
+    return current;
+  }
+  return open();
+}
+
+test('history is opt-in, projects measured receipts on restart and never seeds the current list', async t => {
+  const f = await historyFixture(t);
+  const before = f.start(task => task.recordReceived(10));
+  await before.done;
+  assert.deepEqual(await f.history(), { enabled: false, items: [] });
+  const list = (await f.request('')).body;
+  assert.equal(list.canManageHistory, true);
+  assert.equal(list.items.length, 1);
+  assert.ok(!('history' in list) && !('enabled' in list));
+  const gate = Promise.withResolvers();
+  const inProgress = f.start(async (task, ctx) => {
+    task.label = 'private-file.jar';
+    ctx.progress({ phase: 'download', path: '/private/path' });
+    await gate.promise;
+    task.recordReceived(27);
+    task.resumedBytes = 20;
+    throw new Error('private network details');
+  });
+  assert.deepEqual(await f.history(true), { enabled: true, items: [] });
+  gate.resolve();
+  await inProgress.done;
+  assert.equal(inProgress.state, 'failed');
+  const local = f.start(() => {}, 'components.install');
+  const other = f.start(() => {}, 'storage.snapshot');
+  const unknown = f.start(task => task.measure(240, 300));
+  await Promise.all([local.done, other.done, unknown.done]);
+  const saved = await f.history(true);
+  assert.deepEqual(saved.items.map(row => row.id), [unknown.id, inProgress.id]);
+  assert.ok(!('receivedBytes' in saved.items[0]) && !('resumedBytes' in saved.items[0]));
+  const row = saved.items[1];
+  assert.deepEqual(row, { id: inProgress.id, kind: inProgress.kind, state: 'failed',
+    createdAtMs: inProgress.createdAtMs, updatedAtMs: row.updatedAtMs,
+    instanceId: f.instanceId, instanceName: 'original-name', elapsedMs: row.elapsedMs, receivedBytes: 27, resumedBytes: 20 });
+  assert.ok(Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0 && Number.isSafeInteger(row.updatedAtMs));
+  assert.equal(row.elapsedMs, f.transfers.list().find(task => task.id === row.id).elapsedMs);
+  const index = JSON.stringify(f.db.prepare('SELECT * FROM transfer_history').all());
+  assert.doesNotMatch(index, /private|original-name/);
+  assert.ok(!index.includes(f.admin) && !index.includes(f.root));
+  const reopened = await f.open();
+  assert.deepEqual(await reopened.history(), saved);
+  assert.deepEqual((await reopened.request('')).body.items, []);
+  reopened.db.prepare('UPDATE instance SET name=? WHERE id=?').run('renamed', f.instanceId);
+  assert.equal((await reopened.history()).items[0].instanceName, 'renamed');
+  reopened.db.exec('UPDATE instance SET deleted_at_ms=1');
+  assert.deepEqual(await reopened.history(), { enabled: true, items: [] });
+});
+
+test('only verified public library selections generate labels, including reuse and an interrupted download', async t => {
+  const bytes = Buffer.from('synthetic core');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  let cacheRoot;
+  t.after(async () => { if (cacheRoot) await removeCached(cacheRoot, sha256); });
+  const f = await historyFixture(t);
+  cacheRoot = join(f.root, 'cache', 'artifacts');
+  await f.history(true);
+  const key = 'a'.repeat(64);
+  const plan = { key, source: 'mojang', gameVersion: '1.21.4', build: '1.21.4',
+    artifact: { source: 'mojang', fileName: 'private-file.jar', url: 'https://piston-data.mojang.com/private?token=test',
+      size: bytes.length, hashes: { sha256 } } };
+  let gets = 0;
+  const download = () => f.start((task, { signal, beginCommit }) => saveCoreLibraryDownload(plan, {
+    cacheRoot, downloadsRoot: join(f.root, 'downloads'), signal, beginCommit,
+    resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async () => {
+      gets++;
+      return { status: 200, headers: {}, stream: (async function* () { yield bytes; })() };
+    },
+  }), 'core.library.download', null);
+  const first = download();
+  await first.done;
+  const second = download();
+  await second.done;
+  assert.equal(first.state, 'succeeded');
+  assert.equal(second.state, 'succeeded');
+  assert.equal(gets, 1);
+  const java = new JavaProvisioner({ operations: f.operations, javaInstaller: { root: f.root },
+    platform: 'darwin', architecture: 'arm64' });
+  const build = { major: 21, architecture: 'arm64', version: '21.0.6+7-LTS', sha256, fileName: 'private-file' };
+  java.libraryPlan = async () => build;
+  java.findInstalled = () => null;
+  java.downloadAsset = async () => { throw Error('private network failure'); };
+  const jdk = java.startLibrary({ major: 21, architecture: 'arm64', confirm: true, expectedSha256: sha256 });
+  await jdk.done;
+  assert.equal(jdk.state, 'failed');
+  for (const invalid of [{ ...plan, build: 'other' }, { ...plan, source: 'private' }, { ...plan, gameVersion: 'private' }]) {
+    await f.start(task => {
+      task.label = 'Mojang 原版 1.21.4';
+      task.noteLibrary(invalid);
+    }, 'core.library.download', null).done;
+  }
+  const index = JSON.stringify(f.db.prepare('SELECT * FROM transfer_history').all());
+  assert.doesNotMatch(index, /private|token|https:|Temurin|Mojang 原版/);
+  const restarted = await f.open();
+  const { items } = await restarted.history();
+  assert.deepEqual(items.map(row => row.label), [undefined, undefined, undefined, 'Temurin 21.0.6+7-LTS',
+    'Mojang 原版 1.21.4', 'Mojang 原版 1.21.4']);
+  assert.ok(items.every(row => row.instanceId === null && row.instanceName === null));
+  assert.deepEqual(items.slice(3).map(row => row.receivedBytes), [undefined, 0, bytes.length]);
+  restarted.db.prepare("UPDATE transfer_history SET library_json=replace(library_json,'1.21.4','1.21.5') WHERE operation_id=?").run(first.id);
+  restarted.db.prepare('UPDATE transfer_history SET received_bytes=123 WHERE operation_id=?').run(second.id);
+  restarted.db.prepare("UPDATE operation SET kind='private' WHERE id=?").run(jdk.id);
+  assert.deepEqual((await restarted.history()).items, items.slice(0, 3));
+  await restarted.history('clear');
+  assert.deepEqual(await readFile(join(f.root, 'cache', 'artifacts', sha256, 'blob')), bytes);
+});
+
+test('history read, opt-in and clear require the same direct unrestricted static admin at commit', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  const op = f.start(task => task.recordReceived(11));
+  await op.done;
+  const { code } = f.tokenStore.createPairingCode({ scopes: ALL_SCOPES });
+  const pair = f.tokenStore.redeem({ code, clientName: 'static-local' });
+  for (const [token, headers] of [[f.reader], [f.limited], [pair.token], [f.admin, { origin: f.origin }],
+    [f.admin, { via: 'relay' }], [f.admin, { 'x-forwarded-for': '127.0.0.1' }]]) {
+    const list = await f.request('', 'GET', undefined, token, headers);
+    assert.equal(list.status, 200);
+    assert.ok(!('canManageHistory' in list.body));
+    for (const [url, method, body] of [['/history', 'GET'], ['/history', 'PUT', { enabled: false }], ['/history/clear', 'POST', {}]]) {
+      const denied = await f.request(url, method, body, token, headers);
+      assert.equal(denied.status, 403);
+      assert.ok(!JSON.stringify(denied.body).includes(op.id));
+    }
+  }
+  assert.equal((await f.request('/history', 'GET', undefined, null)).status, 401);
+  for (const [path, method, value, status = 400] of [
+    ['/history?state=x', 'GET'], ['/history/', 'GET'], ['/history/clear/', 'POST', {}],
+    ['/history', 'PUT', {}], ['/history', 'PUT', { enabled: 1 }], ['/history', 'PUT', { enabled: false, extra: true }],
+    ['/history', 'PUT', { enabled: 'x'.repeat(512) }, 413], ['/history', 'POST', {}, 405],
+    ['/history/clear', 'POST'], ['/history/clear', 'POST', { enabled: false }], ['/history/clear', 'PUT', {}, 405],
+  ]) assert.equal((await f.request(path, method, value)).status, status, path);
+  assert.equal((await f.request('/history/clear', 'POST', {}, f.admin, { 'content-type': 'text/plain' })).status, 400);
+  const verify = f.tokenStore.verify.bind(f.tokenStore);
+  for (const substitute of [null, verify('Bearer ' + f.limited), verify('Bearer ' + pair.token)]) {
+    let checks = 0;
+    f.tokenStore.verify = header => ++checks === 1 ? verify(header) : substitute;
+    try {
+      const res = await f.request('/history', 'PUT', { enabled: false });
+      assert.equal(res.status, substitute ? 403 : 401);
+      assert.equal(checks, 2);
+    } finally { f.tokenStore.verify = verify; }
+  }
+  assert.equal((await f.history()).items[0].id, op.id);
+  const permission = t.mock.method(f.operations, 'downloadHistory', () => assert.fail('unexpected history read'));
+  assert.equal((await f.request('')).status, 200);
+  assert.equal(permission.mock.callCount(), 0);
+  permission.mock.restore();
+  f.operations.transferHistory = null;
+  assert.ok(!('canManageHistory' in (await f.request('')).body));
+  assert.equal((await f.request()).status, 403);
+});
+
+test('history respects private marketplace ownership on restart and the resulting import instance', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  const { code } = f.tokenStore.createPairingCode({ scopes: ALL_SCOPES });
+  const paired = f.tokenStore.redeem({ code });
+  async function submit(token, pack = false) {
+    const session = f.tokenStore.verify('Bearer ' + token);
+    const { operation } = f.marketplaceAttempts.submit({ key: randomUUID(), session,
+      kind: pack ? 'import.commit' : 'components.install', instanceId: pack ? null : f.instanceId,
+      body: { name: 'private-component' }, run: async () => ({ instanceId: f.instanceId }) });
+    await f.operations.whenSettled(operation.id);
+    return operation.id;
+  }
+  const owned = await submit(f.admin);
+  await submit(paired.token);
+  const imported = await submit(f.admin, true);
+  const saved = await f.history();
+  assert.deepEqual(saved.items.map(row => row.id), [imported, owned]);
+  assert.ok(saved.items.every(row => row.instanceId === f.instanceId && row.instanceName === 'original-name'));
+  const index = f.db.prepare('SELECT * FROM transfer_history').all();
+  assert.equal(index.length, 2);
+  assert.doesNotMatch(JSON.stringify(index), /private-component|sid_/);
+  const fresh = await f.open();
+  assert.deepEqual(await fresh.history(), saved);
+  const rotated = await f.open(generateToken());
+  assert.deepEqual((await rotated.history()).items, []);
+  const owner = rotated.tokenStore.verify('Bearer ' + rotated.admin);
+  rotated.db.prepare('UPDATE marketplace_install_attempt SET session_id=? WHERE operation_id=?').run(owner.sessionId, owned);
+  assert.deepEqual((await rotated.history()).items, []);
+  const original = await f.open();
+  original.db.prepare('DELETE FROM marketplace_install_attempt WHERE operation_id=?').run(owned);
+  assert.deepEqual((await original.history()).items.map(row => row.id), [imported]);
+  original.db.exec('UPDATE instance SET deleted_at_ms=2');
+  assert.deepEqual((await original.history()).items, []);
+});
+
+test('history caps by completion order and clear or disable never affects files, operations or session rows', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  const gate = Promise.withResolvers();
+  const slow = f.start(async task => { await gate.promise; task.recordReceived(8); });
+  const jobs = Array.from({ length: 55 }, (_, i) => f.start(task => task.recordReceived(i)));
+  await Promise.all(jobs.map(job => job.done));
+  gate.resolve();
+  await slow.done;
+  const expected = [slow.id, ...jobs.slice(-49).reverse().map(op => op.id)];
+  assert.deepEqual((await f.history()).items.map(row => row.id), expected);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM transfer_history').get().n, 50);
+  const current = f.transfers.list();
+  assert.equal(current.length, 50);
+  const part = join(f.transfers.store.root, 'e'.repeat(64) + '.part');
+  await writeFile(part, 'unchanged');
+  await f.transfers.configure({ parallelism: 1, limitKiBps: 384 });
+  assert.deepEqual(await f.history('clear'), { enabled: true, items: [] });
+  assert.deepEqual(f.transfers.list(), current);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM operation').get().n, 56);
+  await f.start(task => task.recordReceived(1)).done;
+  assert.equal((await f.history()).items.length, 1);
+  assert.deepEqual(await f.history(false), { enabled: false, items: [] });
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM transfer_history').get().n, 0);
+  assert.equal(await readFile(part, 'utf8'), 'unchanged');
+  const restarted = await f.open();
+  assert.deepEqual(await restarted.history(), { enabled: false, items: [] });
+  assert.equal(restarted.transfers.limitKiBps, 384);
+  assert.deepEqual(await restarted.history(true), { enabled: true, items: [] });
+});
+
+test('the list, stored operation and history share the first terminal time and traffic even after late cleanup', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const state of ['succeeded', 'failed', 'cancelled']) {
+    const gate = Promise.withResolvers();
+    const job = f.start(async (task, { progress }) => {
+      task.recordReceived(921);
+      progress({ phase: 'download', bytes: 4096 });
+      await gate.promise;
+      if (state === 'failed') throw Error('fixture');
+      if (state === 'cancelled') task.recordReceived(40);
+    }, 'core.library.download', null);
+    await Promise.resolve();
+    assert.equal(job.updatedAtMs, now);
+    now += 204;
+    const end = now;
+    const check = async () => {
+      const live = (await f.request('')).body.items[0];
+      const saved = (await f.history()).items[0];
+      for (const row of [live, saved]) {
+        assert.deepEqual([row.id, row.state, row.updatedAtMs, row.receivedBytes], [job.id, state, end, 921]);
+      }
+      assert.equal(saved.elapsedMs, live.elapsedMs);
+      assert.equal(f.operations.get(job.id).updatedAtMs, end);
+      assert.equal(f.db.prepare('SELECT updated_at_ms FROM operation WHERE id=?').get(job.id).updated_at_ms, end);
+    };
+    try {
+      if (state === 'cancelled') {
+        assert.equal(f.operations.cancel(job.id).updatedAtMs, end);
+        await check();
+        now += 5000;
+      }
+    } finally { gate.resolve(); await job.done; }
+    await check();
+  }
+});
+
+test('a draining cancellation cannot reappear after clear, disable, re-enable or shutdown', async t => {
+  const f = await historyFixture(t);
+  for (const mode of ['off', 'disable', 'clear', 'shutdown']) {
+    const gate = Promise.withResolvers();
+    await f.history(mode !== 'off');
+    const job = f.start(async task => {
+      task.recordReceived(14);
+      await gate.promise;
+      task.recordReceived(28);
+    });
+    await Promise.resolve();
+    if (mode === 'shutdown') f.operations.beginShutdown();
+    else f.operations.cancel(job.id);
+    try {
+      if (mode === 'disable' || mode === 'clear') {
+        const { items } = await f.history();
+        assert.equal(items[0].state, 'cancelled');
+        assert.equal(items[0].receivedBytes, 14);
+        await f.history(mode === 'disable' ? false : 'clear');
+      }
+      if (mode !== 'shutdown') assert.deepEqual(await f.history(true), { enabled: true, items: [] });
+    } finally { gate.resolve(); await job.done; }
+    if (mode !== 'shutdown') assert.deepEqual((await f.history()).items, []);
+    else {
+      const reopened = await f.open();
+      const { items } = await reopened.history();
+      assert.deepEqual(items.map(row => [row.id, row.state, row.receivedBytes]), [[job.id, 'cancelled', 14]]);
+    }
+  }
+});
+
+test('an optional history write failure neither fails the operation nor queues a stale replay', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  await f.start(task => task.recordReceived(1)).done;
+  f.db.exec("CREATE TRIGGER history_fault BEFORE INSERT ON transfer_history BEGIN SELECT RAISE(ABORT,'private error'); END");
+  const op = f.start(task => task.recordReceived(9));
+  await op.done;
+  assert.equal(op.state, 'succeeded');
+  assert.equal(f.db.prepare('SELECT state FROM operation WHERE id=?').get(op.id).state, 'succeeded');
+  assert.equal(f.transfers.list()[0].id, op.id);
+  assert.equal((await f.history()).items.length, 1);
+  f.db.exec('DROP TRIGGER history_fault; PRAGMA query_only=ON');
+  try {
+    const failure = await f.request('/history', 'PUT', { enabled: false });
+    assert.equal(failure.status, 503);
+    assert.equal(failure.body.error.code, 'TRANSFER_HISTORY_UNAVAILABLE');
+    assert.doesNotMatch(JSON.stringify(failure.body), /private|sqlite|readonly/i);
+    assert.equal((await f.history()).items.length, 1);
+  } finally { f.db.exec('PRAGMA query_only=OFF'); }
+  await f.history(false);
+  const reopened = await f.open();
+  assert.deepEqual(await reopened.history(true), { enabled: true, items: [] });
+});
+
+test('upgrading a previous data root never backfills old operations or revives orphan receipts', async t => {
+  const f = await historyFixture(t);
+  f.db.exec('DROP TABLE transfer_history; DROP TABLE transfer_history_setting; DELETE FROM schema_migrations WHERE version=37');
+  const old = f.start(task => task.recordReceived(3));
+  await old.done;
+  const upgraded = await f.open();
+  assert.equal(upgraded.operations.get(old.id).state, 'succeeded');
+  assert.deepEqual(await upgraded.history(), { enabled: false, items: [] });
+  assert.deepEqual(await upgraded.history(true), { enabled: true, items: [] });
+  await upgraded.start(task => task.recordReceived(4)).done;
+  assert.equal((await upgraded.history()).items.length, 1);
+  // Simulate restoring a setting independently of its dependents.
+  upgraded.db.exec('PRAGMA foreign_keys=OFF; DELETE FROM transfer_history_setting; PRAGMA foreign_keys=ON');
+  assert.equal(upgraded.db.prepare('SELECT count(*) AS n FROM transfer_history').get().n, 1);
+  const restarted = await upgraded.open();
+  assert.deepEqual(await restarted.history(), { enabled: false, items: [] });
+  assert.deepEqual(await restarted.history(true), { enabled: true, items: [] });
+  assert.deepEqual(restarted.db.prepare('PRAGMA foreign_key_check').all(), []);
 });

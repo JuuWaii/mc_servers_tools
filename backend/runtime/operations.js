@@ -2,6 +2,7 @@
 // rows in `operation` for status/audit; the runnable control lives in memory.
 import { isUuid, uuidv7 } from '../core/ids.js';
 import { ERRORS } from '../core/errors.js';
+import { TransferHistory } from '../db/transfer-history.js';
 
 const INSTANCE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -83,8 +84,9 @@ export function durableWrite(db, write) {
 }
 
 export class OperationService {
-  constructor({ db, bus, audit, transfers = null }) {
+  constructor({ db, bus, audit, transfers = null, ownsLocalAttempt }) {
     this.transfers = transfers;
+    this.transferHistory = transfers && db ? new TransferHistory(db, ownsLocalAttempt) : null;
     this.db = db;
     this.bus = bus;
     this.audit = audit;
@@ -341,9 +343,28 @@ export class OperationService {
     // Persist only bounded public result fields for recognized operations.
     const durableResult = publicResult(op);
     const resultJson = durableResult ? JSON.stringify(durableResult) : null;
+    // A cancellation is persisted immediately, then the runner can persist
+    // it again after draining its files. Both writes share one end time.
+    const now = op.endedAtMs ?? Date.now();
     this.db
       .prepare('UPDATE operation SET state = ?, progress_json = ?, error_json = ?, result_json = ?, cancellable = ?, updated_at_ms = ? WHERE id = ?')
-      .run(op.state, JSON.stringify(op.progress), op.error ? JSON.stringify(op.error) : null, resultJson, op.cancellable ? 1 : 0, Date.now(), op.id);
+      .run(op.state, JSON.stringify(op.progress), op.error ? JSON.stringify(op.error) : null, resultJson, op.cancellable ? 1 : 0, now, op.id);
+    op.updatedAtMs = now;
+    if (op.endedAtMs !== undefined || !['succeeded', 'failed', 'cancelled'].includes(op.state)) return;
+    op.endedAtMs = now;
+    // Serialize the first transition with clear, opt-in and shutdown on the
+    // same writer, outside the operation commit. Never replay after cleanup.
+    if (this.transferHistory) {
+      try {
+        const receipt = this.transfers.takeHistoryReceipt?.(op);
+        if (receipt) this.transferHistory.remember(op, receipt, now, durableResult);
+      } catch { /* Optional storage cannot fail or replay a completed task. */ }
+    }
+  }
+
+  downloadHistory(sessionId, action) {
+    if (action !== undefined) durableWrite(this.db, () => this.transferHistory.change(action));
+    return this.transferHistory.read(sessionId);
   }
 
   listForInstance(instanceId, { limit, state, cursor, marketplaceViewer }) {

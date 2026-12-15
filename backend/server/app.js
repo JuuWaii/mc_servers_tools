@@ -1102,6 +1102,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const operate = tokenStore.hasScope(session, 'operate');
     const canConfigure = admin && operate && session.instanceIds === null;
     const canPrioritize = canConfigure && !center.closing && typeof center.waitingTransfers === 'function';
+    const history = services.operations.transferHistory;
+    const canManageHistory = history && !center.closing && !services.isClosing?.() &&
+      typeof services.operations.downloadHistory === 'function' && isLocalStaticAdmin(req, session, tokenStore);
     // File I/O may outlive a paired session. Keep this synchronous so storage
     // can check the original caller immediately before each mutation.
     const sessionId = session.sessionId;
@@ -1109,16 +1112,52 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const current = authenticate(req);
       if (current.sessionId !== sessionId || current.instanceIds !== null) throw ERRORS.FORBIDDEN();
       for (const scope of ['read', 'operate', 'admin']) requireScope(current, scope);
+      return current;
     }
     function recheckSettings() {
-      authorize();
+      const current = authorize();
       if (services.operations?.transfers !== center || center.closing || services.isClosing?.()) {
         throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
       }
+      return current;
     }
     function partialsAvailable() {
       return services.operations?.transfers === center && center.available &&
         typeof center.listPartials === 'function' && typeof center.removePartial === 'function';
+    }
+    if (parts[3] === 'history') {
+      if (!canManageHistory) throw ERRORS.FORBIDDEN('仅本机管理员可管理下载记录。');
+      const base = '/api/v1/transfers/history';
+      const clear = req.url === base + '/clear';
+      if (!clear && req.url !== base) throw ERRORS.BAD_REQUEST('不能附加路径或查询参数。');
+      if (clear ? req.method !== 'POST' : !['GET', 'PUT'].includes(req.method)) throw ERRORS.METHOD_NOT_ALLOWED();
+      let action;
+      if (req.method === 'GET') {
+        if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) {
+          throw ERRORS.BAD_REQUEST('此请求不能带正文。');
+        }
+      } else {
+        if (req.headers['content-encoding']) throw ERRORS.BAD_REQUEST('请提交未压缩的 JSON 对象。');
+        const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 512, 512));
+        if (clear ? Object.keys(body).length : Object.keys(body).length !== 1 || typeof body.enabled !== 'boolean') {
+          throw ERRORS.BAD_REQUEST(clear ? '清空记录只接受空对象。' : '仅接受 enabled 布尔值。');
+        }
+        action = clear ? 'clear' : body.enabled;
+      }
+      if (res.destroyed) return;
+      // No asynchronous gap from the final local identity check through the
+      // SQLite change and current-instance/marketplace visibility checks.
+      const current = recheckSettings();
+      if (!isLocalStaticAdmin(req, current, tokenStore) || services.operations.transferHistory !== history) {
+        throw ERRORS.FORBIDDEN();
+      }
+      try {
+        const result = services.operations.downloadHistory(sessionId, action);
+        const items = result.items.map(visibleTransfer).filter(Boolean);
+        return sendJson(res, 200, { enabled: result.enabled, items }, requestId);
+      } catch {
+        throw new ApiError('TRANSFER_HISTORY_UNAVAILABLE', '无法读写下载记录，请检查数据目录和可用空间后重试。', { status: 503 });
+      }
     }
     if (parts[3] === 'pack-cache') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
@@ -1235,7 +1274,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const daily = Object.hasOwn(input, 'dailyLimit');
       return sendJson(res, 200, center.preferences(daily || Object.hasOwn(input, 'gameLimitKiBps'), daily), requestId);
     }
-    function visible(task) {
+    function visibleTransfer(task) {
       if (task.instanceId === null) {
         if (!admin || session.instanceIds !== null) return null;
       } else if (session.instanceIds && !session.instanceIds.includes(task.instanceId)) return null;
@@ -1246,9 +1285,15 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       const instance = task.instanceId ? services.instances.get(task.instanceId) : null;
       if (task.instanceId && (!instance || instance.deletedAtMs)) return null;
+      return { ...task, instanceName: instance?.name ?? null };
+    }
+    function visible(task) {
+      const item = visibleTransfer(task);
+      if (!item) return null;
       const control = operate && (task.kind !== JAVA_PROVISION_OPERATION || admin);
-      return { ...task, instanceName: instance?.name ?? null,
-        cancellable: control && task.cancellable, pausable: control && task.pausable };
+      item.cancellable = control && task.cancellable;
+      item.pausable = control && task.pausable;
+      return item;
     }
     const visibleItems = () => center.list(sessionId).map(visible).filter(Boolean);
     if (parts.length === 3 && req.method === 'GET') {
@@ -1257,6 +1302,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (canConfigure) authorize();
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
         ...(canPrioritize ? { canPrioritize: true } : {}),
+        ...(canManageHistory && { canManageHistory: true }),
         ...(canConfigure && center.canAdjustParallelism === true && { canAdjustParallelism: true }),
         ...center.preferences(canConfigure, canConfigure),
         ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);

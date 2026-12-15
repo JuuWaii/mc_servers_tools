@@ -207,7 +207,9 @@ async function main() {
   // A damaged checkpoint directory must not block access to existing worlds.
   // An unavailable store leaves the normal verified single stream enabled.
   await transfers.initialize().catch(() => {});
-  const operations = new OperationService({ db, bus, audit, transfers });
+  const tokenStore = new SessionStore({ db, staticToken: token });
+  const operations = new OperationService({ db, bus, audit, transfers,
+    ownsLocalAttempt: (sessionId, instanceId) => tokenStore.staticStore.canMaintain(sessionId, instanceId) });
   const marketplaceAttempts = new MarketplaceAttempts({ db, operations, instances });
   marketplaceAttempts.reconcileInterrupted();
   operations.reconcileInterruptedMigrations();
@@ -238,8 +240,6 @@ async function main() {
   };
   const instanceMaintenance = new InstanceMaintenance();
   const scheduler = new SchedulerService({ db, instances, processManager, audit, bus, storageProvider, maintenance: instanceMaintenance, locks: instanceLocks, lockWaitMs: 5000, snapshotsEnabled: config.backupsEnabled });
-  const tokenStore = new SessionStore({ db, staticToken: token });
-
   let app;
   let panelListener = null;
   let panelAddress = null;

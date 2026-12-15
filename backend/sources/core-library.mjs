@@ -176,6 +176,7 @@ export async function downloadCoreArtifact(options) {
 
 export async function saveCoreLibraryDownload(plan, options) {
   const { key, source, gameVersion, build } = plan;
+  transferFor(options.signal)?.noteLibrary(plan);
   const downloaded = await downloadCoreArtifact({ ...options, artifact: plan.artifact, beforeStore: options.beginCommit,
     librarySelection: { source, gameVersion, build } });
   if (downloaded.cacheHit) {

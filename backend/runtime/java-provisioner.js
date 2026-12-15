@@ -1,4 +1,5 @@
 import { DownloadBudget as JavaDownloadBudget, isTransientDownload as transient } from '../sources/download-budget.mjs';
+import { transferFor } from '../sources/transfer-center.mjs';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -242,6 +243,7 @@ export class JavaProvisioner {
         if (asset.sha256 !== input.expectedSha256) throw provisionError('JAVA_LIBRARY_PLAN_CHANGED', '发行包校验值已变化，请重新核对。', 412);
         const plan = { requiredMajor: input.major, architecture: input.architecture };
         resume?.slot.checkResume();
+        transferFor(signal)?.noteLibrary(asset);
         let runtime = this.findInstalled(asset, plan);
         if (!runtime) {
           let archivePath;

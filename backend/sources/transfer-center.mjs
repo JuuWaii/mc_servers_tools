@@ -5,7 +5,7 @@ import { segmentSnapshot } from './range-progress.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { PackWindow } from './pack-window.mjs';
 import { TransferStore } from './transfer-store.mjs';
-import { isTransferKind } from './transfer-checkpoint.mjs';
+import { checkpointLibrary, isTransferKind } from './transfer-checkpoint.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
 const tasks = new WeakMap();
@@ -63,6 +63,7 @@ class Task {
   #registeredAt = performance.now();
   #finishedAt;
   #receivedBytes;
+  #library;
   #freeze = () => { this.#finishedAt ??= performance.now(); };
   #held = false;
   #cooling;
@@ -112,6 +113,25 @@ class Task {
     return {
       elapsedMs: Math.floor((this.#finishedAt ?? now) - this.#registeredAt),
       ...(this.#receivedBytes !== undefined && { receivedBytes: this.#receivedBytes }),
+    };
+  }
+
+  // Only a resolved, confirmation-checked global library plan can supply
+  // these fields. Bind the normalized selection to this operation, never
+  // carry the display name, provider reply or download URL into history.
+  noteLibrary(plan) {
+    this.#library = checkpointLibrary(this.op.id, this.op, plan);
+  }
+
+  takeHistoryReceipt() {
+    if (!this.visible || !terminal.has(this.op.state)) return;
+    this.#freeze();
+    const library = this.#library;
+    this.#library = undefined;
+    return {
+      ...this.receipt(this.#finishedAt),
+      ...(!this.#group && this.resumedBytes > 0 && { resumedBytes: this.resumedBytes }),
+      library,
     };
   }
 
@@ -650,6 +670,11 @@ export class TransferCenter {
     const task = new Task(this, op);
     tasks.set(task.signal, task);
     this.#recent.set(op.id, task);
+  }
+
+  takeHistoryReceipt(op) {
+    const task = tasks.get(op.controller.signal);
+    if (task?.op === op && task.center === this) return task.takeHistoryReceipt();
   }
 
   finish(op) {
