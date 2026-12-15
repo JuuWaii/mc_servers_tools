@@ -78,6 +78,7 @@ private struct ArchiveExport {
     }
     var isClient: Bool { if case .client = kind { return true }; return false }
     var isKit: Bool { if case .client(_, true) = kind { return true }; return false }
+    var displayName: String { isKit ? "玩家套件" : isClient ? "客户端包" : "世界备份" }
     var instance: String { instanceId.uuidString.lowercased() }
     var filename: String {
         switch kind {
@@ -180,7 +181,8 @@ private final class ExportDestination {
         guard errno == ENOENT else { throw ExportError.diskError(errno) }
     }
 
-    func save(_ downloaded: URL, length: Int64, clientDigest: String? = nil, cancelled: () -> Bool,
+    func save(_ downloaded: URL, length: Int64, clientDigest: String? = nil, kit: Bool = false,
+              cancelled: () -> Bool, writing: (_ copied: Int64, _ received: Int64) -> Void = { _, _ in },
               commit: (() throws -> Void) throws -> Void) throws {
         let source = open(downloaded.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard source >= 0 else { throw ExportError.transferFailed }
@@ -191,8 +193,10 @@ private final class ExportDestination {
         let client = clientDigest != nil
         let magic: [UInt8] = client ? [0x50, 0x4b, 3, 4] : [0x1f, 0x8b, 8]
         guard fstat(source, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size >= (client ? 30 : 18), st.st_size <= (client ? 4_194_304 : 2_147_483_648),
+              st.st_size >= (client ? 30 : 18), st.st_size <= (client ? (kit ? 8_388_608 : 4_194_304) : 2_147_483_648),
               (length < 0 && !client) || length == st.st_size else { throw ExportError.invalidResponse }
+        writing(0, st.st_size)
+        if cancelled() { throw ExportError.cancelled }
         var header = [UInt8](repeating: 0, count: magic.count)
         guard pread(source, &header, header.count, 0) == header.count, header == magic else {
             throw ExportError.invalidResponse
@@ -233,32 +237,63 @@ private final class ExportDestination {
                     written += amount
                 }
             }
+            writing(copied, st.st_size)
         }
         guard copied == st.st_size else { throw ExportError.invalidResponse }
         if let clientDigest, digest.finalize().map({ String(format: "%02x", $0) }).joined() != clientDigest {
             throw ExportError.invalidResponse
         }
         guard fsync(fd) == 0 else { throw ExportError.diskError(errno) }
+        var held = stat()
+        var current = stat()
+        guard fstat(folder, &held) == 0, lstat(parent.path, &current) == 0,
+              held.st_dev == current.st_dev, held.st_ino == current.st_ino, ownsScratch() else {
+            throw ExportError.destinationUnavailable
+        }
         try commit {
-            var held = stat()
-            var current = stat()
-            guard fstat(folder, &held) == 0, lstat(parent.path, &current) == 0,
-                  held.st_dev == current.st_dev, held.st_ino == current.st_ino, ownsScratch() else {
-                throw ExportError.destinationUnavailable
-            }
             guard renameatx_np(folder, scratch, folder, name, UInt32(RENAME_EXCL)) == 0 else {
                 throw ExportError.diskError(errno)
             }
-            // Publication has succeeded. A directory sync error must not be
-            // reported as a failed save or trigger removal of the user's file.
-            _ = fsync(folder)
         }
+        // Publication has succeeded. A directory sync error must not be
+        // reported as a failed save or trigger removal of the user's file.
+        _ = fsync(folder)
     }
 }
 
 private final class ExportPanelDelegate: NSObject, NSOpenSavePanelDelegate {
     func panel(_ sender: Any, validate url: URL) throws {
         _ = try ExportDestination(url)
+    }
+}
+
+private struct ArchiveProgress: Equatable {
+    enum Phase { case receiving, writing, publishing, cancelling, finished }
+    var phase: Phase = .receiving
+    var received: Int64 = 0
+    var total: Int64?
+    var written: Int64 = 0
+
+    var canCancel: Bool { phase == .receiving || phase == .writing }
+    var fraction: Double? {
+        guard canCancel, let total, total > 0 else { return nil }
+        return Double(phase == .writing ? written : received) / Double(total)
+    }
+    var detail: String {
+        func size(_ bytes: Int64) -> String {
+            bytes == 0 ? "0 字节" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }
+        let amount = "已接收 " + size(received)
+        switch phase {
+        case .receiving:
+            if received == 0 { return "正在等待数据…" }
+            if let total, let fraction { return "\(amount) / \(size(total))  ·  \(Int(fraction * 100))%" }
+            return amount
+        case .writing: return "正在校验并写入  ·  \(amount)  ·  已写入 \(size(written))"
+        case .publishing: return "正在完成保存  ·  " + amount
+        case .cancelling: return "正在取消保存…"
+        case .finished: return ""
+        }
     }
 }
 
@@ -270,8 +305,10 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     private let destination: ExportDestination
     private let completion: @Sendable ([String: String]) -> Void
     private let guardLock = NSLock()
-    private var cancelled = false
+    private var reading = ArchiveProgress()
     private var task: URLSessionDownloadTask?
+    // Only the serial URLSession delegate queue touches these fields.
+    private var checkedHeaders = false
     private var outcome: [String: String]?
 
     init(request: URLRequest, archive: ArchiveExport, destination: ExportDestination,
@@ -295,42 +332,111 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         queue.qualityOfService = .userInitiated
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
         let task = session.downloadTask(with: request)
-        self.task = task
+        guardLock.withLock { self.task = task }
         task.resume()
     }
 
-    func cancel() {
-        guardLock.withLock { cancelled = true }
-        task?.cancel()
+    var progress: ArchiveProgress { guardLock.withLock { reading } }
+
+    // Sample a single snapshot, never enqueue a UI block per network or disk chunk.
+    @MainActor
+    func observeProgress(_ show: (ArchiveProgress) -> Void) async {
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        var previous: ArchiveProgress?
+        while !Task.isCancelled {
+            let value = progress
+            guard value.phase != .finished else { return }
+            if value != previous {
+                show(value)
+                previous = value
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
     }
 
-    private func isCancelled() -> Bool { guardLock.withLock { cancelled } }
+    func cancel() {
+        let pending: URLSessionDownloadTask? = guardLock.withLock {
+            guard reading.canCancel else { return nil }
+            // During local copying, the delegate owns the temporary file.
+            // It checks cancellation between blocks and again before rename.
+            let pending = reading.phase == .receiving ? task : nil
+            reading.phase = .cancelling
+            return pending
+        }
+        pending?.cancel()
+    }
+
+    private func isCancelled() -> Bool { progress.phase == .cancelling }
+
+    private func writing(_ copied: Int64, _ received: Int64) {
+        guardLock.withLock {
+            guard reading.canCancel else { return }
+            reading.phase = .writing
+            reading.received = received
+            reading.written = copied
+        }
+    }
+
+    private func commit(_ publish: () throws -> Void) throws {
+        // One decision immediately before the exclusive rename. Never block
+        // the main thread on a slow volume or accept a late cancellation.
+        try guardLock.withLock {
+            guard reading.phase == .writing else { throw ExportError.cancelled }
+            reading.phase = .publishing
+        }
+        try publish()
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
     }
 
+    private func validated(_ download: URLSessionDownloadTask) throws -> (HTTPURLResponse, String?) {
+        guard let response = download.response as? HTTPURLResponse, response.url == request.url else {
+            throw ExportError.invalidResponse
+        }
+        return (response, try archive.validate(response))
+    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard outcome == nil else { return }
         if totalBytesWritten > archive.maxBytes || totalBytesExpectedToWrite > archive.maxBytes {
             outcome = ["state": "error", "reason": ExportError.invalidResponse.rawValue]
             downloadTask.cancel()
+            return
+        }
+        if !checkedHeaders {
+            // No estimated world size, compressed/uncompressed conversion,
+            // or progress derived from a server error body.
+            let response: HTTPURLResponse
+            do { response = try validated(downloadTask).0 }
+            catch {
+                outcome = ["state": "error", "reason": ((error as? ExportError) ?? .invalidResponse).rawValue]
+                downloadTask.cancel()
+                return
+            }
+            checkedHeaders = true
+            if totalBytesExpectedToWrite > 0, totalBytesExpectedToWrite == response.expectedContentLength,
+               response.value(forHTTPHeaderField: "Content-Length") == String(totalBytesExpectedToWrite),
+               response.value(forHTTPHeaderField: "Transfer-Encoding") == nil {
+                guardLock.withLock { reading.total = totalBytesExpectedToWrite }
+            }
+        }
+        guardLock.withLock {
+            guard reading.phase == .receiving else { return }
+            reading.received = totalBytesWritten
+            if let total = reading.total, totalBytesWritten > total { reading.total = nil }
         }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard outcome == nil else { return }
         do {
-            guard let response = downloadTask.response as? HTTPURLResponse, response.url == request.url else {
-                throw ExportError.invalidResponse
-            }
-            let digest = try archive.validate(response)
-            try destination.save(location, length: response.expectedContentLength, clientDigest: digest, cancelled: isCancelled) { publish in
-                try guardLock.withLock {
-                    if cancelled { throw ExportError.cancelled }
-                    try publish()
-                }
-            }
+            let (response, digest) = try validated(downloadTask)
+            try destination.save(location, length: response.expectedContentLength, clientDigest: digest, kit: archive.isKit,
+                                 cancelled: isCancelled, writing: writing, commit: commit)
             outcome = ["state": "saved"]
         } catch let error as ExportError {
             outcome = error == .cancelled ? ["state": "cancelled"] : ["state": "error", "reason": error.rawValue]
@@ -340,9 +446,94 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        completion(outcome ?? (isCancelled() ? ["state": "cancelled"]
-            : ["state": "error", "reason": ExportError.transferFailed.rawValue]))
+        let result = guardLock.withLock {
+            let cancelled = reading.phase == .cancelling
+            reading.phase = .finished
+            self.task = nil
+            return cancelled ? ["state": "cancelled"] :
+                (outcome ?? ["state": "error", "reason": ExportError.transferFailed.rawValue])
+        }
         session.finishTasksAndInvalidate()
+        completion(result)
+    }
+}
+
+/// A strip owned by the existing window. It neither takes focus nor creates a
+/// second window whose close button could be mistaken for a successful save.
+@MainActor
+private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController {
+    private let label = NSTextField(labelWithString: "")
+    private let indicator = NSProgressIndicator()
+    private let cancelButton = NSButton(title: "取消保存", target: nil, action: nil)
+    private weak var download: NativeArchiveDownload?
+    private var name = ""
+
+    override func loadView() {
+        let strip = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 50))
+        label.lineBreakMode = .byTruncatingTail
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        indicator.style = .bar
+        indicator.controlSize = .small
+        indicator.isIndeterminate = false
+        indicator.maxValue = 1
+        cancelButton.bezelStyle = .rounded
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelSave)
+        for element in [label, indicator, cancelButton] {
+            element.translatesAutoresizingMaskIntoConstraints = false
+            strip.addSubview(element)
+        }
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 16),
+            label.topAnchor.constraint(equalTo: strip.topAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -14),
+            indicator.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            indicator.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+            indicator.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
+            cancelButton.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -14),
+            cancelButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+        ])
+        view = strip
+    }
+
+    func attach(to window: NSWindow, name: String, download: NativeArchiveDownload) {
+        self.name = name
+        self.download = download
+        layoutAttribute = .bottom
+        automaticallyAdjustsSize = false
+        fullScreenMinHeight = 50
+        cancelButton.setAccessibilityLabel("取消保存" + name)
+        window.addTitlebarAccessoryViewController(self)
+    }
+
+    func render(_ progress: ArchiveProgress) {
+        guard progress.phase != .finished else { return }
+        label.stringValue = name + "  ·  " + progress.detail
+        cancelButton.isEnabled = progress.canCancel
+        indicator.setAccessibilityLabel(name + (progress.phase == .writing ? "写入进度" : "保存进度"))
+        if let fraction = progress.fraction {
+            if indicator.isIndeterminate { indicator.stopAnimation(nil) }
+            indicator.isIndeterminate = false
+            indicator.doubleValue = fraction
+        } else if !indicator.isIndeterminate {
+            indicator.isIndeterminate = true
+            indicator.startAnimation(nil)
+        }
+    }
+
+    @objc private func cancelSave() {
+        guard let download else { return }
+        download.cancel()
+        render(download.progress)
+    }
+
+    func detach(from window: NSWindow?) {
+        download = nil
+        indicator.stopAnimation(nil)
+        if let window, let index = window.titlebarAccessoryViewControllers.firstIndex(where: { $0 === self }) {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
     }
 }
 
@@ -479,6 +670,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var directoryPickerSmokeChoice: URL?
     private var archiveSaveInProgress = false
     private var archiveDownload: NativeArchiveDownload?
+    private var archiveObserver: Task<Void, Never>?
+    private var archiveAccessory: ArchiveProgressAccessory?
     private var archiveQuitPending = false
     private var installerQuitPending = false
     private var archiveSaveSmokeChoice: ArchiveSaveSmokeChoice?
@@ -1643,6 +1836,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 return
             }
             saveArchive(archive, identity: identity) { value, error in
+                // A window can close between the exclusive rename and delivery
+                // of the original promise. Never turn a committed file into a
+                // cancellation. Only this fixed acknowledgement survives close.
+                if (value as? [String: String])?["state"] == "saved" {
+                    complete(["state": "saved"], nil)
+                    return
+                }
                 guard archive.isClient, var result = value as? [String: String],
                       let reason = result["reason"], reason.hasPrefix("BACKUP_") else {
                     replyHandler(value, error)
@@ -1791,7 +1991,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             panel.nameFieldStringValue = url.lastPathComponent
         }
 
-        panel.beginSheetModal(for: window) { response in
+        panel.beginSheetModal(for: window) { [self, window] response in
             defer { withExtendedLifetime(validator) {} }
             // In smoke mode only, the synthetic selection supplies the
             // fixture URL. NSSavePanel.ok(_:) is unimplemented by macOS.
@@ -1831,6 +2031,18 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 }
                 self.archiveDownload = download
                 download.start()
+                self.archiveObserver = Task { @MainActor [weak self, weak window] in
+                    await download.observeProgress { progress in
+                        guard let self, let window, self.window === window, lifetime.isCurrent,
+                              self.archiveDownload === download, !self.quitting, !self.windowClosed else { return }
+                        if self.archiveAccessory == nil {
+                            let accessory = ArchiveProgressAccessory()
+                            accessory.attach(to: window, name: archive.displayName, download: download)
+                            self.archiveAccessory = accessory
+                        }
+                        self.archiveAccessory?.render(progress)
+                    }
+                }
             } catch let error as ExportError {
                 self.finishArchiveSave(["state": "error", "reason": error.rawValue], replyHandler)
             } catch {
@@ -1844,7 +2056,15 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
     }
 
+    private func dismissArchiveProgress() {
+        archiveObserver?.cancel()
+        archiveObserver = nil
+        archiveAccessory?.detach(from: window)
+        archiveAccessory = nil
+    }
+
     private func finishArchiveSave(_ result: [String: String], _ reply: (Any?, String?) -> Void) {
+        dismissArchiveProgress()
         archiveDownload = nil
         archiveSaveInProgress = false
         reply(result, nil)
@@ -2072,6 +2292,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         pageLifetime.invalidate()
         instanceMenuContext = nil
         archiveDownload?.cancel()
+        dismissArchiveProgress()
         if let sheet = window?.attachedSheet {
             if let panel = sheet as? NSSavePanel { panel.cancel(nil) }
             else { window?.endSheet(sheet, returnCode: .cancel) }
