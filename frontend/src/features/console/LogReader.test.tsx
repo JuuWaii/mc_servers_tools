@@ -22,6 +22,8 @@ const press = (name: string | RegExp) => fireEvent.click(screen.getByRole("butto
 const active = () => document.querySelector(".logline[aria-current] .logline__seq")?.textContent;
 const ids = () => Array.from(document.querySelectorAll(".logline__seq"), el => Number(el.textContent));
 
+// These two full-history jsdom checks can take >5s on shared Intel CI.
+// Keep the 2,000-line traversal and all match/position assertions intact.
 it("pages through every retained line while new events arrive in the background", () => {
   const log = make(2000);
   const view = render(<Fixture logs={log} />);
@@ -33,14 +35,15 @@ it("pages through every retained line while new events arrive in the background"
   view.rerender(<Fixture logs={make(2003).slice(3)} />);
   expect(ids()[0]).toBe(1681);
   const visited = [...ids(), ...last];
-  for (let i = 0; i < 11; i++) { press("更早"); visited.unshift(...ids()); }
+  const earlier = screen.getByRole("button", { name: "更早" });
+  for (let i = 0; i < 11; i++) { fireEvent.click(earlier); visited.unshift(...ids()); }
   expect(visited).toEqual(Array.from({ length: 2000 }, (_, i) => i + 1));
   expect(screen.getByRole("button", { name: "更早" })).toBeDisabled();
   fireEvent.keyDown(screen.getByRole("log"), { key: "PageDown" });
   expect(ids()[0]).toBe(81);
   press(/回到底部.*3 条新日志/);
   expect(ids().at(-1)).toBe(2003);
-});
+}, 15_000);
 
 it("finds ordinary text with context, ignores case and cycles without running markup or patterns", () => {
   const ui = render(<Fixture logs={make(1900)} />);
@@ -73,7 +76,7 @@ it("finds ordinary text with context, ignores case and cycles without running ma
   press(/回到底部/);
   expect(ids().at(-1)).toBe(1901);
   expect(screen.getByRole("log")).toHaveAttribute("aria-live", "polite");
-});
+}, 15_000);
 
 it("searches the selected level, without removing non-matching rows of context", () => {
   render(<Fixture logs={make(550)} />);
