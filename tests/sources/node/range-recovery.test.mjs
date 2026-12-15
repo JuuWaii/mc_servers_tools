@@ -104,6 +104,30 @@ test('an observed faster sibling can recover a 1.38 MB hole even above 64 KiB/s,
   assert.deepEqual(await f.leftovers(), []);
 });
 
+test('a fourth burst at the window boundary gets one exact-cursor recovery only after enough extra network wait', async t => {
+  const { f, file, result, push, tick, streams } = await controlled(t, { prefix: 4 * MiB - 1_391_390 });
+  const first = streams[0];
+  // 384 KiB per 2.5 s window, ~591 KiB left. At the completed peer's
+  // 2 MiB/s, the 4 s gain test still fails after another 500 ms.
+  for (let step = 1; step <= 22; step++) {
+    if (step % 6 === 2) await push(192 * KiB);
+    tick();
+    assert.equal(first.stream.destroyed, false);
+  }
+  tick();
+  assert.equal(first.stream.destroyed, true);
+  const done = await result;
+  assert.equal(done.attempts, 1);
+  assert.equal(file.view().slowRestarts, 1);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].range, 'bytes=' + first.next + '-' + (first.end - 1));
+  assert.equal(f.requests[1].guard, '"release1"');
+  assert.equal(f.sent() + first.next, f.size);
+  assert.equal(file.view().receivedBytes, f.size);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
 test('a fully silent small tail after a late packet yields only after the normal quick idle deadline', async t => {
   const { f, file, result, push, tick, streams } = await controlled(t, { prefix: 3 * MiB });
   const first = streams[0];
@@ -402,6 +426,55 @@ test('peer-assisted recovery requires recent comparable 206 bytes, sustained con
     { second: 660 }, { first: 500, second: 500 }, { first: 90, second: 500, left: 720 },
     { left: 511 }, { left: 4096 }, { lanes: 1 }, { buffered: 1 }, { busy: 100 },
   ]) assert.equal(observe(negative), false, JSON.stringify(negative));
+});
+
+test('burst ETA recheck preserves evidence only across a brief, drained write and never dilutes rate guards', () => {
+  const origin = 'https://piston-data.mojang.com';
+  const validator = '"one"';
+  function decision({ first = 384, second = 384, remaining = 604958, peerRate = 2048,
+    peerOrigin = origin, tag = validator, local = 0, backlog = 0, writing = true,
+    steady = false, rebound = false, delayed = false, expired = false, shortened = false } = {}) {
+    const monitor = new SlowTail(0, 0, 4);
+    const bytes = peerRate * KiB * 2;
+    monitor.completed(2000, { origin: peerOrigin, validator: tag, since: 0, from: 0,
+      wireEnd: shortened ? bytes + MiB : bytes, part: { next: bytes, end: bytes } });
+    const part = { next: 0, end: (first + second) * KiB + remaining };
+    const owner = { part, origin, validator, stream: { destroy() {} }, localMs: 0 };
+    let now = expired ? 16750 : 2000;
+    monitor.observe(now - 250, bytes, null);
+    monitor.observe(now, bytes, owner);
+    for (let i = 1; i <= 24; i++) {
+      now += 250;
+      if (steady) part.next = Math.floor(Math.min(i, 20) * first * KiB / 10);
+      // While the third burst is in flight, the disk cursor stays put.
+      else if (i === 2 || i === 8) part.next += first * KiB / 2;
+      else if (i === 14 + backlog || i === 20) part.next += second * KiB / 2;
+      if (i === 21 && rebound) part.next += KiB;
+      if ((i === 21 || i === 22) && delayed) owner.localMs += 140;
+      const queued = i >= 14 && i < 14 + backlog;
+      owner.stream.readableLength = queued ? 16384 : 0;
+      owner.writing = queued && writing;
+      owner.busySince = owner.writing ? now - 1 : undefined;
+      if (i === 14 + backlog) {
+        owner.localMs += local;
+        now += local;
+      }
+      if (monitor.observe(now, bytes + part.next, owner, 4)) return i;
+    }
+    return null;
+  }
+  assert.equal(decision(), 23);
+  assert.equal(decision({ backlog: 1, local: 2 }), 23);
+  assert.equal(decision({ backlog: 1, local: 2, remaining: MiB }), 20);
+  for (const negative of [
+    { backlog: 1, local: 26 }, { backlog: 2, local: 2 }, { backlog: 1, writing: false },
+    { peerOrigin: 'https://different.example' }, { tag: null }, { tag: '"two"' }, { shortened: true },
+    { rebound: true }, { delayed: true }, { expired: true }, { steady: true },
+    { remaining: 512 * KiB }, // still too little gain at the end of the short recheck
+    { first: 650, second: 200, remaining: MiB }, // peak over 256 KiB/s
+    { first: 490, second: 490, remaining: MiB }, // mean over 192 KiB/s
+    { peerRate: 600, remaining: MiB }, // less than four times the original mean
+  ]) assert.equal(decision(negative), null, JSON.stringify(negative));
 });
 
 test('live user limits and switching to serial each suppress recovery', async t => {

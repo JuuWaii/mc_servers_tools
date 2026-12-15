@@ -33,6 +33,7 @@ async function baseline() {
 
 async function sample(t, name, version, transport) {
   const slow = name === 'slow-source';
+  const bursts = name === 'bursts' || name === 'bursts-late';
   const size = slow ? 8 * MiB : 56_880_250;
   const lanes = slow ? 2 : 4;
   const chunkBytes = 16 * KiB;
@@ -46,7 +47,9 @@ async function sample(t, name, version, transport) {
       return name === 'worse-peer' ? { delay: 200, chunkBytes } : { delay: 1 };
     }
     if (name === 'uniform') return { delay: 2 };
-    if (n) return slow ? { delay: 125, chunkBytes: 32 * KiB } : { delay: 2 };
+    // Finish the siblings slightly later to move a fourth burst inside
+    // the two observation windows without changing the slow stream.
+    if (n) return slow ? { delay: 125, chunkBytes: 32 * KiB } : { delay: name === 'bursts-late' ? 5 : 2 };
     return {
       // Reach the tail before the peers close, so the first slow window
       // does not straddle the fast prefix according to timer jitter.
@@ -62,7 +65,7 @@ async function sample(t, name, version, transport) {
             // further arrives until the unchanged ordinary timeout fires.
             this.delay = offset < cut ? 3250 : 0;
             this.stopAfter = cut + chunkBytes;
-          } else if (name === 'bursts') {
+          } else if (bursts) {
             this.delay = (offset + chunkBytes - cut) % (192 * KiB) === 0 ? 1550 : 1;
           } else this.delay = 150;
         }
@@ -93,7 +96,7 @@ async function sample(t, name, version, transport) {
     // Only the slow first response can have queued bytes that the client
     // never consumed. A burst sends at most twelve chunks in one tick group.
     inFlight = firstEnd - last.start;
-    assert.ok(inFlight >= 0 && inFlight <= (name === 'bursts' ? 12 : 1) * chunkBytes);
+    assert.ok(inFlight >= 0 && inFlight <= (bursts ? 12 : 1) * chunkBytes);
   }
   assert.equal(f.sent(), size + inFlight);
   if (['uniform', 'small', 'slow-source'].includes(name)) assert.equal(f.requests.length, lanes);
@@ -106,7 +109,7 @@ async function sample(t, name, version, transport) {
 }
 
 const old = await baseline();
-for (const name of ['steady', 'bursts', 'silence', 'small', 'uniform', 'slow-source', 'worse-peer']) {
+for (const name of ['steady', 'bursts', 'bursts-late', 'silence', 'small', 'uniform', 'slow-source', 'worse-peer']) {
   for (const [version, transport] of [[revision.slice(0, 8), old], ['current', {}]]) {
     test(name + ' ' + version, t => sample(t, name, version, transport));
   }
