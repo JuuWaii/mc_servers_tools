@@ -418,7 +418,8 @@ function AppShell({
 
       <footer className="statusbar">
         <span className="statusbar__item" title={health?.app}>方屿 {meta.version ? `v${meta.version}` : ""}</span>
-        <ConnectionStatus enabled={meta.capabilities.events.sse} token={token} scheduleRefresh={scheduleRefresh}
+        <ConnectionStatus enabled={meta.capabilities.events.sse} topics={meta.capabilities.events.topics === true}
+          token={token} scheduleRefresh={scheduleRefresh}
           notifyReset={() => notify("事件缓冲已重置，正在重新加载数据", "warning")} />
         {meta.localSession === true && <span className="statusbar__scope">
           本机会话
@@ -454,9 +455,11 @@ function AppShell({
   );
 }
 
-// Non-instance traffic only changes the sequence number in the status bar.
-function ConnectionStatus({ enabled, token, scheduleRefresh, notifyReset }: {
+// The shell only refreshes on instance events. The terminal has its own
+// scoped log stream, including its own replay cursor.
+function ConnectionStatus({ enabled, topics, token, scheduleRefresh, notifyReset }: {
   enabled: boolean;
+  topics: boolean;
   token: string | null;
   scheduleRefresh: () => void;
   notifyReset: () => void;
@@ -464,6 +467,8 @@ function ConnectionStatus({ enabled, token, scheduleRefresh, notifyReset }: {
   const events = useLiveEvents({
     enabled,
     token,
+    url: topics ? "/api/v1/events?topics=instance" : undefined,
+    onReconnectWithoutCursor: topics ? scheduleRefresh : undefined,
     onEvent: (payload: SseEventPayload) => {
       if (typeof payload.topic === "string" && payload.topic.startsWith("instance")) scheduleRefresh();
     },

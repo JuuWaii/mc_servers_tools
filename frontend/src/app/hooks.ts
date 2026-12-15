@@ -54,20 +54,20 @@ export function useLiveEvents(options: {
   token?: string | null;
   onEvent: (event: SseEventPayload) => void;
   onStreamReset: (firstSeq: number | null) => void;
+  onReconnectWithoutCursor?: () => void;
   baseDelayMs?: number;
 }): LiveEventsState {
   const { enabled, url = "/api/v1/events", baseDelayMs = 1000, token = null } = options;
   const [state, setState] = useState<LiveEventsState>({ status: "idle", attempt: 0, error: null, lastSeq: null });
-  const onEventRef = useRef(options.onEvent);
-  onEventRef.current = options.onEvent;
-  const onResetRef = useRef(options.onStreamReset);
-  onResetRef.current = options.onStreamReset;
+  const callbacks = useRef(options);
+  callbacks.current = options;
 
   useEffect(() => {
     if (!enabled) {
       setState({ status: "idle", attempt: 0, error: null, lastSeq: null });
       return;
     }
+    let reconnecting = false;
     const client = new SseClient({
       url,
       baseDelayMs,
@@ -81,13 +81,19 @@ export function useLiveEvents(options: {
           const payload = JSON.parse(message.data) as SseEventPayload;
           if (typeof payload === "object" && payload !== null) {
             if (typeof payload.seq === "number") setState((current) => ({ ...current, lastSeq: payload.seq }));
-            onEventRef.current(payload);
+            callbacks.current.onEvent(payload);
           }
         } catch {
           // 事件载荷不是 JSON 时不崩溃；连接状态照常显示
         }
       },
       onStatus: (status, detail) => {
+        // A quiet filtered stream may have no ID yet. Without a cursor,
+        // changes lost from the replay ring cannot trigger stream.reset.
+        if (status === "reconnecting") reconnecting = true;
+        if (status === "connected" && reconnecting && !client.currentLastEventId) {
+          callbacks.current.onReconnectWithoutCursor?.();
+        }
         setState((current) => ({
           ...current,
           status,
@@ -96,7 +102,7 @@ export function useLiveEvents(options: {
         }));
       },
       onStreamReset: (firstSeq) => {
-        onResetRef.current(firstSeq);
+        callbacks.current.onStreamReset(firstSeq);
       },
     });
     client.start();
