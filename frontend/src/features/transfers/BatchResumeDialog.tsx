@@ -3,7 +3,7 @@ import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { Dialog } from "../../components/dialog";
 import { Button, formatBytes } from "../../components/primitives";
-import { batchLimit, checkBatch, queueBatch, type Receipt, type Review } from "./batchResume";
+import { batchLimit, checkBatch, queueBatch, recheckFailed, type Receipt, type Review } from "./batchResume";
 import { PlanIdentity, resumable } from "./ResumePartial";
 import type { PartialItem, PartialList } from "./types";
 import "./batch-resume.css";
@@ -61,6 +61,7 @@ export function BatchResumeDialog({ client, snapshot, loadedAtMs, stale, denied,
   const [step, setStep] = useState<Step>("choose");
   const [selected, setSelected] = useState<string[]>([]);
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [recovered, setRecovered] = useState<string[]>([]);
   const [checked, setChecked] = useState(0);
   const [results, setResults] = useState<Receipt[]>([]);
   const [compact, setCompact] = useState(false);
@@ -74,6 +75,9 @@ export function BatchResumeDialog({ client, snapshot, loadedAtMs, stale, denied,
   const candidates = snapshot.items.filter(resumable);
   const chosen = candidates.filter(item => selected.includes(item.id));
   const picked = reviews.filter(row => row.plan && selected.includes(row.item.id));
+  const excluded = reviews.filter(row => !row.plan).length;
+  const retryItems = reviews.filter(row => !row.plan && row.retryable).map(row => row.item);
+  const rechecking = step === "checking" && reviews.length > 0;
   const available = snapshot.availableBytes;
   const lowSpace = available !== undefined && chosen.reduce((n, item) => n + item.total - item.bytes, 0) > available;
   const earliest = Math.min(...reviews.map(row => row.plan?.expiresAtMs ?? Infinity));
@@ -138,17 +142,31 @@ export function BatchResumeDialog({ client, snapshot, loadedAtMs, stale, denied,
   }
 
   async function check() {
-    if (request.current || !choosing || stale || denied || !chosen.length || lowSpace || document.hidden) return;
-    if (chosen.some(item => item.expiresAtMs <= now())) return exit("断点已到期，请核对最新列表。", true);
+    const repeat = step === "review";
+    const pending = repeat ? retryItems : chosen;
+    if (request.current || (!choosing && !repeat) || stale || denied || !pending.length || lowSpace || document.hidden) return;
+    if (earliest <= now() || pending.some(item => item.expiresAtMs <= now())) return exit("断点或核对已到期，请刷新列表。", true);
     const task = new AbortController();
     request.current = task;
     setChecked(0);
     setStep("checking");
     try {
-      const rows = await checkBatch(client, chosen, task.signal, setChecked);
+      const rows = repeat
+        ? await recheckFailed(client, reviews, task.signal, setChecked)
+        : await checkBatch(client, pending, task.signal, setChecked);
       if (task.signal.aborted || document.hidden) return;
+      if (rows.some(row => row.plan && row.plan.expiresAtMs <= now())) {
+        return exit("续传核对已过期，请重新选择断点。", true);
+      }
       setReviews(rows);
-      setSelected(rows.filter(row => row.plan).map(row => row.item.id));
+      if (repeat) {
+        // Keep opt-outs as well as opt-ins. A newly resolved identity needs a fresh choice.
+        const added = rows.filter(row => row.plan && retryItems.some(item => item.id === row.item.id));
+        setRecovered(previous => [...previous, ...added.map(row => row.item.id)]);
+      } else {
+        setRecovered([]);
+        setSelected(rows.filter(row => row.plan).map(row => row.item.id));
+      }
       setStep("review");
     } catch (error) {
       if (!task.signal.aborted) exit(error instanceof ApiError && [401, 403].includes(error.status)
@@ -221,16 +239,23 @@ export function BatchResumeDialog({ client, snapshot, loadedAtMs, stale, denied,
           <span><strong>{titleOf(item)}</strong><small>还需约 {formatBytes(item.total - item.bytes)} · {when.format(item.expiresAtMs)} 到期</small></span>
         </label>)}
       </>}
-      {step === "checking" && <p role="status">已核对 {checked} / {chosen.length} 份，尚未开始下载。</p>}
+      {step === "checking" && <p role="status">{rechecking ? "已重查" : "已核对"} {checked} / {rechecking ? retryItems.length : chosen.length} 份，尚未开始下载。</p>}
       {step === "review" && <>
         <p>Java 将安装到全局 Java 库，核心下载到全局核心库。不会绑定实例。</p>
         {sequential && <p>同一资源库内需逐份下载。请保持下载中心可见，离开将停止后续提交。</p>}
-        {reviews.some(row => !row.plan) && <p role="alert">未通过核对的文件已排除。</p>}
+        {excluded > 0 && <div className="resume-recheck">
+          <p role="alert">已排除 {excluded} 份未通过核对的文件。</p>
+          {retryItems.length > 0 && <Button onClick={() => void check()}>
+            重查暂时失败的 {retryItems.length} 份
+          </Button>}
+        </div>}
         {reviews.map(({ item, plan, problem }) => <div className="resume-version" key={item.id}>
           {plan ? <>
             <label className="resume-candidate">
               <input type="checkbox" checked={selected.includes(item.id)} onChange={() => toggle(item.id)} />
-              <span><PlanIdentity plan={plan} /><small>已写 {formatBytes(item.bytes)} · 还需约 {formatBytes(item.total - item.bytes)}</small></span>
+              <span>{recovered.includes(item.id) && <span className="resume-recovered">
+                {selected.includes(item.id) ? "重查通过 · 已勾选" : "重查通过 · 核对后可勾选"}
+              </span>}<PlanIdentity plan={plan} /><small>已写 {formatBytes(item.bytes)} · 还需约 {formatBytes(item.total - item.bytes)}</small></span>
             </label>
             <details><summary tabIndex={0}>校验摘要 · {plan.algorithm.toUpperCase().replace("SHA", "SHA-")}</summary>
               <code className="mono">{plan.digest}</code>

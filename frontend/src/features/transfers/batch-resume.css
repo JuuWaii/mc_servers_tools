@@ -10,12 +10,24 @@
   outline: 0;
 }
 .batch-resume p { margin: 0; }
-.batch-resume .resume-choose, .partial-panel .resume-total, .batch-resume .resume-result {
+.batch-resume .resume-choose, .batch-resume .resume-recheck, .partial-panel .resume-total, .batch-resume .resume-result {
   display: flex;
   flex-wrap: wrap;
   gap: 5px 12px;
   justify-content: space-between;
   align-items: center;
+}
+.batch-resume .resume-recheck {
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-subtle);
+}
+.batch-resume .resume-recovered {
+  display: block;
+  color: var(--color-accent);
+  font-weight: 600;
+  font-size: var(--text-xs);
+  margin-bottom: 4px;
 }
 .batch-resume .resume-candidate {
   display: grid;

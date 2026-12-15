@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
-import { ApiError } from "../../api/errors";
+import { ApiError, NetworkError } from "../../api/errors";
 import { TransfersPage } from "./TransfersPage";
 import type { PartialItem, PartialList, ResumePlan, Transfer, TransferList } from "./types";
 
@@ -133,6 +133,112 @@ it("版本漂移或临时查询失败仅排除对应项，可重新勾选并明�
   fireEvent.click(btn("确认续传 1 份"));
   await advance();
   expect(client.resumeTransferPartial).toHaveBeenCalledExactlyOnceWith(identity(4), "receipt-4", expect.any(AbortSignal));
+});
+
+it("只重查临时失败项，记住取消的选择，新通过的版本由使用者勾选后提交", async () => {
+  const { client, plan } = await start(4);
+  client.planTransferPartial
+    .mockRejectedValueOnce(new ApiError({ status: 502, code: "RESUME_LOOKUP_FAILED", message: "/private/lookup" }))
+    .mockResolvedValueOnce({ plan: { ...plan(identity(2)), bytes: 102 } });
+  await checkAll();
+  expect(dialog().getAllByRole("checkbox")).toHaveLength(2);
+  fireEvent.click(dialog().getAllByRole("checkbox")[0]!);
+  let resolve!: () => void;
+  client.planTransferPartial.mockImplementationOnce(id => new Promise(done => { resolve = () => done({ plan: plan(id) }); }));
+  const retry = btn("重查暂时失败的 1 份");
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  expect(dialog().getByRole("status")).toHaveTextContent("已重查 0 / 1 份");
+  expect(screen.queryByText(/确认续传 \d/)).toBeNull();
+  expect(client.planTransferPartial.mock.calls.map(([id]) => id)).toEqual([1, 2, 3, 4, 1].map(identity));
+  await act(async () => resolve());
+  expect(dialog().getByText("重查通过 · 核对后可勾选")).toBeVisible();
+  expect(dialog().getByRole("alert")).toHaveTextContent("已排除 1 份");
+  expect(dialog().getAllByRole("checkbox").map(box => (box as HTMLInputElement).checked)).toEqual([false, false, true]);
+  expect(dialog().getByText(/版本或进度不匹配/)).toBeVisible();
+  expect(screen.queryByText(/重查暂时失败/)).toBeNull();
+  expect(document.body.innerHTML).not.toContain("/private");
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+  fireEvent.click(dialog().getAllByRole("checkbox")[0]!);
+  fireEvent.click(btn("确认续传 2 份"));
+  await advance();
+  expect(client.resumeTransferPartial.mock.calls.map(([id]) => id)).toEqual([1, 4].map(identity));
+});
+
+it("全部查询断网时仍可重查，逐轮恢复不丢用户选择，始终等待明确确认", async () => {
+  const { client, plan } = await start();
+  const offline = new NetworkError("/private/offline");
+  client.planTransferPartial.mockRejectedValue(offline);
+  await checkAll();
+  expect(dialog().queryByRole("checkbox")).toBeNull();
+  expect(dialog().getByRole("alert")).toHaveTextContent("已排除 2 份");
+  expect(client.planTransferPartial).toHaveBeenCalledTimes(2);
+  client.planTransferPartial.mockResolvedValueOnce({ plan: plan(identity(1)) });
+  fireEvent.click(btn("重查暂时失败的 2 份"));
+  await advance();
+  expect(btn("确认续传 0 份")).toBeDisabled();
+  fireEvent.click(dialog().getByRole("checkbox"));
+  client.planTransferPartial.mockResolvedValueOnce({ plan: plan(identity(2)) });
+  fireEvent.click(btn("重查暂时失败的 1 份"));
+  await advance();
+  expect(btn("确认续传 1 份")).toBeEnabled();
+  expect(dialog().getByText("重查通过 · 已勾选")).toBeVisible();
+  expect(dialog().getByText("重查通过 · 核对后可勾选")).toBeVisible();
+  expect(client.planTransferPartial.mock.calls.map(([id]) => id)).toEqual([1, 2, 1, 2, 2].map(identity));
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+  fireEvent.click(btn("重选"));
+  fireEvent.click(btn("核对所选版本"));
+  await advance();
+  expect(dialog().queryByText(/重查通过/)).toBeNull();
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+  expect(document.body.innerHTML).not.toContain("/private");
+});
+
+it.each(["rate", "changed", "denied", "expired"])("重查得到 %s 后不重复查询或自动提交", async reason => {
+  const { client, plan, snapshot } = await start();
+  client.planTransferPartial.mockRejectedValueOnce(new NetworkError("offline"));
+  await checkAll();
+  if (reason === "rate" || reason === "denied") {
+    client.planTransferPartial.mockRejectedValueOnce(new ApiError({
+      status: reason === "rate" ? 429 : 403, code: reason === "rate" ? "RATE_LIMITED" : "FORBIDDEN", message: "private",
+    }));
+  } else {
+    const replacement = plan(identity(1));
+    client.planTransferPartial.mockResolvedValueOnce({ plan: reason === "changed"
+      ? { ...replacement, bytes: 100 } : { ...replacement, expiresAtMs: snapshot.sampledAtMs - 1 } });
+  }
+  fireEvent.click(btn("重查暂时失败的 1 份"));
+  await advance();
+  expect(screen.queryByText(/重查暂时失败/)).toBeNull();
+  if (reason === "denied" || reason === "expired") expect(screen.queryByRole("dialog")).toBeNull();
+  else expect(dialog().getAllByRole("checkbox")).toHaveLength(1);
+  expect(client.planTransferPartial).toHaveBeenCalledTimes(3);
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
+});
+
+it.each(["close", "hidden", "time", "job", "session", "permission"])("重查中途 %s 时丢弃迟到的版本结果", async reason => {
+  const { client, queue, view, plan } = await start();
+  client.planTransferPartial.mockRejectedValueOnce(new NetworkError("offline"));
+  await checkAll();
+  let resolve!: () => void;
+  client.planTransferPartial.mockImplementationOnce(id => new Promise(done => { resolve = () => done({ plan: plan(id) }); }));
+  fireEvent.click(btn("重查暂时失败的 1 份"));
+  const signal = client.planTransferPartial.mock.calls[2]![1];
+  if (reason === "close") fireEvent.click(btn("取消"));
+  else if (reason === "time") await advance(24000);
+  else if (reason === "session") view.rerender(fixture().page);
+  else if (reason === "hidden") {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+  } else {
+    client.getTransfers.mockResolvedValue(reason === "job" ? { ...queue, items: [active] } : { ...queue, canManagePartials: false });
+    await advance(5000);
+  }
+  expect(signal.aborted).toBe(true);
+  await act(async () => resolve());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(client.planTransferPartial).toHaveBeenCalledTimes(3);
+  expect(client.resumeTransferPartial).not.toHaveBeenCalled();
 });
 
 it("确认阶段发生排队变化仍会按已核对清单继续，409 不重放，丢失回执则停止", async () => {
