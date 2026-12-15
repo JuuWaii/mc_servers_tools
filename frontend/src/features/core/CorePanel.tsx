@@ -1,3 +1,4 @@
+import { CatalogRecovery } from "../transfers/CatalogRecovery";
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreInfo, CorePlan, InstanceDetail, Meta, OperationRecord } from "../../api/types";
@@ -245,8 +246,9 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
           </label>
         ) : null}
       </div>
-      <Button variant="secondary" onClick={() => void makePlan()} disabled={busyOrBlocked || !gameVersion.trim()}>{planning ? "生成中…" : "生成安装计划（不下载）"}</Button>
-      {planError ? <ErrorState error={planError} compact /> : null}
+      <CatalogRecovery api={api} error={planError} retry={makePlan} action="重新生成安装计划" disabled={busyOrBlocked || !gameVersion.trim()}>
+        <Button variant="secondary" onClick={() => void makePlan()} disabled={busyOrBlocked || !gameVersion.trim()}>{planning ? "生成中…" : "生成安装计划（不下载）"}</Button>
+      </CatalogRecovery>
       {supportedVersions && supportedVersions.length > 0 ? (
         <p className="inline-note">
           该来源只支持这些版本（来自后端 detail.supportedVersions）：{supportedVersions.join("、")}；请选有 builds 的版本，仍不显示 ready/TPS/MSPT。

@@ -1,3 +1,4 @@
+import { CatalogRecovery } from "../transfers/CatalogRecovery";
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreSource, CoreType, InstanceListResponse, Meta } from "../../api/types";
@@ -109,7 +110,7 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
           <Button variant="primary" onClick={() => setCatalogSource(source)}>读取官方版本</Button>
         </div> : null}
         {catalogSource === source && versions.status === "loading" ? <Spinner label="正在读取官方版本" /> : null}
-        {catalogSource === source && versions.status === "error" ? <ErrorState error={versions.error} onRetry={retryVersions} compact /> : null}
+        {catalogSource === source && versions.status === "error" ? <CatalogRecovery api={api} error={versions.error} retry={retryVersions} action="重新读取版本" fallbackRetry /> : null}
         {catalogSource === source && versions.status === "success" && !advertised.length ? <p className="field-hint">官方目录暂未列出可用版本。</p> : null}
       </section>
 

@@ -1,3 +1,4 @@
+import { CatalogRecovery } from "../transfers/CatalogRecovery";
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { JavaProvisionPlan } from "../../api/java-provision";
@@ -102,9 +103,11 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
   return (
     <section aria-label="官方 Java">
       {!plan && !running ? (
-        <Button variant="secondary" disabled={disabled || requesting} onClick={() => void readPlan()}>
-          {requesting ? "正在检查 Java 需求" : "查找适用的官方 Java"}
-        </Button>
+        <CatalogRecovery api={api} error={error} retry={readPlan} action="重新查找 Java" disabled={disabled || requesting}>
+          <Button variant="secondary" disabled={disabled || requesting} onClick={() => void readPlan()}>
+            {requesting ? "正在检查 Java 需求" : "查找适用的官方 Java"}
+          </Button>
+        </CatalogRecovery>
       ) : null}
       {plan?.available ? (
         <p>Adoptium Temurin{plan.requiredMajor ? ` Java ${plan.requiredMajor}` : ""} · {plan.architecture} · Minecraft {plan.gameVersion}
@@ -130,7 +133,7 @@ export function JavaProvisionPanel({ api, instanceId, onApplied, disabled }: {
         <Button variant="ghost" disabled={cancelling} onClick={() => void cancel()}>取消 Java 配置</Button>
       ) : null}
       {operation?.state === "failed" && operation.error?.message ? <p role="alert">{operation.error.message}</p> : null}
-      {error ? <ErrorState error={error} compact /> : null}
+      {error && (plan || running) ? <ErrorState error={error} compact /> : null}
       {poll.message ? <p role="status">{poll.message}</p> : null}
       {poll.error ? <ErrorState error={poll.error} compact onRetry={poll.retry} /> : null}
     </section>

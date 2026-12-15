@@ -432,12 +432,14 @@ export class ApiClient extends ConsoleClient {
     }, true);
   }
 
+  // These lookups reach an upstream provider. The daemon already handles
+  // transient read failures. Do not repeat a local 502 that may wrap a 429.
   listCoreVersions(source: CoreSource): Promise<{ source: CoreSource; versions: string[] }> {
-    return this.request(`/core-versions?${new URLSearchParams({ source })}`, { method: "GET" }, true);
+    return this.request(`/core-versions?${new URLSearchParams({ source })}`, { method: "GET", cache: "no-store" });
   }
 
   coreLibraryBuilds(source: CoreSource, gameVersion: string): Promise<{ source: CoreSource; gameVersion: string; builds: string[] }> {
-    return this.request(`/sources/core-library/builds?${new URLSearchParams({ source, gameVersion })}`, { method: "GET" }, true);
+    return this.request(`/sources/core-library/builds?${new URLSearchParams({ source, gameVersion })}`, { method: "GET", cache: "no-store" });
   }
 
   planCoreLibrary(input: CoreLibrarySelection, signal?: AbortSignal): Promise<{ plan: CoreLibraryPlan }> {
@@ -798,8 +800,9 @@ export class ApiClient extends ConsoleClient {
     return this.request<JavaBindingResponse>(`/instances/${encodeURIComponent(instanceId)}/java-binding`, { method: "GET" }, true);
   }
 
+  // The same upstream retry budget applies to instance Java preflight.
   getJavaProvisionPlan(instanceId: string): Promise<JavaProvisionPlan> {
-    return this.request(`/instances/${encodeURIComponent(instanceId)}/java-binding/provision`, { method: "GET" }, true);
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/java-binding/provision`, { method: "GET", cache: "no-store" });
   }
 
   provisionJava(instanceId: string, revision: string): Promise<{ operation: OperationRecord }> {

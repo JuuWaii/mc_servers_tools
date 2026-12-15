@@ -1,3 +1,4 @@
+import { CatalogRecovery } from "../transfers/CatalogRecovery";
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreLibraryEntry, CoreLibraryPlan, CoreSource } from "../../api/types";
@@ -103,15 +104,17 @@ function CoreBuildPicker({ api, source, version, task }: {
   }
   return <div className="form">
     {builds.status === "loading" ? <Spinner label="读取官方构建" /> : null}
-    {builds.status === "error" ? <ErrorState error={builds.error} onRetry={retryBuilds} compact /> : null}
+    {builds.status === "error" ? <CatalogRecovery api={api} error={builds.error} retry={retryBuilds} action="重读构建列表" fallbackRetry /> : null}
     {builds.status === "success" && !catalog.length ? <p>此版本暂无可核验的构建。</p> : null}
     {catalog.length ? <>
       <label className="field"><span className="field__label">官方构建</span>
-        <select className="field__input" value={build} disabled={locked} onChange={event => { setSelection(event.target.value); setPlan(null); }}>
+        <select className="field__input" value={build} disabled={locked} onChange={event => { setSelection(event.target.value); setPlan(null); setError(null); }}>
           <option value="">请选择</option>{catalog.map(value => <option key={value}>{value}</option>)}
         </select>
       </label>
-      <Button variant="secondary" disabled={!build || locked} onClick={() => void review()}>核对核心构建</Button>
+      <CatalogRecovery api={api} error={error} retry={review} action="重新核对构建" disabled={!build || locked}>
+        <Button variant="secondary" disabled={!build || locked} onClick={() => void review()}>核对核心构建</Button>
+      </CatalogRecovery>
     </> : null}
     {plan ? <>
       <p>{plan.artifact.fileName}{plan.artifact.size ? ` · ${downloadSize(plan.artifact.size)}` : ""}</p>
@@ -124,6 +127,5 @@ function CoreBuildPicker({ api, source, version, task }: {
         source: plan.source, gameVersion: plan.gameVersion, build: plan.build,
       }, plan.key)); }}>确认下载核心</Button>
     </> : null}
-    {error ? <ErrorState error={error} compact /> : null}
   </div>;
 }

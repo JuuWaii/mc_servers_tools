@@ -1,0 +1,24 @@
+.catalog-recovery {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-warning);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.catalog-recovery__copy { display: flex; align-items: flex-start; gap: 10px; }
+.catalog-recovery__copy svg { color: var(--color-warning); flex: none; margin-top: 2px; }
+.catalog-recovery__copy strong { color: var(--color-text-primary); }
+.catalog-recovery p { margin: 0; }
+.catalog-recovery__copy p { margin-top: 3px; }
+.catalog-recovery__actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.catalog-recovery [role="status"] { background: var(--color-surface-subtle); border-radius: var(--radius-sm); padding: 8px 10px; }
+.catalog-recovery details { color: var(--color-text-muted); font-size: var(--text-xs); }
+.catalog-recovery summary { cursor: pointer; width: fit-content; }
+.catalog-recovery details p { margin-block-start: 4px; }

@@ -1,3 +1,4 @@
+import { CatalogRecovery } from "../transfers/CatalogRecovery";
 import { useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreLibraryEntry, InstanceDetail, InstanceSummary, OperationRecord } from "../../api/types";
@@ -59,7 +60,7 @@ export function ReviewCachedSource({ api, entry, busy, onConfirm, onClose }: {
           <code className="mono">{hash}</code></details>}
       </section>
       {state.status === "loading" && <Spinner label="正在联网核对官方构建" />}
-      {state.status === "error" && <ErrorState error={state.error} compact onRetry={retry} />}
+      {state.status === "error" && <CatalogRecovery api={api} error={state.error} retry={retry} action="重新核对来源" fallbackRetry />}
       {state.status === "success" && (matchesSource
         ? <p>确认后会联网检查并复用本机文件。缓存缺失或损坏时会重新下载。核验通过后可离线安装，不会改动已有实例。</p>
         : <p role="alert">官方构建与缓存记录不一致。请回到版本列表重新选择构建，当前文件未改动。</p>)}

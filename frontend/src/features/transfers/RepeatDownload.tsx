@@ -1,3 +1,5 @@
+import { CatalogRecovery } from "./CatalogRecovery";
+import { catalogFeedback } from "./catalogFeedback";
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
@@ -80,6 +82,7 @@ export function RepeatDownload({ client, selection, onClose, onResult }: {
   const lock = useRef(false);
   const plan = state.status === "success" ? state.data : null;
   const changed = plan && "java" in plan && "major" in selection && plan.java.version !== selection.version;
+  const issue = catalogFeedback(state.error);
   const forbidden = state.error instanceof ApiError && [401, 403].includes(state.error.status);
   useEffect(() => {
     function onHide() {
@@ -111,12 +114,13 @@ export function RepeatDownload({ client, selection, onClose, onResult }: {
 
   return <Dialog open destructive title="重新核对下载" onClose={() => { if (!lock.current) onClose(); }} footer={<>
     <Button data-cancel="true" disabled={submitting} onClick={onClose}>取消</Button>
-    {state.status === "error" && !forbidden && <Button onClick={retry}>重新核对</Button>}
+    {state.status === "error" && !forbidden && !issue && <Button onClick={retry}>重新核对</Button>}
     {plan && <Button variant="primary" disabled={submitting} onClick={() => void confirm()}>
       {submitting ? "正在提交…" : "java" in plan ? "确认下载并安装 Java" : "确认下载核心"}
     </Button>}
   </>}>
-    {state.status === "error" ? <p role="alert">{forbidden ? "当前会话已无权核对该下载。" :
+    {state.status === "error" && issue ? <CatalogRecovery api={client} error={state.error} retry={retry} action="重新核对" />
+      : state.status === "error" ? <p role="alert">{forbidden ? "当前会话已无权核对该下载。" :
       "暂时无法核对官方版本，请检查网络，或到资源库选择其他版本。未提交下载。"}</p>
       : !plan ? <p role="status">正在联网核对官方版本，尚未开始下载…</p>
       : <div className="resume-review">
