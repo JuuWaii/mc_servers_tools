@@ -4,12 +4,19 @@ import { createMeter, pending, type Reading } from "./meter";
 import { active } from "../client-pack/compare";
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 
-export type SessionView = DownloadProgress & { reading: Reading; phase: "active" | "stopped" | "finished" | "saving" | "exporting"; issue: string };
+export type SessionView = DownloadProgress & {
+  reading: Reading;
+  phase: "active" | "ready" | "stopped" | "finished" | "saving" | "exporting" | "matching";
+  issue: string;
+  localResult?: Awaited<ReturnType<DownloadBatch["addLocal"]>>;
+};
 
 // One user gesture, one batch. Keep the request lifetime independent of
 // React effects and the verified buffers outside of rendered state.
-export function startBatch(files: ExpectedMod[], options: DownloadOptions) {
-  return session(createDownloadBatch(files, options), true);
+export function startBatch(files: ExpectedMod[], options: DownloadOptions, localFiles?: readonly File[]) {
+  const batch = session(createDownloadBatch(files, options), localFiles === undefined ? "network" : "local");
+  if (localFiles !== undefined) void batch.addLocal(localFiles);
+  return batch;
 }
 
 export async function openProgress(file: File, manifest: PlayerManifest, signal: AbortSignal): Promise<Run> {
@@ -18,19 +25,21 @@ export async function openProgress(file: File, manifest: PlayerManifest, signal:
   try {
     await batch.restore(pieces, signal);
     active(signal);
-    return { groups, index, batch: session(batch, false) };
+    return { groups, index, batch: session(batch, "restored") };
   } catch (error) {
     batch.dispose();
     throw error;
   }
 }
 
-function session(batch: DownloadBatch, start: boolean) {
+function session(batch: DownloadBatch, start: "network" | "local" | "restored") {
   let closed = false;
   let current: AbortController | undefined;
   const first = batch.snapshot();
-  const restored = start ? 0 : first.receivedBytes;
-  let view: SessionView = { ...first, phase: start ? "active" : first.verified === first.items.length ? "finished" : "stopped",
+  const restored = start === "restored" ? first.receivedBytes : 0;
+  let localResult: SessionView["localResult"];
+  let view: SessionView = { ...first,
+    phase: start === "network" ? "active" : start === "local" ? "ready" : first.verified === first.items.length ? "finished" : "stopped",
     issue: "", reading: pending };
   let tick: ReturnType<typeof setInterval> | undefined;
   let measure: ReturnType<typeof createMeter> | undefined;
@@ -48,12 +57,13 @@ function session(batch: DownloadBatch, start: boolean) {
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
-    view = { ...progress, phase, issue, reading };
+    view = { ...progress, phase, issue, reading, localResult };
     for (const fn of listeners) fn();
   }
   async function run(options?: DownloadOptions) {
     if (closed || current) return;
     const controller = current = new AbortController();
+    localResult = undefined;
     measure = createMeter(view.transferredBytes);
     // A quiet stream has no callbacks. Let the speed reach zero even then.
     tick = setInterval(() => {
@@ -85,7 +95,25 @@ function session(batch: DownloadBatch, start: boolean) {
         : phase === "saving" ? "无法生成 ZIP。请清理浏览器内存后再试。" : "无法生成进度文件，请重试或先保存已通过的模组。");
     } finally { current = undefined; }
   }
-  if (start) void run();
+  async function addLocal(files: readonly File[]) {
+    if (closed || current || !files.length || view.verified === view.items.length) return;
+    const controller = current = new AbortController();
+    const before = view.phase;
+    localResult = undefined;
+    update("matching");
+    try {
+      const result = await batch.addLocal(files, controller.signal);
+      if (closed) return;
+      localResult = result;
+      const snapshot = batch.snapshot();
+      update(snapshot.verified === snapshot.items.length ? "finished" : before, snapshot);
+      return result;
+    } catch (error) {
+      if (!closed) update(before, batch.snapshot(), controller.signal.aborted ? "已取消本机核对，原有进度已保留。"
+        : error instanceof DownloadError ? error.message : "无法核对本机文件，请重新选择 JAR。");
+    } finally { current = undefined; }
+  }
+  if (start === "network") void run();
   return {
     restored,
     get: () => view,
@@ -94,6 +122,7 @@ function session(batch: DownloadBatch, start: boolean) {
       return () => { listeners.delete(listener); };
     },
     resume: run,
+    addLocal,
     setConnections: (count: DownloadOptions["connections"]) =>
       !closed && view.phase === "active" && !view.sourceBusy && !!current && !current.signal.aborted && batch.setConnections(count),
     stop: () => current?.abort(),

@@ -2,6 +2,8 @@ import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from "r
 import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
+import { useFileDrop } from "../client-pack/fileDrop";
+import { LocalJars } from "./LocalJars";
 import type { DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
@@ -12,7 +14,7 @@ interface Props {
   network: NetworkControl;
   version: string;
   onBack: () => void;
-  onNext: () => void;
+  onNext: (jars?: File[]) => void;
   onBatchChange?: (pending: boolean) => void;
 }
 
@@ -20,7 +22,7 @@ const label: Record<DownloadItem["status"], string> = {
   queued: "等待", downloading: "正在下载", verifying: "校验中", verified: "校验通过", failed: "未通过",
 };
 
-const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted, autoRetry }: DownloadItem) {
+const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted, autoRetry, local }: DownloadItem) {
   const partial = bytes > 0 && (status === "queued" || status === "failed");
   const inFlight = status === "downloading" || partial;
   return <li className="pd-file">
@@ -28,7 +30,7 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
       <b>{mod.title}</b>
       <small className={status === "verified" ? "pd-good" : ""}>
         {status === "verified" && <IconCheck size={14} />}
-        {partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
+        {local ? "本机补齐 · 校验通过" : partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
         {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
         {autoRetry === "waiting" && " · 等待自动续传"}
         {autoRetry === "attempted" && " · 已尝试自动续传"}
@@ -42,7 +44,9 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
 
 export function BatchView({ network, run: { batch, groups, index }, version, onBack, onNext, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
-  const { phase, items, verified, failed, receivedBytes, totalBytes, sourceBusy, retryAtMs } = view;
+  const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
+  const complete = verified === items.length;
+  const { sourceBusy } = view;
   const { cooldown: { defer, waiting: cooling, time }, options } = network;
   useLayoutEffect(() => {
     if (sourceBusy && retryAtMs) defer(retryAtMs);
@@ -56,13 +60,14 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const [search, setSearch] = useState("");
   const anchor = useRef<HTMLAnchorElement>(null);
   const download = useRef("");
-  const active = phase === "active", saving = phase === "saving" || phase === "exporting";
-  const complete = verified === items.length;
+  const matching = phase === "matching";
+  const active = phase === "active", saving = matching || phase === "saving" || phase === "exporting";
   const nextGroup = groups[index + 1];
   const missing = items.length - verified;
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
-  const justRestored = batch.restored > 0 && !view.transferredBytes && !active && phase !== "finished";
+  const fromDisk = items.filter(row => row.local).length;
+  const justRestored = batch.restored > 0 && !view.transferredBytes && !fromDisk && phase === "stopped";
   const pending = active || saving || verified > saved || kept > 0;
   useLayoutEffect(() => { onBatchChange?.(pending); }, [onBatchChange, pending]);
   const receivingCount = active ? items.filter(row => row.status === "downloading").length : 0;
@@ -72,7 +77,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const transferring = receivingCount > 0;
   const waiting = active && items.some(row => row.autoRetry === "waiting");
   const attempts = items.filter(row => row.autoRetry === "attempted").length;
-  const state = phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
+  const state = matching ? "正在核对本机 JAR" : phase === "ready" ? "还差 " + missing + " 个模组" : phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
     : sourceBusy ? "下载源繁忙" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
   const query = search.trim().toLowerCase();
@@ -92,6 +97,18 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const prefix = "BlockIsle-mods-" + version.slice(0, 12);
   const stem = prefix + (grouped ? "-" + String(index + 1).padStart(2, "0") : "");
   const name = stem + (complete ? "" : "-partial") + ".zip";
+
+  async function addLocal(files: File[]) {
+    if (active || saving || complete || !files.length) return;
+    setProblem("");
+    setIntent(null);
+    const result = await batch.addLocal(files);
+    if (result?.added) {
+      setSavedProgress(0);
+      showPage(0);
+    }
+  }
+  const drop = useFileDrop(!active && !saving && !complete, transfer => void addLocal(Array.from(transfer.files)));
 
   function release() {
     const url = download.current;
@@ -149,6 +166,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
       }} />}
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving} />}
+      {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">
         <strong>{sourceBusy === 429 ? "下载源限制了请求频率" : "下载源暂时无法服务"}（HTTP {sourceBusy}）</strong>
         <p>不会自动重试。{deferred > 0 && <>还有 {deferred} 个文件在等待。</>}已验证的文件会保留。</p>
@@ -156,7 +174,8 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           : !active && <p>请稍后手动继续，只下载未完成的文件。</p>}
       </div>}
       <div className="pd-split">
-        <p>已验证 <b>{verified} / {items.length}</b> · 失败 {failed}
+        <p>已验证 <b>{verified} / {items.length}</b>{(failed > 0 || !fromDisk) && <> · 失败 {failed}</>}
+          {fromDisk > 0 && <> · 本机补齐 {fromDisk} 个</>}
           {attempts > 0 && <> · 已尝试自动续传 {attempts} 个</>}
         </p>
         <div className="pd-actions">
@@ -167,7 +186,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
             showPage(0);
             setSavedProgress(0);
             void batch.resume(network.options);
-          }}>{sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
+          }}>{phase === "ready" ? "下载剩余 " + missing + " 个" : sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
           {!active && !complete && receivedBytes > 0 &&
             <button type="button" disabled={saving} onClick={() => void save(true)}>保存下载进度</button>}
           {!active && verified > 0 && <button type="button" className={complete ? "pd-primary" : undefined} disabled={saving} onClick={() => void save()}>
@@ -176,6 +195,15 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           <a hidden ref={anchor} rel="noreferrer" />
         </div>
       </div>
+      {!active && !complete && <div className="pd-split pd-local" {...drop}>
+        <p id="pd-local-help">拖入已下载的 JAR，按大小和 SHA-512 核对本批未完成项。文件只在本机读取。</p>
+        {matching ? <button type="button" onClick={batch.stop}>取消核对</button> :
+          <LocalJars label="从本机补齐" description="pd-local-help" disabled={saving} onChoose={files => void addLocal(files)} />}
+      </div>}
+      {localResult && <p className={localResult.added ? "pd-saved" : "pd-warning"} role="status">
+        {localResult.added ? <>本次补齐 {localResult.added} 个（{size(localResult.bytes)}）。</> : "没有找到本批可补齐的文件。"}
+        {localResult.skipped > 0 && <>已跳过 {localResult.skipped} 个重复或不匹配的文件。</>}
+      </p>}
       {(view.issue || problem) && <p role="alert">{view.issue || problem}</p>}
       {active && <p>暂停后可更改自动续传设置或保存进度。刷新或关闭页面会清除未保存的进度。</p>}
       {justRestored && !savedProgress && <p className="pd-saved" role="status">
@@ -190,7 +218,12 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           <summary>下次如何继续？</summary>
           <p>点「保存下载进度」，同时保留原客户端包。下次先打开原清单，再点「打开下载进度」。进度文件含本批已收到的数据，仅供自己续传，请勿分享或放进游戏目录。</p>
         </details>)}
-      {saved > 0 && <p className="pd-saved" role="status">已请求保存 {saved} 个文件。请在浏览器下载列表确认保存成功。将 ZIP 解压到对应游戏实例，检查 <code>mods</code> 中是否有重复版本。</p>}
+      {saved > 0 && <p className="pd-saved" role="status">
+        已请求保存 {saved} 个文件。请在浏览器下载列表确认保存成功。
+        {saved < verified ? "本批又有文件通过校验，请重新保存 ZIP。" :
+          !complete ? "这份 ZIP 只包含已验证的文件，补齐后请重新保存。" :
+          <>将 ZIP 解压到对应游戏实例，检查 <code>mods</code> 中是否有重复版本。</>}
+      </p>}
     </section>
     <div className="pd-split">
       <h2>文件详情</h2>
@@ -220,7 +253,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     {!active && <div className="pd-exit">
       {intent && <div className="pd-warning" role="alert">
         {kept > 0 && <p>离开本批会清除 {size(kept)} 未完成数据。</p>}
-        {verified > saved && <p>还有 {verified - saved} 个已验证的文件未保存，离开本批后需要重新下载。</p>}
+        {verified > saved && <p>还有 {verified - saved} 个已验证的文件未保存，离开本批后需要{fromDisk ? "重新选择文件或下载" : "重新下载"}。</p>}
         {intent === "next" && !complete && <p>跳过 {missing} 个未完成的文件后，下一批不会包含它们。</p>}
         <div className="pd-actions">
           <button type="button" onClick={() => setIntent(null)}>留在本批</button>
@@ -229,6 +262,8 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
       </div>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
+        {nextGroup && complete && saved === verified &&
+          <LocalJars label={`本机补齐第 ${index + 2} 批`} disabled={saving} onChoose={onNext} />}
         {nextGroup && <button type="button" disabled={saving || cooling || (complete && saved !== verified)}
           className="pd-primary" onClick={() => leave("next")}>下载第 {index + 2} 批 · {nextGroup.length} 个</button>}
       </div>

@@ -172,6 +172,15 @@
   .pd-batch progress::-moz-progress-bar { background-color: var(--color-accent); border-radius: 6px; }
 }
 .pd-batch p { margin: 0; }
+.pd-order > .pd-order-buttons { flex: 0 1 auto; }
+.pd-order p + p { margin-top: 5px; }
+.pd-local {
+  padding: 12px;
+  border: 1px dashed var(--color-divider);
+  background: var(--color-surface);
+  border-radius: var(--radius-md);
+}
+.pd-local p { flex: 1 1 16rem; }
 .pd-running-hint { color: var(--color-text-secondary); }
 .pd-source-busy { display: grid; gap: 5px; overflow-wrap: anywhere; }
 .pd-source-busy b, .pd-wait { font-variant-numeric: tabular-nums; }
@@ -216,7 +225,7 @@
   .pd-intro .pd-actions { width: 100%; justify-content: space-between; }
   .pd-sheet { gap: 17px; }
   .pd-existing, .pd-batch { padding: 13px; }
-  .pd-search, .pd-order .pd-primary { width: 100%; }
+  .pd-search, .pd-order > .pd-order-buttons, .pd-order-buttons button, .pd-local button { width: 100%; }
   .pd-search input { flex: 1; font-size: 16px; }
   .pd button { padding-inline: 10px; }
 }

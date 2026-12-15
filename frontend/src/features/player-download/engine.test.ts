@@ -962,7 +962,7 @@ describe("bounded streaming and interruption", () => {
     get.mockImplementationOnce(() => new Promise(() => {}));
     const stalled = batch.run(fresh());
     await vi.advanceTimersByTimeAsync(30_001);
-    expect((await stalled).items[0]?.error).toMatch(/超时/);
+    expect((await stalled).items[0]?.error).toMatch(/等待下载源响应超时.*30 秒/);
     expect(get.mock.calls[0]?.[1].signal?.aborted).toBe(true);
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     get.mockImplementationOnce(async address => reply(address, new ReadableStream({ start(c) { stream = c; } })));
@@ -974,12 +974,12 @@ describe("bounded streaming and interruption", () => {
     expect(history.at(-1)?.receivedBytes).toBe(4);
     expect(batch.snapshot().items[0]?.status).toBe("downloading");
     await vi.advanceTimersByTimeAsync(1001);
-    expect((await retry).items[0]).toMatchObject({ error: expect.stringMatching(/超时/), status: "failed", bytes: 4 });
+    expect((await retry).items[0]).toMatchObject({ error: expect.stringMatching(/接收文件超时.*60 秒/), status: "failed", bytes: 4 });
     expect(get).toHaveBeenCalledTimes(2);
     get.mockImplementationOnce(() => new Promise(() => {}));
     const stalledResume = batch.run(fresh());
     await vi.advanceTimersByTimeAsync(30_001);
-    expect((await stalledResume).items[0]).toMatchObject({ status: "failed", bytes: 4 });
+    expect((await stalledResume).items[0]).toMatchObject({ status: "failed", bytes: 4, error: expect.stringMatching(/等待续传响应超时.*30 秒/) });
     expect(get.mock.calls[2]?.[1].headers).toEqual({ Range: "bytes=4-" });
     expect(batch.snapshot().transferredBytes).toBe(4);
     expect(vi.getTimerCount()).toBe(0);

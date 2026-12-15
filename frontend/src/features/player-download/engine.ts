@@ -254,8 +254,10 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
     const restart = !keep && (offset > 0 || response?.ok || response?.status === 416);
     if (!keep) discard(row);
     active(parent);
-    const reason = signal.aborted ? "下载或校验超时，请检查网络后重试。" :
-      error instanceof DownloadError ? error.message : network;
+    const reason = !signal.aborted ? error instanceof DownloadError ? error.message : network
+      : !response ? offset ? "等待续传响应超时（30 秒）。" : "等待下载源响应超时（30 秒）。"
+      : reading ? "接收文件超时，60 秒内没有新数据。"
+      : "文件校验超时，请稍后重试。";
     // A prefix from an earlier run alone never authorizes another GET.
     // Require progress on this validated body followed by a failed read.
     if (keep && reading && advanced) throw new InterruptedBody(reason);

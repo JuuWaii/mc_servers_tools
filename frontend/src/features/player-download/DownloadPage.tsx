@@ -115,10 +115,10 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
 
   // Each batch starts from a real click. React rerenders, Strict Mode and
   // selection changes cannot start downloads. The next batch is opt-in.
-  function start(groups: ExpectedMod[][], index = 0) {
-    if (cooldown.waiting || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
+  function start(groups: ExpectedMod[][], index = 0, localFiles?: readonly File[]) {
+    if ((localFiles === undefined && cooldown.waiting) || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
     try {
-      const next = startBatch(groups[index]!, options);
+      const next = startBatch(groups[index]!, options, localFiles);
       batch.current?.dispose();
       batch.current = next;
       setError("");
@@ -169,14 +169,14 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
         </section> : <>
           <div hidden={!!job}>
             <ChooseMods key={revision} network={job ? undefined : network} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
-              restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={start} />
+              restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars) => start(groups, 0, jars)} />
           </div>
           {job && <BatchView key={job.index} network={network} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");
             setJob(undefined);
-          }} onNext={() => start(job.groups, job.index + 1)} />}
+          }} onNext={jars => start(job.groups, job.index + 1, jars)} />}
         </>}
       </div>
       <footer>

@@ -216,6 +216,115 @@ const unavailable = (n: number, status: number, seconds?: string) =>
     url: { value: source(n) }, type: { value: "cors" },
   });
 
+const fromDisk = (contents: string, name = "private-file.jar") => new File([contents], name);
+const firstJars = "先用本地 JAR（选择文件）";
+const moreJars = "从本机补齐（选择文件）";
+
+it("packages an offline selection using manifest paths, excluding wrong, duplicate and unselected files", async () => {
+  await load(pack([row(1), row(2), row(3, "optional")]));
+  expect(button("先用本地 JAR")).toBeEnabled();
+  input(firstJars, fromDisk("2", "私有二.JAR"), fromDisk("x"), fromDisk("2"), fromDisk("3"));
+  await screen.findByText("还差 1 个模组");
+  expect(screen.getByText(/本次补齐 1 个/)).toHaveTextContent("已跳过 3 个");
+  expect(screen.getByText(/本机补齐 · 校验通过/)).toBeVisible();
+  expect(document.body.textContent).not.toContain("私有二");
+  const area = button("从本机补齐").closest(".pd-local")!;
+  fireEvent.drop(area, { dataTransfer: { types: ["text/uri-list"], files: [fromDisk("1")] } });
+  expect(screen.getByText("还差 1 个模组")).toBeVisible();
+  fireEvent.drop(area, { dataTransfer: { types: ["Files"], files: [fromDisk("1", "renamed.jar")] } });
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByRole("button", { name: "从本机补齐" })).toBeNull();
+  expect(screen.getAllByText(/本机补齐 · 校验通过/)).toHaveLength(2);
+  press("保存 2 个模组 ZIP");
+  await waitFor(() => expect(clicked[0]).toMatch(/^BlockIsle-mods-[0-9a-f]{12}\.zip$/));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive([[row(1).path, Buffer.from("1")], [row(2).path, Buffer.from("2")]]));
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("only fetches remaining items after an explicit action, and accepts a local replacement for a bad response", async () => {
+  await load(pack([row(1), row(2)]));
+  input(firstJars, fromDisk("1"));
+  await screen.findByText("还差 1 个模组");
+  input(moreJars, fromDisk("x"));
+  await screen.findByText(/没有找到本批可补齐的文件/);
+  expect(get).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(response(2, "x"));
+  press("下载剩余 1 个");
+  await screen.findByText("部分文件未通过");
+  expect(screen.getByText(/SHA-512 校验未通过/)).toBeVisible();
+  press("只看失败");
+  input(moreJars, fromDisk("2"));
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText(/SHA-512 校验未通过/)).toBeNull();
+  expect(screen.getAllByText(/本机补齐 · 校验通过/)).toHaveLength(2);
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(2)]);
+});
+
+it("finishes locally while the source is cooling down without lifting its restriction on a later batch", async () => {
+  await load(pack([row(1), row(2)]));
+  chooseLanes(1);
+  get.mockResolvedValueOnce(unavailable(1, 429, "120"));
+  press("下载并校验");
+  await screen.findByText("下载源繁忙");
+  input(moreJars, fromDisk("2"));
+  await screen.findByText(/本次补齐 1 个/);
+  expect(button("继续下载 1 个文件")).toBeDisabled();
+  expect(button("从本机补齐")).toBeEnabled();
+  expect(screen.getByText(/HTTP 429/)).toBeVisible();
+  input(moreJars, fromDisk("1"));
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText(/HTTP 429/)).toBeNull();
+  expect(button("保存 2 个模组 ZIP")).toBeEnabled();
+  press("返回选择");
+  press("放弃并返回");
+  expect(button("下载并校验")).toBeDisabled();
+  expect(button("先用本地 JAR")).toBeEnabled();
+  expect(get).toHaveBeenCalledOnce();
+});
+
+it("saves a locally matched file in a progress checkpoint, restores it offline and never includes its local name", async () => {
+  const original = pack([row(1), row(2)]);
+  await load(original);
+  input(firstJars, fromDisk("1"));
+  await screen.findByText("还差 1 个模组");
+  press("保存下载进度");
+  await waitFor(() => expect(clicked[0]).toMatch(/\.biresume$/));
+  const file = save.mock.calls[0]![0];
+  expect(Buffer.from(await readLocalFile(file, new AbortController().signal)).includes("private-file.jar")).toBe(false);
+  fireEvent(window, new Event("pagehide"));
+  input("选择方屿清单", original);
+  await screen.findByText("选择模组");
+  input("选择下载进度文件", new File([file], "my.biresume"));
+  await screen.findByText("已暂停");
+  expect(screen.getByText(/已验证/)).toHaveTextContent("1 / 2");
+  input(moreJars, fromDisk("2"));
+  await screen.findByText("全部通过校验");
+  expect(button("保存 2 个模组 ZIP")).toBeEnabled();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("retains the previous batch across cancellation and local file errors without starting a request", async () => {
+  await load(pack([row(1), row(2)]));
+  input(firstJars, fromDisk("1"));
+  await screen.findByText("还差 1 个模组");
+  input(moreJars, fromDisk("2", "wrong.txt"));
+  await screen.findByRole("alert");
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  const slow = fromDisk("2");
+  Object.defineProperty(slow, "arrayBuffer", { value: () => new Promise(() => {}) });
+  input(moreJars, slow);
+  await screen.findByText("正在核对本机 JAR");
+  expect(button("返回选择")).toBeDisabled();
+  expect(button("保存 1 个模组 ZIP")).toBeDisabled();
+  press("取消核对");
+  await screen.findByText(/已取消本机核对/);
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  input(moreJars, fromDisk("2"));
+  await screen.findByText("全部通过校验");
+  expect(get).not.toHaveBeenCalled();
+});
+
 it.each([429, 503])("stops new file requests on %i, keeps verified files and only resumes on click", async status => {
   let finish!: () => void;
   get.mockResolvedValueOnce(unavailable(1, status))

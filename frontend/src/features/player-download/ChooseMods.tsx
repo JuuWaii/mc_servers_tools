@@ -5,6 +5,7 @@ import { useFileDrop } from "../client-pack/fileDrop";
 import { droppedMods, pickedFolder } from "../player-check/folder";
 import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
+import { LocalJars } from "./LocalJars";
 import { MAX_BATCH_BYTES } from "./engine";
 import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
@@ -16,7 +17,7 @@ interface Props {
   restoring: boolean;
   restore: (file: File) => void;
   cancelRead: () => void;
-  start: (groups: ExpectedMod[][]) => void;
+  start: (groups: ExpectedMod[][], jars?: File[]) => void;
 }
 
 export function ChooseMods({ manifest, network, busy, select, restoring, restore, cancelRead, start }: Props) {
@@ -176,10 +177,15 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         {hiddenSelections > 0 && <p>含 {hiddenSelections} 个手动勾选的已匹配项。</p>}
         {plan.groups.length > 1 && <p>分 {plan.groups.length} 批，每批最多 128 MiB。每批单独保存，可跳过失败项。</p>}
         {network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
-        <p id="pd-privacy">点击后，浏览器会直接向 <b>cdn.modrinth.com</b> 请求所选文件。请先确认清单来源。不上传本机文件、核对结果或登录信息。</p>
+        <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>
+        <p id="pd-offline">已有 JAR？可先离线核对和打包，缺少的模组再按需下载。</p>
       </div>
-      <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length || network?.cooldown.waiting}
-        onClick={() => start(plan.groups)}><IconDownload size={18} />{plan.groups.length > 1 ? "下载第 1 批" : "下载并校验"}</button>
+      <div className="pd-actions pd-order-buttons">
+        <LocalJars label="先用本地 JAR" disabled={disabled || !plan.groups.length} description="pd-offline"
+          onChoose={files => start(plan.groups, files)} />
+        <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length || network?.cooldown.waiting}
+          onClick={() => start(plan.groups)}><IconDownload size={18} />{plan.groups.length > 1 ? "下载第 1 批" : "下载并校验"}</button>
+      </div>
     </section>
   </>;
 }
