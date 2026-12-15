@@ -73,7 +73,7 @@ private enum Check {
         let destination = try ExportDestination(path)
         let (replies, reply) = AsyncStream<[String: String]>.makeStream()
         let download = NativeArchiveDownload(request: request, archive: archive, destination: destination,
-                                             mayResume: { mode != "resume-owner" }) { result in
+                                             mayResume: { !["resume-owner", "resume-manual-owner"].contains(mode) }) { result in
             reply.yield(result)
             reply.finish()
         }
@@ -97,13 +97,32 @@ private enum Check {
             let bar = ArchiveProgressAccessory()
             bar.attach(to: host, name: archive.displayName, download: download)
             precondition(host.titlebarAccessoryViewControllers.first === bar && host.contentView === page)
-            let button = bar.view.subviews.compactMap { $0 as? NSButton }.first!
+            let buttons = bar.view.subviews.compactMap { $0 as? NSButton }
+            let button = buttons.first { $0.title == "取消保存" }!
+            let pause = buttons.first { $0.title == "暂停" }!
             let indicator = bar.view.subviews.compactMap { $0 as? NSProgressIndicator }.first!
             let label = bar.view.subviews.compactMap { $0 as? NSTextField }.first!
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 host.appearance = NSAppearance(named: appearance)
                 bar.render(ArchiveProgress(received: 123))
                 precondition(indicator.isIndeterminate && label.stringValue.contains("世界备份"))
+                precondition(pause.isHidden && !pause.isEnabled)
+                bar.render(ArchiveProgress(received: 123, resumable: true))
+                bar.view.layoutSubtreeIfNeeded()
+                precondition(!pause.isHidden && pause.isEnabled && pause.title == "暂停")
+                precondition(pause.accessibilityLabel() == "暂停保存世界备份")
+                precondition(label.frame.maxX < pause.frame.minX && pause.frame.maxX < button.frame.minX)
+                bar.render(ArchiveProgress(phase: .pausing, received: 123))
+                precondition(!pause.isEnabled && button.isEnabled)
+                bar.render(ArchiveProgress(phase: .paused, received: 123))
+                precondition(pause.isEnabled && pause.title == "继续" && button.isEnabled)
+                precondition(indicator.isHidden && label.stringValue.contains("已暂停"))
+                bar.render(ArchiveProgress(phase: .paused, received: 200, total: 400))
+                precondition(!indicator.isHidden && indicator.doubleValue == 0.5)
+                bar.render(ArchiveProgress(received: 123, resumedFrom: 123, resumable: true))
+                precondition(pause.isHidden && !indicator.isHidden && indicator.isIndeterminate)
+                bar.render(ArchiveProgress(received: 123, total: 123, resumable: true))
+                precondition(pause.isHidden)
                 bar.render(ArchiveProgress(received: 200, total: 400))
                 precondition(indicator.doubleValue == 0.5 && label.stringValue.contains("50%"))
                 bar.render(ArchiveProgress(phase: .writing, received: 400, total: 400, written: 100))
@@ -135,6 +154,63 @@ private enum Check {
 
         if mode.hasPrefix("resume-") {
             download.start()
+            if mode.hasPrefix("resume-manual") {
+                let steps = mode == "resume-manual-twice" ? [1_048_576 + 37, 2_097_152] :
+                    (["resume-manual-mixed", "resume-manual-budget"].contains(mode) ? [2_097_152] : [1_048_576 + 37])
+                let showBar = mode == "resume-manual-twice"
+                var host: NSWindow?
+                let bar = showBar ? ArchiveProgressAccessory() : nil
+                if let bar {
+                    NSApplication.shared.setActivationPolicy(.prohibited)
+                    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 460),
+                                          styleMask: [.titled], backing: .buffered, defer: true)
+                    bar.attach(to: window, name: archive.displayName, download: download)
+                    host = window
+                }
+                for cut in steps {
+                    for _ in 0..<800 {
+                        let p = download.progress
+                        if p.received == Int64(cut) && p.canPause || p.phase == .finished { break }
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                    let active = download.progress
+                    precondition(active.canPause && active.received == Int64(cut))
+                    if let bar {
+                        bar.render(active)
+                        bar.view.subviews.compactMap { $0 as? NSButton }.first { $0.title == "暂停" }!.performClick(nil)
+                    }
+                    download.pause()
+                    download.pause()
+                    if mode == "resume-manual-close" {
+                        download.cancel()
+                        break
+                    }
+                    for _ in 0..<350 {
+                        if download.progress.phase != .pausing { break }
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                    let held = download.progress
+                    precondition(held.phase == .paused && held.canCancel && !held.canPause && held.received == Int64(cut))
+                    precondition(held.detail.contains("已暂停") && held.reconnecting == nil)
+                    try await Task.sleep(nanoseconds: 90_000_000)
+                    precondition(download.progress == held && !FileManager.default.fileExists(atPath: path.path))
+                    if mode == "resume-manual-cancel" {
+                        download.cancel()
+                        download.cancel()
+                        download.continueSaving()
+                        break
+                    }
+                    if mode == "resume-manual-collision" { try Data("keep".utf8).write(to: path, options: .withoutOverwriting) }
+                    if let bar {
+                        bar.render(held)
+                        bar.view.subviews.compactMap { $0 as? NSButton }.first { $0.title == "继续" }!.performClick(nil)
+                    }
+                    download.continueSaving()
+                    download.continueSaving()
+                    if mode == "resume-manual-abort" { download.cancel() }
+                }
+                bar?.detach(from: host)
+            }
             if mode == "resume-cancel" {
                 for _ in 0..<250 {
                     if download.progress.reconnecting != nil || download.progress.phase == .finished { break }
@@ -161,7 +237,9 @@ private enum Check {
                 observed = true
                 // URLSession may buffer part of the server's first 512 KiB.
                 precondition(value.received <= 524288)
-                precondition(value.canCancel && value.detail.contains("已接收"))
+                precondition(value.canCancel && !value.canPause && value.detail.contains("已接收"))
+                download.pause()
+                precondition(download.progress.phase == .receiving)
                 if mode == "known" {
                     let fraction = Double(value.received) / 1048576
                     precondition(value.total == 1048576 && value.fraction == fraction)
@@ -229,6 +307,8 @@ test('native archive progress and exclusive publication', { skip: process.platfo
   const longer = gzipSync(Buffer.alloc(3 * mib + 17, 99), { level: 0 });
   const resumeHeader = 'x-blockisle-backup-resume';
   const requestLog = new Map();
+  const held = new Set();
+  const boundaries = [0, mib + 37, 2 * mib, 2 * mib + 271, 2 * mib + 16_384];
   function prefix(offset) {
     const outer = createHash('sha256');
     for (let i = 0; i < offset; i += mib) {
@@ -239,12 +319,31 @@ test('native archive progress and exclusive publication', { skip: process.platfo
   function resumeFixture(request, response, mode) {
     const list = requestLog.get(mode) ?? [];
     const turn = list.length;
-    const offset = turn === 0 ? 0 : (mode === 'resume-eof' ? longer.length : turn === 1 ? mib + 37 : 2 * mib);
+    const manual = mode.startsWith('resume-manual');
+    assert.ok(!held.has(mode), 'previous request still holds the lease');
+    const offset = mode === 'resume-eof' && turn ? longer.length : boundaries[turn];
     const header = request.headers[resumeHeader];
     list.push({ match: header === (turn ? prefix(offset) : undefined), range: request.headers.range });
     requestLog.set(mode, list);
     response.setHeader('Cache-Control', 'no-store');
     if (mode !== 'resume-old') response.setHeader(resumeHeader, turn ? header ?? 'missing' : 'v1');
+    if (manual) {
+      // A manual pause must end the HTTP request. No timer or server EOF.
+      const mixed = ['resume-manual-mixed', 'resume-manual-budget'].includes(mode);
+      if ((mixed ? turn === 1 : !turn) || (turn === 1 && mode === 'resume-manual-twice')) {
+        held.add(mode);
+        response.once('close', () => held.delete(mode));
+        response.write(longer.subarray(offset, boundaries[turn + 1]));
+        return;
+      }
+      if (mixed && (turn < 3 || mode === 'resume-manual-budget')) {
+        response.write(longer.subarray(offset, boundaries[turn + 1]), () => setTimeout(() => response.destroy(), 35));
+        return;
+      }
+      if (mode === 'resume-manual-wrong') response.setHeader(resumeHeader, prefix(18));
+      if (mode === 'resume-manual-changed') return response.writeHead(409).end();
+      return response.end(longer.subarray(offset));
+    }
     if (mode === 'resume-crc') {
       const bad = Buffer.from(longer);
       bad[bad.length - 8] ^= 1;
@@ -348,6 +447,17 @@ test('native archive progress and exclusive publication', { skip: process.platfo
     ['refused', 2, 'BACKUP_UNAVAILABLE'],
     ['changed', 2, 'BACKUP_UNAVAILABLE'],
     ['exhausted', 3, 'BACKUP_TRANSFER_FAILED'],
+    ['manual-mixed', 4, 'saved', 2 * mib + 271],
+    ['manual-budget', 4, 'BACKUP_TRANSFER_FAILED'],
+    ['manual-twice', 3, 'saved', 2 * mib],
+    ['manual', 2, 'saved', mib + 37],
+    ['manual-close', 1, 'cancelled'],
+    ['manual-cancel', 1, 'cancelled'],
+    ['manual-abort', 1, 'cancelled'],
+    ['manual-owner', 1, 'BACKUP_DAEMON_UNAVAILABLE'],
+    ['manual-wrong', 2, 'BACKUP_RESPONSE_INVALID'],
+    ['manual-changed', 2, 'BACKUP_UNAVAILABLE'],
+    ['manual-collision', 2, 'BACKUP_DESTINATION_EXISTS'],
   ];
   for (let i = 0; i < checks.length; i += 4) {
     await Promise.all(checks.slice(i, i + 4).map(async ([scenario, count, result, reused = 0]) => {
@@ -368,7 +478,9 @@ test('native archive progress and exclusive publication', { skip: process.platfo
       assert.deepEqual(requestLog.get(mode), Array.from({ length: fullBody ? 1 : count }, () => ({ match: true, range: undefined })), mode);
       const output = path.join(dir, mode);
       if (result === 'saved') assert.ok(fs.readFileSync(output).equals(longer), mode);
+      else if (scenario === 'manual-collision') assert.equal(fs.readFileSync(output, 'utf8'), 'keep');
       else assert.equal(fs.existsSync(output), false, mode);
+      assert.equal(held.has(mode), false, mode);
     }));
   }
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.partial')), []);

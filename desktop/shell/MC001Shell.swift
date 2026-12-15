@@ -441,7 +441,7 @@ private final class WorldArchiveStream {
 }
 
 private struct ArchiveProgress: Equatable {
-    enum Phase { case receiving, writing, publishing, cancelling, finished }
+    enum Phase { case receiving, pausing, paused, writing, publishing, cancelling, finished }
     var phase: Phase = .receiving
     var received: Int64 = 0
     var total: Int64?
@@ -449,7 +449,12 @@ private struct ArchiveProgress: Equatable {
     var reconnecting: String?
     var resumedFrom: Int64 = 0
 
-    var canCancel: Bool { phase == .receiving || phase == .writing }
+    var resumable = false
+    var canCancel: Bool { phase == .receiving || phase == .pausing || phase == .paused || phase == .writing }
+    var canPause: Bool {
+        phase == .receiving && resumable && reconnecting == nil && received > resumedFrom &&
+            (total.map { received < $0 } ?? true)
+    }
     var fraction: Double? {
         guard canCancel, reconnecting == nil, let total, total > 0 else { return nil }
         return Double(phase == .writing ? written : received) / Double(total)
@@ -465,6 +470,8 @@ private struct ArchiveProgress: Equatable {
             if received == 0 { return "正在等待数据…" }
             if let total, let fraction { return "\(amount) / \(size(total))  ·  \(Int(fraction * 100))%" }
             return amount
+        case .pausing: return "正在暂停…  ·  " + amount
+        case .paused: return "已暂停  ·  " + amount
         case .writing: return "正在校验并写入  ·  \(amount)  ·  已写入 \(size(written))"
         case .publishing: return "正在完成保存  ·  " + amount
         case .cancelling: return "正在取消保存…"
@@ -486,8 +493,10 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     private let mayResume: @MainActor @Sendable () -> Bool
     private var task: URLSessionTask?
     private var retry: Task<Void, Never>?
-    private var world: WorldArchiveStream?
+    // While paused the session stays valid, with no outstanding task.
+    private var pausedSession: URLSession?
     // Only the serial URLSession delegate queue touches these fields.
+    private var world: WorldArchiveStream?
     private var checkedHeaders = false
     private var outcome: [String: String]?
 
@@ -536,17 +545,49 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         }
     }
 
+    // Break the stream instead of suspending the socket. The daemon can
+    // release its snapshot lease even if the user stays paused indefinitely.
+    func pause() {
+        let pending: URLSessionTask? = guardLock.withLock {
+            guard !archive.isClient, reading.canPause, let task else { return nil }
+            reading.phase = .pausing
+            return task
+        }
+        pending?.cancel()
+    }
+
+    func continueSaving() {
+        let session: URLSession? = guardLock.withLock {
+            guard reading.phase == .paused, let session = pausedSession else { return nil }
+            pausedSession = nil
+            reading.phase = .receiving
+            reading.reconnecting = "核对备份中"
+            return session
+        }
+        guard let session else { return }
+        session.delegateQueue.addOperation { [self] in
+            guard let world, beginResume(session, world: world, attempt: nil) else {
+                finish(session)
+                return
+            }
+        }
+    }
+
     func cancel() {
+        var parked: URLSession?
         let pending: URLSessionTask? = guardLock.withLock {
             guard reading.canCancel else { return nil }
             // During local copying, the delegate owns the temporary file.
             // It checks cancellation between blocks and again before rename.
             retry?.cancel()
-            let pending = reading.phase == .receiving ? task : nil
+            parked = pausedSession
+            pausedSession = nil
+            let pending = reading.phase == .receiving || reading.phase == .pausing ? task : nil
             reading.phase = .cancelling
             return pending
         }
         pending?.cancel()
+        if let parked { parked.delegateQueue.addOperation { [self] in finish(parked) } }
     }
 
     private func isCancelled() -> Bool { progress.phase == .cancelling }
@@ -646,6 +687,7 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
                 reading.total = stream.total
                 reading.reconnecting = nil
                 reading.resumedFrom = stream.count
+                reading.resumable = false
             }
             completionHandler(.allow)
         } catch {
@@ -659,7 +701,10 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         do {
             guard checkedHeaders, let world else { throw ExportError.invalidResponse }
             try world.append(data)
-            guardLock.withLock { reading.received = world.count }
+            guardLock.withLock {
+                reading.received = world.count
+                reading.resumable = world.resumable && !world.gzip.complete
+            }
         } catch {
             failed(error)
             dataTask.cancel()
@@ -679,19 +724,29 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
               [.networkConnectionLost, .timedOut, .notConnectedToInternet].contains(code),
               checkedHeaders, let world, world.resumable, world.count > 0, world.attempts < 2 else { return false }
         world.attempts += 1
-        let attempt = world.attempts, delay = attempt == 1 ? 1 : 3
+        return beginResume(session, world: world, attempt: world.attempts)
+    }
+
+    // A user-initiated resume reuses the same prefix and ownership checks,
+    // without consuming or refreshing the two automatic recovery attempts.
+    private func beginResume(_ session: URLSession, world: WorldArchiveStream, attempt: Int?) -> Bool {
         let fd = world.fd, saved = world.count
+        let delay = attempt == 1 ? 1 : 3
         return guardLock.withLock {
             guard reading.phase == .receiving else { return false }
-            reading.reconnecting = "连接中断，\(delay) 秒后重连（\(attempt)/2）"
+            if let attempt { reading.reconnecting = "连接中断，\(delay) 秒后重连（\(attempt)/2）" }
             task = nil
             retry = Task.detached(priority: .userInitiated) { [self] in
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
-                    guardLock.withLock { reading.reconnecting = "核对备份中（\(attempt)/2）" }
+                    if let attempt {
+                        try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+                        guardLock.withLock { reading.reconnecting = "核对备份中（\(attempt)/2）" }
+                    }
+                    try Task.checkCancellation()
                     let header = try WorldArchiveStream.checkpoint(fd: fd, count: saved)
                     try Task.checkCancellation()
                     guard await mayResume() else { throw ExportError.daemonUnavailable }
+                    try Task.checkCancellation()
                     session.delegateQueue.addOperation { [self] in
                         resumeWorld(session, header: header)
                     }
@@ -724,6 +779,25 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if !archive.isClient {
+            // Resolve the race with the last body callback before copying.
+            // Only a validated body can be parked. A disk or gzip failure wins.
+            let parked = guardLock.withLock {
+                reading.resumable = false
+                guard reading.phase == .pausing, self.task === task, outcome == nil,
+                      checkedHeaders, let world, world.resumable, world.count > 0 else { return false }
+                if let error {
+                    guard let code = (error as? URLError)?.code,
+                          [.cancelled, .networkConnectionLost, .timedOut, .notConnectedToInternet].contains(code)
+                    else { return false }
+                }
+                reading.phase = .paused
+                self.task = nil
+                pausedSession = session
+                return true
+            }
+            if parked { return }
+        }
         if !archive.isClient, outcome == nil, !isCancelled() {
             let earlyEOF = world?.gzip.complete == false && checkedHeaders
             if let error = error ?? (earlyEOF ? URLError(.networkConnectionLost) : nil) {
@@ -751,6 +825,8 @@ private final class NativeArchiveDownload: NSObject, URLSessionDownloadDelegate,
         let result = guardLock.withLock {
             let cancelled = reading.phase == .cancelling
             reading.phase = .finished
+            reading.resumable = false
+            pausedSession = nil
             self.task = nil
             self.retry = nil
             return cancelled ? ["state": "cancelled"] :
@@ -768,6 +844,10 @@ private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController 
     private let label = NSTextField(labelWithString: "")
     private let indicator = NSProgressIndicator()
     private let cancelButton = NSButton(title: "取消保存", target: nil, action: nil)
+    private let pauseButton = NSButton(title: "暂停", target: nil, action: nil)
+    private var showsResume = false
+    private var pauseLimit: NSLayoutConstraint?
+    private var cancelLimit: NSLayoutConstraint?
     private weak var download: NativeArchiveDownload?
     private var name = ""
 
@@ -783,20 +863,28 @@ private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController 
         cancelButton.bezelStyle = .rounded
         cancelButton.target = self
         cancelButton.action = #selector(cancelSave)
-        for element in [label, indicator, cancelButton] {
+        pauseButton.bezelStyle = .rounded
+        pauseButton.target = self
+        pauseButton.action = #selector(togglePause)
+        pauseButton.isHidden = true
+        for element in [label, indicator, cancelButton, pauseButton] {
             element.translatesAutoresizingMaskIntoConstraints = false
             strip.addSubview(element)
         }
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 16),
             label.topAnchor.constraint(equalTo: strip.topAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -14),
+            pauseButton.centerYAnchor.constraint(equalTo: cancelButton.centerYAnchor),
+            pauseButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
             indicator.leadingAnchor.constraint(equalTo: label.leadingAnchor),
             indicator.trailingAnchor.constraint(equalTo: label.trailingAnchor),
             indicator.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
             cancelButton.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -14),
             cancelButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
         ])
+        pauseLimit = label.trailingAnchor.constraint(equalTo: pauseButton.leadingAnchor, constant: -12)
+        cancelLimit = label.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -12)
+        cancelLimit?.isActive = true
         view = strip
     }
 
@@ -814,15 +902,38 @@ private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController 
         guard progress.phase != .finished else { return }
         label.stringValue = name + "  ·  " + progress.detail
         cancelButton.isEnabled = progress.canCancel
+        let paused = progress.phase == .paused
+        let pausing = progress.phase == .pausing
+        let showPause = progress.canPause || pausing || paused
+        if pauseButton.isHidden == showPause {
+            (showPause ? cancelLimit : pauseLimit)?.isActive = false
+            (showPause ? pauseLimit : cancelLimit)?.isActive = true
+            pauseButton.isHidden = !showPause
+        }
+        showsResume = paused
+        pauseButton.isEnabled = paused || progress.canPause
+        pauseButton.title = paused ? "继续" : (pausing ? "暂停中" : "暂停")
+        pauseButton.setAccessibilityLabel((paused ? "继续保存" : "暂停保存") + name)
         indicator.setAccessibilityLabel(name + (progress.phase == .writing ? "写入进度" : "保存进度"))
-        if let fraction = progress.fraction {
+        let fraction = progress.fraction
+        let wake = indicator.isHidden
+        indicator.isHidden = paused && fraction == nil
+        if let fraction {
             if indicator.isIndeterminate { indicator.stopAnimation(nil) }
             indicator.isIndeterminate = false
             indicator.doubleValue = fraction
-        } else if !indicator.isIndeterminate {
+        } else if paused {
+            indicator.stopAnimation(nil)
+        } else if !indicator.isIndeterminate || wake {
             indicator.isIndeterminate = true
             indicator.startAnimation(nil)
         }
+    }
+
+    @objc private func togglePause() {
+        guard let download else { return }
+        if showsResume { download.continueSaving() } else { download.pause() }
+        render(download.progress)
     }
 
     @objc private func cancelSave() {
