@@ -41,6 +41,20 @@
 - 领域 code 前缀：`INSTANCE_*`、`JAVA_*`、`STORAGE_*`、`IMPORT_*`、`AUTH_*`、`OPERATION_*`。
 - 校验错误附 `details.fields[]`；路径/沙箱错误 `PATH_ESCAPE`；EULA 未同意 `EULA_REQUIRED`。
 
+### 官方目录读取错误
+
+读取核心版本、备选构建、加载器、安装器或 Java 发行信息时，保留接口原来的错误码与 HTTP 状态。能确定原因时，`error.details` 附带以下信息。
+
+| 字段 | 取值 |
+| --- | --- |
+| `source` | `mojang`、`paper`、`folia`、`purpur`、`forge`、`neoforge`、`fabric`、`adoptium` |
+| `step` | `versions`、`version`、`builds`、`build`、`loaders`、`installers`、`releases`、`checksum` |
+| `reason` | `timeout`、`dns`、`tls`、`network`、`policy`、`invalid`、`http` |
+| `upstreamStatus` | 仅 `reason=http` 提供，值来自实际收到的上游响应。不要用本机的错误状态补值。 |
+| `retryAfterMs` | 可选。上游 429 或 503 指定的等待时间，单位为毫秒。等待结束后允许用户手动重读。 |
+
+例如，接口返回 502，详情为 `{"source":"neoforge","step":"versions","reason":"dns"}`，说明请求停在解析域名这一步。客户端遇到旧版后台或未知字段组合时应沿用通用错误处理。即使能识别来源，也只能由用户手动发起[单源检查](DOWNLOADS.md#检查下载源)，且只能使用该接口明确支持的标识。
+
 ## 3. 通用约定
 
 - 分页：`?limit=1..200&cursor=<opaque>`，响应 `{items:[], nextCursor:null}`；日志用递增 `seq` 游标。
