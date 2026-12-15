@@ -41,6 +41,7 @@
 - [下载磁盘空间](backend/sources/range-space.mjs)按目标卷的可用块和所有同卷活跃分段下载的剩余字节估算。未获得可信采样时省略 `availableBytes`。仅全局管理员的断点列表返回该值，发布前复核会话。空间不足时要保留可信的旧检查点，切换完整响应、主动取消、校验失败时禁止复用错误数据。运行[写盘和恢复](tests/sources/node/range-space.test.mjs)、[断点权限](backend/tests/partials.test.js)和[断点面板](frontend/src/features/transfers/SavedPartials.test.tsx)测试。
 - 暂停时的文件进度和分段快照保持冻结。普通列表可选的 `pauseCheckpoint` 只在 `saved` 时报告落盘的字节数。不要从 `resumable`、`receivedBytes` 或冻结值推算。见[暂停写入与恢复测试](tests/sources/node/pause-checkpoint.test.mjs)。
 - 文件重试使用[统一的时间和次数限制](backend/sources/download-budget.mjs)。以单调时间计算剩余等待，暂停和重新排队不能缩短来源的 Retry-After。界面只使用服务器的任务快照，不在客户端重发操作。见[调度回归](tests/sources/node/retry-lane.test.mjs)和[浏览器回归](tests/ui/transfer-retry.mjs)。
+- [离线核心安装](docs/API.md#离线使用已下载核心)从 [核心库对话框](frontend/src/features/library/OfflineCoreDialog.tsx) 进入。[0038](backend/db/migrations/0038_core_library_receipt.sql) 记录独立于缓存索引的官方核验结果。[来源校验](backend/sources/core-library-proof.mjs)和[安装提交](backend/sources/offline-core.mjs)均在服务端完成。禁止凭旧索引或本机摘要签发授权。运行 `node --test backend/tests/offline-core.test.js` 并覆盖断网、缓存篡改、非空目标、取消与恢复。安装不等于可离线首启。
 - [跨重启下载记录](docs/DOWNLOADS.md#重启后查看下载记录)由 [OperationService](backend/runtime/operations.js) 在首次终态写入[有界索引](backend/db/transfer-history.js)。[迁移 0037](backend/db/migrations/0037_transfer_history.sql) 默认不开启。保留本机静态管理员限制和读时实例、市场归属校验，不能把历史元数据当作下载授权。[再次下载](frontend/src/features/transfers/RepeatDownload.tsx) 用已核对的结构化参数重新查官方计划并单独确认。运行[接口测试](backend/tests/transfers.test.js)和[界面测试](frontend/src/features/transfers/SavedTransfers.test.tsx)，核对取消后的二次收尾、停用和重启。
 - [下载中调整连接数](docs/DOWNLOADS.md#下载中调整连接数)沿用 `PUT /api/v1/transfers/preferences`。只有 `canAdjustParallelism`、`canConfigure`、`resumable` 均为真且采样有效时，才从[连接数按钮](frontend/src/features/transfers/LiveConnections.tsx)跳转设置。采样来自 [TransferCenter](backend/sources/transfer-center.mjs) 和[分段传输](backend/sources/range-transfer.mjs)。区分目标上限、实际连接和未领分段，切换时不能重置退避预算、重复写入或突破共享限速。跑 [HTTP 回归](tests/sources/node/transfers.test.mjs) 和[在途切换实验](tests/sources/transfer-live-bench.mjs)，同时检查前端只读会话与旧后台。
 - [尾段调度](backend/sources/range-balance.mjs)先分配空闲连接，再在仅剩一条持续慢速的响应时考虑从已写入的偏移重连。限速和本地写盘不能当成网络降速。改动时运行[恢复测试](tests/sources/node/range-recovery.test.mjs)和[下载中心测试](frontend/src/features/transfers/TransfersPage.test.tsx)，同时检查请求区间、验证器、并发上限、收尾文件及摘要。
@@ -87,7 +88,7 @@ MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 macOS 壳新建托管后台时在 Node 入口脚本前传入 `--max-semi-space-size=4 --optimize-for-size`。V8 的单个新生代半空间上限为 4 MiB，并优先降低内存占用。进程总内存随负载变化，密集日志等场景可能消耗更多 CPU。接续已有后台及直接运行 CLI 时维持原设置。Minecraft 的 JVM 堆大小仍由实例内存设置控制。
 
 - 按 `backend/core/config.js`、`backend/package.json` 和锁文件核对版本。桌面构建号由 [bundle-version.mjs](desktop/shell/bundle-version.mjs) 生成。旧后台接续测试使用 `node desktop/shell/attachment-smoke.mjs NEW.app OLD_RESOURCES_OR_CHECKOUT`，传入同一旧版本的后端和已构建前端目录所在的上级目录。
-- 先在旧版创建合成实例和备份，停服并退出后台后复制完整测试目录。用新版打开原路径，验证 0034 克隆记录、0035 世界恢复记录、0036 名称修订和 0037 下载记录迁移，核对实例 ID、目录、绑定、备份和权限。模拟退回需先停新版，另存升级后数据，将升级前的完整副本还原到原路径，再开匹配的旧版。
+- 先在旧版创建合成实例和备份，停服并退出后台后复制完整测试目录。用新版打开原路径，验证 0034 克隆记录、0035 世界恢复记录、0036 名称修订、0037 下载记录和 0038 核心来源核验迁移，核对实例 ID、目录、绑定、备份和权限。模拟退回需先停新版，另存升级后数据，将升级前的完整副本还原到原路径，再开匹配的旧版。
 - 配置草稿位于前端当前会话内存，按实例和文件区分。切换会话、刷新或删除实例后检查隔离。并发测试应验证旧 `If-Match` 被拒绝及原文件中的敏感值、注释和换行保持不变。
 
 ## 选择验证范围

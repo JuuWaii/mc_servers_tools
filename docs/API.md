@@ -532,8 +532,17 @@ Fabric 启动器下载原版服务端时连接超时，详情中的 `exitDiagnos
 | POST | `/api/v1/sources/core-library/plan` | 不限实例范围的 admin + operate | 提交 `{source,gameVersion,build}`，返回 `{plan}`，包含文件、官方校验值和本次计划键。 |
 | POST | `/api/v1/sources/core-library` | 不限实例范围的 admin + operate | 提交 `{source,gameVersion,build,expectedKey,confirm:true}`，返回 `202 {operation}`。下载前重新核对计划键。 |
 | POST | `/api/v1/sources/core-library/{key}/verify` | 不限实例范围的 admin | 重新计算缓存文件的 SHA-256，成功返回 `{sha256,verified:true}`。 |
+| POST | `/api/v1/sources/core-library/{key}/install-offline` | 本机完整静态管理员 | 提交 `{instanceId,expectedSha256,verifiedAtMs}`，返回 `202 {operation}`。只使用受管的本机核心文件。 |
 
 核心缓存支持 Vanilla、Paper、Purpur、Folia、Forge 和 NeoForge。Forge、NeoForge 下载官方安装器，执行由实例流程另行确认。Fabric 生成的启动器缺少官方校验值，仍通过实例流程处理。实例安装复用缓存前重新比对官方校验值，并写入实例独立副本。Java 与核心库的任务通过通用操作 API 查询和取消，查询需要不限实例范围的 `read` 和 `admin`，取消还需要 `operate` 且仅在提交前有效。
+
+### 离线使用已下载核心
+
+仅允许不限实例范围、具备 `read`、`operate` 和 `admin` 的本机直连静态管理员。具备能力时核心列表返回 `canInstallOffline: true`，符合条件的单个条目附带 `offlineVerifiedAtMs`。展示时间使用本地时区，提交时必须原样带回毫秒时间戳。未提供上述信息时隐藏安装入口。
+
+- 支持经官方核对的 Mojang 原版、Paper 和 Folia 服务端 JAR。已有缓存通过 `/plan` 核对同一选择和键，再确认全局核心下载即可续用。命中完整缓存时不传输文件内容。单独调用 `/verify` 不会签发离线安装凭证。
+- 安装请求只接受目标实例 ID、文件 SHA-256 和来源核验时间。服务端复查保存的来源记录、文件身份与完整内容。实例须停服、核心类型和版本匹配，且没有冲突文件、安装记录、活动锁或其他变更。不会执行 JAR、绑定 Java、接受协议或启动实例。
+- 收到 `202` 后按原操作 ID 查询 `core.install`。操作成功后复查启动检查中的核心登记信息。断开时先核对任务和目标，避免自动重发。选择或摘要变化返回 `412 CORE_LIBRARY_SELECTION_CHANGED`。缺少可信记录时返回 `409 CORE_LIBRARY_UNVERIFIED`，目标不匹配或非空分别返回 `409 CORE_TARGET_MISMATCH` 和 `409 CORE_TARGET_NOT_EMPTY`。遇到并发变化请重新读取列表。
 
 ### 下载文件管理
 
