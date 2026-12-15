@@ -260,6 +260,144 @@ describe("explicit local completion", () => {
   });
 });
 
+describe("local completion from a previously saved mod ZIP", () => {
+  const local = (n: number) => new File([Uint8Array.from(jar(n))], n + ".jar");
+  const zip = (bytes: Buffer) => new File([Uint8Array.from(bytes)], "private-name.zip");
+  const save = async (ids: number[], selected = ids) => {
+    const old = createDownloadBatch(ids.map(mod));
+    await old.addLocal(selected.map(local), fresh());
+    return new File([await old.zip(fresh())], "已保存.ZiP");
+  };
+
+  it("reuses a real full ZIP against an updated manifest, reading only matching, missing bodies", async () => {
+    const previous = await save([1, 2, 3, 4, 5, 6]);
+    const mods = [mod(6), mod(2), { ...mod(3), version: "Version8" }, mod(4), mod(7),
+      { ...mod(5), size: 11 }, { ...mod(1), title: "new-name.jar" }];
+    const batch = createDownloadBatch(mods);
+    await batch.addLocal([local(4)], fresh());
+    const whole = vi.fn();
+    Object.defineProperty(previous, "arrayBuffer", { value: whole });
+    const reads = vi.spyOn(previous, "slice");
+    const digest = vi.spyOn(webcrypto.subtle, "digest");
+    const selected = [previous];
+    const pending = batch.addLocal(selected, fresh());
+    selected.length = 0;
+    expect(await pending).toEqual({ archive: true, added: 3, skipped: 3, bytes: 27 });
+    expect(whole).not.toHaveBeenCalled();
+    expect(reads.mock.calls.filter(([from, to]) => to! - from! === 9)).toEqual([[56, 65], [121, 130], [381, 390]]);
+    expect(digest).toHaveBeenCalledTimes(3);
+    expect(batch.snapshot()).toMatchObject({ verified: 4, receivedBytes: 36, transferredBytes: 0 });
+    expect(batch.snapshot().items.map(item => item.mod)).toEqual(mods);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(6, 2, 4, 1));
+    expect(await batch.addLocal([previous], fresh())).toEqual({ archive: true, added: 0, skipped: 6, bytes: 0 });
+    expect(digest).toHaveBeenCalledTimes(3);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("applies a partial ZIP after pause, keeps the unrelated prefix and round-trips through a checkpoint", async () => {
+    const previous = await save([1, 2, 3], [1, 3]);
+    const mods = [mod(3), mod(2), mod(1)];
+    const batch = createDownloadBatch(mods);
+    const controller = new AbortController();
+    for (const n of [3, 2]) get.mockResolvedValueOnce(reply(url(n), new ReadableStream({
+      start(c) { c.enqueue(jar(n).subarray(0, 3)); },
+    })));
+    const run = batch.run(controller.signal);
+    await vi.waitFor(() => expect(batch.snapshot().receivedBytes).toBe(6));
+    await expect(batch.addLocal([previous], fresh())).rejects.toThrow(DownloadError);
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    expect(await batch.addLocal([previous], fresh())).toEqual({ archive: true, added: 2, skipped: 0, bytes: 18 });
+    expect(batch.snapshot()).toMatchObject({ transferredBytes: 6, receivedBytes: 21, verified: 2 });
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(3), status: "verified", bytes: 9, local: true });
+    const versionId = "b".repeat(64);
+    const progress = await writeCheckpoint(versionId, [mods], 0, await batch.savePieces(fresh()), fresh());
+    const { pieces } = await readCheckpoint(new File([progress], "test.biresume"),
+      { versionId, dependencies: { minecraft: "1.21.4" }, mods }, fresh());
+    expect(pieces.map(p => p.bytes.length)).toEqual([9, 3, 9]);
+    const reopened = createDownloadBatch(mods);
+    await reopened.restore(pieces, fresh());
+    expect(await blobBytes(await reopened.zip(fresh()))).toEqual(expected(3, 1));
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([429, 503])("retains the %i deadline and real traffic while filling files offline", async status => {
+    const previous = await save([1, 2]);
+    const batch = createDownloadBatch([1, 2, 3].map(mod), { connections: 1, retryInterrupted: false });
+    get.mockResolvedValueOnce(reply(url(1), jar(1)))
+      .mockResolvedValueOnce(reply(url(2), null, { status, headers: { "retry-after": "60" } }));
+    const { retryAtMs } = await batch.run(fresh());
+    expect(await batch.addLocal([previous], fresh())).toEqual({ archive: true, added: 1, skipped: 1, bytes: 9 });
+    expect(batch.snapshot()).toMatchObject({ sourceBusy: status, retryAtMs, transferredBytes: 9, failed: 0 });
+    expect(batch.snapshot().items[0]).not.toHaveProperty("local");
+    await batch.addLocal([await save([3])], fresh());
+    expect(batch.snapshot()).not.toHaveProperty("sourceBusy");
+    expect(batch.snapshot()).toMatchObject({ retryAtMs, transferredBytes: 9, verified: 3 });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("requires the right SHA-512 even when both names, sizes and CRCs are valid", async () => {
+    const batch = createDownloadBatch([mod(1), mod(2), mod(3)]);
+    const swapped = storedArchive([["mods/Project1-Version1.jar", jar(2)], ["mods/Project2-Version2.jar", jar(1)],
+      ["mods/Project3-Version3.jar", jar(3)]]);
+    expect(await batch.addLocal([zip(swapped)], fresh())).toEqual({ archive: true, added: 1, skipped: 2, bytes: 9 });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(3));
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each(["CRC", "short read", "read error", "abort", "dispose"])("never commits an earlier match on a later %s", async failure => {
+    const batch = createDownloadBatch([1, 2, 3].map(mod));
+    await batch.restore([1, 3].map(n => ({
+      project: mod(n).project, bytes: Uint8Array.from(jar(n).subarray(0, n === 1 ? 3 : 9)), tagHash: null,
+    })), fresh());
+    const before = batch.snapshot();
+    const input = expected(1, 2);
+    if (failure === "CRC") input[121] ^= 1;
+    const previous = zip(input);
+    const slice = previous.slice.bind(previous);
+    const stop = new AbortController();
+    let finish!: (bytes: ArrayBuffer) => void;
+    vi.spyOn(previous, "slice").mockImplementation((start, end) => {
+      const part = slice(start, end);
+      if (start !== 121 || failure === "CRC") return part;
+      return Object.defineProperty(part, "arrayBuffer", { value: async () => {
+        if (failure === "short read") return new ArrayBuffer(8);
+        if (failure === "read error") throw new Error("private-name.zip");
+        return new Promise<ArrayBuffer>(resolve => { finish = resolve; });
+      } });
+    });
+    const pending = batch.addLocal([previous], stop.signal);
+    if (failure === "abort" || failure === "dispose") {
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+      expect(batch.snapshot()).toEqual(before);
+      await expect(createDownloadBatch([mod(1)]).run(fresh())).rejects.toThrow(DownloadError);
+      if (failure === "abort") stop.abort("private"); else batch.dispose();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      finish(Uint8Array.from(jar(2)).buffer);
+    } else await expect(pending).rejects.toThrow(/^模组 ZIP 中/);
+    if (failure === "dispose") expect(batch.snapshot().items).toEqual([]);
+    else {
+      expect(batch.snapshot()).toEqual(before);
+      expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(3));
+      expect((await batch.savePieces(fresh())).map(p => p.blob.size)).toEqual([3, 9]);
+    }
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("rejects mixed or multiple ZIPs before reads and keeps loose JAR summaries unchanged", async () => {
+    const batch = createDownloadBatch([mod(1)]);
+    const previous = zip(expected(1));
+    const slice = vi.spyOn(previous, "slice");
+    for (const files of [[previous, local(1)], [local(1), previous], [previous, previous]]) {
+      await expect(batch.addLocal(files, fresh())).rejects.toThrow(/单独选择/);
+    }
+    expect(slice).not.toHaveBeenCalled();
+    expect(batch.snapshot().verified).toBe(0);
+    expect(await batch.addLocal([local(1)], fresh())).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(get).not.toHaveBeenCalled();
+  });
+});
+
 describe("validated selection, fixed public requests and deterministic ZIP", () => {
   it("uses the export's decoded CDN leaf once and saves only the canonical mods path", async () => {
     const source = url(1).replace("mod-1.jar", "%E7%BE%A4%E5%B2%9B%20+%5B1%5D%20(4).jar");

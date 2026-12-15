@@ -1,6 +1,7 @@
 import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compare";
 import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
+import { readLocalDirectory, type LocalEntry } from "./localArchive";
 import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
@@ -56,8 +57,8 @@ export interface DownloadProgress {
 
 export interface DownloadBatch {
   snapshot(): DownloadProgress;
-  /** Verify explicit local choices without issuing a request or resuming a run. */
-  addLocal(files: readonly File[], signal: AbortSignal): Promise<{ added: number; skipped: number; bytes: number }>;
+  /** Verify loose JARs or a single saved mod ZIP. Counts always refer to JARs. */
+  addLocal(files: readonly File[], signal: AbortSignal): Promise<{ added: number; skipped: number; bytes: number; archive?: true }>;
   /** Restore only into a fresh batch. This does not grant permission to run. */
   restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
@@ -360,15 +361,19 @@ async function keepPieces(rows: Row[], signal: AbortSignal) {
 
 // Copy into private storage before hashing. Neither the selected File nor
 // its name is retained by the ZIP, even if the file on disk changes later.
-async function localJar(file: File, size: number, signal: AbortSignal) {
+async function localJar(file: File, size: number, signal: AbortSignal, entry?: LocalEntry) {
+  if (typeof globalThis.crypto?.subtle?.digest !== "function") {
+    throw new DownloadError("浏览器无法安全校验文件。请在新版浏览器中打开工具。");
+  }
   try {
     const data = new Uint8Array(size);
+    const offset = entry?.offset ?? 0;
     let crc = 0;
     const block = 1024 ** 2;
     for (let pos = 0; pos < size; pos += block) {
       active(signal);
       const end = Math.min(size, pos + block);
-      const part = size <= block ? file : file.slice(pos, end);
+      const part = !entry && size <= block ? file : file.slice(offset + pos, offset + end);
       if (part.size !== end - pos) throw new Error();
       const bytes = await readLocalFile(part, signal);
       active(signal);
@@ -376,18 +381,60 @@ async function localJar(file: File, size: number, signal: AbortSignal) {
       data.set(new Uint8Array(bytes), pos);
       crc = updateCrc(crc, data.subarray(pos, end));
     }
+    if (entry && crc !== entry.crc) throw new Error();
     const hash = await digestHex("SHA-512", data, signal);
     active(signal);
     return { data, crc, hash };
   } catch {
     active(signal);
+    if (entry) throw new DownloadError("模组 ZIP 中的文件无法读取或校验失败。请重新保存模组 ZIP，或单独选择 JAR 文件。");
     throw new DownloadError("无法读取或校验所选 JAR。请检查文件是否可用，再重新选择。");
   }
+}
+
+function verifiedLocal({ mod, url, transferred }: Row, { crc, data }: Awaited<ReturnType<typeof localJar>>): Row {
+  const jar = { project: mod.project, version: mod.version, crc, blob: new Blob([data]) };
+  return { mod, url, transferred, jar, local: true, bytes: mod.size, status: "verified" };
+}
+
+async function completeArchive(rows: Row[], file: File, signal: AbortSignal) {
+  let entries: LocalEntry[];
+  try {
+    entries = await readLocalDirectory(file, MAX_BATCH_BYTES, signal);
+  } catch {
+    active(signal);
+    throw new DownloadError("请使用方屿“保存模组 ZIP”生成的原始文件（1 至 512 个 JAR，合计最多 128 MiB）。请勿重新压缩。");
+  }
+  const staged = rows.slice();
+  const projects = new Map(rows.map(({ mod }, i) => [mod.project, i]));
+  let added = 0, bytes = 0;
+  for (const entry of entries) {
+    active(signal);
+    const index = projects.get(entry.project);
+    if (index === undefined) continue;
+    const row = rows[index]!;
+    // Names and sizes only avoid irrelevant reads. A matching CRC does not
+    // establish identity: require the new manifest's digest for this exact row.
+    if (row.jar || row.mod.version !== entry.version || row.mod.size !== entry.size) continue;
+    const result = await localJar(file, entry.size, signal, entry);
+    active(signal);
+    if (result.hash !== row.mod.sha512) continue;
+    staged[index] = verifiedLocal(row, result);
+    added++;
+    bytes += entry.size;
+  }
+  return { staged, summary: { added, skipped: entries.length - added, bytes, archive: true as const } };
 }
 
 async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal) {
   if (!Array.isArray(files) || !files.length || files.length > MAX_MODS) {
     throw new DownloadError("请一次选择 1 至 512 个 JAR 文件。");
+  }
+  const count = files.length;
+  const archive = files.find(file => file instanceof File && /^.+\.zip$/i.test(file.name));
+  if (archive) {
+    if (count !== 1) throw new DownloadError("请单独选择一个方屿模组 ZIP，或一次选择多个 JAR 文件。");
+    return completeArchive(rows, archive, signal);
   }
   // plan() guarantees a unique digest. Keep the old rows, including all
   // prefixes, intact until every candidate has been checked successfully.
@@ -401,7 +448,6 @@ async function completeLocal(rows: Row[], files: readonly File[], signal: AbortS
   });
   // Capture the selection and bound all candidate reads before touching
   // a file. Unrelated sizes and repeated references cost no read budget.
-  const count = files.length;
   const selected = new Map<File, number>();
   let planned = 0;
   for (let i = 0; i < count; i++) {
@@ -416,9 +462,6 @@ async function completeLocal(rows: Row[], files: readonly File[], signal: AbortS
     planned += size;
     selected.set(file, size);
   }
-  if (planned && typeof globalThis.crypto?.subtle?.digest !== "function") {
-    throw new DownloadError("浏览器无法安全校验文件。请在新版浏览器中打开工具。");
-  }
   let added = 0, bytes = 0;
   for (const [file, size] of selected) {
     active(signal);
@@ -428,9 +471,7 @@ async function completeLocal(rows: Row[], files: readonly File[], signal: AbortS
     active(signal);
     const index = candidates.get(result.hash);
     if (index === undefined) continue;
-    const { mod, url, transferred } = rows[index]!;
-    const jar = { project: mod.project, version: mod.version, crc: result.crc, blob: new Blob([result.data]) };
-    staged[index] = { mod, url, transferred, jar, local: true, bytes: size, status: "verified" };
+    staged[index] = verifiedLocal(rows[index]!, result);
     candidates.delete(result.hash);
     added++;
     bytes += size;
