@@ -1,11 +1,62 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { testDir } from '../helpers.mjs';
 import { makeWorld } from '../lib/fixtures.mjs';
-import { copyTreePortable, cloneTreeViaCp, scanTree } from '../../../backend/storage/copy.js';
+import { copyFileStreaming, copyTreePortable, cloneTreeViaCp, scanTree } from '../../../backend/storage/copy.js';
 import { buildManifest, canonicalManifestHash } from '../../../backend/storage/manifest.js';
+
+test('大文件多次背压不累积监听器，单次复制产出正确的字节数和摘要', async (t) => {
+  const root = testDir('copy-large');
+  const src = path.join(root, 'region.mca');
+  const dst = path.join(root, 'copy.mca');
+  const data = Buffer.alloc(32 * 128 * 1024 + 7, 0x71);
+  fs.writeFileSync(src, data);
+  const warnings = [];
+  const capture = (warning) => {
+    if (warning.name === 'MaxListenersExceededWarning' && warning.emitter instanceof fs.WriteStream) warnings.push(warning.message);
+  };
+  process.on('warning', capture);
+  t.after(() => process.off('warning', capture));
+  const result = await copyFileStreaming(src, dst, { chunkBytes: 128 * 1024, signal: null });
+  assert.deepEqual(result, { bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') });
+  assert.ok(fs.readFileSync(dst).equals(data));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(warnings, []);
+});
+
+test('复制打开目标失败保留同名原件，源文件消失只清理自己的空文件', async () => {
+  const root = testDir('copy-collision');
+  const src = path.join(root, 'source');
+  const dst = path.join(root, 'existing');
+  fs.writeFileSync(src, 'new');
+  fs.writeFileSync(dst, 'original');
+  await assert.rejects(copyFileStreaming(src, dst), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(dst, 'utf8'), 'original');
+  fs.unlinkSync(src);
+  const partial = path.join(root, 'incomplete');
+  await assert.rejects(copyFileStreaming(src, partial), { code: 'ENOENT' });
+  assert.equal(fs.existsSync(partial), false);
+});
+
+test('读到一部分再中止，统一返回取消并释放目标', async (t) => {
+  const root = testDir('copy-midway');
+  const src = path.join(root, 'source');
+  const dst = path.join(root, 'incomplete');
+  fs.writeFileSync(src, Buffer.alloc(512 * 1024));
+  const controller = new AbortController();
+  const read = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (...args) => {
+    const stream = read(...args);
+    stream.once('data', () => controller.abort());
+    return stream;
+  });
+  await assert.rejects(copyFileStreaming(src, dst, { signal: controller.signal, chunkBytes: 16384 }), { code: 'STORAGE_CANCELLED' });
+  assert.equal(fs.existsSync(dst), false);
+  assert.equal((await copyFileStreaming(src, dst)).bytes, fs.statSync(src).size);
+});
 
 test('portable copy：内容/清单一致，进度回调被调用', async () => {
   const root = testDir('copy');

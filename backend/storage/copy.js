@@ -3,6 +3,8 @@
 // COPYFILE_FICLONE_FORCE 直接 ENOSYS；因此 clone 只能受控调用系统 cp（绝对路径、参数数组、
 // 无 shell、严格路径校验），失败/跨卷一律 fallback 到流式 copy。
 import fs from 'node:fs';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { spawnOwnedTask } from '../runtime/owned-task-processes.js';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -181,27 +183,39 @@ function throwIfAborted(signal) {
 
 /** 单文件流式复制并同时计算 SHA-256（一次读盘，不整文件入内存）。 */
 export async function copyFileStreaming(srcAbs, dstAbs, { algo = 'sha256', chunkBytes = DEFAULT_CHUNK_BYTES, signal } = {}) {
+  throwIfAborted(signal);
   const hash = createHash(algo);
-  const rs = fs.createReadStream(srcAbs, { highWaterMark: chunkBytes });
-  const ws = fs.createWriteStream(dstAbs, { flags: 'wx', mode: 0o600 });
   let bytes = 0;
+  // 先独占创建目标。创建失败时不进入清理分支，以免误删原有文件。
+  const target = await fsp.open(dstAbs, 'wx', 0o600);
+  let created;
   try {
-    for await (const chunk of rs) {
-      throwIfAborted(signal);
-      hash.update(chunk);
-      bytes += chunk.length;
-      if (!ws.write(chunk)) await new Promise((resolve, reject) => ws.once('drain', resolve).once('error', reject));
-    }
-    await new Promise((resolve, reject) => ws.end((err) => (err ? reject(err) : resolve())));
+    created = await target.stat({ bigint: true });
+    const digest = new Transform({
+      transform(chunk, _encoding, done) {
+        hash.update(chunk);
+        bytes += chunk.length;
+        done(null, chunk);
+      },
+    });
+    // 让 pipeline 统一管理背压、错误和中止，避免为每次 drain 留下一枚 error 监听器。
+    await pipeline(
+      fs.createReadStream(srcAbs, { highWaterMark: chunkBytes }),
+      digest,
+      target.createWriteStream(),
+      signal ? { signal } : {},
+    );
+    throwIfAborted(signal);
     return { sha256: hash.digest('hex'), bytes };
   } catch (error) {
-    rs.destroy();
-    ws.destroy();
+    await target.close().catch(() => {});
     try {
-      fs.rmSync(dstAbs, { force: true });
+      const current = await fsp.lstat(dstAbs, { bigint: true });
+      if (created?.dev === current.dev && created.ino === current.ino) await fsp.unlink(dstAbs);
     } catch {
-      /* 忽略 */
+      /* 目标已不存在或清理失败，保留原始错误。 */
     }
+    throwIfAborted(signal);
     throw error;
   }
 }

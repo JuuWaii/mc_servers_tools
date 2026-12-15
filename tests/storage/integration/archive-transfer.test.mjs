@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createGzip, gunzipSync } from 'node:zlib';
 import { bootTestBackend, startApp, closeApp, httpJson, pollOperation } from './http-boot.mjs';
@@ -56,6 +57,44 @@ test('exporting the same backup reuses its creation time for every tar entry and
     await new Promise((resolve, reject) => extract.once('finish', resolve).once('error', reject).end(gunzipSync(first)));
     for (const key of ['backup.json', 'data/empty', 'data/region/r.0.0.mca', 'data/中文目录标记.txt']) assert.ok(names.has(key));
   }
+});
+
+test('aborting a streamed world archive releases the instance lock without changing the snapshot', async t => {
+  const env = bootTestBackend('abort-world-export');
+  t.after(() => closeApp(env));
+  const { instance, world } = await fixture(env, 'Cancel-download');
+  await fs.writeFile(path.join(world, 'region', 'r.0.1.mca'), randomBytes(12 * 1024 * 1024));
+  const { base, token } = await startApp(env);
+  const storage = getStorageService(env);
+  const worldId = storage.listWorlds(instance.id).items[0].id;
+  const snapshot = await storage.createSnapshot(instance.id, { worldId, mode: 'stopped', clone: false });
+  const { manifestSha256 } = storage.repo.getSnapshot(instance.id, snapshot.id);
+  assert.match(manifestSha256, /^[a-f0-9]{64}$/);
+  const endpoint = `/api/v1/instances/${instance.id}/backups/${snapshot.id}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const response = await fetch(base + endpoint + '/download', {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const { value } = await reader.read();
+    assert.ok(value.byteLength);
+    assert.equal(env.instanceLocks.inspect(instance.id)?.purpose, 'storage-write');
+    if (attempt === 0) controller.abort();
+    else await reader.cancel();
+    reader.releaseLock();
+    const deadline = Date.now() + 5000;
+    while (env.instanceLocks.inspect(instance.id) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(env.instanceLocks.inspect(instance.id), null);
+    const row = storage.repo.getSnapshot(instance.id, snapshot.id);
+    assert.equal(row.state, 'ready');
+    assert.equal(row.manifestSha256, manifestSha256);
+  }
+  const next = await httpJson(base, token, 'POST', endpoint + '/verify', {});
+  assert.equal(next.status, 200);
+  assert.equal(next.body.ok, true);
 });
 
 function malformedBackup(entry, bytes = Buffer.from('altered')) {
