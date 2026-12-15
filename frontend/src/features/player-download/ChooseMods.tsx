@@ -175,9 +175,10 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         <h2 aria-live="polite">已选 {selected.size} 个 · {size(plan.total)}</h2>
         {hiddenSelections > 0 && <p>含 {hiddenSelections} 个手动勾选的已匹配项。</p>}
         {plan.groups.length > 1 && <p>分 {plan.groups.length} 批，每批最多 128 MiB。每批单独保存，可跳过失败项。</p>}
+        {network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
         <p id="pd-privacy">点击后，浏览器会直接向 <b>cdn.modrinth.com</b> 请求所选文件。请先确认清单来源。不上传本机文件、核对结果或登录信息。</p>
       </div>
-      <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length}
+      <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length || network?.cooldown.waiting}
         onClick={() => start(plan.groups)}><IconDownload size={18} />{plan.groups.length > 1 ? "下载第 1 批" : "下载并校验"}</button>
     </section>
   </>;

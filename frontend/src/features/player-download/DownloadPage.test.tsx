@@ -173,7 +173,97 @@ it.each([206, 200])("keeps a paused prefix on the page, handles a %i reply and v
   expect(Buffer.from(data).equals(storedArchive([[file.path, bytes]]))).toBe(true);
 });
 
-it("limits work to the selected file count and only changes it on an explicit start or resume", async () => {
+const chooseLanes = (n: number) => fireEvent.click(screen.getByRole("radio", { name: n + " 个" }));
+
+it("raises the running limit and drains without terminating files or admitting replacements too soon", async () => {
+  const pending = new Map<number, () => void>();
+  get.mockImplementation(address => new Promise(resolve => {
+    const n = Number(address.match(/public-(\d+)\.jar$/)?.[1]);
+    pending.set(n, () => resolve(response(n)));
+  }));
+  await load(pack(Array.from({ length: 7 }, (_, i) => row(i + 1))));
+  chooseLanes(1);
+  press("下载并校验");
+  expect(get).toHaveBeenCalledTimes(1);
+  chooseLanes(4);
+  expect(get.mock.calls.map(([url]) => url)).toEqual([1, 2, 3, 4].map(source));
+  chooseLanes(1);
+  expect(screen.getByText(/正在调至 1 个/)).toBeVisible();
+  expect(screen.getByText(/空出位置后按新上限继续/)).toBeVisible();
+  expect(get.mock.calls.every(([, { signal }]) => signal && !signal.aborted)).toBe(true);
+  for (const n of [4, 2, 1]) {
+    pending.get(n)!();
+    await waitFor(() => expect(screen.getAllByText(/校验通过 ·/)).toHaveLength([4, 2, 1].indexOf(n) + 1));
+    expect(get).toHaveBeenCalledTimes(4);
+  }
+  expect(screen.getByText("1 个文件下载中 · 最多 1 个")).toBeVisible();
+  pending.get(3)!();
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(5));
+  chooseLanes(2);
+  expect(get).toHaveBeenCalledTimes(6);
+  pending.get(5)!();
+  pending.get(6)!();
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(7));
+  pending.get(7)!();
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([1, 2, 3, 4, 5, 6, 7].map(source));
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(button("保存 7 个模组 ZIP")).toBeEnabled();
+});
+
+const unavailable = (n: number, status: number, seconds?: string) =>
+  Object.defineProperties(new Response("private error", { status, headers: seconds ? { "Retry-After": seconds } : {} }), {
+    url: { value: source(n) }, type: { value: "cors" },
+  });
+
+it.each([429, 503])("stops new file requests on %i, keeps verified files and only resumes on click", async status => {
+  let finish!: () => void;
+  get.mockResolvedValueOnce(unavailable(1, status))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(response(2)); }))
+    .mockResolvedValueOnce(response(1)).mockResolvedValueOnce(response(3));
+  await load(pack([row(1), row(2), row(3)]));
+  press("下载并校验");
+  await screen.findByText(new RegExp("HTTP " + status));
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(get).toHaveBeenCalledTimes(2);
+  finish();
+  await screen.findByText("下载源繁忙");
+  expect(screen.getByText(/还有 1 个文件在等待/)).toBeVisible();
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  expect(document.body.textContent).not.toContain("private error");
+  expect(get).toHaveBeenCalledTimes(2);
+  press("继续下载 2 个文件");
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([1, 2, 1, 3].map(source));
+  expect(screen.queryByText(/HTTP/)).toBeNull();
+});
+
+it.each([false, true])("honors a visible Retry-After across back navigation (%s), with no automatic start", async goBack => {
+  await load(pack([row(1), row(2)]));
+  chooseLanes(1);
+  get.mockResolvedValueOnce(unavailable(1, 429, "4")).mockResolvedValueOnce(response(1)).mockResolvedValueOnce(response(2));
+  vi.useFakeTimers();
+  try {
+    press("下载并校验");
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(button("继续下载 2 个文件")).toBeDisabled();
+    expect(screen.getByText("4 秒")).toBeVisible();
+    const name = goBack ? "下载并校验" : "继续下载 2 个文件";
+    if (goBack) press("返回选择");
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(button(name)).toBeDisabled();
+    press(name);
+    expect(get).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(button(name)).toBeEnabled();
+    expect(get).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+  press(goBack ? "下载并校验" : "继续下载 2 个文件");
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([1, 1, 2].map(source));
+});
+
+it("applies only explicit concurrency choices and preserves retry consent across a pause", async () => {
   get.mockImplementation(() => new Promise(() => {}));
   await load(pack([row(1), row(2), row(3), row(4), row(5)]));
   const concurrency = (count: number) => screen.getByRole("radio", { name: count + " 个" });
@@ -186,7 +276,9 @@ it("limits work to the selected file count and only changes it on an explicit st
   press("下载并校验");
   expect(get).toHaveBeenCalledTimes(4);
   expect(screen.getByText("4 个文件下载中 · 最多 4 个")).toBeVisible();
-  expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  expect(concurrency(4)).toBeChecked();
+  expect(screen.queryByRole("checkbox", { name: "中断时自动续传" })).toBeNull();
+  expect(screen.getByText("已开启断线续传")).toBeVisible();
   press("暂停下载");
   await screen.findByText("已暂停");
   expect(get.mock.calls.every(([, { signal }]) => signal?.aborted)).toBe(true);

@@ -43,7 +43,7 @@ function session(batch: DownloadBatch, start: boolean) {
   function update(phase: SessionView["phase"], progress = batch.snapshot(), issue = "") {
     if (closed) return;
     if (phase !== "active") stopMeter();
-    const remaining = progress.failed || progress.items.some(row => row.autoRetry === "waiting")
+    const remaining = progress.sourceBusy || progress.failed || progress.items.some(row => row.autoRetry === "waiting")
       ? null : progress.totalBytes - progress.receivedBytes;
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
@@ -94,6 +94,8 @@ function session(batch: DownloadBatch, start: boolean) {
       return () => { listeners.delete(listener); };
     },
     resume: run,
+    setConnections: (count: DownloadOptions["connections"]) =>
+      !closed && view.phase === "active" && !view.sourceBusy && !!current && !current.signal.aborted && batch.setConnections(count),
     stop: () => current?.abort(),
     async zip() {
       if (view.verified) return save("saving", signal => batch.zip(signal));

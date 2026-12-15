@@ -42,7 +42,11 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
 
 export function BatchView({ network, run: { batch, groups, index }, version, onBack, onNext, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
-  const { phase, items, verified, failed, receivedBytes, totalBytes } = view;
+  const { phase, items, verified, failed, receivedBytes, totalBytes, sourceBusy, retryAtMs } = view;
+  const { cooldown: { defer, waiting: cooling, time }, options } = network;
+  useLayoutEffect(() => {
+    if (sourceBusy && retryAtMs) defer(retryAtMs);
+  }, [sourceBusy, retryAtMs, defer]);
   const [savedProgress, setSavedProgress] = useState(0);
   const [saved, setSaved] = useState(0);
   const [intent, setIntent] = useState<"next" | "back" | null>(null);
@@ -62,10 +66,14 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const pending = active || saving || verified > saved || kept > 0;
   useLayoutEffect(() => { onBatchChange?.(pending); }, [onBatchChange, pending]);
   const receivingCount = active ? items.filter(row => row.status === "downloading").length : 0;
+  const occupied = receivingCount + (active ? items.filter(row => row.status === "verifying").length : 0);
+  const draining = !sourceBusy && occupied > options.connections;
+  const deferred = sourceBusy ? items.filter(row => row.status === "queued").length : 0;
   const transferring = receivingCount > 0;
   const waiting = active && items.some(row => row.autoRetry === "waiting");
   const attempts = items.filter(row => row.autoRetry === "attempted").length;
-  const state = phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? "下载中" : complete ? "全部通过校验"
+  const state = phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
+    : sourceBusy ? "下载源繁忙" : complete ? "全部通过校验"
     : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
   const query = search.trim().toLowerCase();
   const filtered = failuresOnly && failed ? items.filter(row => row.status === "failed") : items;
@@ -112,6 +120,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   }
 
   function leave(action: "next" | "back") {
+    if (action === "next" && cooling) return;
     if (intent !== action && (verified > saved || kept > 0 || (action === "next" && !complete))) {
       setIntent(action);
       return;
@@ -123,31 +132,42 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   return <>
     <section className="pd-batch">
       <div className="pd-split">
-        <h2 role="status">{grouped && `第 ${index + 1} / ${groups.length} 批 · `}{state}</h2>
+        <h2 aria-live="polite" aria-atomic="true">{grouped && `第 ${index + 1} / ${groups.length} 批 · `}{state}</h2>
         <span className="pd-total"><b>{percentage(receivedBytes, totalBytes)}</b> · {size(receivedBytes)} / {size(totalBytes)}</span>
       </div>
       <progress aria-label="本批已读取" max={totalBytes} value={receivedBytes} />
       {active && <div className="pd-rate">
         <b>{!transferring ? waiting ? "等待自动续传" : "等待校验" : bytesPerSecond === null ? "速度待测" : size(bytesPerSecond) + "/s"}</b>
-        {transferring && <span>{receivingCount} 个文件下载中 · 最多 {network.options.connections} 个</span>}
+        {transferring && <span>{receivingCount} 个文件下载中{!sourceBusy &&
+          (draining ? " · 正在调至 " + options.connections + " 个" : " · 最多 " + options.connections + " 个")}</span>}
         {waiting && transferring && <span>有文件等待自动续传</span>}
         {transferring && bytesPerSecond === 0 && <span>近 5 秒没有收到新数据</span>}
         {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
       </div>}
+      {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live disabled={false} change={next => {
+        if (batch.setConnections(next.connections)) network.change({ ...options, connections: next.connections });
+      }} />}
+      {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving} />}
+      {sourceBusy && <div className="pd-warning pd-source-busy">
+        <strong>{sourceBusy === 429 ? "下载源限制了请求频率" : "下载源暂时无法服务"}（HTTP {sourceBusy}）</strong>
+        <p>不会自动重试。{deferred > 0 && <>还有 {deferred} 个文件在等待。</>}已验证的文件会保留。</p>
+        {cooling ? <p>等待 <b>{time}</b> 后，请手动继续。</p>
+          : !active && <p>请稍后手动继续，只下载未完成的文件。</p>}
+      </div>}
       <div className="pd-split">
         <p>已验证 <b>{verified} / {items.length}</b> · 失败 {failed}
           {attempts > 0 && <> · 已尝试自动续传 {attempts} 个</>}
         </p>
         <div className="pd-actions">
           {active && <button type="button" onClick={batch.stop}>暂停下载</button>}
-          {!active && !complete && <button type="button" className="pd-primary" disabled={saving} onClick={() => {
+          {!active && !complete && <button type="button" className="pd-primary" disabled={saving || cooling} onClick={() => {
             setIntent(null);
             setProblem("");
             showPage(0);
             setSavedProgress(0);
             void batch.resume(network.options);
-          }}>{phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
+          }}>{sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
           {!active && !complete && receivedBytes > 0 &&
             <button type="button" disabled={saving} onClick={() => void save(true)}>保存下载进度</button>}
           {!active && verified > 0 && <button type="button" className={complete ? "pd-primary" : undefined} disabled={saving} onClick={() => void save()}>
@@ -157,13 +177,13 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         </div>
       </div>
       {(view.issue || problem) && <p role="alert">{view.issue || problem}</p>}
-      {active && <p>暂停后可以调整同时下载的文件数，也能保存进度。刷新或关闭页面会清除未保存的进度。</p>}
+      {active && <p>暂停后可更改自动续传设置或保存进度。刷新或关闭页面会清除未保存的进度。</p>}
       {justRestored && !savedProgress && <p className="pd-saved" role="status">
         已从本机读取 {size(batch.restored)}。{!complete && "请核对本批文件，再点「继续下载」。"}
       </p>}
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
-      {phase === "finished" && !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
+      {phase === "finished" && !sourceBusy && !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
       {!active && !complete && receivedBytes > 0 && (savedProgress > 0 ?
         <p className="pd-saved" role="status">已请求保存 {size(savedProgress)} 进度，请在浏览器中确认。下次先选择原客户端包，再点「打开下载进度」。</p>
         : <details className="pd-progress-help">
@@ -204,12 +224,12 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         {intent === "next" && !complete && <p>跳过 {missing} 个未完成的文件后，下一批不会包含它们。</p>}
         <div className="pd-actions">
           <button type="button" onClick={() => setIntent(null)}>留在本批</button>
-          <button type="button" onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : "跳过并下载下一批"}</button>
+          <button type="button" disabled={intent === "next" && cooling} onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : "跳过并下载下一批"}</button>
         </div>
       </div>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
-        {nextGroup && <button type="button" disabled={saving || (complete && saved !== verified)}
+        {nextGroup && <button type="button" disabled={saving || cooling || (complete && saved !== verified)}
           className="pd-primary" onClick={() => leave("next")}>下载第 {index + 2} 批 · {nextGroup.length} 个</button>}
       </div>
     </div>}

@@ -172,6 +172,10 @@
   .pd-batch progress::-moz-progress-bar { background-color: var(--color-accent); border-radius: 6px; }
 }
 .pd-batch p { margin: 0; }
+.pd-running-hint { color: var(--color-text-secondary); }
+.pd-source-busy { display: grid; gap: 5px; overflow-wrap: anywhere; }
+.pd-source-busy b, .pd-wait { font-variant-numeric: tabular-nums; }
+.pd .pd-order .pd-wait { color: var(--color-warning); font-weight: 600; }
 .pd-progress-help { font-size: 14px; }
 .pd-progress-help summary { cursor: pointer; color: var(--color-accent); }
 .pd-progress-help[open] summary { margin-bottom: 6px; }

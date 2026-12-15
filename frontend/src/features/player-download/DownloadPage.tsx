@@ -8,6 +8,7 @@ import { DownloadError } from "./engine";
 import { openProgress, startBatch, type Run, type Session } from "./session";
 import { describe } from "./selection";
 import { ChooseMods } from "./ChooseMods";
+import { useSourceWait } from "./sourceWait";
 import { defaultOptions } from "./NetworkOptions";
 import { BatchView } from "./BatchView";
 import "./player-download.css";
@@ -19,7 +20,8 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const [job, setJob] = useState<Run>();
   // These are local choices. A checkpoint or a different pack cannot opt in.
   const [options, change] = useState(defaultOptions);
-  const network = { options, change };
+  const cooldown = useSourceWait();
+  const network = { options, change, cooldown };
   const [restoring, setRestoring] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -114,7 +116,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   // Each batch starts from a real click. React rerenders, Strict Mode and
   // selection changes cannot start downloads. The next batch is opt-in.
   function start(groups: ExpectedMod[][], index = 0) {
-    if (reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
+    if (cooldown.waiting || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
     try {
       const next = startBatch(groups[index]!, options);
       batch.current?.dispose();
