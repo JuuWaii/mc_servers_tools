@@ -22,7 +22,14 @@ const label: Record<DownloadItem["status"], string> = {
   queued: "等待", downloading: "正在下载", verifying: "校验中", verified: "校验通过", failed: "未通过",
 };
 
-const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes, restarted, autoRetry, local, fullRestarted }: DownloadItem) {
+type FileProps = DownloadItem & {
+  first: boolean;
+  prioritize?: (project: string) => boolean;
+};
+
+const FileRow = memo(function FileRow({
+  mod, status, bytes, error, resumedBytes, restarted, autoRetry, local, fullRestarted, first, prioritize,
+}: FileProps) {
   const partial = bytes > 0 && (status === "queued" || status === "failed");
   const inFlight = status === "downloading" || partial;
   return <li className="pd-file">
@@ -39,6 +46,12 @@ const FileRow = memo(function FileRow({ mod, status, bytes, error, resumedBytes,
       </small>
       {error && <p className="pd-error">{error}</p>}
     </div>
+    {prioritize && <button type="button" className="pd-priority" aria-disabled={first}
+      aria-label={first ? mod.title + " 已在队首" : "优先下载 " + mod.title}
+      title={first ? "排在待下载文件的第一位" : "移到队首。已开始的下载和自动续传不受影响。"}
+      onClick={() => { if (!first) prioritize(mod.project); }}>
+      {first ? "已在队首" : "优先下载"}
+    </button>}
     <VersionLink mod={mod} />
   </li>;
 });
@@ -79,6 +92,10 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     ? items.filter(row => row.status === "failed" && row.timeout).length : 0;
   const deferred = sourceBusy ? items.filter(row => row.status === "queued").length : 0;
   const transferring = receivingCount > 0;
+  // Search and pagination affect only visibility. A file outside the current
+  // page can still be ahead of the search result in the download queue.
+  const canPrioritize = active && !sourceBusy && !!view.nextProject &&
+    items.some(row => row.status === "queued" && !row.autoRetry && row.mod.project !== view.nextProject);
   const waiting = active && items.some(row => row.autoRetry === "waiting");
   const attempts = items.filter(row => row.autoRetry === "attempted").length;
   const state = matching ? "正在核对本机 JAR" : phase === "ready" ? "还差 " + missing + " 个模组" : phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
@@ -278,7 +295,9 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     </div>}
     {!visible.length && <p role="status">未找到匹配项。搜索只影响列表，不改变本批下载或保存的文件。</p>}
     <ul className="pd-list" aria-label="下载文件" hidden={!visible.length}>
-      {visible.slice(current * PAGE, (current + 1) * PAGE).map(row => <FileRow key={row.mod.project} {...row} />)}
+      {visible.slice(current * PAGE, (current + 1) * PAGE).map(row => <FileRow key={row.mod.project} {...row}
+        first={canPrioritize && row.mod.project === view.nextProject}
+        prioritize={canPrioritize && row.status === "queued" && !row.autoRetry ? batch.prioritize : undefined} />)}
     </ul>
     {!active && <div className="pd-exit">
       {intent && <div className="pd-warning" role="alert">

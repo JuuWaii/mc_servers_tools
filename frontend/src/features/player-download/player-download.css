@@ -205,6 +205,19 @@
 .pd-rate b { font-size: 17px; }
 .pd .pd-kept { border-inline-start: 3px solid var(--color-accent); padding-inline-start: 10px; }
 .pd-file small { line-height: 1.65; }
+.pd-file > div { flex: 1; }
+.pd button.pd-priority { flex: none; min-height: 34px; padding: 5px 10px; font-size: 13px; color: var(--color-accent); }
+.pd .pd-file button.pd-priority[aria-disabled="true"] {
+  background: var(--color-accent-subtle);
+  border-color: transparent;
+  box-shadow: none;
+  font-weight: 600;
+  cursor: default;
+}
+@media (max-width: 510px) {
+  .pd-list .pd-file:has(.pd-priority) { flex-wrap: wrap; gap: 4px 14px; }
+  .pd-file:has(.pd-priority) > div { flex-basis: 100%; }
+}
 .pd-source { flex: none; font-size: 13px; }
 .pd-source summary { cursor: pointer; padding-block: 8px; color: var(--color-accent); }
 .pd-list li:has(.pd-source[open]) { flex-wrap: wrap; }

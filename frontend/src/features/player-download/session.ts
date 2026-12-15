@@ -136,6 +136,8 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     },
     resume: run,
     addLocal,
+    prioritize: (project: string) =>
+      !closed && view.phase === "active" && !view.sourceBusy && !!current && !current.signal.aborted && batch.prioritize(project),
     setConnections: (count: DownloadOptions["connections"]) =>
       !closed && view.phase === "active" && !view.sourceBusy && !!current && !current.signal.aborted && batch.setConnections(count),
     stop: () => current?.abort(),

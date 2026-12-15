@@ -636,6 +636,67 @@ it("shows a queued automatic resume and records it only when the interrupted bod
   expect(button("保存 1 个模组 ZIP")).toBeEnabled();
 });
 
+it("moves one queued mod ahead without changing the list, started requests, or saved ZIP", async () => {
+  const ids = [1, 22, 333, 4444, 55555];
+  const pending = new Map<number, () => void>();
+  get.mockImplementation(url => new Promise(resolve => {
+    const n = ids.find(v => source(v) === url)!;
+    pending.set(n, () => resolve(response(n)));
+  }));
+  await load(pack(ids.map(n => row(n))));
+  fireEvent.click(screen.getByRole("checkbox", { name: "大文件优先" }));
+  press("下载并校验");
+  const requests = () => get.mock.calls.map(([url]) => url);
+  const list = () => Array.from(screen.getByRole("list", { name: "下载文件" }).querySelectorAll("b"), b => b.textContent);
+  expect(requests()).toEqual([55555, 4444].map(source));
+  expect(button("public-333.jar 已在队首")).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByRole("button", { name: "优先下载 public-55555.jar" })).toBeNull();
+  const move = button("优先下载 public-1.jar");
+  move.focus();
+  fireEvent.click(move);
+  expect(button("public-1.jar 已在队首")).toHaveFocus();
+  press("public-1.jar 已在队首");
+  expect(button("优先下载 public-333.jar")).toBeVisible();
+  expect(list()).toEqual(ids.map(id => "public-" + id + ".jar"));
+  expect(requests()).toEqual([55555, 4444].map(source));
+  pending.get(55555)!();
+  await waitFor(() => expect(requests()).toEqual([55555, 4444, 1].map(source)));
+  expect(button("public-333.jar 已在队首")).toBeVisible();
+  pending.get(1)!();
+  await waitFor(() => expect(requests()).toEqual([55555, 4444, 1, 333].map(source)));
+  expect(screen.queryByRole("button", { name: /优先下载|已在队首/ })).toBeNull();
+  pending.get(333)!();
+  await waitFor(() => expect(requests()).toEqual([55555, 4444, 1, 333, 22].map(source)));
+  pending.get(4444)!();
+  pending.get(22)!();
+  await screen.findByText("全部通过校验");
+  press("保存 5 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))])));
+});
+
+it("prioritizes a filtered result across pages for this run only", async () => {
+  get.mockImplementation(() => new Promise(() => {}));
+  await load(pack(Array.from({ length: 21 }, (_, i) => row(i + 1))));
+  chooseLanes(1);
+  press("下载并校验");
+  fireEvent.change(screen.getByLabelText("搜索下载文件"), { target: { value: "p0000021" } });
+  press("优先下载 public-21.jar");
+  expect(button("public-21.jar 已在队首")).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(1);
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  expect(screen.queryByRole("button", { name: /优先下载|已在队首/ })).toBeNull();
+  press("继续下载");
+  expect(button("public-2.jar 已在队首")).toBeVisible();
+  fireEvent.change(screen.getByLabelText("搜索下载文件"), { target: { value: "p0000021" } });
+  expect(button("优先下载 public-21.jar")).toBeVisible();
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(1), source(1)]);
+  press("暂停下载");
+  await screen.findByText("已暂停");
+});
+
 it("pages large batches and lets players find a download without submitting anything else", async () => {
   const count = 21;
   await load(pack(Array.from({ length: count }, (_, i) => row(i + 1))));
