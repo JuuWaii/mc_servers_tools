@@ -119,7 +119,8 @@ MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 - [导出备份](frontend/src/features/archive/backup-export.ts)以 `AbortSignal` 串联请求、流和文件写入。用户手势内选位置，提交前复查空目标，取消时中止写入。普通浏览器下载要先收完归档，只有明确操作才从保存失败改用普通下载。[HTTP 端](backend/storage/archive.js)逐文件核对清单并在线压缩，缺少长度时以已接收字节为准，勿用 `totalBytes` 推算进度。流式复制用独占创建的文件和 `pipeline`，目标已存在时禁止误删。
 - Mac 通过原有 `saveBackupArchive`、`saveClientPack` 和 `saveClientKit` 保存。进度与取消属于本机窗口，文件路径不进页面。接收或复制时可取消，独占提交后须保留实际结果。用[原生回环测试](desktop/shell/archive-progress.test.mjs)、[中断回归](tests/storage/integration/archive-transfer.test.mjs)和[浏览器测试](frontend/src/features/archive/backup-export.test.tsx)覆盖。完成交互验收时要区分自动化选择、实际磁盘写入和人工操作系统面板。
 - [清理后端](backend/storage/scheduled-cleanup.js)与调度器共用评估逻辑，范围是指定世界的可用自动备份。保持会话权限复查、存储互斥、单次令牌、每份删除保护和异常回执。禁止降级到通用 `retention/apply`。测试使用 [HTTP 隔离用例](tests/storage/integration/scheduled-cleanup.test.mjs) 和 [清理对话框测试](frontend/src/features/archive/ScheduledCleanupDialog.test.tsx)。
-- [归档下载](backend/storage/archive.js)使用固定快照时间戳和流式校验。测试重复导出、历史归档导入和恢复前保全时使用独立数据根。
+- [归档下载](backend/storage/archive.js)使用固定快照时间戳和流式校验。单个文件不超过 64 KiB 时读到预期尾部后再检查一次 EOF，等待归档写入回调再读取下一个文件。更大文件仍走流式管道。两条路径都要核对文件身份、字节数和 SHA-256。
+- 测试重复导出、历史归档导入和恢复前保全时使用独立数据根。完整克隆可运行 `node tests/storage/archive-bench.mjs small`，与 `f4bf41fa3c52` 对照首次导出和续传。可选 `many`、`mixed`、`32`、`64` 或 `96`。基准会校验完整归档和剩余部分的字节数与摘要。冷启动指新进程，系统文件缓存可能仍在。测试使用合成世界和内存接收端，耗时不含真实网络。
 
 ## 从 MC-001 升级
 
