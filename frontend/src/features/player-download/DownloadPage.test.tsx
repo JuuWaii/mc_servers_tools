@@ -7,7 +7,7 @@ import { clientArchive, storedArchive } from "../../../../backend/runtime/client
 import { readLocalFile } from "../client-pack/compare";
 import { isClaimView, openClaim, playerPath } from "./claim";
 import { DownloadPage } from "./DownloadPage";
-import { MAX_BATCH_BYTES } from "./engine";
+import { MAX_BATCH_BYTES, MIN_DUAL_BYTES } from "./engine";
 import { choose, planBatches } from "./selection";
 
 const id = (n: number) => String(n).padStart(7, "0");
@@ -627,6 +627,23 @@ it("retains the previous batch across cancellation and local file errors without
   expect(button("保存 1 个模组 ZIP")).toBeEnabled();
   input(moreJars, fromDisk("2"));
   await screen.findByText("全部通过校验");
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("offers dual mode only for selected large files and makes its single connection limit clear", async () => {
+  await load(pack([row(1), row(2, "optional", MIN_DUAL_BYTES)]));
+  const toggle = () => screen.queryByRole("checkbox", { name: "大文件双路" });
+  expect(toggle()).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: "public-2.jar" }));
+  expect(toggle()).not.toBeChecked();
+  fireEvent.click(toggle()!);
+  expect(toggle()).toHaveAccessibleDescription(/至少 4 MiB/);
+  chooseLanes(1);
+  expect(toggle()).toHaveAccessibleDescription(/只有一条连接/);
+  chooseLanes(4);
+  expect(toggle()).toHaveAccessibleDescription(/暂停后只保存/);
+  fireEvent.click(screen.getByRole("checkbox", { name: "public-2.jar" }));
+  expect(toggle()).toBeNull();
   expect(get).not.toHaveBeenCalled();
 });
 

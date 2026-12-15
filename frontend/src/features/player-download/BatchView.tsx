@@ -4,7 +4,7 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { LocalJars } from "./LocalJars";
-import { extendedSeconds, type DownloadItem } from "./engine";
+import { extendedSeconds, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
@@ -27,9 +27,18 @@ type FileProps = DownloadItem & {
   prioritize?: (project: string) => boolean;
 };
 
+function Segment({ name, value, total }: { name: string; value: number; total: number }) {
+  return <span>
+    {name}
+    <progress aria-label={name + "已接收"} max={total} value={value} />
+    <span>{Math.floor(value * 100 / total)}%</span>
+  </span>;
+}
+
 const FileRow = memo(function FileRow({
-  mod, status, bytes, error, resumedBytes, restarted, autoRetry, local, fullRestarted, first, prioritize,
+  mod, status, bytes, error, dual, tailBytes, resumedBytes, restarted, autoRetry, local, fullRestarted, first, prioritize,
 }: FileProps) {
+  const middle = Math.floor(mod.size / 2);
   const partial = bytes > 0 && (status === "queued" || status === "failed");
   const inFlight = status === "downloading" || partial;
   return <li className="pd-file">
@@ -38,12 +47,19 @@ const FileRow = memo(function FileRow({
       <small className={status === "verified" ? "pd-good" : ""}>
         {status === "verified" && <IconCheck size={14} />}
         {local ? "本机补齐 · 校验通过" : partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
+        {dual === "parallel" && (status === "verified" ? " · 已用双路下载" : " · 双路分段")}
+        {dual === "serial" && " · 已调至单路"}
+        {dual === "single" && " · 来源返回完整文件，使用单路"}
         {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
         {autoRetry === "waiting" && " · 等待自动续传"}
         {autoRetry === "attempted" && " · 已尝试自动续传"}
         {fullRestarted && !partial && !resumedBytes && " · 已按选择从头接收"}
         {restarted && !fullRestarted && !partial && !resumedBytes && " · 下载源返回完整文件，已从头接收"}
       </small>
+      {tailBytes !== undefined && <div className="pd-parts" role="group" aria-label={mod.title + " 分段进度"}>
+        <Segment name="前段" value={bytes - tailBytes} total={middle} />
+        <Segment name="后段" value={tailBytes} total={mod.size - middle} />
+      </div>}
       {error && <p className="pd-error">{error}</p>}
     </div>
     {prioritize && <button type="button" className="pd-priority" aria-disabled={first}
@@ -197,6 +213,8 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         {transferring && bytesPerSecond === 0 && <span>近 5 秒没有收到新数据</span>}
         {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
       </div>}
+      {transferring && items.some(item => item.status === "downloading" && item.dual === "parallel") &&
+        <p className="pd-kept" role="status">正在用空闲连接分段下载。暂停只保留连续部分，未接上的尾段需重新接收。</p>}
       {extendedRun && !sourceBusy && <p className="pd-kept" role="status">本次已延长等待。最多等 {extendedSeconds.response} 秒响应，连续 {extendedSeconds.body} 秒没收到数据才中断。</p>}
       {timedOut > 0 && <div className="pd-warning pd-split pd-timeout">
         <div>
@@ -213,6 +231,8 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         }} />}
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving}
+        dualEligible={complete ? nextGroup?.some(mod => mod.size >= MIN_DUAL_BYTES)
+          : items.some(item => item.status !== "verified" && !item.bytes && item.mod.size >= MIN_DUAL_BYTES)}
         batchSize={complete ? nextGroup?.length : missing} />}
       {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR 或模组 ZIP。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">

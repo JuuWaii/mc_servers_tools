@@ -15,12 +15,14 @@ type Props = NetworkControl & {
   /** Largest pending batch in the next action, excluding verified files. */
   batchSize?: number;
   reordered?: boolean;
+  dualEligible?: boolean;
 };
 
-export function NetworkOptions({ options, change, disabled, live, batchSize = 0, reordered }: Props) {
+export function NetworkOptions({ options, change, disabled, live, batchSize = 0, reordered, dualEligible }: Props) {
   const name = useId();
   const hint = name + "-hint";
   const order = name + "-order";
+  const dualHint = name + "-dual";
   const canQueue = !live && batchSize > 2;
   return <div className="pd-options">
     <div className="pd-options-line">
@@ -38,6 +40,12 @@ export function NetworkOptions({ options, change, disabled, live, batchSize = 0,
         {reordered && <small>本次大文件优先</small>}
         <small>{options.retryInterrupted ? "已开启断线续传" : "仅手动续传"}</small>
       </div> : <div className="pd-flags">
+        {dualEligible && <label className="pd-retry">
+          <input type="checkbox" checked={!!options.dual} disabled={disabled}
+            aria-describedby={options.dual ? dualHint : undefined}
+            onChange={e => change({ ...options, dual: e.currentTarget.checked })} />
+          大文件双路
+        </label>}
         {canQueue && <label className="pd-retry">
           <input type="checkbox" checked={!!options.largeFirst} disabled={disabled}
             aria-describedby={options.largeFirst ? order : undefined}
@@ -52,6 +60,10 @@ export function NetworkOptions({ options, change, disabled, live, batchSize = 0,
         </label>
       </div>}
     </div>
+    {!live && dualEligible && options.dual && <small id={dualHint}>
+      {options.connections === 1 ? "当前只有一条连接。选择同时下载 2 个或 4 个后才能分段。"
+        : "有空闲连接时，尝试将至少 4 MiB 的新文件分成两段。暂停后只保存从头连续收到的部分，继续时用单路。"}
+    </small>}
     {canQueue && options.largeFirst && <small id={order}>
       {options.connections === 1 ? "单个下载按清单顺序。选择同时下载 2 个或 4 个后，可优先下载大文件。"
         : batchSize <= options.connections ? "所有文件都能同时开始，这次无需排队。"

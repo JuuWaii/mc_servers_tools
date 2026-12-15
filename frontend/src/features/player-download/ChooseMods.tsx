@@ -6,7 +6,7 @@ import { droppedMods, pickedFolder } from "../player-check/folder";
 import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { LocalJars } from "./LocalJars";
-import { MAX_BATCH_BYTES } from "./engine";
+import { MAX_BATCH_BYTES, MIN_DUAL_BYTES } from "./engine";
 import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
@@ -214,6 +214,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
       </div>}
     </section>
     {network && <NetworkOptions {...network} disabled={disabled}
+      dualEligible={plan.groups.some(group => group.some(mod => mod.size >= MIN_DUAL_BYTES))}
       batchSize={plan.groups.reduce((max, group) => Math.max(max, group.length), 0)} />}
     <section className="pd-order">
       <div>

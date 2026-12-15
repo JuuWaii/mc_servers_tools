@@ -2,6 +2,11 @@ import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compa
 import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
 import { readLocalDirectory, type LocalEntry } from "./localArchive";
+import {
+  AttemptError, DownloadError, busySource, checkResponse, extendedSeconds, interruptible, network, requestFile,
+  resumableTag, type Throttled, wrongRange, wrongSize,
+} from "./cdn";
+import { MIN_DUAL_BYTES, readPair, type SecondLane } from "./dual";
 import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
@@ -9,19 +14,14 @@ const MAX_LOCAL_READ = 2 * MAX_BATCH_BYTES;
 const MAX_LOCAL_ARCHIVES = 8;
 const readLimit = "一次最多核对 256 MiB 本地文件。请分次选择。";
 type ReportArchive = (index: number, total: number) => void;
-export class DownloadError extends Error {}
-class AttemptError extends DownloadError {
-  constructor(message: string, readonly interruptedBody: boolean, readonly timeout?: DownloadItem["timeout"]) {
-    super(message);
-  }
-}
-
-export const extendedSeconds = { response: 90, body: 120 } as const;
+export { DownloadError, extendedSeconds } from "./cdn";
+export { MIN_DUAL_BYTES } from "./dual";
 export type DownloadOptions = {
   connections: 1 | 2 | 4;
   retryInterrupted: boolean;
   extendedWait?: boolean;
   largeFirst?: boolean;
+  dual?: boolean;
 };
 
 export interface DownloadItem {
@@ -30,6 +30,10 @@ export interface DownloadItem {
   bytes: number;
   /** Verified against the manifest from a local selection in this session. */
   local?: boolean;
+  /** Actual delivery of a fresh, optional two-part request (never a resume). */
+  dual?: "parallel" | "serial" | "single";
+  /** Included in bytes while a paired file is active. Never saved across a gap. */
+  tailBytes?: number;
   /** Bytes kept from earlier attempts once this attempt actually appends a 206 body. */
   resumedBytes?: number;
   /** The CDN answered this attempt's Range with a full 200. */
@@ -79,15 +83,11 @@ export interface DownloadBatch {
 
 const invalid = "模组信息无效或重复，请重新选择方屿导出的客户端包。";
 const tooLarge = "每个文件和每批总计最多 128 MiB。请减少选择，超大的文件可到 Modrinth 版本页手动下载。";
-const wrongSize = "文件大小与清单不符，请核对版本或向服主索取新清单。";
-const wrongRange = "无法核对续传范围或文件已变化。";
-const network = "连接中断或浏览器无法读取官方文件。请检查网络后重试，或到 Modrinth 版本页下载。";
-const busySource = "下载源繁忙，请稍后重试。";
 const busyBatch = "已有一批模组正在处理，请等它结束或先取消。";
 const id = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9]{8}$/.test(s);
 type Prefix = { data: Uint8Array<ArrayBuffer>; crc: number } &
   ({ tag: string | null; tagHash?: never } | { tagHash: string | null; tag?: never });
-type Row = DownloadItem & { url: string; transferred: number; prefix?: Prefix; jar?: StoredJar };
+type Row = DownloadItem & { url: string; transferred: number; buffered?: number; prefix?: Prefix; jar?: StoredJar };
 
 export function modrinthVersionPage({ project, version }: Pick<ExpectedMod, "project" | "version">) {
   if (!id(project) || !id(version)) throw new DownloadError(invalid);
@@ -126,23 +126,6 @@ function plan(mods: readonly ExpectedMod[]): Row[] {
   return rows;
 }
 
-// Abort even if the browser hasn't yet settled the fetch/read. Remove listeners
-// on each read instead of accumulating pending Promise.race handlers per chunk.
-function interruptible<T>(pending: Promise<T>, signal: AbortSignal) {
-  return new Promise<T>((resolve, reject) => {
-    const stop = () => reject(new DOMException("已取消。", "AbortError"));
-    if (signal.aborted) stop();
-    else signal.addEventListener("abort", stop, { once: true });
-    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
-  });
-}
-
-// A hidden/absent ETag is allowed only on both sides of a splice. Never
-// forward opaque header values to the CDN or expose them in progress events.
-function resumableTag(tag: string | null) {
-  return tag === null || (tag.length <= 256 && /^"[\x21\x23-\x7e]*"$/.test(tag));
-}
-
 async function selectBuffer(row: Row, response: Response, signal: AbortSignal): Promise<Prefix> {
   const { headers, status } = response;
   const { size } = row.mod;
@@ -171,25 +154,16 @@ async function selectBuffer(row: Row, response: Response, signal: AbortSignal): 
 
 function discard(row: Row) {
   row.bytes = 0;
+  delete row.dual;
   delete row.prefix;
   delete row.resumedBytes;
   delete row.restarted;
 }
 
-// CORS may hide Retry-After. Do not invent a deadline or let Date.parse
-// interpret malformed/combined fields such as "1, 30" as calendar dates.
-function retryDeadline(value: string | null) {
-  if (!value || value.length > 64) return;
-  const now = Date.now();
-  const digits = /^\d+$/.test(value);
-  const at = digits ? now + Number(value) * 1000 : Date.parse(value);
-  if (!digits && new Date(at).toUTCString() !== value) return;
-  if (Number.isSafeInteger(at) && at > now && at <= 8.64e15) return at;
-}
-
 async function receive(row: Row, full: boolean, extendedWait: boolean, parent: AbortSignal, report: (force: boolean) => void,
-  throttled: (status: 429 | 503, deadline?: number) => void): Promise<StoredJar> {
+  throttled: Throttled, lane?: SecondLane): Promise<StoredJar> {
   const { url, mod } = row;
+  const middle = lane ? Math.floor(mod.size / 2) : 0;
   const offset = row.bytes;
   const ranged = !full && offset > 0;
   let replacing = full && offset > 0;
@@ -207,6 +181,7 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
   let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let ended = false;
+  let pairing = false;
   let transient = true;
   let reading = false;
   let advanced = false;
@@ -214,66 +189,67 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
   parent.addEventListener("abort", stop, { once: true });
   arm(responseSeconds, "response");
   try {
-    response = await interruptible(fetch(url, {
-      method: "GET", mode: "cors", credentials: "omit", referrer: "", referrerPolicy: "no-referrer",
-      redirect: "error", cache: "no-store", signal,
-      ...(ranged && { headers: { Range: "bytes=" + offset + "-" } }),
-    }), signal);
+    const range = lane ? "bytes=0-" + (middle - 1) : ranged ? "bytes=" + offset + "-" : undefined;
+    response = await requestFile(url, signal, range);
     active(signal);
     transient = false;
-    if (response.redirected || response.url !== url || response.type !== "cors") throw new DownloadError(network);
-    if (response.status === 408 || response.status === 429 || response.status >= 500) {
-      if (response.status === 429 || response.status === 503) {
-        throttled(response.status, retryDeadline(response.headers.get("retry-after")));
-      }
-      transient = true;
-      throw new DownloadError(busySource);
-    }
-    if (response.status === 416) throw new DownloadError(wrongRange);
-    if ((response.status !== 200 && response.status !== 206) || !response.body) {
-      throw new DownloadError("官方文件暂时不可用，请稍后重试或检查 Modrinth 版本页。");
-    }
+    try { checkResponse(response, url, throttled); }
+    catch (error) { transient = error instanceof AttemptError; throw error; }
+    if (full && response.status !== 200) throw new DownloadError("下载源未返回完整文件，请稍后重试或检查 Modrinth 版本页。");
 
-    if (full && response.status !== 200) throw new DownloadError("下载源未返回完整文件，请稍后重试。");
-    // Checking a restored ETag may hash locally. Its time is not network wait.
-    arm(60);
-    const prefix = await selectBuffer(row, response, signal);
-    if (ranged && response.status === 200) replacing = true;
-    if (!replacing) row.prefix = prefix;
-    const { data } = prefix;
-    reader = response.body.getReader();
-    for (;;) {
-      transient = true;
-      active(signal);
-      arm(bodySeconds, "body");
-      reading = true;
-      const { value, done } = await interruptible(reader.read(), signal);
-      active(signal);
-      reading = false;
-      transient = false;
-      if (done) { ended = true; break; }
-      if (!ArrayBuffer.isView(value) || !value.byteLength || value.byteLength !== value.length) {
-        throw new DownloadError(wrongSize);
+    let current: Prefix;
+    if (lane && response.status === 206) {
+      clearTimeout(timer);
+      // The pair owns both streams and both deadlines until it has stopped.
+      pairing = true;
+      current = await readPair(row, response, middle, lane, extendedWait, signal, report, throttled, prefix => { row.prefix = prefix; });
+      pairing = false;
+      ended = true;
+    } else {
+      if (lane) row.dual = "single";
+      // Checking a restored ETag may hash locally. Its time is not network wait.
+      arm(60);
+      current = await selectBuffer(row, response, signal);
+      const prefix = current;
+      if (ranged && response.status === 200) replacing = true;
+      if (!replacing) row.prefix = prefix;
+      const { data } = prefix;
+      reader = response.body!.getReader();
+      for (;;) {
+        transient = true;
+        active(signal);
+        arm(bodySeconds, "body");
+        reading = true;
+        const { value, done } = await interruptible(reader.read(), signal);
+        active(signal);
+        reading = false;
+        transient = false;
+        if (done) { ended = true; break; }
+        if (!ArrayBuffer.isView(value) || !value.byteLength || value.byteLength !== value.length) {
+          throw new DownloadError(wrongSize);
+        }
+        row.transferred += value.byteLength;
+        // Keep the old prefix (including its validator and CRC) through headers,
+        // refusals and idle reads. Commit the replacement only with real data.
+        const firstFull = replacing && !advanced;
+        const start = firstFull ? 0 : row.bytes;
+        if (value.byteLength > mod.size - start) throw new DownloadError(wrongSize);
+        data.set(value, start);
+        prefix.crc = updateCrc(prefix.crc, data.subarray(start, start + value.byteLength));
+        const firstSuffix = response.status === 206 && !advanced;
+        row.bytes = start + value.byteLength;
+        if (firstFull) {
+          row.prefix = prefix;
+          if (full) row.fullRestarted = true;
+          else row.restarted = true;
+        }
+        advanced = true;
+        if (firstSuffix) row.resumedBytes = offset;
+        report(firstSuffix || firstFull);
       }
-      row.transferred += value.byteLength;
-      // Keep the old prefix (including its validator and CRC) through headers,
-      // refusals and idle reads. Commit the replacement only with real data.
-      const firstFull = replacing && !advanced;
-      const start = firstFull ? 0 : row.bytes;
-      if (value.byteLength > mod.size - start) throw new DownloadError(wrongSize);
-      data.set(value, start);
-      prefix.crc = updateCrc(prefix.crc, data.subarray(start, start + value.byteLength));
-      const firstSuffix = response.status === 206 && !advanced;
-      row.bytes = start + value.byteLength;
-      if (firstFull) {
-        row.prefix = prefix;
-        if (full) row.fullRestarted = true;
-        else row.restarted = true;
-      }
-      advanced = true;
-      if (firstSuffix) row.resumedBytes = offset;
-      report(firstSuffix || firstFull);
     }
+    const prefix = current;
+    const { data } = prefix;
     if (row.bytes !== mod.size) throw new DownloadError(wrongSize);
     row.status = "verifying";
     report(true);
@@ -285,6 +261,7 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
     }
     return { project: mod.project, version: mod.version, crc: prefix.crc, blob: new Blob([data]) };
   } catch (error) {
+    if (pairing) throw error;
     // A failed full GET before the first write leaves the old prefix intact.
     // After a write only an interrupted, strictly incomplete body can survive.
     const keep = (replacing && !advanced) ||
@@ -504,18 +481,20 @@ function validConnections(n: unknown): n is DownloadOptions["connections"] {
 
 function settings(options?: DownloadOptions): Required<DownloadOptions> {
   if (options && typeof options === "object" && !Array.isArray(options) &&
-      Object.keys(options).every(key => key === "connections" || key === "retryInterrupted" || key === "extendedWait" || key === "largeFirst") &&
+      Object.keys(options).every(key => key === "connections" || key === "retryInterrupted" || key === "extendedWait" || key === "largeFirst" || key === "dual") &&
       Object.hasOwn(options, "connections") && Object.hasOwn(options, "retryInterrupted")) {
     const { connections, retryInterrupted } = options;
     const extendedWait = Object.hasOwn(options, "extendedWait") ? options.extendedWait : undefined;
+    const dual = Object.hasOwn(options, "dual") ? options.dual : undefined;
     const largeFirst = Object.hasOwn(options, "largeFirst") ? options.largeFirst : undefined;
     if (validConnections(connections) && typeof retryInterrupted === "boolean" &&
         (extendedWait === undefined || typeof extendedWait === "boolean") &&
+        (dual === undefined || typeof dual === "boolean") &&
         (largeFirst === undefined || typeof largeFirst === "boolean")) {
-      return { connections, retryInterrupted, extendedWait: extendedWait === true, largeFirst: largeFirst === true };
+      return { connections, retryInterrupted, extendedWait: extendedWait === true, largeFirst: largeFirst === true, dual: dual === true };
     }
   }
-  return { connections: 2, retryInterrupted: false, extendedWait: false, largeFirst: false };
+  return { connections: 2, retryInterrupted: false, extendedWait: false, largeFirst: false, dual: false };
 }
 
 function pendingBytes(item: DownloadItem, full: boolean) {
@@ -570,13 +549,16 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
-    const items = rows.map(({ mod, status, bytes, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, timeout, error }) => {
+    const items = rows.map(({ mod, status, bytes: continuous, buffered = 0, dual, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, timeout, error }) => {
+      const bytes = continuous + buffered;
       receivedBytes += bytes;
       transferredBytes += transferred;
       totalBytes += mod.size;
       if (status === "verified") verified++;
       if (status === "failed") failed++;
-      return { mod, status, bytes, ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
+      return { mod, status, bytes, ...(dual && { dual }),
+        ...(status === "downloading" && (dual === "parallel" || dual === "serial") && { tailBytes: buffered }),
+        ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
         ...(fullRestarted && { fullRestarted }), ...(autoRetry && { autoRetry }), ...(timeout && { timeout }), ...(error && { error }) };
     });
     const nextProject = order?.next();
@@ -733,6 +715,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           // already shown as downloading, even in the admission callback.
           const row = retry ? retry.row : queue[cursor++]!;
           row.status = "downloading";
+          delete row.dual;
           delete row.resumedBytes;
           delete row.restarted;
           if (retry) row.autoRetry = "attempted";
@@ -752,8 +735,15 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
               return;
             }
           }
+          // Use only a spare lane after reserving one per waiting file. Both
+          // connections count against the live cap. A downshift before the
+          // second GET drains the first half before asking for the rest.
+          const pair = config.dual && !retry && !full && !row.bytes && row.mod.size >= MIN_DUAL_BYTES &&
+            workers + (queue.length - cursor) + waiting.length < limit;
+          if (pair) workers++;
+          const lane: SecondLane = () => sourceBusy || batch.signal.aborted ? "closed" : workers > limit ? "serial" : "start";
           try {
-            const pending = receive(row, full, extendedWait, batch.signal, report, throttled);
+            const pending = receive(row, full, extendedWait, batch.signal, report, throttled, pair ? lane : undefined);
             if (retry) report(true);
             const jar = await pending;
             active(batch.signal);
@@ -773,6 +763,8 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
               if (error instanceof AttemptError && error.timeout) row.timeout = error.timeout;
               row.status = "failed";
             }
+          } finally {
+            if (pair) workers--;
           }
           report(true);
         }
