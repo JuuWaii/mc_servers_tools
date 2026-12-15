@@ -740,6 +740,12 @@ export class TransferCenter {
     return this.store.removePartial(id, authorize);
   }
 
+  async extendPartial(id, authorize) {
+    if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw ERRORS.BAD_REQUEST('无效的断点标识。');
+    if (!this.available || this.closing) throw ERRORS.CONFLICT('断点目录不可用，请稍后重试。');
+    return this.store.extendPartial(id, authorize);
+  }
+
   register(op) {
     if (!isTransferKind(op.kind)) return;
     const task = new Task(this, op);

@@ -1,18 +1,21 @@
-import { constants as C, lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import { constants as C, lstatSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import { open, lstat, mkdir, readdir, rename, unlink, realpath } from 'node:fs/promises';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { availableRangeBytes } from './range-space.mjs';
-import { ERRORS } from '../core/errors.js';
+import { ApiError, ERRORS } from '../core/errors.js';
 import { SourcePolicyError } from './http.mjs';
 import { checkpointBytes, checkpointDetails } from './transfer-checkpoint.mjs';
 
 const TTL = 24 * 3600_000;
+const EXTENDED_TTL = 7 * TTL;
 const QUOTA = 1024 ** 3;
+const MAX_JSON = 4096;
 const FILE = /^([a-f0-9]{64})\.(part|json)$/;
 const TEMP = /^\.write-[a-f0-9-]{36}$/;
 const invalid = () => new SourcePolicyError('PARTIAL_INVALID', '下载暂存文件不安全，请检查数据目录。');
 const stale = () => ERRORS.CONFLICT('断点已更新、正在使用或已清理，请刷新后再试。');
+const full = () => ERRORS.CONFLICT('断点保留空间不足，请清理其他断点后重试。');
 const missing = e => { if (e.code !== 'ENOENT') throw e; return null; };
 const remove = file => unlink(file).catch(missing);
 
@@ -35,13 +38,51 @@ function matches(info, expected) {
   return info && safePart(info) && version(info) === version(expected);
 }
 
+const millis = ns => Number(ns / 1_000_000n);
+
+// A replacement sidecar stores only the original progress timestamp. Its
+// publication must have been possible within the first day. Never trust an
+// absolute expiry or refresh the age from the replacement's own mtime.
+function lifetime(saved, info) {
+  const extended = Object.hasOwn(saved, 'retainedFromNs');
+  let origin = info.mtimeNs;
+  if (extended) {
+    if (typeof saved.retainedFromNs !== 'string' || !/^[1-9]\d{0,18}$/.test(saved.retainedFromNs)) return null;
+    origin = BigInt(saved.retainedFromNs);
+    if (origin > info.mtimeNs || millis(info.mtimeNs) >= millis(origin) + TTL) return null;
+  }
+  const lastWriteMs = millis(origin);
+  if (lastWriteMs <= 0) return null;
+  return { lastWriteMs, expiresAtMs: lastWriteMs + (extended ? EXTENDED_TTL : TTL), ...(extended && { extended }) };
+}
+
+function storedBytes(saved, length) {
+  const bytes = checkpointBytes(saved, length, saved?.size);
+  if (!bytes || saved.size > QUOTA ||
+      Object.keys(saved).some(k => !['size', 'parts', 'tag', 'kind', 'label', 'library', 'retainedFromNs'].includes(k)) ||
+      saved.parts.some(p => Object.keys(p).some(k => !['start', 'next', 'end'].includes(k)))) return 0;
+  return bytes;
+}
+
+const privateFile = stat => safePart(stat) && (stat.mode & 0o7777n) === 0o600n;
+
+function reauthorize(authorize) {
+  const allowed = authorize();
+  if (allowed?.then) {
+    // An asynchronous check cannot protect a synchronous publish or unlink.
+    void Promise.resolve(allowed).catch(() => {});
+    throw ERRORS.FORBIDDEN();
+  }
+  if (allowed === false) throw ERRORS.FORBIDDEN();
+}
+
 async function readPrivateJson(path, expected) {
   const file = await open(path, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK).catch(missing);
   if (!file) return null;
   try {
     const info = await file.stat({ bigint: true });
-    if (!safePart(info) || info.size > 4096n || (expected && !matches(info, expected))) throw invalid();
-    const buf = Buffer.alloc(4097);
+    if (!safePart(info) || info.size > BigInt(MAX_JSON) || (expected && !matches(info, expected))) throw invalid();
+    const buf = Buffer.alloc(MAX_JSON + 1);
     const { bytesRead } = await file.read(buf, 0, buf.length, 0);
     if (bytesRead !== Number(info.size) || !matches(await file.stat({ bigint: true }), info)) throw invalid();
     try { return JSON.parse(buf.toString('utf8', 0, bytesRead)); } catch { return null; }
@@ -52,6 +93,7 @@ export class TransferStore {
   #held = new Map();
   #secret = randomBytes(32);
   #sweep;
+  #extensionGrowth = 0;
 
   constructor(root) { this.root = join(root, 'transfer-parts'); }
 
@@ -125,10 +167,20 @@ export class TransferStore {
       path,
       validate,
       load: async () => {
+        await validate();
+        const metadata = join(this.root, name);
+        const info = await lstat(metadata, { bigint: true }).catch(missing);
+        if (!info || Date.now() >= millis(info.mtimeNs) + EXTENDED_TTL) return null;
+        const saved = await readPrivateJson(metadata, info);
+        const age = saved && lifetime(saved, info);
+        if (!age || Date.now() >= age.expiresAtMs) return null;
+        if (age.extended) {
+          const part = await lstat(path, { bigint: true }).catch(missing);
+          if (!part || !privateFile(part) || !privateFile(info) || millis(info.mtimeNs) > Date.now() ||
+              !storedBytes(saved, Number(part.size))) return null;
+        }
         assertOwner();
-        const info = await lstat(join(this.root, name)).catch(missing);
-        if (!info || Date.now() - info.mtimeMs > TTL) return null;
-        return this.read(name);
+        return saved;
       },
       checkpoint: value => this.write(name, value, assertOwner),
       // Confirm just this leased pair, without enumerating or sweeping other
@@ -138,16 +190,16 @@ export class TransferStore {
         assertOwner();
         const metadata = join(this.root, name);
         const info = await lstat(metadata, { bigint: true });
-        const expiresAtMs = Number(info.mtimeNs / 1_000_000n) + TTL;
-        if (!safePart(info) || (info.mode & 0o7777n) !== 0o600n || Date.now() >= expiresAtMs) return null;
+        if (!privateFile(info)) return null;
         const saved = await readPrivateJson(metadata, info);
-        if (JSON.stringify(saved) !== JSON.stringify(value)) return null;
+        const age = saved && lifetime(saved, info);
+        if (!age || Date.now() >= age.expiresAtMs || JSON.stringify(saved) !== JSON.stringify(value)) return null;
         const part = await file.stat({ bigint: true });
         if ((part.mode & 0o7777n) !== 0o600n || value.size > QUOTA || part.size + info.size > BigInt(QUOTA) ||
             !matches(await lstat(path, { bigint: true }), part)) return null;
         assertOwner();
         const bytes = checkpointBytes(saved, Number(part.size), value.size);
-        return bytes ? { bytes, expiresAtMs } : null;
+        return bytes ? { bytes, expiresAtMs: age.expiresAtMs } : null;
       },
       clear: async () => {
         await validate();
@@ -173,6 +225,7 @@ export class TransferStore {
     const held = new Set(this.#held.keys());
     const files = await readdir(this.resolved);
     const groups = new Map();
+    let totalSize = 0;
     for (const name of files) {
       const match = name.match(FILE);
       const path = join(this.resolved, name);
@@ -184,19 +237,52 @@ export class TransferStore {
       if (held.has(key)) continue;
       const stat = await lstat(path, { bigint: true }).catch(missing);
       if (!stat || stat.isDirectory()) continue;
-      const group = groups.get(key) ?? { key, files: [], latest: 0, size: 0 };
+      const group = groups.get(key) ?? { key, files: [], latest: 0n, size: 0 };
       group.files.push(path);
       group[extension] = { path, stat };
-      group.latest = Math.max(group.latest, Number(stat.mtimeNs) / 1e6);
+      if (stat.mtimeNs > group.latest) group.latest = stat.mtimeNs;
       group.size += Number(stat.size);
+      totalSize += Number(stat.size);
       groups.set(key, group);
+    }
+    // Under both quotas the normal sweep needs no extra I/O for recent
+    // pairs: even an unextended checkpoint is still fresh. When ordering
+    // matters, rank by the original progress, never the extension write.
+    const underQuota = groups.size <= 32 && totalSize <= QUOTA;
+    for (const group of groups.values()) {
+      const { part, json } = group;
+      if (!part || !json || !privateFile(part.stat) || !privateFile(json.stat) ||
+          json.stat.size > BigInt(MAX_JSON) || this.#held.has(group.key)) continue;
+      const elapsed = Date.now() - millis(json.stat.mtimeNs);
+      if (elapsed >= EXTENDED_TTL || (prune && underQuota && elapsed < TTL)) continue;
+      let saved;
+      try { saved = await readPrivateJson(json.path, json.stat); }
+      catch {
+        // A transient read failure cannot establish that a pair has expired.
+        if (prune) groups.delete(group.key);
+        continue;
+      }
+      group.bytes = storedBytes(saved, Number(part.stat.size));
+      if (!group.bytes) continue;
+      const age = lifetime(saved, json.stat);
+      if (!age) continue;
+      if (age.extended) {
+        const original = BigInt(saved.retainedFromNs);
+        group.latest = part.stat.mtimeNs > original ? part.stat.mtimeNs : original;
+      }
+      if (!prune) group.saved = saved;
+      group.age = age;
     }
     const kept = [];
     let bytes = 0;
-    for (const group of [...groups.values()].sort((a, b) => b.latest - a.latest)) {
+    for (const group of [...groups.values()].sort((a, b) => Number(b.latest - a.latest))) {
       if (this.#held.has(group.key)) continue;
-      if (group.files.length < 2 || Date.now() - group.latest > TTL || kept.length >= 32 || bytes + group.size > QUOTA) {
-        if (prune) await Promise.all(group.files.map(remove));
+      const expiresAtMs = group.age?.extended ? group.age.expiresAtMs : millis(group.latest) + TTL;
+      if (group.files.length < 2 || Date.now() >= expiresAtMs || kept.length >= 32 || bytes + group.size > QUOTA) {
+        if (prune) {
+          this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
+          await Promise.all(group.files.map(remove));
+        }
       } else {
         kept.push(group);
         bytes += group.size;
@@ -207,26 +293,19 @@ export class TransferStore {
 
   async #inventory(sampleSpace = false) {
     let availableBytes;
+    let retainedBytes = 0;
     const entries = [];
     try {
       if (this.#sweep) await this.#sweep;
       await this.ready({ create: false });
       for (const group of await this.#retained(false)) {
-        const { key, part, json } = group;
-        if (this.#held.has(key) || !part || !json || !safePart(part.stat) || !safePart(json.stat) ||
-            (part.stat.mode & 0o7777n) !== 0o600n || (json.stat.mode & 0o7777n) !== 0o600n) continue;
-        const lastWriteMs = Number(json.stat.mtimeNs / 1_000_000n);
-        const expiresAtMs = lastWriteMs + TTL;
-        if (lastWriteMs <= 0 || expiresAtMs <= Date.now()) continue;
-        const saved = await readPrivateJson(json.path, json.stat).catch(() => null);
-        const bytes = checkpointBytes(saved, Number(part.stat.size), saved?.size);
-        if (!bytes || saved.size > QUOTA ||
-            Object.keys(saved).some(k => !['size', 'parts', 'tag', 'kind', 'label', 'library'].includes(k)) ||
-            saved.parts.some(p => Object.keys(p).some(k => !['start', 'next', 'end'].includes(k)))) continue;
+        const { key, part, json, saved, age, bytes } = group;
+        retainedBytes += group.size;
+        if (this.#held.has(key) || !age || millis(json.stat.mtimeNs) > Date.now()) continue;
         const id = createHmac('sha256', this.#secret)
           .update(JSON.stringify([key, version(json.stat), version(part.stat), saved])).digest('hex');
         const { choice, description } = checkpointDetails(key, saved);
-        const item = { id, ...description, bytes, total: saved.size, lastWriteMs, expiresAtMs };
+        const item = { id, ...description, bytes, total: saved.size, ...age };
         entries.push({ group, item, choice });
       }
       if (sampleSpace) availableBytes = await availableRangeBytes(this.resolved, this.dev);
@@ -234,8 +313,8 @@ export class TransferStore {
     } catch { throw stale(); }
     const sampledAtMs = Date.now();
     const current = entries.filter(({ group, item }) => !this.#held.has(group.key) &&
-      Math.floor(group.latest) <= sampledAtMs && sampledAtMs < item.expiresAtMs);
-    return { entries: current, sampledAtMs, availableBytes };
+      millis(group.latest) <= sampledAtMs && sampledAtMs < item.expiresAtMs);
+    return { entries: current, sampledAtMs, availableBytes, retainedBytes };
   }
 
   async listPartials() {
@@ -244,25 +323,82 @@ export class TransferStore {
     return { items, sampledAtMs, availableBytes };
   }
 
+  #checkPair({ group: { key, part, json }, item }, owner, handleStat) {
+    try {
+      this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
+      if (this.#held.get(key) !== owner || (!owner && this.#sweep) || Date.now() >= item.expiresAtMs ||
+          !matches(lstatSync(json.path, { bigint: true }), json.stat) ||
+          !matches(lstatSync(part.path, { bigint: true }), part.stat) ||
+          (handleStat && !matches(handleStat, part.stat))) throw stale();
+    } catch { throw stale(); }
+  }
+
+  async extendPartial(id, authorize) {
+    if (typeof authorize !== 'function') throw ERRORS.FORBIDDEN();
+    const before = this.#extensionGrowth;
+    const { entries, retainedBytes } = await this.#inventory();
+    const entry = entries.find(({ item }) => item.id === id);
+    if (!entry || entry.item.extended) throw stale();
+    const { group: { json, saved }, item, choice } = entry;
+    // Legacy records may have no description. Never republish an untrusted
+    // display name, unknown kind or an invalid library hint.
+    if (('kind' in saved && !item.kind) || ('label' in saved && saved.label !== item.label) ||
+        ('library' in saved && !choice)) throw stale();
+    const value = { ...saved, retainedFromNs: String(json.stat.mtimeNs) };
+    const data = Buffer.from(JSON.stringify(value));
+    const growth = Math.max(0, data.length - Number(json.stat.size));
+    if (data.length > MAX_JSON) throw stale();
+    if (retainedBytes + growth > QUOTA) throw full();
+    const tmp = join(this.resolved, '.write-' + randomUUID());
+    let staged;
+    try {
+      this.#checkPair(entry);
+      const file = await open(tmp, 'wx', 0o600);
+      try {
+        staged = await file.stat({ bigint: true });
+        await file.writeFile(data);
+        await file.sync();
+        staged = await file.stat({ bigint: true });
+      } finally { await file.close(); }
+      const age = lifetime(value, staged);
+      if (!age || (staged.mode & 0o7777n) !== 0o600n ||
+          JSON.stringify(await readPrivateJson(tmp, staged)) !== data.toString()) throw stale();
+
+      // Do not reserve the download slot while syncing a small sidecar.
+      // Any new lease, sweep or replacement wins before this atomic rename.
+      reauthorize(authorize);
+      this.#checkPair(entry);
+      // Concurrent extensions of other records may have used the last few
+      // bytes of the quota while the directory was read or the file synced.
+      if (retainedBytes + growth + (this.#extensionGrowth - before) > QUOTA) throw full();
+      if (millis(staged.mtimeNs) > Date.now() || !matches(lstatSync(tmp, { bigint: true }), staged)) throw stale();
+      renameSync(tmp, json.path);
+      this.#extensionGrowth += growth;
+      return { extended: true, expiresAtMs: age.expiresAtMs };
+    } catch (error) {
+      if (staged) {
+        try {
+          this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
+          const current = lstatSync(tmp, { bigint: true });
+          if (current.ino === staged.ino && current.dev === staged.dev) unlinkSync(tmp);
+        } catch { /* Leave unidentifiable temporary files to normal cleanup. */ }
+      }
+      if (error instanceof ApiError) throw error;
+      throw stale();
+    }
+  }
+
   // A preview holds no lease. Submit reopens the inventory after metadata
   // lookup and pins this exact pair through both queues and the first open.
   async libraryEntry(id, claim = false) {
     const { entries } = await this.#inventory();
     const entry = entries.find(({ item }) => item.id === id);
     if (!entry?.choice) throw stale();
-    const { group: { key, part, json }, item, choice } = entry;
+    const { group: { key }, item, choice } = entry;
     const slot = claim ? await this.reserve(key) : null;
     if (claim && !slot) throw stale();
     const owner = slot ? this.#held.get(key) : undefined;
-    const check = handleStat => {
-      try {
-        this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
-        if (this.#held.get(key) !== owner || (!slot && this.#sweep) || Date.now() >= item.expiresAtMs ||
-            !matches(lstatSync(json.path, { bigint: true }), json.stat) ||
-            !matches(lstatSync(part.path, { bigint: true }), part.stat) ||
-            (handleStat && !matches(handleStat, part.stat))) throw stale();
-      } catch { throw stale(); }
-    };
+    const check = handleStat => this.#checkPair(entry, owner, handleStat);
     if (slot) {
       slot.checkResume = check;
       slot.finishResume = success => {
@@ -292,13 +428,7 @@ export class TransferStore {
     // Delete the payload first. A failed second unlink leaves only small,
     // unusable metadata for normal orphan cleanup.
     for (const target of [part, json]) {
-      const allowed = authorize();
-      if (allowed?.then) {
-        // An asynchronous check cannot protect a synchronous unlink.
-        void Promise.resolve(allowed).catch(() => {});
-        throw ERRORS.FORBIDDEN();
-      }
-      if (allowed === false) throw ERRORS.FORBIDDEN();
+      reauthorize(authorize);
       try {
         this.#checkRoot(lstatSync(this.root), realpathSync(this.root));
         if (this.#held.get(key) !== owner || this.#sweep || !matches(lstatSync(json.path, { bigint: true }), json.stat)) throw stale();

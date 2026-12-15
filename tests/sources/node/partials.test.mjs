@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { chmod, link, lstat, mkdtemp, open, readFile, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +35,235 @@ async function pair(center, saved = legacy(), name = key(), body = 'abc') {
   return { name, part, json };
 }
 const items = async center => (await center.listPartials()).items;
+
+test('extension changes only the private sidecar and retains the original sparse progress until exactly day seven', async t => {
+  const center = await setup(t);
+  const saved = { ...legacy(), parts: [{ start: 0, next: 3, end: MiB }, { start: MiB, next: MiB + 2, end: total }] };
+  const { part, json, name } = await pair(center, saved);
+  await truncate(part, MiB + 2);
+  const earlier = new Date(Date.now() - TTL / 2);
+  for (const path of [part, json]) await utimes(path, earlier, earlier);
+  const before = await lstat(part, { bigint: true });
+  const old = await lstat(json, { bigint: true });
+  const [original] = await items(center);
+  const expiresAtMs = original.lastWriteMs + 7 * TTL;
+  assert.deepEqual(await center.extendPartial(original.id, allow), { extended: true, expiresAtMs });
+  assert.deepEqual(await lstat(part, { bigint: true }), before);
+  const after = await lstat(json, { bigint: true });
+  assert.notEqual(after.ino, old.ino);
+  assert.equal(after.mode & 0o7777n, 0o600n);
+  const metadata = { ...saved, retainedFromNs: String(old.mtimeNs) };
+  assert.deepEqual(JSON.parse(await readFile(json, 'utf8')), metadata);
+  const [kept] = await items(center);
+  assert.notEqual(kept.id, original.id);
+  assert.deepEqual(kept, { ...original, id: kept.id, bytes: 5, extended: true, expiresAtMs });
+  await assert.rejects(center.extendPartial(original.id, allow), conflict);
+  await assert.rejects(center.removePartial(original.id, allow), conflict);
+  await assert.rejects(center.extendPartial(kept.id, allow), conflict);
+
+  await pair(center); // Not opted in. The restart should sweep just this pair.
+  let now = original.lastWriteMs + 2 * TTL;
+  t.mock.method(Date, 'now', () => now);
+  const restart = new TransferCenter(join(center.store.root, '..'));
+  await restart.initialize();
+  const [fresh] = await items(restart);
+  assert.notEqual(fresh.id, kept.id);
+  assert.deepEqual(fresh, { ...kept, id: fresh.id });
+  assert.equal((await readdir(center.store.root)).length, 2);
+  await assert.rejects(restart.extendPartial(fresh.id, allow), conflict);
+  now = expiresAtMs - 1;
+  await restart.store.sweep();
+  const slot = await restart.store.reserve(name);
+  assert.deepEqual(await slot.load(), metadata);
+  now++;
+  assert.equal(await slot.load(), null);
+  slot.release();
+  assert.deepEqual(await items(restart), []);
+  await assert.rejects(restart.extendPartial(fresh.id, allow), conflict);
+  await restart.store.sweep();
+  assert.deepEqual(await readdir(center.store.root), []);
+});
+
+test('extension rechecks authorization, expiry, lease and sweep immediately before publication', async t => {
+  const center = await setup(t);
+  const { name, json } = await pair(center);
+  const [row] = await items(center);
+  const forbidden = { status: 403, code: 'FORBIDDEN' };
+  await assert.rejects(center.extendPartial('../' + row.id, allow), { status: 400 });
+  for (const check of [undefined, () => false, () => { throw ERRORS.FORBIDDEN(); }, async () => true]) {
+    await assert.rejects(center.extendPartial(row.id, check), forbidden);
+  }
+  const clock = t.mock.method(Date, 'now', Date.now);
+  await assert.rejects(center.extendPartial(row.id, () => clock.mock.mockImplementation(() => row.expiresAtMs)), conflict);
+  clock.mock.restore();
+  let pending;
+  await assert.rejects(center.extendPartial(row.id, () => { pending = center.store.sweep(); }), conflict);
+  await pending;
+  await assert.rejects(center.extendPartial(row.id, () => { pending = center.store.reserve(name); }), conflict);
+  const slot = await pending;
+  await assert.rejects(center.extendPartial(row.id, allow), conflict);
+  slot.release();
+  assert.deepEqual(await items(center), [row]);
+  assert.equal(await readFile(json, 'utf8'), JSON.stringify(legacy()));
+  assert.equal((await readdir(center.store.root)).length, 2);
+  const results = await Promise.allSettled([center.extendPartial(row.id, allow), center.extendPartial(row.id, allow)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.status, 409);
+  const [kept] = await items(center);
+  assert.equal(kept.extended, true);
+  assert.deepEqual(await center.removePartial(kept.id, allow), { removed: true });
+  assert.deepEqual(await readdir(center.store.root), []);
+});
+
+test('invalid retention markers cannot invent an expiry or enable reuse of expired data', async t => {
+  const center = await setup(t);
+  const names = [];
+  for (const retainedFromNs of [true, null, '1', 0, -1, '9999999999999999999', '01', [String(Date.now())]]) {
+    names.push((await pair(center, { ...legacy(), retainedFromNs })).name);
+  }
+  await pair(center, { ...legacy(), expiresAtMs: Number.MAX_SAFE_INTEGER });
+  await pair(center, { ...legacy(), extended: true });
+  assert.deepEqual(await items(center), []);
+  for (const name of names) {
+    const slot = await center.store.reserve(name);
+    assert.equal(await slot.load(), null);
+    slot.release();
+  }
+  const later = Date.now() + 2 * TTL;
+  t.mock.method(Date, 'now', () => later);
+  await center.store.sweep();
+  assert.deepEqual(await readdir(center.store.root), []);
+});
+
+test('fresh metadata cannot promote an older download across the count or byte quota', async t => {
+  for (const mode of ['count', 'bytes']) {
+    const center = await setup(t);
+    const older = await pair(center, legacy(800 * MiB));
+    if (mode === 'bytes') await truncate(older.part, 600 * MiB);
+    const stamp = new Date(Date.now() - 60000);
+    for (const path of [older.json, older.part]) await utimes(path, stamp, stamp);
+    const [old] = await items(center);
+    await center.extendPartial(old.id, allow);
+    const count = mode === 'count' ? 32 : 1;
+    const newer = new Date(stamp.valueOf() + 30000);
+    for (let i = 0; i < count; i++) {
+      const { part, json } = await pair(center, legacy(700 * MiB));
+      if (mode === 'bytes') await truncate(part, 500 * MiB);
+      for (const path of [json, part]) await utimes(path, newer, newer);
+    }
+    const retained = await items(center);
+    assert.equal(retained.length, count);
+    assert.ok(retained.every(row => !row.extended && row.total === 700 * MiB));
+    await center.store.sweep();
+    await assert.rejects(lstat(older.part), { code: 'ENOENT' });
+    await assert.rejects(lstat(older.json), { code: 'ENOENT' });
+    assert.deepEqual(await items(center), retained);
+  }
+});
+
+test('two concurrent extensions cannot spend the same last bytes of the 1 GiB quota', async t => {
+  const center = await setup(t);
+  for (let i = 0; i < 2; i++) {
+    const { part, json } = await pair(center, legacy(512 * MiB));
+    // Both records together have room for one retention marker, not two.
+    await truncate(part, 512 * MiB - (await lstat(json)).size - 24);
+  }
+  const rows = await items(center);
+  const results = await Promise.allSettled(rows.map(row => center.extendPartial(row.id, allow)));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find(r => r.status === 'rejected').reason.status, 409);
+  await center.store.sweep();
+  const retained = await items(center);
+  assert.equal(retained.length, 2);
+  assert.equal(retained.filter(row => row.extended).length, 1);
+});
+
+test('a failed sidecar sync leaves the original pair usable without temporary files', async t => {
+  const center = await setup(t);
+  const { part, json } = await pair(center);
+  const [row] = await items(center);
+  const file = await open(part, 'r');
+  const proto = Object.getPrototypeOf(file);
+  await file.close();
+  t.mock.method(proto, 'sync', async () => { throw Object.assign(new Error('private path'), { code: 'ENOSPC' }); });
+  await assert.rejects(center.extendPartial(row.id, allow), conflict);
+  assert.deepEqual(await items(center), [row]);
+  assert.equal(await readFile(json, 'utf8'), JSON.stringify(legacy()));
+  assert.equal(await readFile(part, 'utf8'), 'abc');
+  assert.equal((await readdir(center.store.root)).length, 2);
+});
+
+test('a swapped staging file is neither published nor unlinked', async t => {
+  const center = await setup(t);
+  const { part } = await pair(center);
+  const [row] = await items(center);
+  const { root } = center.store;
+  let staged;
+  await assert.rejects(center.extendPartial(row.id, () => {
+    staged = join(root, readdirSync(root).find(name => name.startsWith('.write-')));
+    renameSync(staged, staged + '.original');
+    symlinkSync(part, staged);
+  }), conflict);
+  assert.ok((await lstat(staged)).isSymbolicLink());
+  assert.deepEqual(await items(center), [row]);
+});
+
+test('automatic reuse works beyond the first day and still checks the final digest', async t => {
+  const f = await fixture(t);
+  await f.center.configure({ parallelism: 1 });
+  const name = rangeKey(url, f.task().options, ['core.install', 'A']);
+  const prefix = 128 * 1024;
+  await pair(f.center, { ...legacy(f.size, prefix), tag: '"release1"' }, name, data.subarray(0, prefix));
+  const [old] = await items(f.center);
+  await f.center.extendPartial(old.id, allow);
+  t.mock.method(Date, 'now', () => old.lastWriteMs + 6 * TTL);
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  assert.equal(f.requests.length, 0);
+  const job = f.task(next);
+  assert.equal((await job.start()).resumedFrom, prefix);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].guard, '"release1"');
+  assert.equal(f.requests[0].start, prefix);
+  assert.equal(f.sent(), f.size - prefix);
+  assert.equal(digest(await readFile(job.dest)), f.sha256);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('a pause with no new bytes preserves the extension, a new durable range gets the normal TTL', async t => {
+  const prefix = 65536;
+  const f = await fixture(t, { policy: i => i ? { stopAfter: prefix } : { stall: true } });
+  await f.center.configure({ parallelism: 1 });
+  const initial = f.task();
+  const name = rangeKey(url, initial.options, ['core.install', 'A']);
+  await pair(f.center, { ...legacy(f.size, prefix), tag: '"release1"' }, name, data.subarray(0, prefix));
+  const [original] = await items(f.center);
+  await f.center.extendPartial(original.id, allow);
+  const [kept] = await items(f.center);
+  const stop = async (center, job, bytes) => {
+    const stopped = assert.rejects(job.start(), { code: 'CANCELED' });
+    try {
+      await waitFor(() => job.view().bytes === bytes && job.view().connections === 1);
+      job.control('pause');
+      await waitFor(() => job.view().pauseCheckpoint?.state === 'saved');
+      assert.equal(job.view().pauseCheckpoint.bytes, bytes);
+    } finally {
+      center.closing = true;
+      job.op.controller.abort();
+      await stopped;
+    }
+  };
+  await stop(f.center, initial, prefix);
+  assert.deepEqual(await items(f.center), [kept]);
+  const next = new TransferCenter(f.root);
+  await next.initialize();
+  await stop(next, f.task(next), 2 * prefix);
+  const [fresh] = await items(next);
+  assert.equal(fresh.bytes, 2 * prefix);
+  assert.equal(Object.hasOwn(fresh, 'extended'), false);
+  assert.equal(fresh.expiresAtMs, fresh.lastWriteMs + TTL);
+  assert.equal(f.sent(), prefix);
+});
 
 test('core titles distinguish builds, ignore display labels and require a matching version hint', async t => {
   const center = await setup(t);
@@ -320,14 +549,14 @@ test('no writes after authorization failure, including loss between the two file
   assert.deepEqual(await readdir(center.store.root), []);
 });
 
-for (const swap of ['part', 'json', 'symlink', 'hardlink', 'directory']) {
-  test('final identity check rejects a switched ' + swap + ' and preserves the original and replacement', async t => {
+for (const method of ['removePartial', 'extendPartial']) for (const swap of ['part', 'json', 'symlink', 'hardlink', 'directory']) {
+  test(method + ' rejects a switched ' + swap + ' and preserves the original and replacement', async t => {
     const center = await setup(t);
     const { part, json } = await pair(center);
     const [item] = await items(center);
     const other = join(center.store.root, '..', 'outside');
     await writeFile(other, 'abc', { mode: 0o600 });
-    await assert.rejects(center.removePartial(item.id, () => {
+    await assert.rejects(center[method](item.id, () => {
       if (swap === 'directory') {
         renameSync(center.store.root, center.store.root + '.original');
         mkdirSync(center.store.root, { mode: 0o700 });

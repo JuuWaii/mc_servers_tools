@@ -246,7 +246,40 @@ async function fixture(t, source = 'mojang', extra = []) {
     return entered.promise;
   };
   return { services, tokenStore, pair, call, settings, assets, installs, files, metadata, lookups, item, old, center, cache, json,
-    part, key, path, review, submit, pauseLookup };
+    part, key, path, review, submit, pauseLookup, restart };
+}
+
+for (const source of ['mojang', 'java']) {
+  test(source + ': extension invalidates the old review, a new one resumes the exact checkpoint after three days', async t => {
+    const f = await fixture(t, source);
+    const { plan: old } = await f.review();
+    const { expiresAtMs } = await f.center.extendPartial(f.item.id, () => {});
+    assert.equal((await f.submit(old)).status, 409);
+    assert.equal((await f.review()).status, 409);
+    assert.deepEqual(f.files, []);
+    const later = f.item.lastWriteMs + 3 * 24 * 3600_000;
+    t.mock.method(Date, 'now', () => later);
+    const next = await f.restart();
+    const { items: [row] } = await next.listPartials();
+    assert.deepEqual(row, { ...f.item, id: row.id, extended: true, expiresAtMs });
+    const { items: [listed] } = await f.call(parts);
+    assert.equal(listed.id, row.id);
+    assert.equal(listed.expiresAtMs, expiresAtMs);
+    const path = parts + '/' + row.id;
+    const { plan } = await f.call(path + '/plan', {});
+    assert.deepEqual(plan, { ...old, id: row.id, expiresAtMs, fingerprint: plan.fingerprint });
+    assert.deepEqual(f.files, []);
+    const result = await f.call(path + '/resume', confirm(plan));
+    assert.equal(result.status, 202, JSON.stringify(result.error));
+    const op = f.services.operations.runs.get(result.operation.id);
+    await op.done;
+    assert.equal(op.state, 'succeeded', JSON.stringify(op.error));
+    assert.deepEqual(f.files, [{ range: 'bytes=' + prefix + '-' + (data.length - 1), tag: '"signed-tag"', start: prefix, end: data.length }]);
+    assert.equal(next.list()[0].resumedBytes, prefix);
+    if (source === 'mojang') assert.deepEqual(await readFile(artifactPath(f.cache, sha256)), data);
+    else assert.deepEqual(f.installs, [sha256]);
+    assert.deepEqual((await f.call(parts)).items, []);
+  });
 }
 
 for (const source of Object.keys(picks)) {
@@ -601,7 +634,7 @@ test('core plan drift cannot replace a checkpoint with another URL, version, dig
   assert.deepEqual((await f.call(parts)).items, [f.item]);
 });
 
-for (const change of ['delete', 'occupy', 'expire', 'replace']) {
+for (const change of ['delete', 'occupy', 'expire', 'replace', 'extend']) {
   test('checkpoint ' + change + ' during official recheck is a conflict before operation creation', async t => {
     const f = await fixture(t);
     const { plan } = await f.review();
@@ -609,6 +642,7 @@ for (const change of ['delete', 'occupy', 'expire', 'replace']) {
     const pending = f.submit(plan);
     await entered;
     if (change === 'delete') assert.equal((await f.call(f.path, undefined, undefined, 'DELETE')).status, 200);
+    if (change === 'extend') await f.center.extendPartial(f.item.id, () => {});
     if (change === 'expire') await utimes(f.json, 1, 1);
     if (change === 'replace') {
       await rename(f.part, f.part + '.old');
@@ -640,6 +674,7 @@ test('two simultaneous confirmations share no admission; queued and paused lease
   center.control(op.id, 'pause');
   await waitFor(async () => JSON.parse(await readFile(f.json)).parts[0].next === prefix * 2);
   assert.deepEqual((await call(parts)).items, []);
+  await assert.rejects(center.extendPartial(item.id, () => {}), { code: 'CONFLICT', status: 409 });
   assert.equal((await call(path, undefined, undefined, 'DELETE')).status, 409);
   assert.equal((await submit(plan)).status, 409);
   assert.equal(services.operations.runs.size, 1);
@@ -665,6 +700,7 @@ for (const mode of ['replace', 'remove', 'cancel']) {
     try {
       await waitFor(() => center.list()[0].state === 'queued');
       assert.deepEqual((await call(parts)).items, []);
+      await assert.rejects(center.extendPartial(f.item.id, () => {}), { code: 'CONFLICT', status: 409 });
       assert.equal((await call(path, undefined, undefined, 'DELETE')).status, 409);
       if (mode === 'cancel') services.operations.cancel(op.id);
       else {

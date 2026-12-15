@@ -162,6 +162,7 @@ export async function downloadRanges(url, options, task) {
   let checkpointError;
   let releaseSpace;
   let durable = 0;
+  let retained;
   let publishing = false;
   let failureCause;
   let preserve = false;
@@ -176,12 +177,17 @@ export async function downloadRanges(url, options, task) {
     const bytes = received(value.parts);
     if (bytes === size) value.parts.at(-1).next--;
     await file.datasync();
-    await slot.checkpoint(value);
+    // A failed request or immediate pause can checkpoint the same islands
+    // after repartitioning. Only new payload should consume an extension.
+    if (!retained || bytes !== durable) {
+      await slot.checkpoint(value);
+      retained = null;
+    }
     durable = received(value.parts);
     // Only a drained round can attest to a pause. Periodic snapshots may
     // trail pending writes, and a failed readback must not fail the download.
     if (confirm && bytes > 0 && bytes < size && !task.retryState.rangeRejected) {
-      task.retryState.proof = await slot.confirmCheckpoint(value, file).catch(() => null);
+      task.retryState.proof = await slot.confirmCheckpoint(retained ?? value, file).catch(() => null);
     }
   };
   const report = () => {
@@ -199,6 +205,7 @@ export async function downloadRanges(url, options, task) {
     // Drain any outstanding snapshot before invalidating its byte ranges.
     await writing;
     durable = 0;
+    retained = null;
     parts = split(size, 1);
     lanes = 1;
     tag = null;
@@ -541,6 +548,7 @@ export async function downloadRanges(url, options, task) {
     durable = checkpointBytes(saved, original.size, size);
     if ((slot.checkResume || task.retryState.manual) && !durable) throw failure('PARTIAL_INVALID');
     if (durable) {
+      if (saved.retainedFromNs) retained = saved;
       parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
     } else {
