@@ -94,6 +94,11 @@ export function validateUrl(rawUrl, allowedHosts) {
 // Keep enough information to distinguish a transient socket failure from a
 // certificate rejection without putting the original exception in public DTOs.
 const transientFailures = new WeakSet();
+// Preserve just the fact of a certificate rejection for local diagnostics.
+// Public errors, details and the retry policy keep their existing contract.
+const certificateFailures = new WeakSet();
+export function isCertificateFailure(error) { return certificateFailures.has(error); }
+
 const transientCodes = new Set([
   "ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "ETIMEOUT", "EAI_AGAIN",
   "EHOSTUNREACH", "ENETUNREACH", "ECONNREFUSED", "ERR_STREAM_PREMATURE_CLOSE",
@@ -103,6 +108,11 @@ const transientCodes = new Set([
 function transportFailure(code, cause) {
   const error = new SourcePolicyError(code, code === "DNS_FAILED" ? "DNS resolution failed" : "HTTPS request failed");
   if (transientCodes.has(cause?.code)) transientFailures.add(error);
+  if (code === "NETWORK_ERROR" && [
+    "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "CERT_REVOKED", "ERR_TLS_CERT_ALTNAME_INVALID",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "CERT_UNTRUSTED", "CERT_REJECTED",
+  ].includes(cause?.code)) certificateFailures.add(error);
   return error;
 }
 

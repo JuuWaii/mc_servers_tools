@@ -81,6 +81,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   let prepareClientPack;
   let packShares;
   let discoverPack;
+  let checkSource;
   async function loadClientPacks() {
     // Shared concurrency and per-instance exclusion for export, sharing and discovery.
     const { createClientPacks } = await import('../runtime/client-pack/service.js');
@@ -154,7 +155,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const isWatch = url.pathname === '/api/v1/watch' || url.pathname.startsWith('/api/v1/watch/');
     const isPackShare = /^\/api\/v1\/(?:instances\/[^/]+\/)?pack-shares(?:\/|$)/.test(url.pathname);
     const isDiscovery = /^\/api\/v1\/instances\/[^/]+\/client-pack\/discover(?:\/|$)/.test(url.pathname);
-    const requestId = isWatch || isPackShare || isDiscovery ? uuidv4() : pickRequestId(req);
+    const isSourceCheck = url.pathname === '/api/v1/transfers/check-source';
+    const requestId = isWatch || isPackShare || isDiscovery || isSourceCheck ? uuidv4() : pickRequestId(req);
     res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
     res.setHeader('x-api-version', '1');
@@ -163,7 +165,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const corsOrigin = allowedOrigin(req, config, state.port);
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
     if (isWatch) assertWatchTransport(req, url, config);
-    if (req.headers.origin && corsOrigin && !isDiscovery && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (req.headers.origin && corsOrigin && !isDiscovery && !isSourceCheck && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
     if (isPackShare) {
       if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
       if (!packShares) {
@@ -174,7 +176,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       return packShares.handle(req, res, url, (status, body) => sendJson(res, status, body, requestId));
     }
-    if (req.method === 'OPTIONS' && !isDiscovery && url.pathname.startsWith('/api/v1/')) {
+    if (req.method === 'OPTIONS' && !isDiscovery && !isSourceCheck && url.pathname.startsWith('/api/v1/')) {
       if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
       res.writeHead(204, {
         'access-control-allow-origin': corsOrigin ?? req.headers.origin,
@@ -1118,8 +1120,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const canConfigure = admin && operate && session.instanceIds === null;
     const canPrioritize = canConfigure && !center.closing && typeof center.waitingTransfers === 'function';
     const history = services.operations.transferHistory;
-    const canManageHistory = history && !center.closing && !services.isClosing?.() &&
-      typeof services.operations.downloadHistory === 'function' && isLocalStaticAdmin(req, session, tokenStore);
+    const canCheckSources = !center.closing && !services.isClosing?.() && isLocalStaticAdmin(req, session, tokenStore);
+    const canManageHistory = canCheckSources && history && typeof services.operations.downloadHistory === 'function';
     // File I/O may outlive a paired session. Keep this synchronous so storage
     // can check the original caller immediately before each mutation.
     const sessionId = session.sessionId;
@@ -1139,6 +1141,39 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     function partialsAvailable() {
       return services.operations?.transfers === center && center.available &&
         typeof center.listPartials === 'function' && typeof center.removePartial === 'function';
+    }
+    if (parts[3] === 'check-source') {
+      if (!canCheckSources) throw ERRORS.FORBIDDEN('仅本机完整管理员可检查下载源。');
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (req.url !== '/api/v1/transfers/check-source' || req.headers['content-encoding'] !== undefined) {
+        throw ERRORS.BAD_REQUEST('检查下载源不能附加参数或压缩正文。');
+      }
+      // The single allowed field and its value contain no colon. Reject
+      // duplicate keys (also escaped spellings) before JSON.parse loses them.
+      const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 128, 128),
+        text => text.split(':').length === 2 ? JSON.parse(text) : null);
+      if (Object.keys(body).length !== 1 || typeof body.source !== 'string') {
+        throw ERRORS.BAD_REQUEST('仅接受下载源编号。');
+      }
+      if (!checkSource) {
+        const { createSourceChecks } = await import('../sources/provider-checks.mjs');
+        checkSource ??= createSourceChecks();
+      }
+      if (res.destroyed) return;
+      const abort = new AbortController();
+      const disconnect = () => abort.abort();
+      const recheck = () => {
+        const current = recheckSettings();
+        if (!server.listening || req.aborted || res.destroyed || current.actor !== session.actor ||
+            !isLocalStaticAdmin(req, current, tokenStore)) throw ERRORS.FORBIDDEN();
+      };
+      res.once('close', disconnect);
+      try {
+        const result = await checkSource(body.source, abort.signal, recheck);
+        if (res.destroyed) return;
+        recheck();
+        return sendJson(res, 200, { result }, requestId);
+      } finally { res.off('close', disconnect); }
     }
     if (parts[3] === 'history') {
       if (!canManageHistory) throw ERRORS.FORBIDDEN('仅本机管理员可管理下载记录。');
@@ -1318,6 +1353,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
         ...(canPrioritize ? { canPrioritize: true } : {}),
         ...(canManageHistory && { canManageHistory: true }),
+        ...(canCheckSources && { canCheckSources: true }),
         ...(canConfigure && center.canAdjustParallelism === true && { canAdjustParallelism: true }),
         ...center.preferences(canConfigure, canConfigure),
         ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
