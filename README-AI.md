@@ -21,9 +21,11 @@
 
 修改持久化数据时先核对迁移及旧实例的读取路径。修改游戏端口时同时考虑数据库分配、属性文件和进程的实际监听。[端口更新协议](docs/INSTANCE_PORT_CHANGE.md)
 
-访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板和可选的菜单栏图标只走已校验的桌面套接字。图标偏好为 `BlockIsleShowStatusItem`，默认关闭。`LaunchView.current` 仅在图标启用且 `BlockIsleOpenMenuOnly` 为真时返回 `.menu`，兼容 `BlockIsleOpenGlance`。仅菜单栏启动和临时收起限同版已验证后台。临时收起由用户确认，先撤销旧页面回调，再释放 WebView，保留菜单读取能力。再次打开控制台需重新核对同一后台的身份和凭据，临时图标随窗口恢复移除，不改启动偏好。普通关闭和最小化保留编辑内容。移除图标会清除仅菜单栏偏好。菜单每次展开时读取一次实例快照，收起时丢弃行和未完成的请求标识。
+访客看板入口为 `/app/#watch`。它在创建控制台组件前分流，独立 Worker 不复用管理员的请求客户端或凭证。只有已验证的本机管理员能签发或撤销邀请。原生轻量看板和可选的菜单栏图标只走已校验的桌面套接字。图标偏好为 `BlockIsleShowStatusItem`，默认关闭。`LaunchView.current` 仅在图标启用且 `BlockIsleOpenMenuOnly` 为真时返回 `.menu`，兼容 `BlockIsleOpenGlance`。仅菜单栏启动和临时收起限同版已验证后台。临时收起由用户确认，先撤销旧页面回调，再释放 WebView，保留菜单读取能力。再次打开控制台需重新核对同一后台的身份和凭据，临时图标随窗口恢复移除，不改启动偏好。默认关窗和最小化保留编辑内容。移除图标会清除仅菜单栏偏好。菜单每次展开时读取一次实例快照，收起时丢弃行和未完成的请求标识。
 
 导航通过私有 `desktop.navigation` 读取同一次快照中的 `items`、`instanceIds`。按顺序严格一一对应，数量、唯一性、格式异常则禁用对应跳转。禁止按名称、行号或服务器返回的 URL 构造目标。原 `desktop.glance` 和访客页面仍不含这些 ID。冷启动跳转在正常的原后台核验与完整的页面加载后执行。已有页面须取得确认并重新核对窗口、页面、地址和会话状态，避开访客和离线工具页面。覆盖 [AppKit 实际点击](tests/release/StatusMenuChecks.swift) 及 [实包内两条跳转](desktop/shell/smoke.mjs)。
+
+窗口菜单的独立偏好 `BlockIsleReleaseIdleConsole` 默认为假。启用后 `windowWillClose` 为同版、同源的本机首页创建一次性票据。30 秒后仅在同一窗口仍关闭时，在隔离的主框架读取 `data-idle-home` 和 `data-idle-list`，检查表单与会话存储状态，再核对窗口和票据后决定是否释放页面。已登录且在锁屏后推迟首次列表读取的空白首页也可释放。报错、筛选、非默认排序、保留的创建选项、工作区草稿及恢复中的会话均保留。重开、切换偏好或重建页面会使旧票据失效。验证用 `MC001_SHELL_SMOKE_IDLE_CLOSE=1` 搭配 `MC001_SHELL_SMOKE=1`、独立数据目录和可用随机端口。测试不会覆写用户偏好。独立进程偏好往返见 [StatusMenuChecks](tests/release/StatusMenuChecks.swift)。
 
 可选 `countdowns` 按此快照的 `index` 关联最多 8 个实例，按 `sampledAtMs` 和剩余秒数计算预计本地时刻。访客页面不接收维护计划或下载信息。`desktop.glance` 的可选 `downloads` 和 `desktop.downloads` 使用 `TransferCenter.liveDownloads()` 的同一投影，仅返回分类计数、合计速度和可选的单任务 `progress`。文件、整包、加载器依赖分别核对字节口径，任一活跃任务还未取得样本时速度为 `null`。原生菜单栏的 `BlockIsleShowDownloadRate` 默认关闭，显式开启后安装图标，只经私有套接字按需读取 `desktop.downloads`，不触发实例或人数采样。上次读完后再等 2/5/15 秒，读取失败等 30 秒，睡眠或禁用时撤销计时器并拒收旧回调。移除图标同时清除速度偏好。下载数据不得出现在访客响应中。人数由 [共享定时器](backend/runtime/watch-sampling.js) 获取，访客请求只能读到有限时间内的计数。修改任一看板后，覆盖撤销、数据过期、空值和真实的 0 人，并验证没有额外的控制台请求。
 
