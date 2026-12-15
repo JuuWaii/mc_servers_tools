@@ -2,12 +2,33 @@ import { useState, type KeyboardEvent, type PointerEvent } from "react";
 import { Dialog } from "../../components/dialog";
 import { Button } from "../../components/primitives";
 import { rate } from "./transferLimit";
-import { changedLimit, traces, type SpeedSample } from "./speedSamples";
+import { biggestCategoryLoss, changedLimit, largestDrop, speedDrop, traces, type SpeedSample } from "./speedSamples";
 import "./speed-review.css";
 
 type Format = (bytes: number) => string;
 
 const clock = new Intl.DateTimeFormat("zh-CN", { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+function ByCategory({ sample, format }: { sample: SpeedSample; format: Format }) {
+  if (!sample.breakdown?.length) return null;
+  return <ul className="speed-share" aria-label="各类任务在所选时刻的下载速度">
+    {sample.breakdown.map(row => {
+      const width = sample.speed > 0 ? Math.min(100, row.speed * 100 / sample.speed) : 0;
+      const starting = row.starting === row.tasks;
+      const stalled = row.stalled === row.tasks;
+      const unavailable = row.starting + row.stalled === row.tasks;
+      return <li key={row.name}>
+        <span>{row.name} <small>· {row.tasks} 项</small></span>
+        <span className="speed-share__level" aria-hidden="true"><span style={{ width: width + "%" }} /></span>
+        <strong>{starting ? "测速中" : stalled ? "等待数据" : unavailable ? "暂无读数" : format(row.speed) + "/s"}</strong>
+        {!starting && !stalled && (row.starting > 0 || row.stalled > 0) &&
+          <small className="speed-share__pending">
+            {[row.starting > 0 && row.starting + " 项测速中", row.stalled > 0 && row.stalled + " 项等待数据"].filter(Boolean).join(" · ")}
+          </small>}
+      </li>;
+    })}
+  </ul>;
+}
 
 function Chart({ samples, format }: { samples: SpeedSample[]; format: Format }) {
   const last = samples.length - 1;
@@ -24,6 +45,14 @@ function Chart({ samples, format }: { samples: SpeedSample[]; format: Format }) 
   }));
   const segments = traces(samples, points, 96);
   const selected = points[index]!;
+  const most = largestDrop(samples);
+  const drop = speedDrop(samples, index);
+  const previous = samples[index - 1];
+  const previousFiles = previous?.files;
+  const categoryLoss = drop && previous?.breakdown && current.breakdown
+    ? biggestCategoryLoss(previous.breakdown, current.breakdown)
+    : undefined;
+  const less = drop > 0 ? "比上个采样点少 " + format(drop) + "/s" : "";
   const cap = current.capKiBps;
   const count = current.files;
   const policy = !cap ? "" : current.limitReason === "game" ? "开服限速" :
@@ -33,7 +62,7 @@ function Chart({ samples, format }: { samples: SpeedSample[]; format: Format }) 
   const nextChange = changes.find(i => i > index) ?? changes[0];
   const speed = format(current.speed) + "/s";
   const value = [clock.format(current.at), speed, count != null && count + " 个下载任务",
-    cap != null && "总上限 " + rate(cap), policy].filter(Boolean).join("，");
+    cap != null && "总上限 " + rate(cap), policy, less].filter(Boolean).join("，");
 
   function point(event: PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -101,12 +130,22 @@ function Chart({ samples, format }: { samples: SpeedSample[]; format: Format }) 
       {nextChange != null && <button type="button" className="speed-history-link"
         onClick={() => select(nextChange)}>定位上限变化（{changes.length}）</button>}
     </div>
+    <ByCategory sample={current} format={format} />
+    {most != null && <div className="speed-review__difference">
+      {less && <span>{less}{previousFiles != null && count != null && previousFiles !== count &&
+        <> · 任务 {previousFiles} → {count} 项</>}</span>}
+      <button type="button" className="speed-history-link" onClick={() => select(most)}>定位最大降速</button>
+      {categoryLoss && <small>{categoryLoss.name}{categoryLoss.left
+        ? " 已无任务在下载，上一点为 " + format(categoryLoss.before) + "/s"
+        : " 降速最多，从 " + format(categoryLoss.before) + "/s 降到 " + format(categoryLoss.after) + "/s"}。</small>}
+    </div>}
     <div className="speed-review__steps">
       <Button disabled={index <= 0} onClick={() => select(index - 1)}>前一点</Button>
       <Button onClick={() => select(peak)}>峰值 {format(highest)}/s</Button>
       <Button disabled={index === last} onClick={() => select(index + 1)}>后一点</Button>
     </div>
-    <p>点按或拖动曲线，或用方向键逐点查看。{changes.length > 0 && "竖虚线标出新上限的首个采样。"}只保留本页最近一段连续采样，最多 30 秒。</p>
+    <p>点按、拖动或用方向键查看最近 30 秒内的采样。{changes.length > 0 && "竖虚线标出新上限的首个采样。"}
+      {most != null && "最大降速按相邻两点的合计速度差计算，跳过测速中和上限切换。任务结束也会影响合计速度。"}</p>
   </div>;
 }
 

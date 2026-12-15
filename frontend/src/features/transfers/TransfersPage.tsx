@@ -15,6 +15,7 @@ import { rate } from "./transferLimit";
 import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
 import { LiveConnections } from "./LiveConnections";
 import { FileProgress } from "./FileProgress";
+import { speedSummary } from "./speedSamples";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
 import type { PackProgress, Transfer, TransferList, TransferState } from "./types";
@@ -394,9 +395,8 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
   }, [client, canManagePartials, !!data]);
   const active = data?.items.filter(item => !isFinished(item)) ?? [];
   const history = data?.items.filter(isFinished).sort((a, b) => b.updatedAtMs - a.updatedAtMs || byCreation(a, b)) ?? [];
-  const speed = active.reduce((sum, row) => sum + timing(row).speed, 0);
-  const downloading = active.filter(item => item.state === "downloading").length;
-  const waitingForData = downloading > 0 && active.every(item => item.state !== "downloading" || timing(item).meter === "stalled");
+  const { speed, downloading, waitingForData, breakdown } = useMemo(
+    () => speedSummary(data?.items ?? [], timing), [data?.items]);
   const queued = active.filter(waiting).length;
   const retrying = active.filter(item => item.state === "retrying").length;
   const paused = active.filter(item => item.state === "paused").length;
@@ -430,7 +430,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         </div>
         {state.loadedAtMs !== null && <SpeedTrend key={data.canConfigure ? "admin" : "visible"}
           at={state.loadedAtMs} speed={speed > 0 || waitingForData ? speed : null} format={size}
-          running={downloading > 0} files={downloading}
+          running={downloading > 0} files={downloading} breakdown={breakdown}
           limitReason={data.canConfigure === true ? data.limitReason : undefined}
           capKiBps={shownLimit != null && Number.isSafeInteger(shownLimit) &&
             shownLimit >= 0 && shownLimit <= 1048576 ? shownLimit : undefined} />}

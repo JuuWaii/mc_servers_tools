@@ -7,8 +7,9 @@ const span = 30_000;
 // Reuse the page's normal snapshots. Keep a bounded series in this view only.
 // A new download after idle, a missing observation or a clock jump starts a
 // new timeline. A paused/finished transfer leaves the last graph available.
-export function SpeedTrend({ at, speed, format, running = true, files, capKiBps, limitReason }: {
+export function SpeedTrend({ at, speed, format, running = true, files, capKiBps, limitReason, breakdown }: {
   at: number; speed: number | null; format: (bytes: number) => string;
+  breakdown?: SpeedSample["breakdown"];
   running?: boolean; files?: number; capKiBps?: number; limitReason?: SpeedSample["limitReason"];
 }) {
   const [samples, setSamples] = useState<SpeedSample[]>([]);
@@ -27,13 +28,13 @@ export function SpeedTrend({ at, speed, format, running = true, files, capKiBps,
       const changing = !restart && changedLimit(last, capKiBps) && delay >= 0 && delay <= 5000;
       if (speed == null) return changing ? history : [];
       if (!Number.isFinite(speed) || speed < 0) return [];
-      const sample = { at, speed, files, capKiBps, limitReason };
+      const sample = { at, speed, files, capKiBps, limitReason, breakdown };
       if (restart || !last || delay < 0 || (!changing && delay > 2800)) return [sample];
       const visible = history.filter(point => point.at >= at - span && point.at < at);
       if (!changing && delay > 0 && delay < 400) visible.pop();
       return [...visible.slice(-75), sample];
     });
-  }, [at, speed, running, files, capKiBps, limitReason]);
+  }, [at, speed, running, files, capKiBps, limitReason, breakdown]);
 
   const view = review && <SpeedReview samples={review} format={format} onClose={() => setReview(undefined)}
     onRefresh={running && samples.length && samples !== review ? () => setReview(samples) : undefined} />;
