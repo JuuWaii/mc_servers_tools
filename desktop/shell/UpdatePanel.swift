@@ -20,6 +20,8 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     @Published private(set) var stage = Stage.loading
     @Published private(set) var check = Check.idle
     @Published private(set) var browserUnavailable = false
+    // The user opts in for this window. A saved checkpoint stores file identity only.
+    @Published var tryParallel = false
     private var window: NSWindow?
     private var task: Task<Void, Never>?
     private var selection: NSOpenPanel?
@@ -36,7 +38,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let frame = NSRect(x: 0, y: 0, width: 540, height: 378)
+        let frame = NSRect(x: 0, y: 0, width: 540, height: 416)
         let panel = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable],
                              backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -57,6 +59,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
 
     func windowWillClose(_ notification: Notification) {
         transfer.pause()
+        tryParallel = false
         task?.cancel()
         task = nil
         let previous = selection
@@ -108,7 +111,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
                   self.stage == .available(release), self.task == nil else { return }
             self.check = .idle
             self.browserUnavailable = false
-            self.transfer.start(release, in: url)
+            self.transfer.start(release, in: url, parallel: self.tryParallel)
         }
     }
 
@@ -117,7 +120,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
               task == nil, let installed, installed <= item.version else { return }
         check = .idle
         browserUnavailable = false
-        transfer.retry(item)
+        transfer.retry(item, parallel: tryParallel)
     }
 
     func returnToDownload() {
@@ -237,6 +240,9 @@ private struct UpdateView: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
             }
+            if let item = release, canDownload, InstallerTransfer.allowsParallel(item) {
+                downloadMethod
+            }
             status
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
@@ -244,7 +250,7 @@ private struct UpdateView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(22)
-        .frame(width: 540, height: 378, alignment: .topLeading)
+        .frame(width: 540, height: 416, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         .alert("清除这次下载的断点？", isPresented: $confirmRemoval) {
             Button("取消", role: .cancel) {}
@@ -264,6 +270,40 @@ private struct UpdateView: View {
     private var phase: InstallerTransfer.Phase {
         guard let release, transfer.matches(release) else { return .idle }
         return transfer.phase
+    }
+
+    private func methodDetail(_ method: InstallerDownload.Method) -> String {
+        if method == .segmented { return "按顺序保存，进度只统计已写入的数据。" }
+        if transfer.reading.reconnectCount > 0 { return "已重新连接，完成后会核对整个文件。" }
+        return model.tryParallel ? "此次未启用分段，暂停后可更改选项。" : "暂停后可以切换下载方式。"
+    }
+
+    @ViewBuilder private var downloadMethod: some View {
+        if phase == .running || phase == .pausing {
+            if let method = transfer.method {
+                HStack(spacing: 10) {
+                    Label(method == .segmented ? "双路分段下载" : "单路下载",
+                          systemImage: method == .segmented ? "rectangle.split.2x1" : "arrow.down")
+                    Text(methodDetail(method)).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                // Keep the progress bar in place during the redirect and reconnect delay.
+                Color.clear.frame(height: 16).accessibilityHidden(true)
+            }
+        } else {
+            HStack(spacing: 10) {
+                Toggle("尝试双路下载", isOn: $model.tryParallel)
+                    .toggleStyle(.checkbox)
+                    .disabled(transfer.phase.active || model.check == .reading)
+                    .accessibilityHint("只在本次窗口生效。暂停后可更改，断点仍然保留。")
+                Text(model.tryParallel
+                     ? "开始时剩余不足 8 MiB 或来源不支持分段，将使用单路。"
+                     : "下载慢时可以试试，暂停后也能切换。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .help("最多同时下载两段。暂停后可能需要重下未按顺序写入的部分。")
+        }
     }
 
     @ViewBuilder private var controls: some View {

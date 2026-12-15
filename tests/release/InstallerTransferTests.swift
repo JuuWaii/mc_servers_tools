@@ -1,10 +1,10 @@
 import Foundation
 
 private let here = URL(fileURLWithPath: "/private/tmp/updates", isDirectory: true)
-private func release(digest: String = "a", withSize: Bool = true) -> MacRelease {
+private func release(digest: String = "a", withSize: Bool = true, bytes: Int64 = 8_000_000) -> MacRelease {
     let version = AppReleaseVersion("1.2.3")!
     let file = "BlockIsle-1.2.3-macos-\(MacChip.native.rawValue).dmg"
-    return MacRelease(version: version, fileName: file, size: withSize ? 8_000_000 : nil,
+    return MacRelease(version: version, fileName: file, size: withSize ? bytes : nil,
                       sha256: String(repeating: digest, count: 64),
                       detailsURL: URL(string: MacRelease.project + "/releases/tag/v1.2.3")!,
                       downloadURL: URL(string: MacRelease.project + "/releases/download/v1.2.3/" + file)!)
@@ -34,6 +34,11 @@ private actor Writer {
     }
 
     func lateCallback() { progress?(7_999_999, 8_000_000) }
+}
+
+private actor TransferModes {
+    private(set) var values: [Bool] = []
+    func append(_ parallel: Bool) { values.append(parallel) }
 }
 
 @main
@@ -92,7 +97,11 @@ struct TransferTests {
 
         let item = release()
         let writer = Writer()
-        let transfer = InstallerTransfer(receive: { item, url, report, _ in try await writer.write(item, url, report) },
+        let transfer = InstallerTransfer(receive: { item, url, request, report, _ in
+            precondition(!request.parallel)
+            request.reportMethod(.single)
+            try await writer.write(item, url, report)
+        },
                                          discard: { _, _ in fatalError("discard while active or after save") })
         transfer.start(item, in: URL(string: "https://example.org")!)
         precondition(transfer.phase == .idle)
@@ -121,7 +130,37 @@ struct TransferTests {
         let n = await writer.count()
         precondition(n == 2)
 
-        let failed = InstallerTransfer(receive: { _, _, _, _ in throw InstallerDownload.Failure.space },
+        // Preference applies at Start/Retry, never to the identity of the
+        // saved data. The signed checksum fallback may omit the file size.
+        let small = release(bytes: 8 * 1024 * 1024 - 1)
+        let large = release(bytes: 8 * 1024 * 1024)
+        precondition(!InstallerTransfer.allowsParallel(small))
+        precondition(InstallerTransfer.allowsParallel(large))
+        precondition(!InstallerTransfer.allowsParallel(release(withSize: false)))
+        let modes = TransferModes()
+        let configurable = InstallerTransfer(receive: { _, _, request, _, _ in
+            await modes.append(request.parallel)
+            request.reportMethod(request.parallel ? .segmented : .single)
+            throw InstallerDownload.Failure.network
+        })
+        configurable.start(large, in: here)
+        try await wait { configurable.phase == .failed(.network) }
+        precondition(configurable.method == .single)
+        configurable.retry(large, parallel: true)
+        precondition(configurable.method == nil)
+        try await wait { configurable.phase == .failed(.network) }
+        precondition(configurable.method == .segmented)
+        configurable.retry(large, parallel: false)
+        try await wait { configurable.phase == .failed(.network) }
+        precondition(configurable.method == .single)
+        configurable.retry(release(withSize: false), parallel: true)
+        try await wait { configurable.phase == .failed(.network) }
+        configurable.start(small, in: here, parallel: true)
+        try await wait { configurable.phase == .failed(.network) }
+        let attempted = await modes.values
+        precondition(attempted == [false, true, false, false, false])
+
+        let failed = InstallerTransfer(receive: { _, _, _, _, _ in throw InstallerDownload.Failure.space },
                                        discard: { current, file in
             precondition(current == item && file == here.appendingPathComponent(item.fileName))
         })
@@ -136,7 +175,8 @@ struct TransferTests {
 
         // Closing the window or quitting while waiting must interrupt the
         // delay without throwing away the last confirmed on-disk position.
-        let interrupted = InstallerTransfer(receive: { _, _, progress, reconnect in
+        let interrupted = InstallerTransfer(receive: { _, _, request, progress, reconnect in
+            request.reportMethod(.single)
             progress(1_000_000, 8_000_000)
             reconnect(1, 1_300_000, 1)
             try await Task.sleep(nanoseconds: 30_000_000_000)
@@ -144,6 +184,7 @@ struct TransferTests {
         interrupted.start(item, in: here)
         try await wait { interrupted.reading.reconnect != nil }
         precondition(interrupted.phase.active && interrupted.reading.bytes == 1_300_000)
+        precondition(interrupted.method == nil)
         interrupted.retry(item)
         interrupted.discardPartial(item)
         let drain = interrupted.prepareToQuit()
@@ -157,19 +198,22 @@ struct TransferTests {
         interrupted.pause()
         try await wait { interrupted.phase == .paused }
 
-        let rapid = InstallerTransfer(receive: { _, _, progress, reconnect in
+        let rapid = InstallerTransfer(receive: { _, _, request, progress, reconnect in
+            request.reportMethod(.segmented)
             progress(50_000, 8_000_000)
             reconnect(1, 60_000, 1)
             progress(60_000, 8_000_000)
             reconnect(2, 100_000, 3)
+            request.reportMethod(.single)
             progress(100_000, 8_000_000)
             progress(8_000_000, 8_000_000)
         })
-        rapid.start(item, in: here)
+        rapid.start(large, in: here, parallel: true)
         try await wait { rapid.phase == .saved }
+        precondition(rapid.method == .single)
         precondition(rapid.reading.complete && rapid.reading.reconnectCount == 2 && rapid.reading.reconnect == nil)
 
-        let exhausted = InstallerTransfer(receive: { _, _, progress, reconnect in
+        let exhausted = InstallerTransfer(receive: { _, _, _, progress, reconnect in
             progress(1_000_000, 8_000_000)
             reconnect(1, 1_000_000, 1)
             reconnect(2, 1_000_000, 3)
@@ -181,7 +225,7 @@ struct TransferTests {
         precondition(exhausted.reading.bytes == 1_000_000 && exhausted.prepareToQuit() == nil)
         print("Installer reconnect countdown, ordered checkpoints, pause and exhaustion passed")
 
-        let published = InstallerTransfer(receive: { _, _, _, _ in
+        let published = InstallerTransfer(receive: { _, _, _, _, _ in
             // Simulate cancellation after the exclusive rename has committed.
             while !Task.isCancelled { await Task.yield() }
         })

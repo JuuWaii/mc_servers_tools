@@ -5,6 +5,11 @@ import CryptoKit
 import Darwin
 
 enum InstallerDownload {
+    enum Method: Equatable, Sendable { case single, segmented }
+    typealias ReportMethod = @Sendable (Method) -> Void
+    fileprivate static let segmentBytes: Int64 = 4 * 1024 * 1024
+    static let minimumParallelSize = segmentBytes * 2
+
     typealias Progress = @Sendable (Int64, Int64) -> Void
     typealias Reconnect = @Sendable (_ attempt: Int, _ savedBytes: Int64, _ delaySeconds: Int) -> Void
 
@@ -38,10 +43,11 @@ enum InstallerDownload {
         }
     }
 
-    static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false, progress: @escaping Progress,
+    static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false,
+                        reportMethod: @escaping ReportMethod = { _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel,
-                          progress: progress, reconnect: reconnect)
+                          reportMethod: reportMethod, progress: progress, reconnect: reconnect)
     }
 
     static func discard(_ release: MacRelease, at destination: URL) async throws {
@@ -55,7 +61,8 @@ enum InstallerDownload {
 
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
-                        parallel: Bool = false, progress: @escaping Progress,
+                        parallel: Bool = false,
+                        reportMethod: @escaping ReportMethod = { _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try Task.checkCancellation()
         let folder = try InstallerFolder(release, destination)
@@ -76,7 +83,7 @@ enum InstallerDownload {
                     try Task.checkCancellation()
                     try part.validateRequest()
                     let transfer = InstallerRequest(part: part, url: url, fresh: fresh,
-                                                    parallel: allowParallel, progress: progress)
+                                                    parallel: allowParallel, reportMethod: reportMethod, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
                     case .restart: fresh = true; allowParallel = false; continue
@@ -523,12 +530,12 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         }
     }
 
-    private static let segment: Int64 = 4 * 1024 * 1024
     private let part: InstallerPartial
     private let url: URL
     private let origin: String
     private var validator: String?
     private var splitTotal: Int64?
+    private let reportMethod: InstallerDownload.ReportMethod
     private let progress: InstallerDownload.Progress
     private let lock = NSLock()
     private var cancelled = false
@@ -539,7 +546,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var bodyStart: Int64?
 
     init(part: InstallerPartial, url: URL, fresh: Bool, parallel: Bool,
-         progress: @escaping InstallerDownload.Progress) {
+         reportMethod: @escaping InstallerDownload.ReportMethod, progress: @escaping InstallerDownload.Progress) {
         self.part = part
         self.url = url
         // Release asset signatures expire. Only the fixed object identity
@@ -547,12 +554,13 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         let origin = fingerprint(String(url.absoluteString.prefix(while: { $0 != "?" })))
         self.origin = origin
         self.validator = fresh ? nil : part.validator(for: origin)
+        self.reportMethod = reportMethod
         self.progress = progress
         // Resolve the signed asset through the normal release GET. Never
         // probe an unknown size or try to splice a prefix of another object.
         let release = part.folder.release
         if parallel, !fresh, url != release.downloadURL, let size = release.size,
-           size - part.count >= 2 * Self.segment, part.empty || validator != nil {
+           size - part.count >= InstallerDownload.minimumParallelSize, part.empty || validator != nil {
             splitTotal = size
         }
     }
@@ -590,7 +598,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         request.httpShouldHandleCookies = false
         request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let range = splitTotal.map { offset..<min($0, offset + Self.segment) }
+        let range = splitTotal.map { offset..<min($0, offset + InstallerDownload.segmentBytes) }
         if let range {
             request.setValue("bytes=\(offset)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         } else if validator != nil {
@@ -701,6 +709,9 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             try part.begin(total: length, origin: origin, tag: tag, fresh: true)
         }
         bodyStart = part.count
+        // Announce what the source actually accepted, including a full
+        // response to a Range request or a single-lane recovery.
+        reportMethod(lane.range == nil ? .single : .segmented)
         progress(part.count, part.total)
         return nil
     }

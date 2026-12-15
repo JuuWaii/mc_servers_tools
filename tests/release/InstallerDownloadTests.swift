@@ -92,6 +92,9 @@ private func redirect(_ url: String = asset, status: Int = 302) -> (MockGitHub) 
 private final class Progress: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [Int64] = []
+    private var changes: [InstallerDownload.Method] = []
+    var methods: [InstallerDownload.Method] { lock.withLock { changes } }
+    func method(_ value: InstallerDownload.Method) { lock.withLock { changes.append(value) } }
     private let expected: Int
     init(_ expected: Int = bytes.count) { self.expected = expected }
     var values: [Int64] { lock.lock(); defer { lock.unlock() }; return events }
@@ -112,7 +115,7 @@ private func download(_ file: URL, release: MacRelease = source, log: Progress =
     config.protocolClasses = [MockGitHub.self]
     config.httpAdditionalHeaders = ["Authorization": "must-not-be-used", "Cookie": "a=b"]
     try await InstallerDownload.receive(release, to: file, configuration: config, parallel: parallel,
-                                        progress: { log.add($0, $1) }, reconnect: reconnect)
+                                        reportMethod: { log.method($0) }, progress: { log.add($0, $1) }, reconnect: reconnect)
 }
 
 private func expect(_ error: Failure, _ fn: @Sendable () async throws -> Void,
@@ -476,6 +479,7 @@ private func parallelTests() async throws {
         if !fast { second.finish((segment + cut)..<(2 * segment)) }
         try await run.value
         let events = log.values
+        precondition(log.methods == [.segmented])
         precondition(events.first == 0 && events.last == Int64(image.count) && events == events.sorted())
         try await verified(file, release: large)
     }
@@ -497,7 +501,9 @@ private func parallelTests() async throws {
             $0.fullImage()
         }
         MockGitHub.script(steps)
-        try await download(file, release: build, log: Progress(image.count), parallel: mode != "default")
+        let log = Progress(image.count)
+        try await download(file, release: build, log: log, parallel: mode != "default")
+        precondition(log.methods == [.single])
         try await verified(file, release: large)
     }
     let small = try target()
@@ -648,6 +654,7 @@ private func parallelRecoveryTests() async throws {
     precondition(history.values.last == Int64(start2))
     stalled.fail(.timedOut)
     try await recovering.value
+    precondition(history.methods == [.segmented, .single])
     precondition(retry.values == [Int64(start2)] && history.values == history.values.sorted())
     try await verified(slow, release: large)
 }

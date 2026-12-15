@@ -71,9 +71,15 @@ struct InstallerReading {
 
 @MainActor
 final class InstallerTransfer: ObservableObject {
-    typealias Receive = @Sendable (MacRelease, URL, @escaping InstallerDownload.Progress,
+    struct Request: Sendable {
+        let parallel: Bool
+        let reportMethod: InstallerDownload.ReportMethod
+    }
+
+    typealias Receive = @Sendable (MacRelease, URL, Request, @escaping InstallerDownload.Progress,
                                    @escaping InstallerDownload.Reconnect) async throws -> Void
     private enum Update: Sendable {
+        case method(InstallerDownload.Method)
         case progress(Int64, Int64, TimeInterval)
         case interrupted(Int, Int64, Int, TimeInterval)
     }
@@ -92,6 +98,7 @@ final class InstallerTransfer: ObservableObject {
 
     @Published private(set) var phase = Phase.idle
     @Published private(set) var reading = InstallerReading()
+    @Published private(set) var method: InstallerDownload.Method?
     private(set) var release: MacRelease?
     private(set) var target: URL?
     private var task: Task<Void, Never>?
@@ -99,7 +106,10 @@ final class InstallerTransfer: ObservableObject {
     private let receive: Receive
     private let discard: Discard
 
-    init(receive: @escaping Receive = { try await InstallerDownload.receive($0, to: $1, progress: $2, reconnect: $3) },
+    init(receive: @escaping Receive = { release, file, request, progress, reconnect in
+        try await InstallerDownload.receive(release, to: file, parallel: request.parallel,
+                                            reportMethod: request.reportMethod, progress: progress, reconnect: reconnect)
+    },
          discard: @escaping Discard = { try await InstallerDownload.discard($0, at: $1) }) {
         self.receive = receive
         self.discard = discard
@@ -113,13 +123,19 @@ final class InstallerTransfer: ObservableObject {
             && release.fileName == item.fileName && release.version == item.version
     }
 
-    func start(_ item: MacRelease, in folder: URL) {
+    static func allowsParallel(_ item: MacRelease) -> Bool {
+        (item.size ?? 0) >= InstallerDownload.minimumParallelSize
+    }
+
+    func start(_ item: MacRelease, in folder: URL, parallel: Bool = false) {
         guard !phase.active, folder.isFileURL else { return }
+        let tryParallel = parallel && Self.allowsParallel(item)
         let file = folder.appendingPathComponent(item.fileName, isDirectory: false)
         let id = UUID()
         release = item
         target = file
         reading = InstallerReading()
+        method = nil
         phase = .running
         session = id
         task = Task { [weak self, receive] in
@@ -131,16 +147,20 @@ final class InstallerTransfer: ObservableObject {
                 for await event in events {
                     guard let self, self.session == id else { return }
                     switch event {
+                    case let .method(selected):
+                        self.method = selected
                     case let .progress(bytes, total, now):
                         self.reading.record(bytes, of: total, at: now)
                     case let .interrupted(attempt, saved, delay, now):
+                        self.method = nil
                         self.reading.interrupted(attempt: attempt, saved: saved, delay: delay, at: now)
                     }
                 }
             }
             let result: Phase
             do {
-                try await receive(item, file, { bytes, total in
+                let request = Request(parallel: tryParallel) { method in sink.yield(.method(method)) }
+                try await receive(item, file, request, { bytes, total in
                     sink.yield(.progress(bytes, total, ProcessInfo.processInfo.systemUptime))
                 }, { attempt, saved, delay in
                     sink.yield(.interrupted(attempt, saved, delay, ProcessInfo.processInfo.systemUptime))
@@ -159,9 +179,9 @@ final class InstallerTransfer: ObservableObject {
         }
     }
 
-    func retry(_ item: MacRelease) {
+    func retry(_ item: MacRelease, parallel: Bool = false) {
         guard matches(item), let target, phase != .saved else { return }
-        start(item, in: target.deletingLastPathComponent())
+        start(item, in: target.deletingLastPathComponent(), parallel: parallel)
     }
 
     func pause() {
@@ -202,6 +222,7 @@ final class InstallerTransfer: ObservableObject {
         if next == .idle {
             target = nil
             release = nil
+            method = nil
             reading = InstallerReading()
         }
         phase = next
