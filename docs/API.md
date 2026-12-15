@@ -636,6 +636,9 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
 | GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
+| GET | `/api/v1/transfers/history` | 本机静态全局管理员。无正文，按需读取下载记录。 |
+| PUT | `/api/v1/transfers/history` | 同上。只接受 `{"enabled":true}` 或 `{"enabled":false}`。停用会同时清空保存的记录。 |
+| POST | `/api/v1/transfers/history/clear` | 同上。提交 `{}`，清空记录，保留开关状态。 |
 | GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs, availableBytes?}`，仅列出未被任务占用的保留断点。 |
 | POST | `/api/v1/transfers/partials/{id}/plan` | 同上。提交 `{}`，联网核对原发行包，成功返回 `200 {plan}`。 |
 | POST | `/api/v1/transfers/partials/{id}/resume` | 同上。仅提交 `{confirm:true,fingerprint}`，再次核对并创建全局库任务，返回 `202 {operation}`。 |
@@ -647,6 +650,14 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
 | POST | `/api/v1/transfers/{id}/prioritize` | 不限实例的 read + operate + admin。无正文和查询参数。将等待中的下载移到当前会话可调度的首位，成功返回 200 和 `{"ok":true}`。 |
+
+**保存下载记录。** 仅支持此功能且直接在本机通过静态令牌验证的全局管理员能在 `GET /api/v1/transfers` 中收到 `canManageHistory: true`。要求 read、operate、admin 且未限定实例。旧版本、配对会话和代理转发均不提供此能力。历史接口不接受 URL 参数，不在队列轮询中加载保存的记录。
+
+三个接口均返回 `200 {enabled,items}`。默认关闭，不回填旧任务。只保留开启后结束的最近 50 条受管下载，按首次结束顺序倒排。读取时重新检查当前实例和市场任务归属。删除实例、权限变化或记录损坏后可见条数可能减少。记录存储故障不改变下载结果，接口不可用时返回 `503 TRANSFER_HISTORY_UNAVAILABLE`。写请求的响应丢失时，先读当前状态。
+
+每条记录含 `id`、`kind`、`state`（`succeeded`、`failed` 或 `cancelled`）、`createdAtMs`、`updatedAtMs`、`instanceId`、`instanceName`。全局任务的实例字段为 `null`。可选的 `receivedBytes`、`elapsedMs`、`resumedBytes` 表示本次实际接收、含排队和暂停的耗时、最近一次续传时已保存的字节数。字段缺失代表没有对应统计。
+
+已核对的资源库记录可携带 `label` 和 `selection`。核心为 `{source,gameVersion,build}`，仅支持 `mojang`、`paper`、`folia` 的受支持构建。Java 为 `{major,architecture,version}`。从历史发起下载时，先调用当前资源库的 `/plan` 接口，Java 仅带主版本和架构。向用户展示新计划，确认后凭当前的 `expectedKey` 或 `expectedSha256` 提交新任务。不能用任务编号或旧版标签代替确认，不能自动重发请求。
 
 有全局 read、operate 和 admin 权限且未限定实例的会话，可在列表中读取以下额外字段。
 
