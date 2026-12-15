@@ -7,6 +7,7 @@ import Darwin
 enum InstallerDownload {
     enum Method: Equatable, Sendable { case single, segmented }
     typealias ReportMethod = @Sendable (Method) -> Void
+    typealias Traffic = @Sendable (_ received: Int64, _ buffered: Int64) -> Void
     fileprivate static let segmentBytes: Int64 = 4 * 1024 * 1024
     static let minimumParallelSize = segmentBytes * 2
 
@@ -44,10 +45,11 @@ enum InstallerDownload {
     }
 
     static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false,
-                        reportMethod: @escaping ReportMethod = { _ in }, progress: @escaping Progress,
+                        reportMethod: @escaping ReportMethod = { _ in },
+                        reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel,
-                          reportMethod: reportMethod, progress: progress, reconnect: reconnect)
+                          reportMethod: reportMethod, reportTraffic: reportTraffic, progress: progress, reconnect: reconnect)
     }
 
     static func discard(_ release: MacRelease, at destination: URL) async throws {
@@ -62,8 +64,10 @@ enum InstallerDownload {
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
                         parallel: Bool = false,
-                        reportMethod: @escaping ReportMethod = { _ in }, progress: @escaping Progress,
+                        reportMethod: @escaping ReportMethod = { _ in },
+                        reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
+        let traffic = InstallerTraffic(reportTraffic)
         try Task.checkCancellation()
         let folder = try InstallerFolder(release, destination)
         try folder.requireVacant()
@@ -82,7 +86,7 @@ enum InstallerDownload {
                 while true {
                     try Task.checkCancellation()
                     try part.validateRequest()
-                    let transfer = InstallerRequest(part: part, url: url, fresh: fresh,
+                    let transfer = InstallerRequest(part: part, url: url, fresh: fresh, traffic: traffic,
                                                     parallel: allowParallel, reportMethod: reportMethod, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
@@ -519,6 +523,27 @@ private final class InstallerPartial {
     }
 }
 
+// One counter per explicit receive, shared across redirects and retries. Only
+// the current request's serial delegate queue updates it, before resuming the
+// caller. A disk prefix is not traffic, but receiving it again is.
+private final class InstallerTraffic {
+    private let report: InstallerDownload.Traffic
+    var received: Int64 = 0
+    private var last: (Int64, Int64) = (0, 0)
+
+    init(_ report: @escaping InstallerDownload.Traffic) {
+        self.report = report
+        report(0, 0)
+    }
+
+    func emit(buffered: Int) {
+        let sample = (received, Int64(buffered))
+        guard sample != last else { return }
+        last = sample
+        report(sample.0, sample.1)
+    }
+}
+
 // One serial URLSession delegate queue per origin. Only the first lane may
 // write. A completed second lane keeps its slot until the gap closes, bounding
 // the out-of-order buffer to one segment even if the first request stalls.
@@ -544,6 +569,9 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private let origin: String
     private var validator: String?
     private var splitTotal: Int64?
+    private let traffic: InstallerTraffic
+    private var nextSample = DispatchTime.now()
+    private var samplePending = false
     private let reportMethod: InstallerDownload.ReportMethod
     private let progress: InstallerDownload.Progress
     private let lock = NSLock()
@@ -554,10 +582,11 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var lastProgress: TimeInterval = 0
     private var bodyStart: Int64?
 
-    init(part: InstallerPartial, url: URL, fresh: Bool, parallel: Bool,
+    init(part: InstallerPartial, url: URL, fresh: Bool, traffic: InstallerTraffic, parallel: Bool,
          reportMethod: @escaping InstallerDownload.ReportMethod, progress: @escaping InstallerDownload.Progress) {
         self.part = part
         self.url = url
+        self.traffic = traffic
         // Release asset signatures expire. Only the fixed object identity
         // and a strong entity tag can authorize a range on the new request.
         let origin = fingerprint(String(url.absoluteString.prefix(while: { $0 != "?" })))
@@ -753,8 +782,35 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         }
     }
 
-    private func append(_ data: Data) throws {
-        try part.append(data)
+    private func emitTraffic() {
+        // Only the look-ahead lane can hold out-of-order data.
+        traffic.emit(buffered: lanes.last?.buffered.count ?? 0)
+        nextSample = .now() + .milliseconds(100)
+    }
+
+    private func received(_ bytes: Int, on session: URLSession, flush: Bool) {
+        guard bytes > 0 else { return }
+        traffic.received += Int64(bytes)
+        if flush || DispatchTime.now() >= nextSample {
+            emitTraffic()
+            return
+        }
+        // Deliver the trailing sample even if both lanes subsequently stall.
+        // This weak wake-up cannot retain the session or files. Once the
+        // request drains, the delegate queue ignores any late wake-up.
+        guard !samplePending else { return }
+        samplePending = true
+        let queue = session.delegateQueue
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: nextSample) { [weak self, weak queue] in
+            queue?.addOperation { [weak self] in
+                guard let self, self.continuation != nil, self.outcome == nil, !self.stopped else { return }
+                self.samplePending = false
+                self.emitTraffic()
+            }
+        }
+    }
+
+    private func reportProgress() {
         let now = ProcessInfo.processInfo.systemUptime
         if !stopped && (part.complete || now - lastProgress >= 0.1) {
             lastProgress = now
@@ -773,12 +829,17 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
                 guard data.count <= range.upperBound - offset else { throw Failure.invalid }
                 lane.received += Int64(data.count)
                 if lane !== lanes.first {
+                    let firstChunk = lane.buffered.isEmpty
                     lane.buffered.append(data)
+                    received(data.count, on: session, flush: firstChunk || lane.received == range.count)
                     return
                 }
                 guard offset == part.count else { throw Failure.invalid }
             }
-            try append(data)
+            guard data.count <= part.total - part.count else { throw Failure.invalid }
+            received(data.count, on: session, flush: data.count == part.total - part.count)
+            try part.append(data)
+            reportProgress()
         } catch {
             outcome = .failure(error as? Failure ?? .destination)
             cancelPending()
@@ -822,8 +883,10 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             if !first.buffered.isEmpty {
                 guard first.range?.lowerBound == part.count else { throw Failure.invalid }
                 try part.validateRequest()
-                try append(first.buffered)
+                try part.append(first.buffered)
                 first.buffered = Data()
+                emitTraffic()
+                reportProgress()
             }
             guard first.done else { break }
             lanes.removeFirst()
@@ -849,6 +912,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             outcome = .failure(failure)
         }
         lanes.removeAll()
+        emitTraffic()
         if stopped { reply.resume(throwing: CancellationError()) }
         else if let outcome { reply.resume(with: outcome) }
         else { reply.resume(throwing: Failure.network) }

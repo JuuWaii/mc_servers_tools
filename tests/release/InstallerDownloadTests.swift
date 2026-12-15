@@ -93,6 +93,40 @@ private final class Progress: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [Int64] = []
     private var changes: [InstallerDownload.Method] = []
+    private var samples: [(received: Int64, buffered: Int64)] = []
+    private var ended = false
+    var sampleCount: Int { lock.withLock { samples.count } }
+    func traffic(_ received: Int64, _ buffered: Int64) {
+        lock.withLock {
+            precondition(!ended && buffered >= 0 && buffered <= segment && buffered <= received)
+            if let previous = samples.last {
+                precondition(received >= previous.received)
+            } else {
+                precondition(received == 0 && buffered == 0)
+            }
+            samples.append((received, buffered))
+        }
+    }
+    func finishTraffic() {
+        lock.withLock {
+            precondition(!ended && samples.last?.buffered == 0)
+            ended = true
+        }
+    }
+    func checkTraffic(_ bytes: Int, buffered: Int = 0) {
+        lock.withLock {
+            precondition(samples.last?.received == Int64(bytes) && samples.last?.buffered == Int64(buffered))
+        }
+    }
+    func waitForTraffic(_ bytes: Int, buffered: Int) async throws {
+        for _ in 0..<400 {
+            if lock.withLock({ samples.last?.received == Int64(bytes) && samples.last?.buffered == Int64(buffered) }) {
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        fatalError("missing traffic update for \(bytes) received, \(buffered) buffered")
+    }
     var methods: [InstallerDownload.Method] { lock.withLock { changes } }
     func method(_ value: InstallerDownload.Method) { lock.withLock { changes.append(value) } }
     private let expected: Int
@@ -114,8 +148,10 @@ private func download(_ file: URL, release: MacRelease = source, log: Progress =
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [MockGitHub.self]
     config.httpAdditionalHeaders = ["Authorization": "must-not-be-used", "Cookie": "a=b"]
+    defer { log.finishTraffic() }
     try await InstallerDownload.receive(release, to: file, configuration: config, parallel: parallel,
-                                        reportMethod: { log.method($0) }, progress: { log.add($0, $1) }, reconnect: reconnect)
+                                        reportMethod: { log.method($0) }, reportTraffic: { log.traffic($0, $1) },
+                                        progress: { log.add($0, $1) }, reconnect: reconnect)
 }
 
 private func expect(_ error: Failure, _ fn: @Sendable () async throws -> Void,
@@ -241,7 +277,11 @@ private func reconnectTests() async throws {
             $0.body(bytes.dropFirst(second), status: 206, offset: second)
         },
     ])
-    try await download(file, log: log) { retries.record(file, $0, $1, $2) }
+    try await download(file, log: log) {
+        log.checkTraffic(Int($1))
+        retries.record(file, $0, $1, $2)
+    }
+    log.checkTraffic(bytes.count)
     precondition(retries.values == [Int64(cut), Int64(second)])
     precondition(log.values.first == 0 && log.values.last == Int64(bytes.count) && log.values == log.values.sorted())
     try await verified(file)
@@ -363,6 +403,7 @@ private func rangeTests() async throws {
         MockGitHub.script(steps)
         let log = Progress()
         try await download(file, log: log)
+        log.checkTraffic(bytes.count)
         precondition(log.values.first == 0 && log.values.last == Int64(bytes.count))
         try await verified(file)
     }
@@ -469,17 +510,21 @@ private func parallelTests() async throws {
         first.slice(0, count: cut, hang: true)
         let second = try await b.request(segment)
         second.slice(segment, count: fast ? segment : cut, hang: !fast)
+        let ahead = fast ? segment : cut
+        try await log.waitForTraffic(cut + ahead, buffered: ahead)
         for _ in 0..<200 where log.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
         try await Task.sleep(nanoseconds: 25_000_000)
         let prefix = try Data(contentsOf: partial(file))
         precondition(!c.started && prefix == image.prefix(cut) && log.values.last == Int64(cut))
         first.finish(cut..<segment)
         let last = try await c.request(2 * segment)
+        log.checkTraffic(segment + ahead)
         last.slice(2 * segment)
         if !fast { second.finish((segment + cut)..<(2 * segment)) }
         try await run.value
         let events = log.values
         precondition(log.methods == [.segmented])
+        log.checkTraffic(image.count)
         precondition(events.first == 0 && events.last == Int64(image.count) && events == events.sorted())
         try await verified(file, release: large)
     }
@@ -504,12 +549,59 @@ private func parallelTests() async throws {
         let log = Progress(image.count)
         try await download(file, release: build, log: log, parallel: mode != "default")
         precondition(log.methods == [.single])
+        log.checkTraffic(image.count)
         try await verified(file, release: large)
     }
     let small = try target()
     MockGitHub.script([redirect(), { $0.expectRange(false); $0.body() }])
     try await download(small, parallel: true)
     try await verified(small)
+}
+
+private func trafficTests() async throws {
+    // Only the second lane delivers bytes at first. A short burst must
+    // remain visible even when no further network or disk event follows it.
+    let file = try target(), log = Progress(image.count), retry = ReconnectLog()
+    let a = PendingAsset(), b = PendingAsset()
+    let ahead = cut + 64 * 4096
+    MockGitHub.script([
+        redirect(), a.hold, b.hold,
+        { retry.checkDelay(1); redirect(asset + "?sig=PRIVATE")($0) },
+        { $0.remaining(cut) },
+    ])
+    let job = Task {
+        try await download(file, release: large, log: log, parallel: true) {
+            // Discarding look-ahead on downgrade resets only the buffer.
+            log.checkTraffic(cut + ahead)
+            retry.record(file, $0, $1, $2, payload: image)
+        }
+    }
+    let first = try await a.request(0)
+    first.slice(0, count: 0, hang: true)
+    let second = try await b.request(segment)
+    second.slice(segment, count: cut, hang: true)
+    try await log.waitForTraffic(cut, buffered: cut)
+    let before = log.sampleCount
+    for offset in stride(from: segment + cut, to: segment + ahead, by: 4096) {
+        second.client!.urlProtocol(second, didLoad: image[offset..<(offset + 4096)])
+    }
+    try await log.waitForTraffic(ahead, buffered: ahead)
+    precondition(log.sampleCount - before < 64 && log.values.first == 0 && log.values.allSatisfy { $0 == 0 })
+    first.client!.urlProtocol(first, didLoad: image.prefix(cut))
+    try await log.waitForTraffic(cut + ahead, buffered: ahead)
+    second.fail(.timedOut)
+    try await job.value
+    precondition(log.methods == [.segmented, .single] && retry.values == [Int64(cut)])
+    precondition(log.values.last == Int64(image.count))
+    log.checkTraffic(image.count + ahead)
+    try await verified(file, release: large)
+
+    // Even a nonempty body on an explicit refusal is not installer traffic.
+    let denied = try target(), blocked = Progress()
+    MockGitHub.script([redirect(), { $0.reply(429, data: bytes.prefix(cut)) }])
+    await expect(.limited) { try await download(denied, log: blocked) }
+    blocked.checkTraffic(0)
+    precondition(blocked.values.isEmpty)
 }
 
 private func parallelPolicyTests() async throws {
@@ -563,6 +655,7 @@ private func parallelRecoveryTests() async throws {
     first.slice(0, count: cut, hang: true)
     let second = try await b.request(segment)
     second.slice(segment, count: cut, hang: true)
+    try await log.waitForTraffic(2 * cut, buffered: cut)
     for _ in 0..<200 where log.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 5_000_000) }
     precondition(log.values.last == Int64(cut))
     await expect(.busy) { try await InstallerDownload.discard(large, at: file) }
@@ -571,6 +664,7 @@ private func parallelRecoveryTests() async throws {
     do { try await run.value; fatalError("parallel pause was ignored") } catch is CancellationError {}
     for _ in 0..<200 where !first.cancelled || !second.cancelled { try await Task.sleep(nanoseconds: 5_000_000) }
     precondition(first.cancelled && second.cancelled)
+    log.checkTraffic(2 * cut)
     try checkSavedImage(file, cut)
 
     // An inexact resume may not borrow a second lane or overwrite the old prefix.
@@ -578,7 +672,9 @@ private func parallelRecoveryTests() async throws {
         $0.checkSegment(cut)
         $0.slice(cut, count: 0, fields: ["ETag": "\"different\""])
     }])
-    await expect(.invalid) { try await download(file, release: large, log: Progress(image.count), parallel: true) }
+    let rejected = Progress(image.count)
+    await expect(.invalid) { try await download(file, release: large, log: rejected, parallel: true) }
+    rejected.checkTraffic(0)
     try checkSavedImage(file, cut)
 
     // One budget across both lanes. First the look-ahead lane drops, then
@@ -601,6 +697,7 @@ private func parallelRecoveryTests() async throws {
     ])
     let reconnecting = Task {
         try await download(file, release: large, log: events, parallel: true) {
+            events.checkTraffic(Int($1) - cut)
             retries.record(file, $0, $1, $2, payload: image)
         }
     }
@@ -609,6 +706,7 @@ private func parallelRecoveryTests() async throws {
     precondition(events.values.last == Int64(start2))
     lookahead.fail(.networkConnectionLost)
     await expect(.network) { try await reconnecting.value }
+    events.checkTraffic(start3 - cut)
     precondition(retries.values == [Int64(start2), Int64(start3)] && MockGitHub.idle)
     try checkSavedImage(file, start3)
 
@@ -637,6 +735,7 @@ private func parallelRecoveryTests() async throws {
     do { try await pause.value; fatalError("pause ignored") } catch is CancellationError {}
     try checkSavedImage(file, settled)
     precondition(resumed.values.last == Int64(settled), "paused meter must equal the saved receipt")
+    resumed.checkTraffic(settled - start3)
     MockGitHub.script([redirect(), { $0.remaining(settled) }])
     try await download(file, release: large, log: Progress(image.count), parallel: true)
     try await verified(file, release: large)
@@ -667,6 +766,7 @@ private func parallelRecoveryTests() async throws {
     stalled.fail(.timedOut)
     try await recovering.value
     precondition(history.methods == [.segmented, .single])
+    history.checkTraffic(image.count)
     precondition(retry.values == [Int64(start2)] && history.values == history.values.sorted())
     try await verified(slow, release: large)
 }
@@ -967,6 +1067,7 @@ private func recover(_ file: URL, mode: String) async throws {
     }
     try await download(file, log: log)
     precondition(log.values.first == Int64(mode == "newSource" ? 0 : checkpoint))
+    log.checkTraffic(bytes.count - (mode == "newSource" ? 0 : checkpoint))
     precondition(log.values.last == Int64(bytes.count))
     try await verified(file)
 }
@@ -977,7 +1078,9 @@ private struct InstallerTests {
         if let stage = CommandLine.arguments.dropFirst().first {
             let file = URL(fileURLWithPath: fs.currentDirectoryPath).appendingPathComponent(source.fileName)
             switch stage {
-            case "parallel": try await parallelTests()
+            case "parallel":
+                try await parallelTests()
+                try await trafficTests()
             case "parallel-policy": try await parallelPolicyTests()
             case "parallel-recovery": try await parallelRecoveryTests()
             case "reconnect": try await reconnectTests()
@@ -1024,6 +1127,7 @@ private struct InstallerTests {
         let continued = Progress()
         try await download(resumed, log: continued)
         precondition(continued.values.first == Int64(cut) && continued.values.last == Int64(bytes.count))
+        continued.checkTraffic(bytes.count - cut)
         try await verified(resumed)
         print("Verified range resume passed")
         try await pauseTests()
