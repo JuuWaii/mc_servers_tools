@@ -492,7 +492,7 @@ export async function downloadRanges(url, options, task) {
         const last = !pending.length && task.connections === 1 && owners.size === 1
           ? owners.values().next().value : null;
         if (last) last.observing = true;
-        if (recovery.observe(now, bytes, last, handoffs)) {
+        if (recovery.observe(now, bytes, last, handoffs, owners) && last) {
           last.retired = last.restart = true;
           last.stream.destroy();
           return;
@@ -514,6 +514,7 @@ export async function downloadRanges(url, options, task) {
         const openingRate = openingPair && recovery ? recovery.openingRate(now, owner) : 0;
         const helpers = lendTail(parts, owner, slots, now, peerRate, openingRate);
         if (!helpers.length) continue;
+        if (openingRate) recovery.watchOpeningLoan(now, owner.part, helpers[0]);
         handoffs -= helpers.length;
         pending.push(...helpers);
         options.onReassign?.(helpers.length);
