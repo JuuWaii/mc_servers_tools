@@ -691,6 +691,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | POST | `/api/v1/transfers/pack-cache/clear` | 同上。只接受 `{"confirm":true}`，清理后返回设置和剩余用量。不会改动实例文件、原包、下载断点或其他缓存。 |
 | PUT | `/api/v1/transfers/preferences` | 不限实例的 read + operate + admin。正文可传 `{"limitKiBps":2048}`、`{"parallelism":2}` 或同时传两项。还可传 `gameLimitKiBps`、`dailyLimit`。未传的设置保留。写入响应只扩展到请求包含的最新一组字段。 |
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
+| POST | `/api/v1/transfers/{id}/bandwidth-priority` | 本机完整管理员[切换正在下载文件的带宽份额](#临时优先分配带宽)。 |
 | POST | `/api/v1/transfers/{id}/reconnect` | 同单项暂停的权限。提交当前响应的 `revision`，每个任务最多接受一次。[请求和返回值](#手动重连当前下载) |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
 | POST | `/api/v1/transfers/{id}/prioritize` | 不限实例的 read + operate + admin。无正文和查询参数。将等待中的下载移到当前会话可调度的首位，成功返回 200 和 `{"ok":true}`。 |
@@ -774,6 +775,14 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 同一条任务还可带 `parallelProgress` 数组，每项仅含 `index`、`total`、`bytes`、`attempt`。`index` 是本组清单中的原始序号，从 1 开始。四连接导入可优先调度较大的小文件，请勿按数组位置重排编号。条目只描述当前联网传输的文件，不含文件名或 URL。校验、等待、回到单文件或使用旧版后台时，按已有的汇总字段显示进度。不要把数组字节再次加进总进度。
 
 有多个选中文件且正在下载时，可选字段 `packRate` 包含 `speed`、`eta`、`meter`，单位和状态同上。速度汇总所有在途文件的实际网络传输，不计缓存复制。缺少整包总量时其 `eta` 为 `null`。展示总速时每项只选一组速度，优先使用 `packRate` 或 `libraryRate`，旧版仅有文件速度时注明「当前文件」。暂停、重试或限速变化会重新采样。预检后新建的在线包在实例登记前准备包内文件，进入提交区后不再接受取消。
+
+#### 临时优先分配带宽
+
+本机静态令牌的完整管理员从 `GET /api/v1/transfers` 的单个文件读取 `bandwidthPreference`。例如 `{"revision":481,"preferred":false}` 表示可以选择此文件。每个文件单独取号。有效总限速大于零且单文件 Java 或核心正在实际接收、可暂停时才有此字段。紧凑摘要、历史、配对和转发请求均不提供。
+
+向 `POST /api/v1/transfers/{id}/bandwidth-priority` 发送 `{"revision":481,"preferred":true}` 选中目标并替换原选择。撤销时使用当前优先文件的最新 `revision`，将 `preferred` 设为 `false`。正文只接收这两个字段，版本必须为正安全整数，偏好必须为布尔值。拒绝查询参数、压缩或超过 128 字节的正文。
+
+成功返回 `{"ok":true}`。过期、重复或任务变化时返回 409，任务已不可见时返回 404。完成后重新读取整个列表。断开或超时时也先重读，避免重复提交。暂停、重试、文件释放或取消限速都会结束本次选择。分配规则见[下载中心](DOWNLOADS.md#让急用的文件先下完)。
 
 #### 手动重连当前下载
 

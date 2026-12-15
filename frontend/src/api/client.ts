@@ -1022,6 +1022,12 @@ export class ApiClient extends ConsoleClient {
     });
   }
 
+  setBandwidthPriority(id: string, revision: number, preferred: boolean): Promise<{ ok: true }> {
+    return this.request(`/transfers/${encodeURIComponent(id)}/bandwidth-priority`, {
+      method: "POST", body: JSON.stringify({ revision, preferred }), cache: "no-store", mode: "same-origin", redirect: "error",
+    });
+  }
+
   reconnectTransfer(id: string, revision: number): Promise<{ ok: true }> {
     return this.request(`/transfers/${encodeURIComponent(id)}/reconnect`, {
       method: "POST", body: JSON.stringify({ revision }), cache: "no-store", mode: "same-origin", redirect: "error",

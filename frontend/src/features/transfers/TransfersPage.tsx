@@ -13,6 +13,7 @@ import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconRefresh, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
 import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
+import { BandwidthShare } from "./BandwidthShare";
 import { LiveConnections } from "./LiveConnections";
 import { FileProgress } from "./FileProgress";
 import { speedSummary } from "./speedSamples";
@@ -348,6 +349,7 @@ function ActiveJobs({ active, data, api, reload, snapshot, adjust }: {
     if (!jobs.length) return null;
     return <section aria-label={title}>
       <h2>{title} <span>{jobs.length}</span></h2>
+      {jobs === inFlight && <BandwidthShare items={inFlight} api={api} reload={reload} snapshot={snapshot} />}
       {jobs === queue && queue.some(item => position(item)) &&
         <p className="transfer-order">排队序号只计算当前可见、可调度的任务。优先下载会将任务移至队首，不会中断当前下载。</p>}
       {jobs.map(item => {

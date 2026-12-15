@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import { ApiError, NetworkError } from "../../api/errors";
@@ -17,6 +17,7 @@ function response(items: Transfer[], extra: Partial<TransferList> = {}): Transfe
 }
 function client(items: Transfer[]) {
   return {
+    setBandwidthPriority: vi.fn().mockResolvedValue({ ok: true }),
     reconnectTransfer: vi.fn().mockResolvedValue({ ok: true }),
     prioritizeTransfer: vi.fn().mockResolvedValue({ ok: true }),
     setGameTransferLimit: vi.fn().mockResolvedValue({}),
@@ -26,6 +27,139 @@ function client(items: Transfer[]) {
   };
 }
 const show = (mock: ReturnType<typeof client>) => render(<TransfersPage api={mock as unknown as ApiClient} />);
+
+const sharing = { canConfigure: true, canControlQueue: true, limitKiBps: 4096, effectiveLimitKiBps: 2048 };
+const fileA = transfer({ id: "jobA", label: "paper.jar", bandwidthPreference: { revision: 14, preferred: false } });
+const fileB = transfer({ id: "jobB", kind: "runtime.library.install", instanceName: null, instanceId: null,
+  label: "Temurin 21", connections: 1, bandwidthPreference: { revision: 14, preferred: false } });
+const shareGroup = () => screen.getByRole("group", { name: "优先分配带宽" });
+
+it("gives one live file preference without changing global settings or the pending queue", async () => {
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(response([fileA, fileB], sharing));
+  const list = (a = fileA, b = fileB) => api.setBandwidthPriority.mockImplementationOnce(async () => {
+    api.getTransfers.mockResolvedValue(response([a, b], sharing));
+    return { ok: true };
+  });
+  show(api);
+  const group = await screen.findByRole("group", { name: "优先分配带宽" });
+  const pick = (text: RegExp) => within(group).getByRole("button", { name: text });
+  expect(group).toHaveTextContent("总上限 2 MiB/s");
+  expect(pick(/默认均分/)).toHaveAttribute("aria-pressed", "true");
+  pick(/Temurin 21/).focus();
+  expect(api.setBandwidthPriority).not.toHaveBeenCalled();
+  list({ ...fileA, bandwidthPreference: { revision: 15, preferred: false } },
+    { ...fileB, bandwidthPreference: { revision: 15, preferred: true } });
+  fireEvent.click(pick(/Temurin 21/));
+  await waitFor(() => {
+    expect(pick(/Temurin 21/)).toHaveAttribute("aria-pressed", "true");
+    expect(pick(/Temurin 21/)).toBeEnabled();
+  });
+  fireEvent.click(pick(/Temurin 21/));
+  expect(api.setBandwidthPriority).toHaveBeenCalledTimes(1);
+  expect(api.setBandwidthPriority).toHaveBeenCalledWith("jobB", 14, true);
+  list({ ...fileA, bandwidthPreference: { revision: 16, preferred: true } },
+    { ...fileB, bandwidthPreference: { revision: 16, preferred: false } });
+  fireEvent.click(pick(/星岛 · paper.jar/));
+  await waitFor(() => {
+    expect(pick(/星岛 · paper.jar/)).toHaveAttribute("aria-pressed", "true");
+    expect(pick(/星岛 · paper.jar/)).toBeEnabled();
+  });
+  expect(api.setBandwidthPriority).toHaveBeenLastCalledWith("jobA", 15, true);
+  list();
+  fireEvent.click(pick(/默认均分/));
+  await waitFor(() => {
+    expect(pick(/默认均分/)).toHaveAttribute("aria-pressed", "true");
+    expect(pick(/默认均分/)).toBeEnabled();
+  });
+  expect(api.setBandwidthPriority).toHaveBeenLastCalledWith("jobA", 16, false);
+  expect(api.setTransferLimit).not.toHaveBeenCalled();
+  expect(api.setTransferParallelism).not.toHaveBeenCalled();
+  expect(api.prioritizeTransfer).not.toHaveBeenCalled();
+});
+
+it("offers a reset for the last preferred file, hiding it when concurrency or the limit ends", async () => {
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(response([{ ...fileB, bandwidthPreference: { revision: 5, preferred: true } }], sharing));
+  show(api);
+  await screen.findByRole("group", { name: "优先分配带宽" });
+  expect(within(shareGroup()).getByRole("button", { name: /默认均分/ })).toBeEnabled();
+  api.getTransfers.mockResolvedValue(response([fileB], sharing));
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "优先分配带宽" })).toBeNull());
+  expect(api.setBandwidthPriority).not.toHaveBeenCalled();
+});
+
+it.each([
+  response([fileA, fileB], { ...sharing, canConfigure: false }),
+  response([fileA, fileB], { ...sharing, canControlQueue: false }),
+  response([fileA, fileB], { ...sharing, effectiveLimitKiBps: 0 }),
+  response([fileA, fileB], { ...sharing, effectiveLimitKiBps: undefined }),
+  response([fileA, { ...fileB, state: "paused" }], sharing),
+  response([fileA, fileA], sharing),
+  response([transfer({ id: "A" }), transfer({ id: "B" })], sharing),
+  response([{ ...fileA, bandwidthPreference: { revision: 0, preferred: true } }, { ...fileB, pausable: false }], sharing),
+  response([{ ...fileA, bandwidthPreference: { revision: 15, preferred: true } },
+    { ...fileB, bandwidthPreference: { revision: 15, preferred: true } }], sharing),
+])("does not offer an invalid or unauthorized bandwidth adjustment %#", async snapshot => {
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(snapshot);
+  show(api);
+  await screen.findByRole("region", { name: "当前任务" });
+  expect(screen.queryByRole("group", { name: "优先分配带宽" })).toBeNull();
+  expect(api.setBandwidthPriority).not.toHaveBeenCalled();
+});
+
+it("blocks competing writes until a fresh snapshot even on an ambiguous response", async () => {
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(response([fileA, fileB], sharing));
+  let reject!: (error: unknown) => void;
+  api.setBandwidthPriority.mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+  show(api);
+  await screen.findByRole("group", { name: "优先分配带宽" });
+  fireEvent.click(within(shareGroup()).getByRole("button", { name: /Temurin/ }));
+  const other = within(shareGroup()).getByRole("button", { name: /paper/ });
+  expect(other).toBeDisabled();
+  fireEvent.click(other);
+  expect(api.setBandwidthPriority).toHaveBeenCalledTimes(1);
+  api.getTransfers.mockResolvedValue(response([fileA, { ...fileB, bandwidthPreference: { revision: 42, preferred: true } }], sharing));
+  reject(new Error("private location"));
+  await screen.findByText(/没能确认调整/);
+  await waitFor(() => expect(other).toBeEnabled());
+  expect(document.body.textContent).not.toContain("private location");
+  expect(within(shareGroup()).getByRole("button", { name: /Temurin/ })).toHaveAttribute("aria-pressed", "true");
+  expect(api.setBandwidthPriority).toHaveBeenCalledTimes(1);
+});
+
+it("keeps keyboard focus during a background read and distinguishes copies of the same file", async () => {
+  const api = client([]);
+  const snapshot = response([{ ...fileA, id: "copy-00000001" }, { ...fileA, id: "copy-00000002" }], sharing);
+  api.getTransfers.mockResolvedValue(snapshot);
+  show(api);
+  const group = await screen.findByRole("group", { name: "优先分配带宽" });
+  const first = within(group).getByRole("button", { name: /paper.jar · 00000001/ });
+  expect(within(group).getByRole("button", { name: /paper.jar · 00000002/ })).toBeEnabled();
+  let release!: (data: TransferList) => void;
+  api.getTransfers.mockImplementationOnce(() => new Promise<TransferList>(resolve => { release = resolve; }));
+  first.focus();
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  expect(first).toBeEnabled();
+  expect(first).toHaveFocus();
+  await act(async () => { release(snapshot); });
+  expect(first).toHaveFocus();
+  expect(api.setBandwidthPriority).not.toHaveBeenCalled();
+});
+
+it("uses a local POST, current offer revision and disabled automatic retries", async () => {
+  const request = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => { throw new Error("offline"); });
+  const api = new ApiClient({ tokenProvider: () => "test", fetchImpl: request });
+  await expect(api.setBandwidthPriority("job/1", 144, false)).rejects.toBeTruthy();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(String(request.mock.calls[0]![0])).toMatch(/\/job%2F1\/bandwidth-priority$/);
+  expect(request.mock.calls[0]![1]).toMatchObject({
+    method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", body: '{"revision":144,"preferred":false}',
+  });
+});
 
 it("jumps from an active file to the global limit without submitting any change on focus", async () => {
   const api = client([]);

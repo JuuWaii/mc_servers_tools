@@ -74,6 +74,8 @@ export interface Transfer {
   slowRestarts?: number;
   /** Identifies one live, replaceable response. Never carry this value to another segment. */
   reconnectRevision?: number;
+  /** A live, local-only preference. Independent from the queue position. */
+  bandwidthPreference?: { revision: number; preferred: boolean };
   manualRestarts?: number;
   fallback: "range" | "limit" | "network" | null;
   cancellable: boolean;

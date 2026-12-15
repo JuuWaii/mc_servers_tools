@@ -164,7 +164,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const isPackShare = /^\/api\/v1\/(?:instances\/[^/]+\/)?pack-shares(?:\/|$)/.test(url.pathname);
     const isDiscovery = /^\/api\/v1\/instances\/[^/]+\/client-pack\/discover(?:\/|$)/.test(url.pathname);
     const isSourceCheck = url.pathname === '/api/v1/transfers/check-source';
-    const localOnly = isDiscovery || isSourceCheck || url.pathname === '/api/v1/runtimes/rebind';
+    const bandwidthAction = /^\/api\/v1\/transfers\/[^/]+\/bandwidth-priority(?:\/|$)/.test(url.pathname);
+    const localOnly = isDiscovery || isSourceCheck || bandwidthAction || url.pathname === '/api/v1/runtimes/rebind';
     const requestId = isWatch || isPackShare || isDiscovery || isSourceCheck ? uuidv4() : pickRequestId(req);
     res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
@@ -1140,8 +1141,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const canConfigure = admin && operate && session.instanceIds === null;
     const canPrioritize = canConfigure && !center.closing && typeof center.waitingTransfers === 'function';
     const history = services.operations.transferHistory;
-    const canCheckSources = !center.closing && !services.isClosing?.() && isLocalStaticAdmin(req, session, tokenStore);
-    const canManageHistory = canCheckSources && history && typeof services.operations.downloadHistory === 'function';
+    const localAdmin = !center.closing && !services.isClosing?.() && isLocalStaticAdmin(req, session, tokenStore);
+    const canCheckSources = localAdmin;
+    const canManageHistory = localAdmin && history && typeof services.operations.downloadHistory === 'function';
     // File I/O may outlive a paired session. Keep this synchronous so storage
     // can check the original caller immediately before each mutation.
     const sessionId = session.sessionId;
@@ -1366,6 +1368,17 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         !center.closing && !services.isClosing?.() && typeof center.reconnect === 'function' &&
         isReconnectKind(item.kind);
     }
+    // A running file's share is separate from queue order. Only the local
+    // administrator can see or change this live offer, never the compact feed.
+    function bandwidthPreference(item) {
+      if (!localAdmin || !canConfigure || !item.pausable || item.state !== 'downloading' ||
+          !isReconnectKind(item.kind) || !Number.isSafeInteger(item.connections) || item.connections < 1 ||
+          item.pack || item.libraries || item.files || typeof center.bandwidthOffer !== 'function' ||
+          typeof center.setBandwidthPriority !== 'function') return null;
+      const offer = center.bandwidthOffer(item.id);
+      if (!Number.isSafeInteger(offer?.revision) || offer.revision < 1 || typeof offer.preferred !== 'boolean') return null;
+      return { revision: offer.revision, preferred: offer.preferred };
+    }
     function visible(task) {
       const item = visibleTransfer(task, session);
       if (!item) return null;
@@ -1378,6 +1391,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const visibleItems = () => center.list(sessionId).map(visible).filter(Boolean);
     if (parts.length === 3 && req.method === 'GET') {
       const items = visibleItems();
+      for (const item of items) {
+        const offer = bandwidthPreference(item);
+        if (offer) item.bandwidthPreference = offer;
+        else delete item.bandwidthPreference;
+      }
       if (canPrioritize) numberWaitingTransfers(center, items);
       if (canConfigure) authorize();
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
@@ -1387,6 +1405,39 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         ...(canConfigure && center.canAdjustParallelism === true && { canAdjustParallelism: true }),
         ...center.preferences(canConfigure, canConfigure),
         ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
+    }
+    if (parts[4] === 'bandwidth-priority') {
+      if (!localAdmin || !canConfigure) throw ERRORS.FORBIDDEN();
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      const id = parts[3];
+      if (parts.length !== 5 || req.url !== '/api/v1/transfers/' + id + '/bandwidth-priority' ||
+          req.headers['content-encoding'] !== undefined) {
+        throw ERRORS.BAD_REQUEST('调整带宽不接受附加参数或压缩正文。');
+      }
+      // The two scalar fields have exactly two separators. Reject duplicate
+      // keys before JSON.parse can drop one of them.
+      const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 128, 128),
+        text => text.split(':').length === 3 ? JSON.parse(text) : null);
+      if (Object.keys(body).length !== 2 || !Object.hasOwn(body, 'preferred') || !Object.hasOwn(body, 'revision') ||
+          typeof body.preferred !== 'boolean' || !Number.isSafeInteger(body.revision) || body.revision < 1) {
+        throw ERRORS.BAD_REQUEST('请使用当前下载的带宽选项。');
+      }
+      const current = authorize();
+      if (!isLocalStaticAdmin(req, current, tokenStore) || req.aborted || res.destroyed || !server.listening) {
+        throw ERRORS.FORBIDDEN();
+      }
+      if (services.operations?.transfers !== center || center.closing || services.isClosing?.()) {
+        throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
+      }
+      const row = center.list(sessionId).find(task => task.id === id);
+      const item = row && visibleTransfer(row, current);
+      if (!item) throw ERRORS.OPERATION_NOT_FOUND();
+      const offer = bandwidthPreference(item);
+      if (!offer || offer.revision !== body.revision || offer.preferred === body.preferred) {
+        throw ERRORS.CONFLICT('下载或限速已变化，请查看当前带宽分配。');
+      }
+      center.setBandwidthPriority(id, body.revision, body.preferred);
+      return sendJson(res, 200, { ok: true }, requestId);
     }
     if (parts.length === 5 && parts[4] === 'prioritize' && req.method === 'POST') {
       if (!canConfigure) throw ERRORS.FORBIDDEN();
