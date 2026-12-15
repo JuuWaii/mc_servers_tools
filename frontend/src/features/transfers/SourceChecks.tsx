@@ -9,7 +9,7 @@ import "./source-checks.css";
 
 const labels: Record<DownloadSource, [string, string]> = {
   mojang: ["Mojang", "原版游戏版本"],
-  paper: ["PaperMC", "Paper 构建"],
+  paper: ["PaperMC", "Paper 版本目录"],
   fabric: ["Fabric", "支持的游戏版本"],
   forge: ["Forge", "推荐与最新构建"],
   neoforge: ["NeoForge", "Maven 版本目录"],

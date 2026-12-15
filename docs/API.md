@@ -645,6 +645,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | 方法 | 路径 | 要求及响应 |
 | --- | --- | --- |
 | GET | `/api/v1/transfers` | read。返回 `items`、`canConfigure`、`canControlQueue`、`resumable`、`parallelism` 和 `limitKiBps`。全局任务仅未限定实例的管理员可见，实例和市场任务还按会话、实例授权及归属过滤。 |
+| POST | `/api/v1/transfers/check-source` | 本机静态全局管理员。按需读取一个内置官方目录，返回可用性与耗时。 |
 | GET | `/api/v1/transfers/history` | 本机静态全局管理员。无正文，按需读取下载记录。 |
 | PUT | `/api/v1/transfers/history` | 同上。只接受 `{"enabled":true}` 或 `{"enabled":false}`。停用会同时清空保存的记录。 |
 | POST | `/api/v1/transfers/history/clear` | 同上。提交 `{}`，清空记录，保留开关状态。 |
@@ -659,6 +660,25 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | POST | `/api/v1/transfers/{id}/pause` 或 `/api/v1/transfers/{id}/resume` | read + operate 及任务可见性，实例 Java 准备还需 admin。成功返回 `{"ok":true}`。当前阶段不可操作时刷新状态。 |
 | POST | `/api/v1/transfers/pause-all` 或 `/api/v1/transfers/resume-all` | 无请求体，逐项应用单任务权限。返回 `{"changed":2}`，只计入实际切换状态的任务。重复调用时已符合目标状态的任务不计入。 |
 | POST | `/api/v1/transfers/{id}/prioritize` | 不限实例的 read + operate + admin。无正文和查询参数。将等待中的下载移到当前会话可调度的首位，成功返回 200 和 `{"ok":true}`。 |
+
+**手动检查官方目录。** 仅在本机直接访问、使用静态会话且拥有全局 read、operate、admin 权限时，下载列表才返回 `canCheckSources: true`。客户端还需核对 `canConfigure`。远程、配对、限定实例、旧后台及关闭中的后台不显示入口。
+
+`POST /api/v1/transfers/check-source` 只接受一个 `source` 字段。路径不得带查询，拒绝重复字段、额外参数和压缩正文。客户端使用同源请求，不跟随重定向。仅允许 `mojang`（版本清单）、`paper`（Paper 版本目录）、`fabric`（游戏版本）、`forge`（推荐和最新构建）、`neoforge`（Maven 版本）、`modrinth`（固定搜索一项）、`adoptium`（Temurin 21）。不接受动态 URL、自定义源或版本参数。
+
+```json
+{"source":"fabric"}
+```
+
+检查完成时返回 HTTP 200。以下为一次响应中的结果字段示例。
+
+```json
+{"result":{"source":"fabric","status":"ok","elapsedMs":738,"checkedAtMs":1797328043658}}
+```
+
+- `status` 只取 `ok`、`timeout`、`network`、`tls`、`rate-limited`、`unavailable`、`invalid`。表示目录可读、超时、连接失败、证书异常、上游限流、服务不可用或数据异常。上游的响应内容和地址不会返回前端。
+- `elapsedMs` 是本次目录请求所用的毫秒数，`checkedAtMs` 是完成时的 Unix 毫秒时间。可选的 `retryAfterMs` 指示下次可重试前至少还需等待的毫秒数。上游限流未给出可用等待时间时按 60 秒处理。
+- 每个后台最多两项并行，同一来源检查结束后至少间隔 15 秒。检查中重复提交或本机额度已满返回 HTTP 429。它与上游的 `rate-limited` 分开显示。单次目录读取限时 12 秒，Mojang 最多 1 MiB，其他最多 256 KiB。断开请求后中止读取，不自动递交下一项。
+- [操作方法和结果含义](DOWNLOADS.md#检查下载源)。目录可读不保证具体版本可安装、文件可达或传输速度。结果不写入下载记录。
 
 **保存下载记录。** 仅支持此功能且直接在本机通过静态令牌验证的全局管理员能在 `GET /api/v1/transfers` 中收到 `canManageHistory: true`。要求 read、operate、admin 且未限定实例。旧版本、配对会话和代理转发均不提供此能力。历史接口不接受 URL 参数，不在队列轮询中加载保存的记录。
 
