@@ -8,7 +8,7 @@ import { droppedMods, pickedFolder } from "./folder";
 import { CheckResult } from "./CheckResult";
 import "./player-check.css";
 
-type Stage = "pack" | "mods";
+type Stage = "pack" | "mods" | "previous";
 type Selection = File[] | ((signal: AbortSignal) => File[] | Promise<File[]>);
 type Job = { stage: Stage | "folder"; checked: number; total: number };
 const loaderNames: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
@@ -32,6 +32,9 @@ function Versions({ plan }: { plan: PlayerManifest }) {
 export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {}) {
   const [plan, setPlan] = useState<PlayerManifest>();
   const [result, setResult] = useState<PlayerCheck>();
+  const [previous, setPrevious] = useState<PlayerManifest>();
+  const compare = useRef<HTMLDetailsElement>(null);
+  const oldPack = useRef<HTMLInputElement>(null);
   const [revision, setRevision] = useState(0);
   const [job, setJob] = useState<Job>();
   const [failure, setFailure] = useState("");
@@ -50,7 +53,12 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     if (!file) throw new CheckError("请只拖入一个 .mrpack 或方屿玩家套件 ZIP。");
     return [file];
   }));
-  const modDrop = useFileDrop(secure && !busy && !!plan?.mods.length,
+  const priorDrop = useFileDrop(secure && !busy && !!plan, transfer => void run("previous", () => {
+    const file = droppedPack(transfer);
+    if (!file) throw new CheckError("请只拖入一个旧客户端包或玩家套件。");
+    return [file];
+  }));
+  const modDrop = useFileDrop(secure && !busy && (!!plan?.mods.length || !!previous?.mods.length),
     transfer => void run("mods", signal => droppedMods(transfer, signal)));
 
   function stop(message = "") {
@@ -62,10 +70,18 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     setFailure("");
   }
 
+  function forgetPrevious() {
+    setPrevious(undefined);
+    setResult(undefined);
+    setFailure("");
+    setNotice("");
+    if (oldPack.current) oldPack.current.value = "";
+  }
+
   function reset() {
     stop();
     setPlan(undefined);
-    setResult(undefined);
+    forgetPrevious();
     if (pack.current) pack.current.value = "";
     if (mods.current) mods.current.value = "";
     if (folder.current) folder.current.value = "";
@@ -112,18 +128,28 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     setResult(undefined);
     if (empty.current) empty.current.open = false;
     if (stage === "pack") setPlan(undefined);
+    if (stage !== "mods") {
+      forgetPrevious();
+      if (stage === "pack" && compare.current) compare.current.open = false;
+    }
     try {
       if (typeof selection === "function" && stage === "mods") setJob({ stage: "folder", checked: 0, total: 0 });
       const files = typeof selection === "function" ? await selection(ctrl.signal) : selection;
       if (!current()) return;
       setJob({ stage, checked: 0, total: files.length });
-      if (stage === "pack") {
+      if (stage === "pack" || stage === "previous") {
         const next = await readPlayerManifest(files[0]!, ctrl.signal);
-        if (current()) setPlan(next);
+        if (!current()) return;
+        if (stage === "pack") setPlan(next);
+        else if (plan) {
+          if (next.versionId === plan.versionId) throw new CheckError("这份清单与当前清单相同。可直接核对，或另选上一次的包。");
+          if (!next.mods.length) throw new CheckError("旧清单里没有玩家模组。请直接核对当前清单。");
+          setPrevious(next);
+        }
       } else if (plan) {
         const checked = await checkPlayerMods(plan, files, ctrl.signal, (count, total) => {
           if (current()) setJob({ stage, checked: count, total });
-        });
+        }, previous);
         if (current()) {
           // An empty selection can finish in the same React batch. Reset the
           // old filter, page and copied state even if the panel stayed mounted.
@@ -134,7 +160,7 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
     } catch (error) {
       if (current()) {
         // Show only messages the verifier marked safe for display.
-        setFailure(error instanceof CheckError ? error.message : stage === "pack"
+        setFailure(error instanceof CheckError ? error.message : stage !== "mods"
           ? "无法读取清单。请选择方屿原样导出的客户端包。"
           : "没有完成核对。请检查读取权限，重新选择模组文件。");
       }
@@ -193,8 +219,33 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
           <span className="pc-step" aria-hidden="true">2</span>
           <div>
             <h2 id="pc-mods">核对已安装的模组</h2>
+            {plan && <>
+                <details className="pc-previous" ref={compare} {...priorDrop}>
+                  <summary>从旧包升级？可选一份旧清单</summary>
+                  <div>
+                    <p>拖入上次的 .mrpack 或玩家套件 ZIP。核对 JAR 时会标出旧清单中能认出的文件。
+                      这一步只作本机提示，发给服主的摘要仍按当前清单生成。</p>
+                    <input ref={oldPack} type="file" accept=".mrpack,.zip" aria-label="选择上一份客户端清单" hidden
+                      onChange={e => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = "";
+                        if (file) void run("previous", [file]);
+                      }} />
+                    <div className="pc-actions">
+                      <button type="button" disabled={busy} onClick={() => oldPack.current?.click()}>
+                        {previous ? "换一份旧清单" : "选择旧清单"}
+                      </button>
+                      {previous && <button type="button" className="pc-quiet" disabled={busy} onClick={forgetPrevious}>移除旧清单</button>}
+                    </div>
+                  </div>
+                </details>
+                {previous && <p className="pc-baseline" role="status">
+                  已选旧清单 <code>{previous.versionId.slice(0, 12)}</code> · Minecraft {previous.dependencies.minecraft} · {previous.mods.length} 个模组
+                  {!result && !busy && "。现在选择本机文件进行核对。"}
+                </p>}
+            </>}
             {!plan ? <p>读取清单后，在启动器里打开游戏实例的 <code>mods</code> 文件夹。</p>
-              : !plan.mods.length ? <p role="status">清单里没有玩家模组，无需选择文件。请确认上面的游戏和加载器版本。</p>
+              : !plan.mods.length && !previous ? <p role="status">清单里没有玩家模组，无需选择文件。请确认上面的游戏和加载器版本。</p>
               : <>
                 <p>把游戏实例的 <code>mods</code> 文件夹或里面的 JAR 拖到这里。只核对文件夹顶层的 <code>.jar</code>，跳过子文件夹和已停用的文件。漏选也会显示为缺少。</p>
                 {canPickFolder && <input ref={folder} hidden type="file" multiple {...{ webkitdirectory: "" }}
@@ -224,7 +275,7 @@ export function PlayerCheckPage({ offline = false }: { offline?: boolean } = {})
           </div>
         </section>
         {job && <div className="pc-progress">
-          <p role="status">{job.stage === "pack" ? "正在校验清单…" : job.stage === "folder" ? "正在读取文件夹…" : "正在核对 " + job.checked + " / " + job.total + " 份文件"}</p>
+          <p role="status">{job.stage === "previous" ? "正在校验旧清单…" : job.stage === "pack" ? "正在校验清单…" : job.stage === "folder" ? "正在读取文件夹…" : "正在核对 " + job.checked + " / " + job.total + " 份文件"}</p>
           {job.stage === "mods" && <progress max={job.total || 1} value={job.checked} aria-label="核对进度" />}
           <button type="button" onClick={() => stop("已取消核对，没有保留部分结果。")}>取消</button>
         </div>}

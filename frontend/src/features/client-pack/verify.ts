@@ -20,10 +20,20 @@ export interface ModMatch {
   files: string[];
 }
 
+/** Local hints refer to a row, never to a filename, which need not be unique. */
+export interface PreviousFile {
+  index: number;
+  project: string;
+  version: string;
+  replacement?: string;
+  conflict?: true;
+}
+
 export interface PlayerCheck {
   matches: ModMatch[];
   extras: string[];
   unreadable: string[];
+  previous?: { files: PreviousFile[]; skipped: number };
 }
 
 // Web Crypto takes the entire buffer and can make its own copy. Bound the
@@ -121,31 +131,53 @@ export async function checkPlayerMods(
   files: readonly File[],
   signal: AbortSignal,
   onProgress: (checked: number, total: number) => void,
+  previous?: PlayerManifest,
 ): Promise<PlayerCheck> {
   try {
     active(signal);
     const byHash = indexMods(plan.mods);
     const matches = Array.from(byHash.values());
     const sizes = new Set(matches.map(match => match.mod.size));
-    const selection = selected(files, sizes);
+    const before = previous && indexMods(previous.mods);
+    const current = new Map(matches.map(({ mod }) => [mod.project, mod]));
+    const allSizes = new Set(sizes);
+    for (const { mod } of before?.values() ?? []) allSizes.add(mod.size);
+    // Old-only files can now need a digest. Count them against the same
+    // selection limits and read each chosen file at most once.
+    const selection = selected(files, allSizes);
+    const older: PreviousFile[] = [];
+    let skipped = 0;
     const extras: string[] = [], unreadable: string[] = [];
     let checked = 0;
     if (!selection.length) onProgress(0, 0);
     for (const { file, name, size } of selection) {
       active(signal);
-      if (!sizes.has(size)) extras.push(name);
+      if (!allSizes.has(size)) extras.push(name);
       else {
         const hash = await fileHash(file, size, signal);
         active(signal);
         const match = hash === null ? undefined : byHash.get(hash);
-        if (hash === null) unreadable.push(name);
+        if (hash === null && sizes.has(size)) unreadable.push(name);
         else if (match?.mod.size === size) match.files.push(name);
-        else extras.push(name);
+        else {
+          const index = extras.push(name) - 1;
+          const prior = hash === null ? undefined : before?.get(hash)?.mod;
+          if (hash === null) skipped++;
+          if (prior?.size === size) {
+            const { project, version } = prior;
+            const next = current.get(project);
+            // A reused version with different contents is inconsistent.
+            // Never infer which copy to keep from its name or its date.
+            older.push({ index, project, version,
+              ...(next?.version === version ? { conflict: true as const } :
+                next ? { replacement: next.version } : {}) });
+          }
+        }
       }
       onProgress(++checked, selection.length);
     }
     active(signal);
-    return { matches, extras, unreadable };
+    return { matches, extras, unreadable, ...(before && { previous: { files: older, skipped } }) };
   } catch (error) {
     active(signal);
     if (error instanceof CheckError) throw error;

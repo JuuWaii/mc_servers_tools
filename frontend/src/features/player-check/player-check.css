@@ -63,6 +63,18 @@
 .player-check .pc-problem { color: var(--color-danger); background: var(--color-danger-subtle); }
 .pc-intro + .pc-problem { margin-top: 18px; }
 .pc-outcome { padding: 0 var(--gutter) 24px; }
+.pc-previous { margin-block: 10px; }
+.pc-previous summary { cursor: pointer; color: var(--color-accent); width: fit-content; }
+.pc-previous > div, .pc-prior-note, .player-check .pc-baseline {
+  background: var(--color-surface-subtle);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-block: 10px;
+  overflow-wrap: anywhere;
+}
+.pc-previous[data-drop-active="true"] { outline: 2px dashed var(--color-accent); outline-offset: 3px; }
+.pc-previous .pc-actions { margin-top: 8px; }
+.pc-prior-note strong { color: var(--color-text-primary); }
 .pc-verdict { display: flex; gap: 10px; padding: 16px; border-radius: 12px; background: var(--color-success-subtle); color: var(--color-success); }
 .pc-verdict.review { background: var(--color-warning-subtle); color: var(--color-warning); }
 .pc-verdict svg, .player-check footer svg { flex: none; margin-top: 3px; }

@@ -26,6 +26,46 @@ const blocked = (name: string, size: number) => {
   return { file, read };
 };
 
+describe("hints from an earlier pack", () => {
+  it("keeps all hints separate from current matches, even if identical basenames are selected twice", async () => {
+    const current = await read([row("ABC"), row("same", 2)]);
+    const prior = await read([row("old"), row("same", 2), row("removed", 3)]);
+    const files = [jar("ABC"), jar("old"), jar("xyz"), jar("same"), jar("removed"), jar("removed", "copy.jar")];
+    const readCount = vi.spyOn(webcrypto.subtle, "digest");
+    const raw = await checkPlayerMods(current, files, signal(), vi.fn(), prior);
+    expect(readCount).toHaveBeenCalledTimes(6);
+    const { previous, ...result } = raw;
+    expect(result).toEqual(await check(current, files));
+    expect(previous?.files).toEqual([
+      { index: 0, project: "p0000001", version: "v0000001", conflict: true },
+      { index: 2, project: "p0000003", version: "v0000003" },
+      { index: 3, project: "p0000003", version: "v0000003" },
+    ]);
+    expect(result.extras).toEqual(["one.jar", "one.jar", "one.jar", "copy.jar"]);
+    readCount.mockRestore();
+  });
+
+  it("ignores unrelated sizes and handles unreadable files needed only for the previous comparison", async () => {
+    const current = await read();
+    const prior = await read([row("before", 2)]);
+    const bad = blocked("unreadable.jar", 6), other = blocked("irrelevant.jar", 100);
+    const result = await checkPlayerMods(current, [bad.file, other.file], signal(), vi.fn(), prior);
+    expect(result.previous).toEqual({ files: [], skipped: 1 });
+    expect(result.extras).toEqual(["unreadable.jar", "irrelevant.jar"]);
+    expect(result.unreadable).toEqual([]);
+    expect(other.read).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toMatch(/private|secret/);
+  });
+
+  it("applies the same memory limit to old-only candidates, before IO", async () => {
+    const previous = await read([row("old", 2)]);
+    const large = blocked("large.jar", 128 * 1024 ** 2 + 1);
+    previous.mods[0]!.size = large.file.size;
+    await expect(checkPlayerMods(await read([]), [large.file], signal(), vi.fn(), previous)).rejects.toThrow(/128 MiB/);
+    expect(large.read).not.toHaveBeenCalled();
+  });
+});
+
 beforeEach(() => {
   vi.stubGlobal("crypto", webcrypto);
   vi.stubGlobal("fetch", vi.fn());

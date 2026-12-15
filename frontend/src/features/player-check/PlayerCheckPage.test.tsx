@@ -31,6 +31,77 @@ async function load(file = pack()) {
 const select = (...files: File[]) => choose("选择本机模组文件", ...files);
 const button = (name: string) => screen.getByRole("button", { name });
 
+async function addPrevious(previous = pack([row(3)])) {
+  const summary = screen.getByText("从旧包升级？可选一份旧清单");
+  summary.closest("details")!.open = true;
+  choose("选择上一份客户端清单", previous);
+  await screen.findByText(/已选旧清单/);
+}
+
+it("compares two exports locally, following exact bytes rather than either filename", async () => {
+  render(<PlayerCheckPage offline />);
+  await load();
+  const older = row(4);
+  older.path = "mods/p0000001-v0000004.jar";
+  older.downloads[0] = older.downloads[0]!.replace("p0000004/", "p0000001/");
+  await addPrevious(pack([older, row(3), row(2)]));
+  select(jar(1, "new"), jar(3, "old library"), jar(4, "renamed"), jar(7, "unrelated"), jar(2, "shared"));
+  await screen.findByText("有清单以外的文件");
+  expect(button("清单外 3")).toBeVisible();
+  expect(button("其中旧包文件 2")).toBeVisible();
+  const feedback = screen.getByLabelText<HTMLTextAreaElement>("核对摘要");
+  expect(feedback.value).toContain("清单外 3");
+  expect(feedback.value).not.toMatch(/old library|renamed|shared|v0000004|p0000003|旧包|private-source/);
+  const summary = feedback.value;
+  fireEvent.click(button("其中旧包文件 2"));
+  expect(screen.getByText("renamed.jar")).toBeVisible();
+  expect(screen.getByText(/p0000001.*v0000004.*当前清单改用 v0000001/)).toBeVisible();
+  expect(screen.getByText(/p0000003.*当前清单不含这个项目/)).toBeVisible();
+  expect(screen.queryByText("unrelated.jar")).toBeNull();
+  fireEvent.change(screen.getByLabelText("搜索核对结果"), { target: { value: "v0000004" } });
+  expect(screen.queryByText("old library.jar")).toBeNull();
+  expect(screen.getByText("renamed.jar")).toBeVisible();
+  expect(feedback.value).toBe(summary);
+  fireEvent.click(button("移除旧清单"));
+  expect(screen.queryByText("renamed.jar")).toBeNull();
+  expect(screen.queryByLabelText("核对摘要")).toBeNull();
+  select(jar(1, "new"), jar(3, "old library"), jar(4, "renamed"), jar(7, "unrelated"), jar(2, "shared"));
+  await screen.findByText("有清单以外的文件");
+  expect(screen.getByLabelText("核对摘要")).toHaveValue(summary);
+  expect(screen.queryByText(/其中旧包文件/)).toBeNull();
+});
+
+it("does not replace the current plan on an invalid, identical or empty previous selection", async () => {
+  render(<PlayerCheckPage />);
+  await load();
+  choose("选择上一份客户端清单", pack());
+  expect(await screen.findByRole("alert")).toHaveTextContent("与当前清单相同");
+  choose("选择上一份客户端清单", pack([]));
+  await screen.findByText(/旧清单里没有玩家模组/);
+  choose("选择上一份客户端清单", new File(["invalid"], "private-source.mrpack"));
+  await screen.findByText(/客户端包未通过格式/);
+  expect(screen.queryByText(/已选旧清单/)).toBeNull();
+  expect(document.body.textContent).not.toContain("private-source");
+  select(jar(1, "match"));
+  expect(await screen.findByText("必需模组全部匹配")).toBeVisible();
+});
+
+it("keeps old references out of the next run and clears them before pagehide", async () => {
+  render(<PlayerCheckPage />);
+  await load();
+  await addPrevious();
+  select(jar(3,"only-in-previous"));
+  await screen.findByText("其中旧包文件 1");
+  choose("选择客户端清单", pack([row(9)]));
+  await waitFor(() => expect(screen.queryByText(/已选旧清单/)).toBeNull());
+  expect(screen.queryByText("only-in-previous.jar")).toBeNull();
+  await screen.findByText("清单校验通过");
+  await addPrevious();
+  act(() => { window.dispatchEvent(new Event("pagehide")); });
+  expect(screen.queryByText(/已选旧清单/)).toBeNull();
+  expect(screen.queryByText("清单校验通过")).toBeNull();
+});
+
 beforeEach(() => {
   vi.stubGlobal("crypto", webcrypto);
   vi.stubGlobal("fetch", vi.fn());
