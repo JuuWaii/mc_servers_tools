@@ -1,30 +1,25 @@
+import { useState } from "react";
+import { intervalWrites, readSegments, writeSample } from "./fileSegments";
 import type { Transfer } from "./types";
 import "./segments.css";
 
-// A poll may straddle a retry, a fallback to a plain request or a worker
-// handoff. In those cases keep the reliable, accessible file meter.
-function readSegments(item: Transfer, total: number) {
-  const parts = item.segments;
-  if (!item.resumable || item.fallback || !["downloading", "paused"].includes(item.state) ||
-      !Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(item.bytes) ||
-      !Number.isSafeInteger(item.connections) || item.connections < 0 || item.connections > 4 ||
-      !Array.isArray(parts) || parts.length < 2 || parts.length > 24) return;
-  let active = 0, bytes = 0, cursor = 0;
-  const entries = [];
-  for (const part of parts) {
-    if (!part || !Number.isSafeInteger(part.size) || !Number.isSafeInteger(part.bytes) ||
-        part.size <= 0 || part.bytes < 0 || part.bytes > part.size || typeof part.active !== "boolean") return;
-    const full = part.bytes === part.size;
-    if (part.active && (full || item.state !== "downloading" || ++active > item.connections)) return;
-    const state = full ? "complete" : item.state === "paused" ? "paused" : part.active ? "active" : "pending";
-    entries.push({ ...part, start: cursor, state } as const);
-    cursor += part.size;
-    bytes += part.bytes;
-  }
-  if (cursor === total && bytes === item.bytes) return entries;
-}
-
 const labels = { complete: "已写满", active: "传输中", pending: "等待分配", paused: "已暂停" };
+
+// Consume the existing immutable poll result only while details are open.
+// A close, invalid snapshot or transition also drops the baseline.
+function useWrites(item: Transfer, parts: ReturnType<typeof readSegments>, open: boolean) {
+  type Window = { item: Transfer; sample: ReturnType<typeof writeSample>; change: ReturnType<typeof intervalWrites> };
+  const [observed, setObserved] = useState<Window>();
+  if (!open) {
+    if (observed) setObserved(undefined);
+    return;
+  }
+  if (observed?.item === item) return observed.change;
+  const sample = writeSample(item, parts);
+  const change = intervalWrites(observed?.sample, sample);
+  setObserved({ item, sample, change });
+  return change;
+}
 
 export function FileProgress({ item, label, total, size }: {
   item: Transfer;
@@ -37,7 +32,6 @@ export function FileProgress({ item, label, total, size }: {
     value={Math.min(total, item.bytes)} max={total} />;
   if (!parts) return meter;
   const percent = (n: number) => (n / total * 100) + "%";
-  const complete = parts.filter(p => p.state === "complete").length;
   return <div className="file-parts">
     {meter}
     <svg width="100%" height="9" aria-hidden="true" focusable="false">
@@ -46,17 +40,49 @@ export function FileProgress({ item, label, total, size }: {
         {p.start > 0 && <line x1={percent(p.start)} x2={percent(p.start)} y2="100%" />}
       </g>)}
     </svg>
-    <details>
-      <summary>分段详情 <span>已写满 {complete} / {parts.length}</span></summary>
-      <ol aria-label="按文件位置排列的分段">
-        {parts.map((p, i) => <li key={p.start} data-state={p.state}>
-          <span>第 {i + 1} 段</span>
-          <span>{labels[p.state]}</span>
-          <span>{Math.floor(p.bytes * 100 / p.size)}%</span>
-          <span title={p.bytes + " / " + p.size + " B"}>{size(p.bytes)} / {size(p.size)}</span>
-        </li>)}
-      </ol>
-      <p>每段宽度对应文件大小，填色表示已写入的部分。空闲连接可接手剩余部分，分段数可能变化。写满后还要校验文件。</p>
-    </details>
+    <SegmentDetails key={item.id} item={item} parts={parts} size={size} />
   </div>;
+}
+
+function SegmentDetails({ item, parts, size }: {
+  item: Transfer;
+  parts: NonNullable<ReturnType<typeof readSegments>>;
+  size: (bytes: number) => string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [onlyActive, setOnlyActive] = useState(false);
+  const change = useWrites(item, parts, open);
+  const canFilter = parts.length > 2 && item.state === "downloading";
+  const filtered = canFilter && onlyActive;
+  const complete = parts.filter(p => p.state === "complete").length;
+  function writeLabel(bytes: number, ms: number) {
+    if (!bytes) return "本次无新增";
+    const rate = bytes * 1000 / ms;
+    return rate < 1 ? "不到 1 B/s" : size(Math.round(rate)) + "/s";
+  }
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>分段详情 <span>已写满 {complete} / {parts.length}</span></summary>
+    <div className="file-parts__tools">
+      <span>{change ? "最近 " + (change.ms / 1000).toFixed(1) + " 秒内各段的平均写入速度" : "按文件位置编号"}</span>
+      {canFilter && <label>
+        <input type="checkbox" checked={onlyActive} onChange={e => setOnlyActive(e.target.checked)} />
+        只看传输中
+      </label>}
+    </div>
+    {filtered && !parts.some(p => p.active) && <p>当前没有正在传输的分段。</p>}
+    <ol aria-label="按文件位置排列的分段">
+      {parts.map((p, i) => filtered && !p.active ? null : <li key={p.start} data-state={p.state}>
+        <span>第 {i + 1} 段</span>
+        <span>{labels[p.state]}</span>
+        <span>{Math.floor(p.bytes * 100 / p.size)}%</span>
+        <span className="file-parts__bytes">
+          {change && change.deltas[i] !== undefined && <small>
+            {writeLabel(change.deltas[i], change.ms)}
+          </small>}
+          <span title={p.bytes + " / " + p.size + " B"}>{size(p.bytes)} / {size(p.size)}</span>
+        </span>
+      </li>)}
+    </ol>
+    <p>填色表示已经写入的部分。空闲连接接手后，分段数可能变化。写满后还要校验文件。</p>
+  </details>;
 }
