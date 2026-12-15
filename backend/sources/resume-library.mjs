@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { allowedHostsFor } from './catalog.mjs';
+import { catalogFailure } from './catalog-feedback.mjs';
 import { assertCoreLibraryIdle, coreLibraryPlan, startCoreLibrary } from './core-library.mjs';
 import { artifactHashes } from './download.mjs';
 import { validateUrl } from './http.mjs';
@@ -23,7 +24,7 @@ async function resolve(entry, java, signal) {
     plan = isJava ? await java.libraryPlan(choice, signal) : await coreLibraryPlan(choice, signal);
   } catch (error) {
     if (signal.aborted || error.status === 502 || error.status === 504) {
-      throw new ApiError('RESUME_LOOKUP_FAILED', '暂时无法核对官方发行信息，请稍后重试。', { status: 502 });
+      throw catalogFailure(new ApiError('RESUME_LOOKUP_FAILED', '暂时无法核对官方发行信息，请稍后重试。', { status: 502 }), error);
     }
     throw changed();
   }

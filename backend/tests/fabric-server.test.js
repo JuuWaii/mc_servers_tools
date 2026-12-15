@@ -507,13 +507,14 @@ test('even a complete temp cannot rescue a bad hash or replace a concurrent fina
 
 test('checks manifest bytes, version, exact object URL, length and preview drift before starting the file', async t => {
   const f = await fixture(t);
-  const reject = async () => {
+  const reject = async (step = 'version') => {
     const { error } = await f.plan(f.a, 'operator', 502);
     assert.equal(error.code, 'FABRIC_SOURCE_UNAVAILABLE');
+    assert.deepEqual(error.details, { source: 'mojang', step, reason: 'invalid' });
     assert.doesNotMatch(JSON.stringify(error), /https:|private|\.jar|token/);
   };
   f.source.entryUrl = 'https://piston-meta.mojang.com/other';
-  await reject();
+  await reject('versions');
   assert.equal(f.requests.length, 1);
   delete f.source.entryUrl;
   f.source.badManifest = true;

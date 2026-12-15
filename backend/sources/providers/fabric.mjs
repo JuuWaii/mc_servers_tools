@@ -1,11 +1,11 @@
 import { SOURCE_CATALOG, allowedHostsFor } from "../catalog.mjs";
-import { fetchJson, fetchText } from "../http.mjs";
+import { catalogJson, catalogText, invalidCatalog } from "../catalog-feedback.mjs";
 
 const META = SOURCE_CATALOG.fabric.endpoints.meta;
 const HOSTS = [...allowedHostsFor(["fabric"])];
 
-async function getJson(url, opts) {
-  return fetchJson(url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
+async function getJson(step, url, opts) {
+  return catalogJson("fabric", step, url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
 }
 
 /** Resolve the Fabric server launcher + installer for a game/loader version. */
@@ -17,10 +17,10 @@ export async function resolveServer({
 } = {}) {
   let game = gameVersion;
   if (!game || game === "latest") {
-    const { json: games } = await getJson(`${META}/versions/game`, opts);
+    const { json: games } = await getJson("versions", `${META}/versions/game`, opts);
     const stable = (games || []).find((g) => g.stable);
     if (!stable) {
-      const err = new Error("Fabric returned no stable game version");
+      const err = new Error("Fabric 暂未列出稳定的游戏版本，请稍后重试。");
       err.code = "VERSION_NOT_FOUND";
       throw err;
     }
@@ -28,11 +28,11 @@ export async function resolveServer({
   }
 
   const { json: loaders } = await getJson(
-    `${META}/versions/loader/${encodeURIComponent(game)}`,
+    "loaders", `${META}/versions/loader/${encodeURIComponent(game)}`,
     opts
   );
   if (!Array.isArray(loaders) || loaders.length === 0) {
-    const err = new Error(`Fabric loader not found for ${game}`);
+    const err = new Error("Fabric 暂未列出适配此游戏版本的加载器。");
     err.code = "LOADER_NOT_FOUND";
     throw err;
   }
@@ -43,14 +43,14 @@ export async function resolveServer({
     loader = loaderVersion;
   }
   if (!loaders.some((l) => l.loader?.version === loader)) {
-    const err = new Error(`Fabric loader ${loader} not listed for ${game}`);
+    const err = new Error("Fabric 未列出所选加载器，请核对游戏版本和加载器版本。");
     err.code = "LOADER_NOT_FOUND";
     throw err;
   }
 
-  const { json: installers } = await getJson(`${META}/versions/installer`, opts);
+  const { json: installers } = await getJson("installers", `${META}/versions/installer`, opts);
   if (!Array.isArray(installers) || installers.length === 0) {
-    const err = new Error("Fabric returned no installer versions");
+    const err = new Error("Fabric 暂未列出安装器版本，请稍后重试。");
     err.code = "ARTIFACT_MISSING";
     throw err;
   }
@@ -61,22 +61,20 @@ export async function resolveServer({
     inst = installers.find((i) => i.version === installerVersion);
   }
   if (!inst) {
-    const err = new Error(`Fabric installer ${installerVersion} not found`);
+    const err = new Error("Fabric 未列出所选安装器，请重新选择版本。");
     err.code = "ARTIFACT_MISSING";
     throw err;
   }
 
   // Generated launcher: no upstream checksum (TOFU); installer has maven .sha1.
   const launcherUrl = `${META}/versions/loader/${encodeURIComponent(game)}/${encodeURIComponent(loader)}/${encodeURIComponent(inst.version)}/server/jar`;
-  const { text: installerSha1 } = await fetchText(`${inst.url}.sha1`, {
+  const { text: installerSha1 } = await catalogText("fabric", "checksum", `${inst.url}.sha1`, {
     allowedHosts: HOSTS,
     maxBytes: 1024,
     ...opts,
   });
   if (!/^[0-9a-f]{40}$/i.test(installerSha1)) {
-    const err = new Error(`invalid Fabric installer sha1: ${installerSha1}`);
-    err.code = "HASH_MISSING";
-    throw err;
+    throw invalidCatalog("fabric", "checksum", "HASH_MISSING");
   }
 
   const src = SOURCE_CATALOG.fabric;

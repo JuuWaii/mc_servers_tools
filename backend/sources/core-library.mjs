@@ -6,6 +6,7 @@ import { ApiError } from '../core/errors.js';
 import { CORE_LIBRARY_OPERATION } from '../runtime/operations.js';
 import { artifactPath } from './cache.mjs';
 import { allowedHostsFor, SOURCE_CATALOG } from './catalog.mjs';
+import { catalogFailure } from './catalog-feedback.mjs';
 import { downloadArtifact } from './download.mjs';
 import { fetchJson, fetchText } from './http.mjs';
 import { PROVIDERS } from './index.mjs';
@@ -68,7 +69,8 @@ export async function coreLibraryBuilds(input) {
       .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
   } catch (cause) {
     if (cause.detail?.status === 404) return [];
-    throw error('CORE_LIBRARY_BUILDS_UNAVAILABLE', '暂时无法读取官方构建列表，请重试。', 502);
+    throw catalogFailure(error('CORE_LIBRARY_BUILDS_UNAVAILABLE', '暂时无法读取官方构建列表，请重试。', 502),
+      cause, source, 'builds');
   }
 }
 
@@ -99,7 +101,7 @@ export async function coreLibraryPlan(input, signal) {
     else resolved = await PROVIDERS[target.source]({ ...target, opts });
   } catch (cause) {
     if (signal?.aborted) throw cause;
-    throw error('CORE_LIBRARY_PLAN_UNAVAILABLE', '无法核验该官方构建，请重新选择或重试。', 502);
+    throw catalogFailure(error('CORE_LIBRARY_PLAN_UNAVAILABLE', '无法核验该官方构建，请重新选择或重试。', 502), cause);
   }
   const artifact = resolved.artifact;
   const key = cacheKey(artifact);

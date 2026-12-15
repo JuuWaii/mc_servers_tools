@@ -1,6 +1,6 @@
 import { SOURCE_CATALOG, allowedHostsFor } from "../catalog.mjs";
-import { fetchJson } from "../http.mjs";
-import { getProject, resolveServer as resolvePaper } from "./paper.mjs";
+import { catalogJson } from "../catalog-feedback.mjs";
+import { getProject, resolveServer as resolvePaper, unavailableVersion } from "./paper.mjs";
 
 /**
  * Folia uses PaperMC's official fill v3/project API. The project lists old
@@ -16,8 +16,8 @@ let versionCache = { atMs: 0, versions: [] };
 async function buildsFor(version, opts = {}) {
   // The official metadata reader owns the entire retry and deadline budget.
   try {
-    const { json } = await fetchJson(
-      `https://fill.papermc.io/v3/projects/folia/versions/${encodeURIComponent(version)}/builds`,
+    const { json } = await catalogJson(
+      "folia", "builds", `https://fill.papermc.io/v3/projects/folia/versions/${encodeURIComponent(version)}/builds`,
       { allowedHosts: BUILD_HOSTS, maxBytes: 2 * 1024 * 1024, ...opts }
     );
     return Array.isArray(json) ? json : [];
@@ -50,22 +50,14 @@ export async function resolveServer({ gameVersion = "latest", build = "latest", 
   const supported = await listFoliaVersions(opts);
   const supportedVersions = supported.map((v) => v.version);
   if (!supportedVersions.length) {
-    throw Object.assign(new Error("Folia has no official builds available"), {
+    throw Object.assign(new Error("Folia 暂未列出可用的官方构建。"), {
       code: "VERSION_NOT_FOUND", detail: { project: "folia", supportedVersions: [] },
     });
   }
   let version = gameVersion;
   if (!version || version === "latest") version = supportedVersions[0];
   if (!supportedVersions.includes(version)) {
-    const err = new Error(
-      `Folia has no official builds for ${version}; supported: ${supportedVersions.join(", ")}`
-    );
-    err.code = "VERSION_NOT_FOUND";
-    err.detail = {
-      project: "folia", requested: version, supportedVersions,
-      reason: "unsupported-or-no-builds",
-    };
-    throw err;
+    throw unavailableVersion("folia", version, supportedVersions, "unsupported-or-no-builds");
   }
   return resolveBuild(version, build, opts, supportedVersions);
 }

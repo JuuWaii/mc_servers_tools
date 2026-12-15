@@ -372,3 +372,167 @@ test('one 12 second budget covers a hung directory response and closes the upstr
     assert.equal(f.calls.length, 1);
   } finally { t.mock.timers.reset(); }
 });
+
+function corePreview(f, source = 'neoforge', as = 'admin') {
+  f.services.instances.get = id => ({ id });
+  f.services.instanceService = { getOrThrow: id => ({ id, mcVersion: '26.3', isolation: { rootDir: '/private/synthetic' } }) };
+  return f.request({ path: '/api/v1/instances/test/core/plan', as, body: {
+    source, gameVersion: '26.3', build: '26.3.0.109',
+  } });
+}
+
+function feedback({ status, data }, code, expected) {
+  assert.equal(status, 502);
+  assert.equal(data.error.code, code);
+  assert.deepEqual(data.error.details, expected);
+  assert.doesNotMatch(JSON.stringify(data.error), /private-ticket|\/private\/|127\.0\.0\.1|https?:|\.com|\.net|\.io/);
+  return data.error;
+}
+
+test('NeoForge preview distinguishes catalog transport, real HTTP replies, and installer checksum failures', async t => {
+  const f = await setup(t);
+  assert.equal((await corePreview(f, 'neoforge', 'noOperate')).status, 403);
+  assert.equal((await corePreview(f, 'neoforge', 'limited')).status, 403);
+  assert.equal(f.queries.length, 0);
+  const catalog = { source: 'neoforge', step: 'versions' };
+  f.transportError = 'ECONNRESET';
+  const reset = feedback(await corePreview(f), 'NETWORK_ERROR', { ...catalog, reason: 'network' });
+  assert.match(reset.message, /NeoForge.*版本目录/);
+  assert.doesNotMatch(reset.message, /502|HTTP/);
+  assert.equal(reset.detail, null);
+  assert.equal(f.calls.length, 3);
+  f.transportError = 'CERT_HAS_EXPIRED';
+  feedback(await corePreview(f), 'NETWORK_ERROR', { ...catalog, reason: 'tls' });
+  f.transportError = null;
+  f.respond = (_, res) => res.writeHead(502).end('private-ticket');
+  const http = feedback(await corePreview(f), 'HTTP_ERROR', { ...catalog, reason: 'http', upstreamStatus: 502 });
+  assert.deepEqual(http.detail, { status: 502 });
+  assert.match(http.message, /上游.*502/);
+  assert.equal(f.calls.length, 5);
+
+  const checksum = { source: 'neoforge', step: 'checksum' };
+  for (const [status, value, wait] of [[429, '17', 17000], [503, ['1', '20']], [503, 'private-ticket'], [500, '10']]) {
+    f.respond = (req, res) => req.url.endsWith('.sha1')
+      ? res.writeHead(status, { 'retry-after': value }).end('private-ticket /private/path')
+      : respond(req, res);
+    const before = f.calls.length;
+    const error = feedback(await corePreview(f), 'HTTP_ERROR', {
+      ...checksum, reason: 'http', upstreamStatus: status, ...(wait && { retryAfterMs: wait }),
+    });
+    assert.match(error.message, /NeoForge.*校验文件/);
+    if (wait) assert.match(error.message, /17 秒/);
+    assert.equal(f.calls.length - before, 2);
+  }
+  f.respond = (req, res) => req.url.endsWith('.sha1') ? res.end('private-ticket /private/path') : respond(req, res);
+  feedback(await corePreview(f), 'HASH_MISSING', { ...checksum, reason: 'invalid' });
+  assert.equal(f.operations.runs.size, 0);
+});
+
+test('version picker and library preserve error codes, reject unsafe replies and keep successful fallback behavior', async t => {
+  const f = await setup(t);
+  const get = path => f.request({ path: '/api/v1/' + path, method: 'GET', headers: { 'x-request-id': 'fixture' } });
+  const versions = s => get('core-versions?source=' + s);
+  f.resolve = async () => { throw Object.assign(new Error('private-ticket'), { code: 'ENOTFOUND' }); };
+  for (const source of ['mojang', 'paper', 'folia', 'purpur', 'fabric', 'forge', 'neoforge']) {
+    feedback(await versions(source), 'CORE_VERSION_CATALOG_UNAVAILABLE', { source, step: 'versions', reason: 'dns' });
+  }
+  assert.equal(f.calls.length, 0);
+  assert.equal((await versions('custom')).status, 400);
+  f.resolve = async () => addresses;
+  f.respond = (_, res) => res.end('private-ticket');
+  feedback(await versions('paper'), 'CORE_VERSION_CATALOG_UNAVAILABLE', { source: 'paper', step: 'versions', reason: 'invalid' });
+  f.respond = respond;
+  assert.deepEqual((await versions('paper')).data.versions, ['1.21.4']);
+
+  const builds = () => get('sources/core-library/builds?source=paper&gameVersion=1.21.4');
+  f.respond = (_, res) => res.writeHead(503, { 'retry-after': '33' }).end('private-ticket');
+  feedback(await builds(), 'CORE_LIBRARY_BUILDS_UNAVAILABLE',
+    { source: 'paper', step: 'builds', reason: 'http', upstreamStatus: 503, retryAfterMs: 33000 });
+  f.respond = (_, res) => res.writeHead(404).end();
+  assert.deepEqual((await builds()).data.builds, []);
+  f.respond = (req, res) => req.url.endsWith('/builds')
+    ? res.writeHead(302, { location: 'https://untrusted.invalid/private/private-ticket' }).end() : respond(req, res);
+  const plan = await f.request({ path: '/api/v1/sources/core-library/plan',
+    body: { source: 'paper', gameVersion: '1.21.4', build: '232' } });
+  feedback(plan, 'CORE_LIBRARY_PLAN_UNAVAILABLE', { source: 'paper', step: 'builds', reason: 'policy' });
+  assert.ok(!f.queries.includes('untrusted.invalid'));
+});
+
+test('only the active built-in metadata step contributes evidence to a core plan', async t => {
+  const f = await setup(t);
+  const fail = res => res.writeHead(503).end('private-ticket');
+  for (const [source, step, first] of [
+    ['mojang', 'version', { versions: [{ id: '26.3', url: 'https://piston-meta.mojang.com/private/private-ticket' }] }],
+    ['paper', 'builds', { versions: { current: ['26.3'] } }],
+    ['folia', 'builds', { versions: { current: ['26.3'] } }],
+    ['purpur', 'build', { versions: ['26.3'] }],
+    ['fabric', 'installers', [{ loader: { stable: true, version: '0.19.0' } }]],
+    ['forge', 'checksum', { promos: {} }],
+  ]) {
+    let calls = 0;
+    f.respond = (_, res) => ++calls === 1 ? res.end(JSON.stringify(first)) : fail(res);
+    feedback(await corePreview(f, source), 'HTTP_ERROR', { source, step, reason: 'http', upstreamStatus: 503 });
+    assert.equal(calls, 2);
+  }
+  f.respond = (_, res) => fail(res);
+  feedback(await corePreview(f, 'fabric'), 'HTTP_ERROR',
+    { source: 'fabric', step: 'loaders', reason: 'http', upstreamStatus: 503 });
+  assert.equal((await corePreview(f, 'custom')).data.error.details, undefined);
+  assert.equal((await f.list()).data.items.length, 0);
+});
+
+test('a stalled catalog body reports a local timeout, never an upstream HTTP error', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const started = Promise.withResolvers(), closed = Promise.withResolvers();
+  f.respond = (_, res) => {
+    res.once('close', closed.resolve);
+    res.write('<metadata>', started.resolve);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = corePreview(f);
+    await started.promise;
+    await turn();
+    t.mock.timers.tick(30_000);
+    feedback(await pending, 'TIMEOUT', { source: 'neoforge', step: 'versions', reason: 'timeout' });
+    await closed.promise;
+    assert.equal(f.calls.length, 1);
+  } finally { t.mock.timers.reset(); }
+});
+
+test('a missing build keeps the old supported versions without echoing untrusted input', async t => {
+  const f = await setup(t);
+  f.respond = (req, res) => req.url.endsWith('/builds') ? res.writeHead(404).end('private-ticket')
+    : res.end(JSON.stringify({ versions: { group: ['26.3', '1.21.4', 'private-ticket', 'https://untrusted.invalid/'] } }));
+  const missing = await corePreview(f, 'paper');
+  assert.equal(missing.status, 404);
+  const { error } = missing.data;
+  assert.equal(error.code, 'VERSION_NOT_FOUND');
+  assert.deepEqual(error.detail, { project: 'paper', requested: '26.3', supportedVersions: ['26.3', '1.21.4'], reason: 'no-builds' });
+  assert.deepEqual(error.details, { source: 'paper', step: 'builds', reason: 'http', upstreamStatus: 404 });
+  assert.doesNotMatch(JSON.stringify(error), /private-ticket|https:/);
+  const unknown = await corePreview(f, 'https://untrusted.invalid/private-ticket');
+  assert.equal(unknown.data.error.code, 'UNSUPPORTED_SOURCE');
+  assert.doesNotMatch(JSON.stringify(unknown.data), /private-ticket|https:|"details"/);
+  assert.equal(f.calls.length, 2);
+  f.respond = (_, res) => res.end('{"versions":{"private-ticket":true}}');
+  const malformed = await corePreview(f, 'mojang');
+  assert.equal(malformed.data.error.code, 'SOURCE_ERROR');
+  assert.match(malformed.data.error.message, /无法核验/);
+  assert.doesNotMatch(JSON.stringify(malformed.data), /TypeError|private-ticket|upstreamStatus/);
+});
+
+test('a failed optional Mojang lookup leaves a successful core plan usable', async t => {
+  const f = await setup(t);
+  f.respond = (req, res) => {
+    if (req.headers.host === 'launchermeta.mojang.com') return res.writeHead(503).end('private-ticket');
+    if (req.url.endsWith('.sha1')) return res.end('a'.repeat(40));
+    respond(req, res);
+  };
+  const { status, data } = await corePreview(f);
+  assert.equal(status, 200);
+  assert.equal(data.plan.source, 'neoforge');
+  assert.ok(data.plan.warnings.some(warning => warning.code === 'JAVA_MAJOR_UNKNOWN'));
+  assert.equal(f.calls.length, 3);
+  assert.doesNotMatch(JSON.stringify(data), /private-ticket|upstreamStatus|retryAfterMs/);
+});

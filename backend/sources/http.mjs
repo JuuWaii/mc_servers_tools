@@ -480,13 +480,28 @@ const metadataFailures = new Set([
   "REDIRECT_BLOCKED", "RESPONSE_TOO_LARGE", "SIZE_MISMATCH", "TIMEOUT", "CANCELED",
 ]);
 
+// Only an actual response to a metadata GET can attest an upstream status.
+// Keep the legacy detail shape; never carry headers or the response itself.
+export class MetadataHttpError extends SourcePolicyError {
+  constructor(status, headers, stream) {
+    super("HTTP_ERROR", "HTTP " + status, { status });
+    if (status === 429 || status === 503) {
+      const wait = retryAfter(headers, stream);
+      if (Number.isSafeInteger(wait) && wait > 0) this.retryAfterMs = wait;
+    }
+  }
+}
+
 function metadataError(error) {
+  if (error instanceof MetadataHttpError) return error;
   if (error?.code === "HTTP_ERROR" && Number.isInteger(error.detail?.status)) {
     const status = error.detail.status;
     return new SourcePolicyError("HTTP_ERROR", "HTTP " + status, { status });
   }
   const code = metadataFailures.has(error?.code) ? error.code : "NETWORK_ERROR";
-  return new SourcePolicyError(code, "无法读取下载源元数据。");
+  const clean = new SourcePolicyError(code, "无法读取下载源元数据。");
+  if (isCertificateFailure(error)) certificateFailures.add(clean);
+  return clean;
 }
 
 // The abort race also bounds DNS resolution and transports that ignore signal.
@@ -510,7 +525,10 @@ async function metadataAttempt(url, options, maxBytes, headerMs, owner, expiresA
     deadline.clearDeadline();
     throwIfSourceAborted(signal);
     const { status, headers, finalUrl, chain } = response;
-    if (status !== 200) throw new SourcePolicyError("HTTP_ERROR", "source rejected metadata request", { status });
+    if (status !== 200) {
+      if (!Number.isInteger(status) || status < 100 || status > 599) throw new SourcePolicyError("NETWORK_ERROR");
+      throw new MetadataHttpError(status, headers, stream);
+    }
     const buf = await readStreamCapped(stream, headers, maxBytes);
     throwIfSourceAborted(signal);
     const declared = headerValue(headers, "content-length");
