@@ -382,6 +382,17 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
     });
   }
 
+  function transferLabel(transfer: BackupProgress & { cancelling?: boolean }) {
+    if (transfer.cancelling) return "正在取消…";
+    if (transfer.finishing) return "正在完成保存…";
+    if (transfer.reconnect) {
+      const { attempt, delay } = transfer.reconnect;
+      return delay ? `连接中断，${delay} 秒后重连（${attempt}/2）` : `正在核对已接收的部分（${attempt}/2）`;
+    }
+    if (transfer.resumedFrom) return "续传中 · 已接收";
+    return transfer.received ? "已接收" : "正在准备备份…";
+  }
+
   async function download(backup: ArchiveBackup, browser = false) {
     if (exporting.current) return;
     await runAction(async () => {
@@ -390,16 +401,19 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
       setSavingBackup(backup.id);
       setDownloadError(null);
       setDownloadProgress(null);
+      let resumed = 0;
       try {
         const result = await exportBackup(api, instance.id, backup.id, {
           signal: operation.controller.signal, browser,
           update(progress) {
             if (!active.current || operation.controller.signal.aborted || exporting.current !== operation) return;
             operation.finishing = progress.finishing;
+            resumed = progress.resumedFrom ?? 0;
             setDownloadProgress(progress);
           },
         });
-        notify(result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载");
+        const message = result === "saved" ? "备份已保存" : result === "cancelled" ? "已取消保存备份" : "已开始浏览器下载";
+        notify(result !== "cancelled" && resumed ? `${message}，续传复用了 ${formatBytes(resumed)}` : message);
       } catch (failure) {
         if (active.current) setDownloadError({ id: backup.id, error: failure });
       } finally {
@@ -604,7 +618,7 @@ function ArchiveWorkflow({ api, meta, instance, onNotify, restoreBlocked = false
                 ].filter(Boolean).join(" · ")}</p>
                 {protection ? <p className="archive-record__protection">{protection.title}</p> : null}
                 {transfer ? <div className="archive-export" role="status" aria-label="备份下载进度">
-                  <span>{transfer.cancelling ? "正在取消…" : transfer.finishing ? "正在完成保存…" : transfer.received ? "已接收" : "正在准备备份…"}</span>
+                  <span>{transferLabel(transfer)}</span>
                   {transfer.received > 0 ? <strong>{formatBytes(transfer.received)}{transfer.total != null ? " / " + formatBytes(transfer.total) : ""}</strong> : null}
                   {transfer.total != null ? <progress max={transfer.total} value={transfer.received} aria-label="接收归档" /> : null}
                 </div> : null}

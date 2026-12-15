@@ -1,0 +1,185 @@
+import type { ApiClient } from "../../api/client";
+import { archiveLimit, invalidArchive } from "../../api/backup-response";
+
+export type BackupProgress = {
+  received: number;
+  total: number | null;
+  finishing: boolean;
+  reconnect?: { attempt: number; delay: number };
+  resumedFrom?: number;
+};
+
+export type ExportControls = {
+  signal: AbortSignal;
+  update: (progress: BackupProgress) => void;
+  browser?: boolean;
+};
+
+const blockSize = 1024 * 1024;
+const retryAfter = [1, 3];
+const magic = [0x1f, 0x8b, 0x08];
+
+// Digest the compressed representation. Memory is bounded to one chunk of
+// unfinished data and 32 bytes per completed MiB (64 KiB at the archive limit).
+class PrefixDigest {
+  private readonly block = new Uint8Array(blockSize);
+  private readonly digests = new Uint8Array(32 * archiveLimit / blockSize);
+  private used = 0;
+  private completed = 0;
+
+  private async digestBlock() {
+    const result = await crypto.subtle.digest("SHA-256", this.block.subarray(0, this.used));
+    this.digests.set(new Uint8Array(result), this.completed);
+  }
+
+  async append(chunk: Uint8Array, signal: AbortSignal) {
+    let from = 0;
+    while (from < chunk.length) {
+      const size = Math.min(chunk.length - from, blockSize - this.used);
+      this.block.set(chunk.subarray(from, from + size), this.used);
+      this.used += size;
+      from += size;
+      if (this.used === blockSize) {
+        await this.digestBlock();
+        signal.throwIfAborted();
+        this.completed += 32;
+        this.used = 0;
+      }
+    }
+  }
+
+  async checkpoint() {
+    // A retry in the middle of a block must not seal that block. Further
+    // bytes still belong to it if another network failure follows.
+    if (this.used) await this.digestBlock();
+    const bytes = this.digests.subarray(0, this.completed + (this.used ? 32 : 0));
+    const root = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return Array.from(root, byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+}
+
+function wait(seconds: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, seconds * 1000);
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+function interrupted(error: unknown) {
+  return error instanceof TypeError ||
+    (error instanceof DOMException && (error.name === "NetworkError" || error.name === "TimeoutError"));
+}
+
+// A single in-flight export owns the reader, the retry budget and the file
+// writer. There are no persisted partials. Pull only when the sink is ready.
+export async function openArchiveStream(api: ApiClient, instanceId: string, backupId: string,
+  { signal, update }: ExportControls) {
+  const initial = await api.openBackupArchive(instanceId, backupId, signal);
+  let reader = initial.body.getReader();
+  let total = initial.total;
+  let count = 0;
+  let attempts = 0;
+  let resumedFrom = 0;
+  let sentAt = -Infinity;
+  const digest = initial.resumable && globalThis.isSecureContext && globalThis.crypto?.subtle ? new PrefixDigest() : null;
+  const operation = new AbortController();
+  const local = operation.signal;
+
+  function progress(reconnect?: BackupProgress["reconnect"]) {
+    update({ received: count, total, finishing: false, ...(resumedFrom && { resumedFrom }), ...(reconnect && { reconnect }) });
+  }
+
+  async function reconnect(error: unknown) {
+    const delay = retryAfter[attempts];
+    if (!digest || !count || delay === undefined || !interrupted(error)) throw error;
+    reader.releaseLock();
+    attempts++;
+    progress({ attempt: attempts, delay });
+    await wait(delay, local);
+    progress({ attempt: attempts, delay: 0 });
+    local.throwIfAborted();
+    const sha256 = await digest.checkpoint();
+    local.throwIfAborted();
+    const next = await api.openBackupArchive(instanceId, backupId, local, { offset: count, sha256 });
+    reader = next.body.getReader();
+    if (local.aborted) {
+      await reader.cancel().catch(() => {});
+      local.throwIfAborted();
+    }
+    if (!next.resumable || (next.total !== null && total !== null && next.total !== total)) throw invalidArchive();
+    total ??= next.total;
+    resumedFrom = count;
+    progress();
+  }
+
+  function stop() {
+    signal.removeEventListener("abort", stop);
+    operation.abort();
+    void reader.cancel().catch(() => {});
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    start() {
+      signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted) stop();
+    },
+    async pull(controller) {
+      try {
+        local.throwIfAborted();
+        let chunk;
+        while (!chunk) {
+          try {
+            chunk = await reader.read();
+          } catch (error) {
+            local.throwIfAborted();
+            // Deliberately retry only a broken response body. Header, policy,
+            // checksum, writer and picker errors are terminal.
+            await reconnect(error);
+            local.throwIfAborted();
+          }
+        }
+        local.throwIfAborted();
+        if (chunk.done) {
+          if (count < 18 || (total !== null && count !== total)) throw invalidArchive();
+          signal.removeEventListener("abort", stop);
+          reader.releaseLock();
+          controller.close();
+          return;
+        }
+        const bytes = chunk.value;
+        if (count + bytes.byteLength > (total ?? archiveLimit)) throw invalidArchive();
+        for (let i = 0; i < bytes.length && count + i < magic.length; i++) {
+          if (bytes[i] !== magic[count + i]) throw invalidArchive();
+        }
+        if (digest && attempts < retryAfter.length) {
+          await digest.append(bytes, local);
+          local.throwIfAborted();
+        }
+        count += bytes.byteLength;
+        controller.enqueue(bytes);
+        const now = performance.now();
+        if (now - sentAt >= 200) {
+          progress();
+          sentAt = now;
+        }
+      } catch (error) {
+        stop();
+        throw error;
+      }
+    },
+    cancel: stop,
+  }, { highWaterMark: 0 });
+
+  return {
+    stream,
+    finish: () => update({ received: count, total, finishing: true, ...(resumedFrom && { resumedFrom }) }),
+  };
+}

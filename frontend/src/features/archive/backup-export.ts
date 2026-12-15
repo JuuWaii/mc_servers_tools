@@ -1,5 +1,7 @@
 import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
+import { openArchiveStream, type ExportControls } from "./backup-resume";
+export type { BackupProgress } from "./backup-resume";
 
 type BackupRequest = { instanceId: string; backupId: string };
 type NativeReply = { state: "saved" | "cancelled" | "error"; reason?: string };
@@ -16,18 +18,6 @@ const SAVE_ERRORS: Record<string, string> = {
   BACKUP_UNAVAILABLE: "当前备份无法下载，请刷新备份列表后再试。",
   BACKUP_RESPONSE_INVALID: "后台响应未通过备份文件校验。",
   BACKUP_TRANSFER_FAILED: "备份传输未完成，请重试。",
-};
-
-export type BackupProgress = {
-  received: number;
-  total: number | null;
-  finishing: boolean;
-};
-
-type ExportControls = {
-  signal: AbortSignal;
-  update: (progress: BackupProgress) => void;
-  browser?: boolean;
 };
 
 interface FilePickerWindow extends Window {
@@ -85,34 +75,6 @@ async function emptyTarget(file: FileSystemFileHandle, original?: number) {
   }
 }
 
-// The server streams gzip without a known wire size. Keep one reader and
-// propagate write backpressure instead of retaining an array of received chunks.
-function measuredArchive(body: ReadableStream<Uint8Array>, total: number | null, controls: ExportControls) {
-  let count = 0;
-  let sentAt = -Infinity;
-  const magic = [0x1f, 0x8b, 0x08];
-  const invalid = () => new ApiError({ status: 200, code: "BACKUP_RESPONSE_INVALID", message: "备份文件不完整或格式错误，请刷新备份后重试。" });
-  const stream = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, output) {
-      if (count + chunk.byteLength > (total ?? 2 * 1024 ** 3)) throw invalid();
-      for (let i = 0; i < chunk.byteLength && count + i < magic.length; i++) {
-        if (chunk[i] !== magic[count + i]) throw invalid();
-      }
-      count += chunk.byteLength;
-      output.enqueue(chunk);
-      const now = performance.now();
-      if (now - sentAt >= 200) {
-        controls.update({ received: count, total, finishing: false });
-        sentAt = now;
-      }
-    },
-    flush() {
-      if (count < 18 || (total !== null && count !== total)) throw invalid();
-    },
-  }), { signal: controls.signal });
-  return { stream, received: () => count };
-}
-
 export async function exportBackup(api: ApiClient, instanceId: string, backupId: string,
   controls: ExportControls): Promise<"saved" | "cancelled" | "browser"> {
   const bridge = (window as BackupHost).webkit?.messageHandlers?.saveBackupArchive;
@@ -141,14 +103,13 @@ export async function exportBackup(api: ApiClient, instanceId: string, backupId:
     }
     signal.throwIfAborted();
     update({ received: 0, total: null, finishing: false });
-    const { body, total } = await api.openBackupArchive(instanceId, backupId, signal);
-    const { stream, received } = measuredArchive(body, total, controls);
+    const { stream, finish } = await openArchiveStream(api, instanceId, backupId, controls);
     if (writer && handle) {
       // Publish only after the reader completed and the target is still empty.
       await stream.pipeTo(writer, { signal, preventClose: true, preventAbort: true });
       await emptyTarget(handle, original);
       signal.throwIfAborted();
-      update({ received: received(), total, finishing: true });
+      finish();
       writing = true;
       await writer.close();
       writer = undefined;
@@ -156,7 +117,7 @@ export async function exportBackup(api: ApiClient, instanceId: string, backupId:
     }
     const blob = await new Response(stream, { headers: { "Content-Type": "application/gzip" } }).blob();
     signal.throwIfAborted();
-    update({ received: received(), total, finishing: true });
+    finish();
     startBrowserDownload(blob, filename);
     return "browser";
   } catch (error) {

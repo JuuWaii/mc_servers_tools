@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gzipSync } from "node:zlib";
+import { webcrypto } from "node:crypto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiClient } from "../../api/client";
 import type { InstanceDetail, Meta } from "../../api/types";
@@ -63,6 +64,7 @@ describe("备份下载协议", () => {
     [200, { "Content-Type": "text/html" }], [200, { "Content-Encoding": "gzip" }],
     [200, { "Content-Length": "9" }], [200, { "Content-Length": "2147483649" }],
     [200, { "Content-Length": "51.5" }],
+    [200, { "X-BlockIsle-Backup-Resume": "v1" }],
   ] as const)("响应异常时关闭流 %#", async (status, extra) => {
     const cancel = vi.fn();
     const body = new ReadableStream({ cancel });
@@ -179,11 +181,11 @@ describe("浏览器流式导出世界", () => {
 });
 
 describe("备份历史中的进度", () => {
-  function mount() {
+  function mount(resumable = false) {
     let pending!: ReadableStreamDefaultController<Uint8Array>;
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({ start(c) { pending = c; c.enqueue(bytes); }, cancel });
-    const openBackupArchive = vi.fn(async () => ({ body, total: null }));
+    const openBackupArchive = vi.fn(async () => ({ body, total: null, resumable }));
     const api = {
       openBackupArchive,
       listWorlds: async () => ({ items: [{ id: "a", relPath: "world" }] }),
@@ -196,6 +198,24 @@ describe("备份历史中的进度", () => {
     const { rerender } = render(widget("i"));
     return { cancel, onNotify, openBackupArchive, pending, swap: () => rerender(widget("other")) };
   }
+
+  it("断线后保留进度，重连前可取消保存", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const file = userFile();
+    const view = mount(true);
+    fireEvent.click(await screen.findByText("下载备份"));
+    await screen.findByText("已接收");
+    await act(async () => view.pending.error(new TypeError("closed")));
+    const box = await screen.findByRole("status", { name: "备份下载进度" });
+    expect(box.textContent).toContain("连接中断");
+    expect(box.textContent).toContain("1/2");
+    expect(box.querySelector("strong")?.textContent).toBeTruthy();
+    fireEvent.click(screen.getByText("取消下载"));
+    await waitFor(() => expect(file.abort).toHaveBeenCalledOnce());
+    expect(file.close).not.toHaveBeenCalled();
+    expect(view.openBackupArchive).toHaveBeenCalledOnce();
+    expect(view.onNotify).toHaveBeenCalledWith("已取消保存备份");
+  });
 
   it("没有压缩包总长时只展示真实字节，可以中途取消并返回历史", async () => {
     const file = userFile();
