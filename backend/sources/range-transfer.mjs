@@ -474,6 +474,7 @@ export async function downloadRanges(url, options, task) {
         for (const owner of owners) owner.sample = null;
       }
       if (bandwidth.limitKiBps || task.center.parallelism === 1) return;
+      const openingPair = lanes === 2 && parts.length === 2 && handoffs === MAX_HANDOFFS && budget.attempt === 1;
       if (!task.slowRestarts) {
         const bytes = received(parts);
         if (!recovery) {
@@ -487,6 +488,7 @@ export async function downloadRanges(url, options, task) {
             if (owner.busySince !== undefined) owner.busySince = now;
           }
         }
+        if (openingPair) recovery.observePair(now, owners);
         const last = !pending.length && task.connections === 1 && owners.size === 1
           ? owners.values().next().value : null;
         if (last) last.observing = true;
@@ -509,7 +511,8 @@ export async function downloadRanges(url, options, task) {
         // finishing. Measure its local waits from that first sample.
         if (recovery && owner.validator) owner.observing = true;
         const peerRate = task.connections === 1 && recovery ? recovery.helperRate(now, owner) : 0;
-        const helpers = lendTail(parts, owner, slots, now, peerRate);
+        const openingRate = openingPair && recovery ? recovery.openingRate(now, owner) : 0;
+        const helpers = lendTail(parts, owner, slots, now, peerRate, openingRate);
         if (!helpers.length) continue;
         handoffs -= helpers.length;
         pending.push(...helpers);

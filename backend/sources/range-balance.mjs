@@ -39,11 +39,11 @@ function alignKeep(keep, block, ceiling) {
 // remaining interval, even at a large rate advantage. With more helpers
 // the risk is spread out; even then the donor keeps at least 512 KiB
 // (8 MiB to lend to three workers, divided into at most 16 shares).
-function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
+function weightedKeep(lease, now, sample, count, remaining, normal, peerRate, openingRate) {
   const block = measuredBlock(lease, sample, now);
   const ceiling = remaining - count * MIN_TAIL_SHARE;
   const ordinary = alignKeep(normal, block, ceiling);
-  if (!peerRate || sample.localMs == null || lease.busySince !== undefined || lease.stream.readableLength ||
+  if (!(peerRate || openingRate) || sample.localMs == null || lease.busySince !== undefined || lease.stream.readableLength ||
       lease.stream.destroyed || lease.stream.readableEnded) return ordinary;
   const window = now - sample.now;
   const local = lease.localMs - sample.localMs;
@@ -53,17 +53,37 @@ function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
   // A transient dip or a recent recovery is insufficient. Compare the
   // faster donor estimate, excluding handshake, disk and pacing waits.
   const recent = 1000 * (lease.part.next - sample.next) / (window - local);
-  const rate = Math.max(recent, 1000 * (lease.part.next - lease.from) / (age - lease.localMs));
-  if (!(rate > 0 && peerRate >= rate * 3)) return ordinary;
-  const weight = count === 1 ? Math.min(1, peerRate / rate / 4) : Math.min(5, peerRate / rate / 2);
-  let keep = Math.ceil(remaining / (1 + count * weight));
+  const average = 1000 * (lease.part.next - lease.from) / (age - lease.localMs);
+  const rate = Math.max(recent, average);
+  if (!(rate > 0)) return ordinary;
+  let keep;
+  if (!peerRate) {
+    // With just one response, favour a peer only against a steady donor.
+    // Leave trickles to SlowTail and longer tails to further normal loans.
+    if (count !== 1 || openingRate < rate * 6 || normal >= 2 * MIN_RANGE ||
+        recent <= PEER_MEAN_LIMIT || rate > 1.5 * Math.min(recent, average) ||
+        lease.buffered || lease.stream.complete || lease.stream.errored) return ordinary;
+    // Only reach the half-share cap at a tenfold measured advantage.
+    // Preserve room for a second loan after the helper's estimated cost
+    // plus another idle observation window and some setup time.
+    const weight = Math.min(1, openingRate / rate / 10);
+    const reserve = MIN_RANGE + Math.ceil(rate * (remaining / (2 * openingRate) + 2));
+    keep = Math.max(Math.ceil(remaining / (1 + weight)), reserve);
+  } else {
+    if (peerRate < rate * 3) return ordinary;
+    const weight = count === 1 ? Math.min(1, peerRate / rate / 4) : Math.min(5, peerRate / rate / 2);
+    keep = Math.ceil(remaining / (1 + count * weight));
+  }
   // Don't strand a trickle below SlowTail's evidence floor after its two
   // windows. If it can't finish within those windows, leave at least the
   // same minimum interval it would have retained in an equal split.
   const slowWindow = recent <= PEER_MEAN_LIMIT ? recent * 2 * SLOW_WINDOW_MS / 1000 : Infinity;
   if (keep > slowWindow) keep = Math.max(MIN_TAIL_SHARE, keep);
-  if (normal - keep < rate * 1.5) return ordinary;
-  return alignKeep(keep, block, Math.min(ceiling, normal - rate * 1.5, keep < MIN_TAIL_SHARE ? slowWindow : Infinity));
+  // A first loan can also shrink the next one. Only change it for at
+  // least a full tail window of predicted savings on the donor.
+  const margin = rate * (peerRate ? 1.5 : MIN_TAIL_MS / 1000);
+  if (normal - keep < margin) return ordinary;
+  return alignKeep(keep, block, Math.min(ceiling, normal - margin, keep < MIN_TAIL_SHARE ? slowWindow : Infinity));
 }
 
 // Folding an adjacent completed prefix into the next interval changes neither
@@ -116,7 +136,7 @@ export function spreadResume(saved, lanes) {
 
 // Called synchronously on the JS thread only while there are idle workers.
 // A request already inside file.write owns its entire chunk until it settles.
-export function lendTail(parts, lease, slots, now, peerRate = 0) {
+export function lendTail(parts, lease, slots, now, peerRate = 0, openingRate = 0) {
   const { part } = lease;
   const remaining = part.end - part.next;
   if (slots < 1 || lease.writing || lease.retired || remaining < MIN_RANGE) return [];
@@ -143,7 +163,7 @@ export function lendTail(parts, lease, slots, now, peerRate = 0) {
   const normal = !moving ? 0 : count === 1
     ? remaining - Math.max(MIN_TAIL_SHARE, Math.floor(remaining * 0.3))
     : Math.floor(remaining / (count + 1));
-  const keep = moving ? weightedKeep(lease, now, sample, count, remaining, normal, peerRate) : 0;
+  const keep = moving ? weightedKeep(lease, now, sample, count, remaining, normal, peerRate, openingRate) : 0;
   const helpers = intervals(part.next + keep, part.end, count);
   lease.sample = null;
   part.end = part.next + keep;
@@ -190,11 +210,26 @@ export class SlowTail {
   #previous;
   #peer;
   #helpers = [];
+  #midpoint;
 
   constructor(now, bytes, lanes) {
     this.#start = { now, bytes };
     this.#last = now;
     this.#lanes = lanes;
+  }
+
+  // On a two-range file there is only one completed peer before the
+  // first loan. Record a single cursor on the existing balance tick so
+  // that a quick burst alone cannot make the whole response look fast.
+  observePair(now, owners) {
+    if (this.#lanes !== 2 || this.#midpoint || owners.size !== 2) return;
+    for (const lease of owners) {
+      const { part, wireEnd, from } = lease;
+      if (part.next - from < (wireEnd - from) / 2 || !lease.validator || !lease.origin ||
+          lease.writing || lease.buffered || lease.retired) continue;
+      this.#midpoint = { part, next: part.next, now };
+      break;
+    }
   }
 
   completed(now, lease) {
@@ -205,8 +240,16 @@ export class SlowTail {
         lease.part.end === lease.wireEnd && advance >= MIN_TAIL_SHARE &&
         lease.since <= lease.opened && now - lease.opened >= 250) {
       if (this.#helpers.length === 2) this.#helpers.shift();
+      const mid = this.#midpoint;
+      let sustained = 0;
+      if (mid?.part === lease.part && mid.now - lease.opened >= 1000 && now - mid.now >= 1000 &&
+          mid.next - lease.from >= MIN_TAIL_SHARE && lease.part.next - mid.next >= MIN_TAIL_SHARE) {
+        const early = (mid.next - lease.from) * 1000 / (mid.now - lease.since);
+        const late = (lease.part.next - mid.next) * 1000 / (now - mid.now);
+        if (Math.max(early, late) <= Math.min(early, late) * 1.5) sustained = Math.min(early, late);
+      }
       this.#helpers.push({ now, origin: lease.origin, validator: lease.validator,
-        rate: advance * 1000 / (now - lease.since) });
+        rate: advance * 1000 / (now - lease.since), sustained });
     } else this.#helpers.length = 0;
     if (!lease.origin || lease.retired || lease.part.next !== lease.part.end) return;
     if (advance < MiB) return;
@@ -221,6 +264,14 @@ export class SlowTail {
       peer.origin !== owner.origin || peer.validator !== owner.validator || peer.rate < MiB ||
       peer.now < owner.opened || peer.now > now || now - peer.now > PEER_TTL_MS)) return 0;
     return Math.min(this.#helpers[0].rate, this.#helpers[1].rate);
+  }
+
+  openingRate(now, owner) {
+    const peer = this.#helpers[0];
+    if (this.#helpers.length !== 1 || !(peer.sustained >= MiB) ||
+        peer.validator !== owner.validator || peer.origin !== owner.origin ||
+        this.#midpoint.now < owner.opened || now < peer.now || now - peer.now > PEER_TTL_MS) return 0;
+    return peer.sustained;
   }
 
   // bytes is the sum of real file cursors; the starting point includes
