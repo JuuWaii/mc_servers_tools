@@ -36,7 +36,7 @@ export function canManageWatch(req, session, tokenStore, services) {
   return Boolean(services.watch && isLocalStaticAdmin(req, session, tokenStore));
 }
 
-export async function readGuestJson(req, maxBytes) {
+export async function readGuestJson(req, maxBytes, parse = JSON.parse) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) {
     throw ERRORS.BAD_REQUEST('请提交 JSON 对象');
   }
@@ -52,7 +52,7 @@ export async function readGuestJson(req, maxBytes) {
     chunks.push(chunk);
   }
   try {
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const body = parse(Buffer.concat(chunks).toString('utf8'));
     if (body && typeof body === 'object' && !Array.isArray(body)) return body;
   } catch { /* Do not echo parser diagnostics or any input. */ }
   throw ERRORS.BAD_REQUEST('请提交 JSON 对象');

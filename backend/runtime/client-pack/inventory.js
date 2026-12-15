@@ -73,6 +73,9 @@ export function fileChecks(signal) {
   };
   return {
     inspect, read,
+    bindFiles(mac) {
+      for (const entry of observed) mac.update(JSON.stringify(entry));
+    },
     async recheck() {
       for (const [file, initial] of observed) {
         signal.throwIfAborted();
@@ -175,7 +178,7 @@ function protectedMods(info) {
   return { reserved, installed };
 }
 
-async function mods(root, index, checks, core, reference, info) {
+async function mods(root, index, checks, core, reference, info, discovery) {
   const modsDir = path.join(root, 'mods');
   const names = await checks.inspect(modsDir, true) ? await readdir(modsDir) : [];
   check(names.length <= 4096, 'LIMIT');
@@ -188,6 +191,7 @@ async function mods(root, index, checks, core, reference, info) {
     check(Object.keys(state.components).length <= 4096, 'LIMIT');
   }
   const managed = new Map();
+  const reservedHashes = discovery ? new Set((info?.files ?? []).map(file => file.sha256)) : null;
   for (const entry of Object.values(state?.components ?? {})) {
     if (reference) {
       check(entry && typeof entry.path === 'string' && typeof entry.kind === 'string', 'CHANGED');
@@ -195,6 +199,7 @@ async function mods(root, index, checks, core, reference, info) {
         check(typeof entry.enabled === 'boolean' && MOD.test(entry.path.replace(/\.disabled$/i, '')), 'CHANGED');
       }
       protectedPaths.reserved.add(alias(entry.path));
+      reservedHashes?.add(entry.sha256);
     }
     if (entry.kind !== 'mod' || !entry.enabled) continue;
     check(MOD.test(entry.path) && !managed.has(entry.path), 'CHANGED');
@@ -208,6 +213,7 @@ async function mods(root, index, checks, core, reference, info) {
     check(!row.env || sides.includes(row.env.server) && sides.includes(row.env.client), 'SIDE');
     originals.set(row.path, row);
     protectedPaths?.reserved.add(alias(row.path));
+    reservedHashes?.add(row.hashes?.sha512);
   }
   const active = new Set();
   const candidates = [];
@@ -232,6 +238,12 @@ async function mods(root, index, checks, core, reference, info) {
     const installed = protectedPaths?.installed.get(rel);
     if (installed) check(installed.size === actual.size && installed.sha256 === actual.sha256, 'CHANGED');
     if (manual) {
+      // A second copy of registered (even disabled) content must not be
+      // disclosed just because its filename is absent from the indexes.
+      if (reservedHashes) {
+        check(!reservedHashes.has(actual.sha256) && !reservedHashes.has(actual.sha512), 'DUPLICATE');
+        reservedHashes.add(actual.sha512);
+      }
       // Only hashes and size stay in this local inventory. A filename is
       // obtained from public metadata only after a unique match.
       candidates.push({ reference: true, installed: true, size: actual.size, sha1: actual.sha1, sha512: actual.sha512 });
@@ -263,7 +275,7 @@ async function mods(root, index, checks, core, reference, info) {
   return candidates;
 }
 
-export async function inventory({ services, dataDir, instanceId, signal, referenceVersions }) {
+export async function inventory({ services, dataDir, instanceId, signal, referenceVersions, discoveryMac }) {
   const checks = fileChecks(signal);
   const current = () => {
     const instance = services.instances.get(instanceId);
@@ -287,11 +299,15 @@ export async function inventory({ services, dataDir, instanceId, signal, referen
   } else {
     const loader = loaderFor(instance, receipt);
     dependencies[loader.key] = loader.version;
-    const reference = referenceVersions !== undefined;
+    const reference = referenceVersions !== undefined || Boolean(discoveryMac);
     const info = await record(checks, path.join(root, '.mc-import.json'), reference);
     imported = info?.source?.kind === 'mrpack';
     const index = imported ? await originalIndex(canonical, info, checks, dependencies) : null;
-    candidates = await mods(root, index, checks, core, reference, info);
+    candidates = await mods(root, index, checks, core, reference, info, Boolean(discoveryMac));
+  }
+  if (discoveryMac) {
+    discoveryMac.update(JSON.stringify([instanceId, instance, dependencies, candidates]));
+    checks.bindFiles(discoveryMac);
   }
   return {
     dependencies, core, imported, configuredOnly: !receipt, candidates,

@@ -76,8 +76,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   let fabricServer;
   let prepareClientPack;
   let packShares;
+  let discoverPack;
   async function loadClientPacks() {
-    // Shared concurrency and per-instance exclusion for export and sharing.
+    // Shared concurrency and per-instance exclusion for export, sharing and discovery.
     const { createClientPacks } = await import('../runtime/client-pack/service.js');
     return prepareClientPack ??= createClientPacks({ services, dataDir: config.dataDir });
   }
@@ -148,6 +149,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     services.maintenanceCountdown?.shutdown();
     packShares?.close();
     packShares = undefined;
+    discoverPack = undefined;
   });
 
   async function handle(req, res) {
@@ -155,7 +157,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const url = parseUrl(req);
     const isWatch = url.pathname === '/api/v1/watch' || url.pathname.startsWith('/api/v1/watch/');
     const isPackShare = /^\/api\/v1\/(?:instances\/[^/]+\/)?pack-shares(?:\/|$)/.test(url.pathname);
-    const requestId = isWatch || isPackShare ? uuidv4() : pickRequestId(req);
+    const isDiscovery = /^\/api\/v1\/instances\/[^/]+\/client-pack\/discover(?:\/|$)/.test(url.pathname);
+    const requestId = isWatch || isPackShare || isDiscovery ? uuidv4() : pickRequestId(req);
     res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
     res.setHeader('x-api-version', '1');
@@ -164,7 +167,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const corsOrigin = allowedOrigin(req, config, state.port);
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
     if (isWatch) assertWatchTransport(req, url, config);
-    if (req.headers.origin && corsOrigin && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (req.headers.origin && corsOrigin && !isDiscovery && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
     if (isPackShare) {
       if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
       if (!packShares) {
@@ -175,7 +178,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       return packShares.handle(req, res, url, (status, body) => sendJson(res, status, body, requestId));
     }
-    if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/v1/')) {
+    if (req.method === 'OPTIONS' && !isDiscovery && url.pathname.startsWith('/api/v1/')) {
       if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
       res.writeHead(204, {
         'access-control-allow-origin': corsOrigin ?? req.headers.origin,
@@ -234,6 +237,26 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
     const session = authenticate(req, res);
     const parts = url.pathname.split('/').filter(Boolean); // api, v1, ...
+    if (isDiscovery) {
+      // Do not resolve an instance or load the scanner for remote sessions.
+      if (!isLocalStaticAdmin(req, session, tokenStore)) throw ERRORS.FORBIDDEN('仅本机管理员可识别手工模组。');
+      if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      const id = parts[3];
+      if (!isUuid(id) || id !== id.toLowerCase() || req.url !== '/api/v1/instances/' + id + '/client-pack/discover') {
+        throw ERRORS.BAD_REQUEST();
+      }
+      if (!discoverPack) {
+        const { withSlot } = await loadClientPacks();
+        const { createDiscovery } = await import('../runtime/client-pack/discovery.js');
+        if (res.destroyed) return;
+        if (!server.listening) throw ERRORS.FORBIDDEN();
+        discoverPack ??= createDiscovery({ services, config, tokenStore, withSlot, listening: () => server.listening });
+      }
+      const discovery = await discoverPack(req, res, id, session);
+      if (!res.destroyed) return sendJson(res, 200, { discovery }, requestId);
+      return;
+    }
     if (url.pathname === '/api/v1/memory/preview') {
       const manager = services.processManager;
       const authorize = current => {
@@ -290,7 +313,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (kitChecker) meta.capabilities.clientPackKit = true;
       if (services.instances?.get && config.dataDir) meta.capabilities.clientPackReference = true;
       const canManagePackShares = services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore);
-      if (canManagePackShares) meta.capabilities.clientPackReferenceShare = true;
+      if (canManagePackShares) {
+        meta.capabilities.clientPackReferenceShare = true;
+        meta.capabilities.clientPackDiscovery = true;
+      }
       if (services.processManager?.canPreviewMemory && canReadMemoryPreview(session) && !services.isClosing?.()) {
         meta.capabilities.memoryPreview = true;
       }

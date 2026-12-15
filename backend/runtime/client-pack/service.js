@@ -2,7 +2,7 @@ import { clientArchive } from './archive.js';
 import { inventory } from './inventory.js';
 import { matchFiles, PackIssue } from './modrinth.js';
 
-const issues = {
+export const issues = {
   VERSION: '请先在实例中确认准确的 Minecraft 版本。',
   LOADER: '请安装与服务端匹配的加载器并核对具体版本。若原包与已装版本冲突，请从正确版本重新导入。',
   CORE: '核心文件与安装记录不一致，请在核心安装页核验并重新安装。',
@@ -40,14 +40,21 @@ export async function buildClientPack(options) {
 
 export function createClientPacks({ services, dataDir, lookup }) {
   const active = new Set();
-  return async (instanceId, disconnected, referenceVersions) => {
-    if (active.has(instanceId) || active.size >= 3) return { preview: { ready: false, code: 'BUSY', message: issues.BUSY } };
+  async function withSlot(instanceId, run) {
+    if (active.has(instanceId) || active.size >= 3) throw new PackIssue('BUSY');
     active.add(instanceId);
-    const signal = AbortSignal.any([disconnected, AbortSignal.timeout(45_000)]);
+    try { return await run(); }
+    finally { active.delete(instanceId); }
+  }
+  const prepare = async (instanceId, disconnected, referenceVersions) => {
+    let signal;
     try {
-      return await buildClientPack({ instanceId, services, dataDir, signal, lookup, referenceVersions });
+      return await withSlot(instanceId, () => {
+        signal = AbortSignal.any([disconnected, AbortSignal.timeout(45_000)]);
+        return buildClientPack({ instanceId, services, dataDir, signal, lookup, referenceVersions });
+      });
     } catch (error) {
-      const code = signal.aborted ? 'NETWORK' : error instanceof PackIssue && Object.hasOwn(issues, error.message)
+      const code = signal?.aborted ? 'NETWORK' : error instanceof PackIssue && Object.hasOwn(issues, error.message)
         ? error.message : 'UNVERIFIED';
       let message = issues[code];
       if (error instanceof PackIssue && code === error.message) {
@@ -55,8 +62,9 @@ export function createClientPacks({ services, dataDir, lookup }) {
         else if (error.explanation) message = error.explanation;
       }
       return { preview: { ready: false, code, message } };
-    } finally {
-      active.delete(instanceId);
     }
   };
+  // Discovery must share exclusion and the three global slots with exports
+  // and shares, without ever entering their public-ID lookup path.
+  return Object.assign(prepare, { withSlot });
 }

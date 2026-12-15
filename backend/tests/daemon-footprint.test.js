@@ -64,7 +64,7 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
   }
   const seen = name => loaded.has(new URL('../runtime/' + name + '.js', import.meta.url).href);
   assert.ok(seen('generation-launch'));
-  for (const name of ['generation-postpublish-rollback', 'first-launch-config-cold-observation',
+  for (const name of ['client-pack/discovery', 'generation-postpublish-rollback', 'first-launch-config-cold-observation',
     'new-instance-generation-journal', 'generation-forward-terminal-db', 'start-attempt-ledger']) {
     assert.equal(seen(name), false, name);
   }
