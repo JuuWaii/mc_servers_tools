@@ -6,9 +6,13 @@ import { jarZip, updateCrc, type StoredJar } from "./zip";
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
 const MAX_LOCAL_READ = 2 * MAX_BATCH_BYTES;
 export class DownloadError extends Error {}
-class InterruptedBody extends DownloadError {}
+class AttemptError extends DownloadError {
+  constructor(message: string, readonly interruptedBody: boolean, readonly timeout?: DownloadItem["timeout"]) {
+    super(message);
+  }
+}
 
-export type DownloadOptions = { connections: 1 | 2 | 4; retryInterrupted: boolean };
+export type DownloadOptions = { connections: 1 | 2 | 4; retryInterrupted: boolean; extendedWait?: boolean };
 
 export interface DownloadItem {
   mod: ExpectedMod;
@@ -23,6 +27,8 @@ export interface DownloadItem {
   /** An explicitly requested full GET has begun replacing an earlier prefix. */
   fullRestarted?: boolean;
   autoRetry?: "waiting" | "attempted";
+  /** Only when this failed attempt reached the engine's own network deadline. */
+  timeout?: "response" | "body";
   error?: string;
 }
 
@@ -166,19 +172,22 @@ function retryDeadline(value: string | null) {
   if (Number.isSafeInteger(at) && at > now && at <= 8.64e15) return at;
 }
 
-async function receive(row: Row, full: boolean, parent: AbortSignal, report: (force: boolean) => void,
+async function receive(row: Row, full: boolean, extendedWait: boolean, parent: AbortSignal, report: (force: boolean) => void,
   throttled: (status: 429 | 503, deadline?: number) => void): Promise<StoredJar> {
   const { url, mod } = row;
   const offset = row.bytes;
   const ranged = !full && offset > 0;
-  const replacing = full && offset > 0;
+  let replacing = full && offset > 0;
+  const responseSeconds = extendedWait ? 90 : 30;
+  const bodySeconds = extendedWait ? 120 : 60;
   const local = new AbortController();
   const stop = () => local.abort();
   const { signal } = local;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const arm = (ms: number) => {
+  let timeout: DownloadItem["timeout"];
+  const arm = (seconds: number, stage?: DownloadItem["timeout"]) => {
     clearTimeout(timer);
-    timer = setTimeout(stop, ms);
+    timer = setTimeout(() => { timeout = stage; stop(); }, seconds * 1000);
   };
   let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -188,7 +197,7 @@ async function receive(row: Row, full: boolean, parent: AbortSignal, report: (fo
   let advanced = false;
   active(parent);
   parent.addEventListener("abort", stop, { once: true });
-  arm(30_000);
+  arm(responseSeconds, "response");
   try {
     response = await interruptible(fetch(url, {
       method: "GET", mode: "cors", credentials: "omit", referrer: "", referrerPolicy: "no-referrer",
@@ -211,19 +220,17 @@ async function receive(row: Row, full: boolean, parent: AbortSignal, report: (fo
     }
 
     if (full && response.status !== 200) throw new DownloadError("下载源未返回完整文件，请稍后重试。");
+    // Checking a restored ETag may hash locally. Its time is not network wait.
+    arm(60);
     const prefix = await selectBuffer(row, response, signal);
+    if (ranged && response.status === 200) replacing = true;
     if (!replacing) row.prefix = prefix;
     const { data } = prefix;
     reader = response.body.getReader();
-    if (ranged && response.status === 200) {
-      row.bytes = 0;
-      row.restarted = true;
-      report(true);
-    }
     for (;;) {
       transient = true;
       active(signal);
-      arm(60_000);
+      arm(bodySeconds, "body");
       reading = true;
       const { value, done } = await interruptible(reader.read(), signal);
       active(signal);
@@ -245,7 +252,8 @@ async function receive(row: Row, full: boolean, parent: AbortSignal, report: (fo
       row.bytes = start + value.byteLength;
       if (firstFull) {
         row.prefix = prefix;
-        row.fullRestarted = true;
+        if (full) row.fullRestarted = true;
+        else row.restarted = true;
       }
       advanced = true;
       if (firstSuffix) row.resumedBytes = offset;
@@ -254,7 +262,7 @@ async function receive(row: Row, full: boolean, parent: AbortSignal, report: (fo
     if (row.bytes !== mod.size) throw new DownloadError(wrongSize);
     row.status = "verifying";
     report(true);
-    arm(60_000);
+    arm(60);
     const digest = await digestHex("SHA-512", data, signal);
     active(signal);
     if (digest !== mod.sha512) {
@@ -271,13 +279,13 @@ async function receive(row: Row, full: boolean, parent: AbortSignal, report: (fo
     if (!keep) discard(row);
     active(parent);
     const reason = !signal.aborted ? error instanceof DownloadError ? error.message : network
-      : !response ? ranged ? "等待续传响应超时（30 秒）。" : "等待下载源响应超时（30 秒）。"
-      : reading ? "接收文件超时，60 秒内没有新数据。"
+      : timeout === "response" ? "等待" + (ranged ? "续传" : "下载源") + "响应超时（" + responseSeconds + " 秒）。"
+      : timeout === "body" ? "接收文件超时，" + bodySeconds + " 秒内没有新数据。"
       : "文件校验超时，请稍后重试。";
     // A prefix from an earlier run alone never authorizes another GET.
     // Require progress on this validated body followed by a failed read.
-    if (keep && reading && advanced) throw new InterruptedBody(reason);
-    throw new DownloadError(reason + (restart ? "已丢弃未核验的数据，下次将从头下载。" : ""));
+    throw new AttemptError(reason + (restart ? "已丢弃未核验的数据，下次将从头下载。" : ""),
+      !!keep && reading && advanced, timeout);
   } finally {
     clearTimeout(timer);
     parent.removeEventListener("abort", stop);
@@ -424,15 +432,18 @@ function validConnections(n: unknown): n is DownloadOptions["connections"] {
   return n === 1 || n === 2 || n === 4;
 }
 
-function settings(options?: DownloadOptions): DownloadOptions {
-  if (options && typeof options === "object" && !Array.isArray(options) && Object.keys(options).length === 2 &&
+function settings(options?: DownloadOptions): Required<DownloadOptions> {
+  if (options && typeof options === "object" && !Array.isArray(options) &&
+      Object.keys(options).every(key => key === "connections" || key === "retryInterrupted" || key === "extendedWait") &&
       Object.hasOwn(options, "connections") && Object.hasOwn(options, "retryInterrupted")) {
     const { connections, retryInterrupted } = options;
-    if (validConnections(connections) && typeof retryInterrupted === "boolean") {
-      return { connections, retryInterrupted };
+    const extendedWait = Object.hasOwn(options, "extendedWait") ? options.extendedWait : undefined;
+    if (validConnections(connections) && typeof retryInterrupted === "boolean" &&
+        (extendedWait === undefined || typeof extendedWait === "boolean")) {
+      return { connections, retryInterrupted, extendedWait: extendedWait === true };
     }
   }
-  return { connections: 2, retryInterrupted: false };
+  return { connections: 2, retryInterrupted: false, extendedWait: false };
 }
 
 // A delay never occupies a download lane. At most four such timers can be
@@ -463,14 +474,14 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
-    const items = rows.map(({ mod, status, bytes, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, error }) => {
+    const items = rows.map(({ mod, status, bytes, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, timeout, error }) => {
       receivedBytes += bytes;
       transferredBytes += transferred;
       totalBytes += mod.size;
       if (status === "verified") verified++;
       if (status === "failed") failed++;
       return { mod, status, bytes, ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
-        ...(fullRestarted && { fullRestarted }), ...(autoRetry && { autoRetry }), ...(error && { error }) };
+        ...(fullRestarted && { fullRestarted }), ...(autoRetry && { autoRetry }), ...(timeout && { timeout }), ...(error && { error }) };
     });
     return { items, receivedBytes, transferredBytes, totalBytes, verified, failed,
       ...(sourceBusy && { sourceBusy }), ...(retryAtMs && { retryAtMs }) };
@@ -542,13 +553,15 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     async run(signal, onProgress, options, mode = "resume") {
       ready(signal);
       const full = mode === "full";
-      const { connections, retryInterrupted } = options === undefined ? defaults : settings(options);
+      const { connections, retryInterrupted, extendedWait } = options === undefined ? defaults : settings(options);
       if (downloading) throw new DownloadError(busyBatch);
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
       }
       fresh = false;
       busy = downloading = true;
+      // Even a request supplied at batch creation only applies to the first run.
+      defaults.extendedWait = false;
       sourceBusy = retryAtMs = undefined;
       const batch = running = new AbortController();
       const stop = () => batch.abort();
@@ -625,7 +638,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
             cursor++;
           }
           try {
-            const pending = receive(row, full, batch.signal, report, throttled);
+            const pending = receive(row, full, extendedWait, batch.signal, report, throttled);
             if (retry) report(true);
             const jar = await pending;
             active(batch.signal);
@@ -635,13 +648,14 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           } catch (error) {
             if (row.bytes === row.mod.size) discard(row);
             if (batch.signal.aborted) { row.status = "queued"; break; }
-            if (error instanceof InterruptedBody && !retry && retriesLeft > 0) {
+            if (error instanceof AttemptError && error.interruptedBody && !retry && retriesLeft > 0) {
               retriesLeft--;
               row.status = "queued";
               row.autoRetry = "waiting";
               waiting.push(delayedRetry(row));
             } else {
               row.error = error instanceof DownloadError ? error.message : network;
+              if (error instanceof AttemptError && error.timeout) row.timeout = error.timeout;
               row.status = "failed";
             }
           }
@@ -652,6 +666,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       try {
         for (const row of rows) {
           delete row.autoRetry;
+          delete row.timeout;
           if (!row.jar) { row.status = "queued"; delete row.error; delete row.fullRestarted; }
         }
         resize = n => {
