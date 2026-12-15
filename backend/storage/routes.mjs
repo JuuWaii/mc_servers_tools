@@ -5,7 +5,7 @@
 // - 长任务（创建快照/恢复）走 runtime OperationService：202 + progress 事件 + 取消；
 //   用 ?sync=1 可同步返回（仅测试/运维，dev DB）。
 // - 所有重 I/O/hash 均为异步实现，不阻塞 loopback 事件循环。
-import { ERRORS } from '../core/errors.js';
+import { ApiError, ERRORS } from '../core/errors.js';
 import { getStorageService, publicHotBackupsEnabled, storageCapabilities, resetStorageServiceForTests } from './bootstrap.js';
 import { STORAGE_ERRORS } from './errors.js';
 import { applyScheduled, previewScheduled, readScheduledCleanup } from './scheduled-cleanup.js';
@@ -253,14 +253,39 @@ export async function handle(ctx) {
         }));
     }
     if (resource === 'backups' && action === 'download' && req.method === 'GET' && rest.length === 5) {
-      const { downloadBackupArchive } = await loadArchive();
-      const handle = await acquireStorageWriteLock(services, instanceId);
+      const { downloadBackupArchive, readBackupResume } = await loadArchive();
+      const controller = new AbortController();
+      const { signal } = controller;
+      const disconnect = () => { if (!res.writableFinished) controller.abort(); };
+      const authorize = () => {
+        signal.throwIfAborted();
+        ctx.authorizeBackupDownload(instanceId);
+      };
+      if (res.destroyed || req.aborted) return true;
+      res.once('close', disconnect);
+      res.once('error', disconnect);
+      let handle;
       try {
-        await downloadBackupArchive(service.snapshots, instanceId, resourceId, res);
-        return true;
+        authorize();
+        const resume = readBackupResume(req);
+        handle = await acquireStorageWriteLock(services, instanceId, { signal });
+        authorize();
+        await downloadBackupArchive(service.snapshots, instanceId, resourceId, res, { resume, signal, authorize });
+      } catch (error) {
+        if (signal.aborted) return true;
+        // A failed replay can still return JSON. Neither fs errors nor snapshot
+        // diagnostics (which may contain local paths) belong in that response.
+        if (error instanceof ApiError) {
+          if (!handle) throw error;
+          throw new ApiError(error.code, error.message, { status: error.status });
+        }
+        throw ERRORS.INTERNAL('无法导出备份，请检查备份是否完整后重试');
       } finally {
-        await handle.release().catch(() => {});
+        res.off('close', disconnect);
+        res.off('error', disconnect);
+        await handle?.release().catch(() => {});
       }
+      return true;
     }
     if (action === null && req.method === 'GET') {
       return send(res, 200, { snapshot: await service.getSnapshotWithWorld(instanceId, resourceId) });

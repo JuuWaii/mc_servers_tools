@@ -252,6 +252,12 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
     const session = authenticate(req, res);
     const parts = url.pathname.split('/').filter(Boolean); // api, v1, ...
+    function authorizeBackupDownload(instanceId) {
+      const current = authenticate(req);
+      if (current.sessionId !== session.sessionId || services.isClosing?.()) throw ERRORS.FORBIDDEN();
+      requireScope(current, 'read');
+      requireInstanceAccess(current, instanceId);
+    }
     if (isDiscovery) {
       // Do not resolve an instance or load the scanner for remote sessions.
       if (!isLocalStaticAdmin(req, session, tokenStore)) throw ERRORS.FORBIDDEN('仅本机管理员可识别手工模组。');
@@ -446,6 +452,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       storageUrl.pathname = `/api/v1/storage${url.pathname.slice('/api/v1'.length)}`;
       const storageParts = ['api', 'v1', 'storage', ...parts.slice(2)];
       const handled = await dispatchModule('storage', {
+        authorizeBackupDownload,
         authorizeScheduledCleanup() {
           const current = authenticate(req);
           if (current.sessionId !== session.sessionId || services.isClosing?.() || res.destroyed || req.aborted) {
@@ -579,6 +586,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         };
       }
       const handled = await dispatchModule(parts[2], {
+        authorizeBackupDownload: parts[2] === 'storage' ? authorizeBackupDownload : undefined,
         authorizeOffline,
         req,
         res,

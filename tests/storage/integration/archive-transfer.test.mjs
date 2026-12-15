@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { get } from 'node:http';
+import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { createGzip, gunzipSync } from 'node:zlib';
 import { bootTestBackend, startApp, closeApp, httpJson, pollOperation } from './http-boot.mjs';
@@ -10,6 +13,8 @@ import { buildLevelDat } from '../lib/nbt.mjs';
 import { buildManifest } from '../../../backend/storage/manifest.js';
 import { getStorageService } from '../../../backend/storage/bootstrap.js';
 import { SchedulerService } from '../../../backend/runtime/scheduler.js';
+import { SessionStore } from '../../../backend/auth/sessions.js';
+import { createApp } from '../../../backend/server/app.js';
 
 const require = createRequire(new URL('../../../backend/package.json', import.meta.url));
 const tar = require('tar-stream');
@@ -59,6 +64,213 @@ test('exporting the same backup reuses its creation time for every tar entry and
   }
 });
 
+const RESUME = 'x-blockisle-backup-resume';
+const MiB = 1024 * 1024;
+const sha = bytes => createHash('sha256').update(bytes).digest();
+function prefixHeader(prefix) {
+  const hashes = [];
+  for (let i = 0; i < prefix.length; i += MiB) hashes.push(sha(prefix.subarray(i, i + MiB)));
+  return 'v1 ' + prefix.length + ' ' + sha(Buffer.concat(hashes)).toString('hex');
+}
+
+async function resumeFixture(t, bytes = 1024) {
+  const env = bootTestBackend('resume-world');
+  t.after(() => closeApp(env));
+  const { instance, world } = await fixture(env, 'Resume');
+  const region = 'r.0.0.mca';
+  await fs.writeFile(path.join(world, 'region', region), randomBytes(bytes));
+  const storage = getStorageService(env);
+  const worldId = storage.listWorlds(instance.id).items[0].id;
+  const snapshot = await storage.createSnapshot(instance.id, { worldId, mode: 'stopped', clone: false });
+  const dir = path.join(storage.snapshots.layoutFor(instance.id).layout.backups, snapshot.id);
+  const tokens = new SessionStore({ db: env.db });
+  const grant = (scopes = ['read'], instanceIds = [instance.id]) => tokens.redeem(tokens.createPairingCode({ scopes, instanceIds }));
+  const reader = grant();
+  const logs = [];
+  env.app = createApp({ ...env, tokenStore: tokens, logger: { error: (...args) => logs.push(args) } });
+  await new Promise(resolve => env.app.server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + env.app.server.address().port + '/api/v1/instances/' + instance.id + '/backups/' + snapshot.id + '/download';
+  const download = (value, { token = reader.token, headers, signal } = {}) => fetch(url, {
+    headers: { authorization: 'Bearer ' + token, ...(value !== undefined && { [RESUME]: value }), ...headers },
+    signal: signal ?? AbortSignal.timeout(10_000),
+  });
+  return { env, instance, dir, file: path.join(dir, 'data', 'region', region), reader, tokens, grant, logs, url, download };
+}
+
+test('backup resume joins exact gzip prefixes at block edges, within blocks and at EOF, including repeated resumes', async t => {
+  const { download } = await resumeFixture(t, 2 * MiB + 77_777);
+  const first = await download();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get(RESUME), 'v1');
+  const whole = Buffer.from(await first.arrayBuffer());
+  assert.ok(whole.length > 2 * MiB + 1234);
+  let restored = whole;
+  for (const length of [1, MiB, 2 * MiB + 1234, 2 * MiB + 1234, whole.length - 1, whole.length]) {
+    const prefix = restored.subarray(0, length);
+    const header = prefixHeader(prefix);
+    const response = await download(header);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get(RESUME), header);
+    assert.equal(response.headers.get('content-range'), null);
+    assert.equal(response.headers.get('content-type'), 'application/gzip');
+    assert.equal(response.headers.get('content-disposition'), first.headers.get('content-disposition'));
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const suffix = Buffer.from(await response.arrayBuffer());
+    assert.equal(suffix.length, whole.length - length);
+    restored = Buffer.concat([prefix, suffix]);
+    assert.deepEqual(sha(restored), sha(whole));
+    assert.ok(restored.equals(whole));
+  }
+});
+
+test('backup resume checks scope before syntax, rejects ambiguous requests before locking and mismatches before HTTP 200', async t => {
+  const { env, download, url, grant, reader, logs, dir } = await resumeFixture(t, 512 * 1024);
+  const locks = t.mock.method(env.instanceLocks, 'acquire');
+  const digest = 'ab'.repeat(32);
+  const valid = 'v1 1 ' + digest;
+  async function rejected(value, status, options) {
+    const response = await download(value, options);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get(RESUME), null);
+    assert.equal(response.headers.get('content-disposition'), null);
+    const body = await response.text();
+    for (const secret of [digest, dir, reader.token]) assert.ok(!body.includes(secret));
+    const { error } = JSON.parse(body);
+    if (status === 409) assert.equal(error.code, 'CONFLICT');
+    if (status === 400) assert.equal(error.code, 'BAD_REQUEST');
+  }
+  await rejected('bad', 401, { token: 'invalid' });
+  await rejected('bad', 403, grant(['operate']));
+  await rejected(valid, 403, grant(['read'], ['other']));
+  for (const value of ['', 'v1', 'v2 1 ', 'v1 0 ', 'v1 01 ', 'v1 -1 ', 'v1 1.0 ', 'v1 2147483649 ', 'v1  1 ', 'v1 1  ', 'v1\t1 ']) {
+    await rejected(value + digest, 400);
+  }
+  for (const value of ['', 'v1', 'v1 1 ' + digest.toUpperCase(), valid.slice(0, -1), valid + '0', valid + ', ' + valid]) {
+    await rejected(value, 400);
+  }
+  for (const headers of [{ range: 'bytes=1-' }, { 'if-range': '"old"' }]) await rejected(valid, 400, { headers });
+  const repeated = await new Promise((resolve, reject) => {
+    get(url, { headers: { authorization: 'Bearer ' + reader.token, [RESUME]: [valid, valid] } }, res => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    }).on('error', reject);
+  });
+  assert.equal(repeated, 400);
+  assert.equal(locks.mock.callCount(), 0);
+  await rejected(valid, 409);
+  await rejected('v1 2147483648 ' + digest, 409);
+  assert.equal(locks.mock.callCount(), 2);
+  assert.deepEqual(logs, []);
+});
+
+// Keep real descriptors, locks, verification and zlib. Inject only into a
+// single snapshot entry so we can stop deterministically before headers.
+function interceptRegion(t, file, intercept) {
+  const open = fs.open;
+  return t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === file) {
+      const read = handle.createReadStream.bind(handle);
+      handle.createReadStream = options => intercept(handle, () => read(options));
+    }
+    return handle;
+  });
+}
+
+test('disconnect during prefix replay aborts the active file, releases its lock and allows a queued export', { timeout: 10_000 }, async t => {
+  const { env, download, instance, file, logs } = await resumeFixture(t, MiB);
+  const expected = Buffer.from(await (await download()).arrayBuffer());
+  const started = Promise.withResolvers();
+  const open = interceptRegion(t, file, handle => {
+    const source = new Readable({ read() {} });
+    source.push(randomBytes(64 * 1024));
+    started.resolve({ source, handle });
+    return source;
+  });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const request = download(prefixHeader(expected), { signal: controller.signal });
+  const { source, handle } = await started.promise;
+  open.mock.restore();
+  assert.equal(env.instanceLocks.inspect(instance.id)?.purpose, 'storage-write');
+  const queued = Promise.withResolvers();
+  const acquire = env.instanceLocks.acquire.bind(env.instanceLocks);
+  t.mock.method(env.instanceLocks, 'acquire', (...args) => {
+    queued.resolve();
+    return acquire(...args);
+  });
+  const next = download();
+  await queued.promise;
+  assert.equal(source.destroyed, false);
+  controller.abort();
+  await assert.rejects(request, { name: 'AbortError' });
+  const response = await next;
+  assert.equal(response.status, 200);
+  assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected));
+  assert.equal(source.destroyed, true);
+  assert.equal(handle.fd, -1);
+  assert.equal(env.instanceLocks.inspect(instance.id), null);
+  assert.deepEqual(logs, []);
+});
+
+test('revocation while waiting for a lock or replaying a matching prefix cannot deliver the archive', async t => {
+  const { env, instance, download, file, reader, grant, tokens, logs } = await resumeFixture(t, 512 * 1024);
+  const bytes = Buffer.from(await (await download()).arrayBuffer());
+  const header = prefixHeader(bytes.subarray(0, 256 * 1024));
+  const lock = await env.instanceLocks.acquire(instance.id, { purpose: 'storage-write' });
+  const open = t.mock.method(fs, 'open');
+  const pending = download(header);
+  try {
+    const deadline = Date.now() + 2000;
+    while (!env.services.instanceMaintenance.isBusy(instance.id) && Date.now() < deadline) await delay(5);
+    assert.ok(env.services.instanceMaintenance.isBusy(instance.id));
+    tokens.revoke(reader.sessionId);
+  } finally {
+    await lock.release();
+  }
+  const denied = await pending;
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get(RESUME), null);
+  await denied.arrayBuffer();
+  assert.equal(open.mock.callCount(), 0);
+  open.mock.restore();
+  const live = grant();
+  interceptRegion(t, file, (_handle, read) => read().once('data', () => tokens.revoke(live.sessionId)));
+  const revoked = await download(header, live);
+  assert.equal(revoked.status, 401);
+  assert.equal(revoked.headers.get(RESUME), null);
+  assert.equal((await revoked.json()).error.code, 'UNAUTHORIZED');
+  assert.equal(env.instanceLocks.inspect(instance.id), null);
+  assert.deepEqual(logs, []);
+});
+
+test('a corrupt source never becomes a successful empty suffix or clean EOF, and I/O errors stay private', async t => {
+  const { env, instance, download, dir, file, logs } = await resumeFixture(t, 256 * 1024);
+  const whole = Buffer.from(await (await download()).arrayBuffer());
+  const changed = await fs.readFile(file);
+  changed[changed.length - 1] ^= 1;
+  await fs.writeFile(file, changed);
+  const end = await download(prefixHeader(whole));
+  assert.equal(end.status, 400);
+  assert.equal(end.headers.get(RESUME), null);
+  assert.equal((await end.json()).error.code, 'STORAGE_ARCHIVE_INVALID');
+  const partial = await download(prefixHeader(whole.subarray(0, 10)));
+  assert.equal(partial.status, 200);
+  await assert.rejects(partial.arrayBuffer());
+  assert.equal(env.instanceLocks.inspect(instance.id), null);
+  for (const name of ['manifest.jsonl.gz', 'meta.json']) {
+    const target = path.join(dir, name);
+    await fs.rename(target, target + '.hidden');
+    const response = await download(prefixHeader(whole));
+    assert.equal(response.status, name === 'meta.json' ? 404 : 500);
+    const body = await response.text();
+    assert.ok(!body.includes(dir));
+    assert.equal(JSON.parse(body).error.details, undefined);
+    await fs.rename(target + '.hidden', target);
+  }
+  assert.deepEqual(logs, []);
+});
+
 test('aborting a streamed world archive releases the instance lock without changing the snapshot', async t => {
   const env = bootTestBackend('abort-world-export');
   t.after(() => closeApp(env));
@@ -71,16 +283,21 @@ test('aborting a streamed world archive releases the instance lock without chang
   const { manifestSha256 } = storage.repo.getSnapshot(instance.id, snapshot.id);
   assert.match(manifestSha256, /^[a-f0-9]{64}$/);
   const endpoint = `/api/v1/instances/${instance.id}/backups/${snapshot.id}`;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let resume;
+  for (let attempt = 0; attempt < 3; attempt++) {
     const controller = new AbortController();
+    const headers = { authorization: 'Bearer ' + token };
+    if (attempt === 2) headers[RESUME] = resume;
     const response = await fetch(base + endpoint + '/download', {
-      headers: { authorization: `Bearer ${token}` },
+      headers,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
     });
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get(RESUME), headers[RESUME] ?? 'v1');
     const reader = response.body.getReader();
     const { value } = await reader.read();
     assert.ok(value.byteLength);
+    if (attempt === 1) resume = prefixHeader(value);
     assert.equal(env.instanceLocks.inspect(instance.id)?.purpose, 'storage-write');
     if (attempt === 0) controller.abort();
     else await reader.cancel();
