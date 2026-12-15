@@ -821,7 +821,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | --- | --- | --- | --- |
 | GET | `/api/v1/instances/{id}/worlds` | read | 列出可选世界及警告，操作前核对世界 ID。 |
 | GET | `/api/v1/instances/{id}/backups` | read | 按 `worldId`、`category` 筛选，使用 `limit` 和 `cursor` 分页。 |
-| GET | `/api/v1/instances/{id}/backups/{backupId}/download` | read | 返回 MC-001 的 `.tar.gz`，媒体类型 `application/gzip`。桌面选择保存位置，浏览器走文件下载。 |
+| GET | `/api/v1/instances/{id}/backups/{backupId}/download` | read | 返回 MC-001 的 `.tar.gz`，媒体类型 `application/gzip`。响应为动态压缩流，最多 2 GiB。仅接受完整的 200 响应。没有压缩长度时按接收字节展示，取消应中止请求。 |
 | POST | `/api/v1/instances/{id}/backups/import?worldId=…` | operate | 正文为 MC-001 导出的归档，发送 `Content-Type: application/gzip`。成功返回 `201 {snapshot}`，覆盖世界另行确认。 |
 | GET | `/api/v1/instances/{id}/backups/{backupId}/restore` | read | 检查 `review` 的目标、差异、空间、`blockers` 和 `canRestore`。可恢复时将 `review.revision` 作为覆盖请求的 `expectedRevision`。 |
 | GET / POST | `/api/v1/instances/{id}/schedules` | read / operate | 查询计划，或用 `{kind,rrule,timezone,enabled,snapshotOptions}` 创建保存（`save`）或备份（`snapshot`）计划。 |

@@ -63,7 +63,8 @@ jobs:
             tests/sources/node/pack-parallel.test.mjs tests/sources/node/stall-recovery.test.mjs \
             tests/sources/node/pack-cache.test.mjs tests/sources/node/resume-library.test.mjs \
             tests/sources/node/managed-loader-install.test.mjs tests/sources/node/loader-connections.test.mjs tests/sources/node/metadata-get.test.mjs \
-            desktop/shell/content-recovery.test.mjs
+            tests/storage/unit/copy.test.mjs tests/storage/integration/archive-transfer.test.mjs \
+            desktop/shell/archive-progress.test.mjs desktop/shell/content-recovery.test.mjs
           (cd frontend && node node_modules/vitest/vitest.mjs run)
           git diff --exit-code --stat
 

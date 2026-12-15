@@ -92,6 +92,8 @@ MC001_DATA_DIR="$test_data" MC001_PORT=0 npm start --prefix backend
 ## 世界备份和清理
 
 - [存档操作](docs/BACKUPS.md)与[接口契约](docs/API.md#自动备份清理)使用同一组世界、实例和会话标识。只在 `scheduledCleanup` 开启时显示新入口。定时计划试算只读，执行必须使用已确认的完整清单。清单失效或回执不全时只允许重新核对。
+- [导出备份](frontend/src/features/archive/backup-export.ts)以 `AbortSignal` 串联请求、流和文件写入。用户手势内选位置，提交前复查空目标，取消时中止写入。普通浏览器下载要先收完归档，只有明确操作才从保存失败改用普通下载。[HTTP 端](backend/storage/archive.js)逐文件核对清单并在线压缩，缺少长度时以已接收字节为准，勿用 `totalBytes` 推算进度。流式复制用独占创建的文件和 `pipeline`，目标已存在时禁止误删。
+- Mac 通过原有 `saveBackupArchive`、`saveClientPack` 和 `saveClientKit` 保存。进度与取消属于本机窗口，文件路径不进页面。接收或复制时可取消，独占提交后须保留实际结果。用[原生回环测试](desktop/shell/archive-progress.test.mjs)、[中断回归](tests/storage/integration/archive-transfer.test.mjs)和[浏览器测试](frontend/src/features/archive/backup-export.test.tsx)覆盖。完成交互验收时要区分自动化选择、实际磁盘写入和人工操作系统面板。
 - [清理后端](backend/storage/scheduled-cleanup.js)与调度器共用评估逻辑，范围是指定世界的可用自动备份。保持会话权限复查、存储互斥、单次令牌、每份删除保护和异常回执。禁止降级到通用 `retention/apply`。测试使用 [HTTP 隔离用例](tests/storage/integration/scheduled-cleanup.test.mjs) 和 [清理对话框测试](frontend/src/features/archive/ScheduledCleanupDialog.test.tsx)。
 - [归档下载](backend/storage/archive.js)使用固定快照时间戳和流式校验。测试重复导出、历史归档导入和恢复前保全时使用独立数据根。
 
@@ -207,6 +209,7 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 node --test --test-concurrency=1 tests/ui/{library-download-watch,marketplace-watch}.test.mjs tests/sources/node/{core-library,http,retry,verified-transfer,import,marketplace}.test.mjs backend/tests/{java-provisioner,marketplace-recovery}.test.js
 npm --prefix frontend test -- src/features/marketplace src/features/library/CoreLibraryPanel.test.tsx
 node --test backend/tests/config.test.js tests/release/desktop-020.test.mjs desktop/shell/content-recovery.test.mjs
+node --test --test-concurrency=1 desktop/shell/archive-progress.test.mjs tests/storage/integration/archive-transfer.test.mjs tests/storage/unit/copy.test.mjs
 ```
 
 [传输策略](backend/sources/verified-transfer.mjs)只重连单个 GET。内置来源有预期摘要的文件与整合包内的受信文件共用 Java 的重连预算。单文件的自动重试预算最多覆盖 24 轮，分段时一轮可能发出多个请求。连续 3 轮未将可复用字节的最高记录增加至少 1 MiB 即停止。忽略 Range 的响应从零写入，重叠字节不增加预算。校验失败立即结束。显式 `retries` 限定首次以外的重试次数，自定义源外层下载保持为零。导入开始写入后仍受提交保护，重连不会重放创建实例或安装请求。
