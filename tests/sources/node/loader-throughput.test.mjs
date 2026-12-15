@@ -37,7 +37,7 @@ async function setup(t, sizes) {
   const center = new TransferCenter(root);
   await center.initialize();
   let serial = 0;
-  async function start(managerRoot = root) {
+  async function start(managerRoot = root, from = 0, to = rows.length) {
     const job = await mkdtemp(join(managerRoot, 'job-'));
     const work = join(job, 'work');
     await mkdir(work);
@@ -49,7 +49,7 @@ async function setup(t, sizes) {
     const done = prepareLoaderLibraries({
       managerRoot, job, work, spec, resolver, signal: op.controller.signal,
       progress(p) { op.progress = p; history.push(p); },
-    }, rows).finally(() => center.finish(op));
+    }, rows.slice(from, to)).finally(() => center.finish(op));
     jobs.push({ op, done });
     return { done, history, work, op, view, control: action => center.control(op.id, action) };
   }
@@ -157,6 +157,51 @@ async function freeSlots(center) {
   center.release();
   center.release();
 }
+
+test('default lanes refill behind a slow library only after the competing batch and FIFO waiter release', async t => {
+  const f = await setup(t, Array(6).fill(16000));
+  const finish = stall(f);
+  // Admit both operations together, with no speculatively borrowed slots.
+  const gate = AbortSignal.timeout(5000);
+  await f.center.acquire(gate);
+  await f.center.acquire(gate);
+  const a = await f.start(f.root, 0, 4);
+  const b = await f.start(f.root, 4, 6);
+  await waitFor(() => [a, b].every(job => job.history.length && job.view().state === 'queued'));
+  f.center.release();
+  f.center.release();
+  await waitFor(() => finish.has(0) && finish.has(4));
+  finish.get(0)();
+  await waitFor(() => finish.has(1) && a.view().bytes === 2048);
+  finish.get(4)();
+  await waitFor(() => finish.has(5));
+  assert.equal(f.events.length, 4);
+  const turn = f.center.acquire(AbortSignal.timeout(5000));
+  finish.get(5)();
+  await turn;
+  try {
+    await b.done;
+    assert.equal(a.view().connections, 1);
+    assert.equal(f.events.length, 4);
+  } finally { f.center.release(); }
+
+  // No further input on library 1 until the whole tail is verified.
+  for (const i of [2, 3]) {
+    await waitFor(() => finish.has(i) && a.view().libraries.parallelFiles === 2);
+    assert.deepEqual(a.view().parallelProgress.map(p => p.index), [2, i + 1]);
+    finish.get(i)();
+  }
+  await waitFor(() => a.view().libraries.completed === 3);
+  assert.equal(a.view().libraries.receivedBytes, 48000 + 2048);
+  finish.get(1)();
+  assert.deepEqual(await a.done, f.entries.slice(0, 4));
+  assert.equal(a.view().receivedBytes, 64000);
+  assert.equal(b.view().receivedBytes, 32000);
+  assert.equal(f.events.length, 6);
+  assert.equal(f.stats.peak, 2);
+  assert.ok(f.sockets.every(socket => socket.destroyed));
+  await freeSlots(f.center);
+});
 
 test('one row covers both streams, a faster spare refills, batch pause saves the winner and resumes serially', async t => {
   const f = await setup(t, [16000, 8000, 4000]);
