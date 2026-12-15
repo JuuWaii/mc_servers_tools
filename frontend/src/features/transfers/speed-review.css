@@ -1,0 +1,84 @@
+.speed-history-link {
+  display: inline-block;
+  font: inherit;
+  font-weight: 600;
+  color: var(--color-accent);
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.speed-history-link:hover:not(:disabled) { text-decoration: underline; }
+.speed-history-link:disabled { opacity: .65; cursor: default; }
+.speed-history-link:focus-visible,
+.speed-review__chart:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 4px;
+}
+
+.speed-review {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-3);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+}
+.speed-review__header,
+.speed-review__axis,
+.speed-review__steps,
+.speed-review__readout {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+.speed-review__header > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.speed-review__header > div:last-child { text-align: end; }
+.speed-review__header strong { font-size: var(--text-xl); }
+.speed-review__header time { font-size: var(--text-lg); }
+.speed-review__header small,
+.speed-review__axis,
+.speed-review p { color: var(--color-text-secondary); }
+
+.speed-review__chart {
+  position: relative;
+  color: var(--color-accent);
+  height: clamp(92px, 21vh, 164px);
+  margin-inline: 6px;
+  cursor: crosshair;
+  user-select: none;
+  touch-action: pan-y;
+}
+.speed-review__chart svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.speed-review__chart > span {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--color-surface-raised);
+  background: currentColor;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.speed-review__readout {
+  background: var(--color-surface-subtle);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+}
+.speed-review__readout:empty { display: none; }
+.speed-review__steps > .btn { flex: 1 0 auto; }
+@media (max-width: 440px) {
+  .speed-review__steps > .btn { padding-inline: var(--space-2); }
+  .speed-review__steps > .btn:nth-child(2) { order: -1; flex-basis: 100%; }
+  .speed-review__header > div:last-child { text-align: start; }
+  .speed-review__header strong { font-size: var(--text-lg); }
+}

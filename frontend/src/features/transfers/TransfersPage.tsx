@@ -380,6 +380,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
   const renderRow = (item: Transfer) => <TransferRow key={item.id} item={item} api={client} reload={reload} />;
   const recent = history.length > 0 && <TransferHistory history={history} renderRow={renderRow} />;
   const canArchive = data?.canManageHistory === true && data.canConfigure === true;
+  const shownLimit = data?.canConfigure === true ? data.effectiveLimitKiBps : undefined;
   return <section className="page transfers" aria-labelledby="transfers-title">
     <header className="page__header">
       <div>
@@ -403,8 +404,12 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
           {retrying > 0 && <span>重连 {retrying} 项</span>}
           <span>暂停 {paused} 项</span>
         </div>
-        {downloading > 0 && state.loadedAtMs !== null &&
-          <SpeedTrend at={state.loadedAtMs} speed={speed > 0 || waitingForData ? speed : null} format={size} />}
+        {state.loadedAtMs !== null && <SpeedTrend key={data.canConfigure ? "admin" : "visible"}
+          at={state.loadedAtMs} speed={speed > 0 || waitingForData ? speed : null} format={size}
+          running={downloading > 0} files={downloading}
+          limitReason={data.canConfigure === true ? data.limitReason : undefined}
+          capKiBps={shownLimit != null && Number.isSafeInteger(shownLimit) &&
+            shownLimit >= 0 && shownLimit <= 1048576 ? shownLimit : undefined} />}
         <QueueControls data={data} client={client} reload={reload} />
         {data.canConfigure && data.resumable && <button type="button" className="transfer-preferences-toggle"
           aria-expanded={expanded} aria-controls={preferencesId} onClick={() => setExpanded(value => !value)}>
