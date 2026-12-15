@@ -867,7 +867,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | --- | --- | --- | --- |
 | GET | `/api/v1/instances/{id}/worlds` | read | 列出可选世界及警告，操作前核对世界 ID。 |
 | GET | `/api/v1/instances/{id}/backups` | read | 按 `worldId`、`category` 筛选，使用 `limit` 和 `cursor` 分页。 |
-| GET | `/api/v1/instances/{id}/backups/{backupId}/download` | read | 返回 MC-001 的 `.tar.gz`，媒体类型 `application/gzip`。响应为动态压缩流，最多 2 GiB。仅接受完整的 200 响应。没有压缩长度时按接收字节展示，取消应中止请求。 |
+| GET | `/api/v1/instances/{id}/backups/{backupId}/download` | read | 返回 MC-001 的 `.tar.gz`，媒体类型 `application/gzip`。响应为动态压缩流，最多 2 GiB。完整下载和[备份续传](#备份续传)均使用 200。没有压缩长度时按接收字节展示，取消应中止请求。 |
 | POST | `/api/v1/instances/{id}/backups/import?worldId=…` | operate | 正文为 MC-001 导出的归档，发送 `Content-Type: application/gzip`。成功返回 `201 {snapshot}`，覆盖世界另行确认。 |
 | GET | `/api/v1/instances/{id}/backups/{backupId}/restore` | read | 检查 `review` 的目标、差异、空间、`blockers` 和 `canRestore`。可恢复时将 `review.revision` 作为覆盖请求的 `expectedRevision`。 |
 | GET / POST | `/api/v1/instances/{id}/schedules` | read / operate | 查询计划，或用 `{kind,rrule,timezone,enabled,snapshotOptions}` 创建保存（`save`）或备份（`snapshot`）计划。 |
@@ -884,6 +884,20 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 恢复预检后源或目标变化会返回 `409 STORAGE_RESTORE_REVIEW_CHANGED`，请重新核对。`STORAGE_RESTORE_RECOVERY_REQUIRED` 表示世界状态待确认。请保留世界和暂存目录，查询任务结果。`startup-eligibility` 的 `STORAGE_RESTORE_CLEAR` 未通过时禁止开服和克隆。
 
 备份列表和详情包含 `deleteProtection`。`null` 表示当前无保护，仍需检查快照可用状态和删除响应。保护原因 `pre-restore` 表示恢复前保全，`referenced-by-restore` 表示已有恢复作业引用，`latest` 表示同一世界最新的可用快照。删除时重新计算，并在保护错误的 `details.reason` 中返回相同原因。
+
+#### 备份续传
+
+仍使用同一实例与备份的下载 GET。首次请求不带续传头，响应包含 `Content-Type: application/gzip`、对应备份 ID 的附件名、`Cache-Control: no-store` 和 `X-BlockIsle-Backup-Resume: v1`。缺少最后一项的旧版后台只支持完整下载。
+
+收到部分压缩文件后若网络中断，客户端可带上一个 `X-BlockIsle-Backup-Resume: v1 <offset> <hex>`。字段间各用一个半角空格。
+
+1. `offset` 是**从文件起点累计的压缩字节数**，十进制正整数，不含前导零，最大 2,147,483,648。
+2. 将前缀从第 0 字节开始按 1,048,576 字节分块。依序计算每块的 SHA-256，末尾不足一块的部分单独计算。整除时没有额外空块。
+3. 按顺序拼接各块的 32 字节二进制摘要。对拼接结果再计算一次 SHA-256，编码为 64 位小写十六进制得到 `hex`。
+
+后台重新核对访问权限和快照，边压缩边验证前缀。只有完全匹配，才返回 200 并原样回显该请求头。正文只含剩余字节，若有 `Content-Length`，它也只表示剩余长度。恰好收到完整文件的客户端可收到空后缀。客户端必须核对回显、附件名、类型和长度，不接受 206、`Content-Range`、重定向或意外的全量响应。
+
+请求头格式错误、重复，或与 `Range`、`If-Range` 混用时返回 400。偏移超过实际长度或前缀不符时返回 409。已发送正文后若快照校验失败，连接会中断。取消时释放写锁和中间流。2 GiB 压缩上限和 8 GiB 原始文件上限均按整份归档计算。
 
 #### 自动备份清理
 
