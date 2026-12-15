@@ -29,3 +29,11 @@
   gap: var(--space-1);
   justify-content: space-between;
 }
+.create-instance > .offline-core__package { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.offline-core__actions { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.offline-core__notice {
+  background: var(--color-surface-subtle);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+}
+.offline-core__notice[role="alert"] { color: var(--color-warning); }

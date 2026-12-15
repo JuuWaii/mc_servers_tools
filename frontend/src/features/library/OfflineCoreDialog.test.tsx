@@ -248,3 +248,117 @@ it("does not follow a job for another instance", async () => {
   expect(api.getOperation).not.toHaveBeenCalled();
   expect(screen.queryByText("打开实例")).toBeNull();
 });
+
+const action = (name: string) => screen.getByRole("button", { name });
+const matching = () => screen.findByRole("button", { name: "新建匹配实例" });
+const submitTarget = () => action("创建并核对");
+async function fillTarget(name: string, port = "") {
+  fireEvent.click(await matching());
+  expect(screen.queryByRole("combobox")).toBeNull();
+  fireEvent.change(screen.getByRole("textbox", { name: "实例名" }), { target: { value: name } });
+  fireEvent.change(screen.getByRole("textbox", { name: /^端口/ }), { target: { value: port } });
+}
+
+it.each([
+  { source: "mojang", core: "vanilla", build: "1.21.4", port: "" },
+  { source: "paper", core: "paper", build: "232", port: "25566" },
+  { source: "folia", core: "folia", build: "6", port: "" },
+] as const)("creates a stopped $core target but waits for a second confirmation to install", async spec => {
+  const other = { ...unit, id: "same-label", core: spec.core, port: 25588 };
+  const instance = { ...unit, core: { type: spec.core } };
+  const api = { ...apiFor(), createInstance: vi.fn().mockResolvedValue({ instance }) };
+  api.getInstance.mockResolvedValue({ instance });
+  api.listInstances.mockResolvedValue({ items: [other], nextCursor: "another-page" });
+  const reloadInstances = vi.fn();
+  render(<OfflineCoreDialog api={api as unknown as ApiClient} entry={{ ...entry, source: spec.source, build: spec.build }}
+    reloadInstances={reloadInstances} onClose={vi.fn()} />);
+  await fillTarget("  " + unit.name + "  ", spec.port);
+  expect(screen.getByText(/Minecraft 1.21.4/)).toBeVisible();
+  expect(screen.getByText(new RegExp("构建 " + spec.build))).toBeVisible();
+  fireEvent.click(submitTarget());
+  await screen.findByText(/将安装到/);
+  expect(api.createInstance).toHaveBeenCalledExactlyOnceWith({
+    core: spec.core, mcVersion: entry.gameVersion, name: unit.name, port: spec.port ? 25566 : null,
+  });
+  expect(api.getInstance).toHaveBeenCalledExactlyOnceWith(unit.id);
+  expect(api.getStartupEligibility).toHaveBeenCalledExactlyOnceWith(unit.id);
+  expect(reloadInstances).toHaveBeenCalledOnce();
+  expect(api.listInstances).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("combobox", { name: "目标实例" })).toHaveValue(unit.id);
+  expect(api.installOfflineCore).not.toHaveBeenCalled();
+  expect(api.downloadCoreLibrary).not.toHaveBeenCalled();
+  expect(confirm()).toBeEnabled();
+  fireEvent.click(confirm());
+  expect(api.installOfflineCore).toHaveBeenCalledExactlyOnceWith(entry.key, {
+    instanceId: unit.id, expectedSha256: entry.sha256, verifiedAtMs: entry.offlineVerifiedAtMs,
+  });
+  await act(async () => {});
+});
+
+it("checks a port locally, retains input on conflict and prevents two outstanding creates", async () => {
+  const api = { ...apiFor(), createInstance: vi.fn().mockRejectedValueOnce(
+    new ApiError({ code: "INSTANCE_PORT_CONFLICT", status: 409, message: "internal" })) };
+  api.listInstances.mockResolvedValue({ items: [] });
+  renderDialog(api);
+  await fillTarget(unit.name, "65536");
+  fireEvent.click(submitTarget());
+  expect(screen.getByRole("alert")).toHaveTextContent("1–65535");
+  expect(api.createInstance).not.toHaveBeenCalled();
+  const port = screen.getByRole("textbox", { name: /^端口/ });
+  fireEvent.change(port, { target: { value: "25561" } });
+  fireEvent.click(submitTarget());
+  expect(await screen.findByRole("alert")).toHaveTextContent("已被其他实例占用");
+  expect(port).toHaveValue("25561");
+  expect(screen.getByLabelText("实例名")).toHaveValue(unit.name);
+  api.createInstance.mockImplementation(() => new Promise(() => {}));
+  fireEvent.change(port, { target: { value: "" } });
+  const form = port.closest("form")!;
+  act(() => { fireEvent.submit(form); fireEvent.submit(form); });
+  expect(api.createInstance).toHaveBeenCalledTimes(2);
+  expect(action("取消")).toBeDisabled();
+  expect(api.installOfflineCore).not.toHaveBeenCalled();
+});
+
+it.each(["network", "timeout", "server", "invalid", "wrong-port", "different-version"])(
+  "leaves an ambiguous create unselected with no second POST (%s)", async mode => {
+    const api = { ...apiFor(), createInstance: vi.fn() };
+    if (mode === "network") api.createInstance.mockRejectedValue(new NetworkError("confidential"));
+    if (mode === "server" || mode === "timeout") api.createInstance.mockRejectedValue(new ApiError({
+      code: "SERVER", status: mode === "timeout" ? 408 : 503, message: "confidential",
+    }));
+    if (mode === "invalid") api.createInstance.mockResolvedValue({ instance: {} });
+    if (mode === "wrong-port" || mode === "different-version") api.createInstance.mockResolvedValue({
+      instance: { ...unit, core: { type: "vanilla" }, ...(mode === "wrong-port" ? { port: 25599 } : { mcVersion: "26.1" }) },
+    });
+    renderDialog(api);
+    await fillTarget(unit.name, "25566");
+    fireEvent.click(submitTarget());
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能确认创建结果");
+    expect(screen.queryByText(/confidential/)).toBeNull();
+    await waitFor(() => expect(api.listInstances).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("combobox", { name: "目标实例" })).toHaveValue("");
+    expect(api.createInstance).toHaveBeenCalledOnce();
+    expect(screen.queryByText("新建匹配实例")).toBeNull();
+    expect(api.installOfflineCore).not.toHaveBeenCalled();
+    expect(confirm()).toBeDisabled();
+  });
+
+it("keeps the prior selection on cancel and blocks a target changed after creation", async () => {
+  const api = { ...apiFor(), createInstance: vi.fn().mockResolvedValue({ instance: { ...unit, core: { type: unit.core } } }) };
+  const previous = { ...unit, id: "old" };
+  api.listInstances.mockResolvedValue({ items: [previous] });
+  api.getInstance.mockResolvedValueOnce({ instance: previous });
+  api.getStartupEligibility.mockReset().mockResolvedValueOnce({ ...check, instanceId: previous.id }).mockResolvedValue(registered);
+  renderDialog(api);
+  await select(previous.id);
+  await screen.findByText(/将安装到/);
+  await fillTarget("临时名字");
+  fireEvent.click(action("取消"));
+  expect(screen.getByRole("combobox", { name: "目标实例" })).toHaveValue(previous.id);
+  expect(api.createInstance).not.toHaveBeenCalled();
+  await fillTarget(unit.name);
+  fireEvent.click(submitTarget());
+  expect(await screen.findByText(/实例已有核心/)).toBeVisible();
+  expect(confirm()).toBeDisabled();
+  expect(api.installOfflineCore).not.toHaveBeenCalled();
+});

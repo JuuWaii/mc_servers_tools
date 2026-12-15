@@ -8,7 +8,9 @@ import { useLibraryDownload } from "./LibraryDownloadTask";
 import { OfflineCoreDialog, ReviewCachedSource, offlineStatus } from "./OfflineCoreDialog";
 import { ResourceFileActions } from "./ResourceFileActions";
 
-export function CoreLibraryDownload({ api, source, version, manage }: { api: ApiClient; source: CoreSource; version: string; manage?: boolean }) {
+export function CoreLibraryDownload({ api, source, version, manage, reloadInstances }: {
+  api: ApiClient; source: CoreSource; version: string; manage?: boolean; reloadInstances?: () => void;
+}) {
   const [records, reload] = useAsync(() => api.listCoreLibrary(), [api]);
   const task = useLibraryDownload(api, "core.library.download", records.data?.operationId, reload);
   const [installing, setInstalling] = useState<CoreLibraryEntry | null>(null);
@@ -73,7 +75,7 @@ export function CoreLibraryDownload({ api, source, version, manage }: { api: Api
           }} />
       )}
       {installing && records.data?.canInstallOffline === true &&
-        <OfflineCoreDialog api={api} entry={installing} onClose={() => { setInstalling(null); reload(); }} />}
+        <OfflineCoreDialog api={api} entry={installing} reloadInstances={reloadInstances} onClose={() => { setInstalling(null); reload(); }} />}
     </section>
   </>;
 }

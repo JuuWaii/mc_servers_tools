@@ -113,7 +113,7 @@ export function CoreLibraryPanel({ api, meta, instances, reloadInstances }: {
         {catalogSource === source && versions.status === "success" && !advertised.length ? <p className="field-hint">官方目录暂未列出可用版本。</p> : null}
       </section>
 
-      {meta?.canDownloadCore ? <CoreLibraryDownload api={api} source={source} version={version} manage={meta.canInspectDownloadResources} /> : null}
+      {meta?.canDownloadCore ? <CoreLibraryDownload api={api} reloadInstances={reloadInstances} source={source} version={version} manage={meta.canInspectDownloadResources} /> : null}
 
       <section className="library-section" aria-labelledby="library-core-target">
         <h2 id="library-core-target" className="section-title">匹配的实例</h2>

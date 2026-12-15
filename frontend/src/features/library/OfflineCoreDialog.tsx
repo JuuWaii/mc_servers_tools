@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import type { CoreLibraryEntry, InstanceDetail, InstanceSummary, OperationRecord } from "../../api/types";
 import { useAsync } from "../../app/hooks";
+import { CreateInstanceDialog, type CreatedInstance } from "../instances/CreateInstanceDialog";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { routeToHash } from "../../app/router";
 import { Dialog } from "../../components/dialog";
@@ -89,17 +90,20 @@ async function checkTarget(api: ApiClient, entry: CoreLibraryEntry, id: string) 
 type Submission = { state: "sending" | "unknown" | "checking" | "installed" | "notFound" }
   | { state: "running"; id: string } | { state: "failed"; message?: string; error?: unknown };
 
-export function OfflineCoreDialog({ api, entry, onClose }: {
-  api: ApiClient; entry: CoreLibraryEntry; onClose: () => void;
+export function OfflineCoreDialog({ api, entry, onClose, reloadInstances }: {
+  api: ApiClient; entry: CoreLibraryEntry; onClose: () => void; reloadInstances?: () => void;
 }) {
   const [chosen, choose] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState<CreatedInstance>();
+  const [creationUnknown, setCreationUnknown] = useState(false);
   const [submission, setSubmission] = useState<Submission>();
   const [extra, setExtra] = useState<{ nextCursor: string | null; items: InstanceSummary[] }>();
   const [moreError, setMoreError] = useState<unknown>();
   const [loading, setLoading] = useState(false);
   const locked = useRef(false);
   const [first, refresh] = useAsync(() => api.listInstances({ state: "stopped" }), [api]);
-  const servers = new Map<string, InstanceSummary>();
+  const servers = new Map<string, Pick<InstanceSummary, "id" | "name" | "port">>();
   for (const s of [...(first.data?.items ?? []), ...(extra?.items ?? [])]) {
     if (s.id && matches(entry, s)) servers.set(s.id, s);
   }
@@ -107,7 +111,13 @@ export function OfflineCoreDialog({ api, entry, onClose }: {
   const [status, retry] = useAsync(() => chosen ? checkTarget(api, entry, chosen) : Promise.resolve(null), [api, entry, chosen]);
   const checked = status.status === "success" && status.data?.id === chosen ? status.data : null;
   const target = checked?.instance;
+  // A newly created target might not be on the first page. Only add it after
+  // an independent detail + eligibility read, and never infer its ID by name.
+  if (created && target?.id === created.id) servers.set(created.id, target);
   const canInstall = target && first.status === "success" && servers.has(chosen) && offlineStatus(entry) === "ready";
+  const core = entry.source === "mojang" ? "vanilla" : entry.source;
+  const createCore = (core === "vanilla" || core === "paper" || core === "folia") &&
+    offlineStatus(entry) === "ready" ? core : null;
   const label = sourceLabels[entry.source as keyof typeof sourceLabels];
   const job = submission?.state === "running" ? submission.id : undefined;
 
@@ -163,6 +173,22 @@ export function OfflineCoreDialog({ api, entry, onClose }: {
   const installed = submission?.state === "installed";
   const waiting = submission?.state === "sending" || submission?.state === "running";
   const uncertain = submission?.state === "unknown" || submission?.state === "notFound";
+  function createdTarget(instance?: CreatedInstance) {
+    setCreating(false);
+    setCreationUnknown(!instance);
+    setCreated(instance);
+    choose(instance?.id ?? "");
+    setExtra(undefined);
+    setMoreError(null);
+    refresh();
+    reloadInstances?.();
+  }
+
+  if (creating && createCore) return <CreateInstanceDialog open api={api}
+    fixedTarget={{ core: createCore, gameVersion: entry.gameVersion, build: entry.build,
+      onUncertain: () => createdTarget() }}
+    onCreated={createdTarget} onClose={() => setCreating(false)} />;
+
   return <Dialog open title="离线安装核心" onClose={onClose} footer={<>
     <Button variant="ghost" onClick={onClose}>{submission?.state === "running" ? "在后台继续" : "关闭"}</Button>
     {!submission && <Button variant="primary" disabled={!canInstall} onClick={() => void install()}>确认安装</Button>}
@@ -178,30 +204,41 @@ export function OfflineCoreDialog({ api, entry, onClose }: {
         <details><summary>查看 SHA-256</summary><code className="mono">{entry.sha256}</code></details>
       </section>
       {!submission ? <>
+        {creationUnknown && <p className="offline-core__notice" role="alert">未能确认创建结果。请先核对实例列表及端口，避免重复创建。没有提交安装。</p>}
         {first.status === "loading" && <Spinner label="正在读取已停服的实例" />}
         {first.status === "error" && <ErrorState error={first.error} compact onRetry={refresh} />}
         {first.status === "success" && <>
           <div className="offline-core__target">
             <div className="offline-core__heading">
               <span className="field__label" id="offline-core-target">目标实例</span>
-              <Button variant="ghost" disabled={loading} onClick={() => {
-                choose(""); setExtra(undefined); setMoreError(null); refresh();
-              }}>刷新列表</Button>
+              <div className="offline-core__actions">
+                {createCore && !creationUnknown && <Button disabled={loading}
+                  onClick={() => setCreating(true)}>新建匹配实例</Button>}
+                <Button variant="ghost" disabled={loading} onClick={() => {
+                  choose(""); setExtra(undefined); setMoreError(null); refresh();
+                }}>刷新列表</Button>
+              </div>
             </div>
             {servers.size ? <select className="field__input" aria-labelledby="offline-core-target" value={chosen}
               onChange={e => choose(e.target.value)}>
               <option value="">选择同版本、已停止的实例</option>
               {[...servers.values()].map(s => <option key={s.id} value={s.id}>{s.name} · 端口 {s.port}</option>)}
-            </select> : <p>{cursor ? "当前列表里还没有匹配的实例。" :
+            </select> : created && chosen === created.id ? null : <p>{cursor ? "当前列表里还没有匹配的实例。" :
               "没有已停服的同版本实例。请新建相同核心和游戏版本的实例，或先正常停止目标实例。"}</p>}
             {cursor && <Button disabled={loading} onClick={() => void more()}>{loading ? "读取中…" : "加载更多实例"}</Button>}
           </div>
           {Boolean(moreError) && <ErrorState compact error={moreError} />}
         </>}
+        {created && chosen === created.id && !target && <p className="offline-core__notice">
+          空实例「{created.name}」已创建。关闭窗口会保留实例。
+        </p>}
         {chosen && status.status === "loading" && <Spinner label="正在检查目标实例" />}
         {chosen && status.status === "error" && <ErrorState error={status.error} compact onRetry={retry} />}
         {checked?.issue && <p role="status">{checked.issue} <a href={targetUrl(chosen)}>查看实例</a></p>}
-        {target && <p role="status">将安装到 <strong>{target.name}</strong> · 端口 {target.port}。已有文件将保留。</p>}
+        {target && <p role="status" className="offline-core__notice">
+          将安装到 <strong>{target.name}</strong> · 端口 {target.port}。
+          {created?.id === chosen ? "空实例已创建，关闭窗口会保留实例。" : "已有文件将保留。"}
+        </p>}
         <p className="field-hint">只在本机校验并复制核心，遇到文件冲突会停止。安装后请核对 Java、许可和启动信任。首次开服可能仍需联网。</p>
       </> : <>
         <strong>{target?.name} · 端口 {target?.port}</strong>
