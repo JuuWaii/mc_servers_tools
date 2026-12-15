@@ -137,6 +137,10 @@ export class JavaService {
     return { runtime, existing: false };
   }
 
+  instanceReferences(id) {
+    return this.gc.instanceReferences(this.gc.runtime(id));
+  }
+
   deletePreflight(id) {
     return this.gc.status(this.gc.runtime(id), true);
   }

@@ -273,7 +273,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (url.pathname === '/api/v1/memory/preview') {
       const manager = services.processManager;
       const authorize = current => {
-        if (current.sessionId !== session.sessionId || !canReadMemoryPreview(current)) throw ERRORS.FORBIDDEN();
+        if (current.sessionId !== session.sessionId || !canReadGlobalAdminData(current)) throw ERRORS.FORBIDDEN();
         if (!manager?.canPreviewMemory || manager !== services.processManager || services.isClosing?.()) {
           throw ERRORS.NOT_IMPLEMENTED();
         }
@@ -330,7 +330,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         meta.capabilities.clientPackReferenceShare = true;
         meta.capabilities.clientPackDiscovery = true;
       }
-      if (services.processManager?.canPreviewMemory && canReadMemoryPreview(session) && !services.isClosing?.()) {
+      if (services.processManager?.canPreviewMemory && canReadGlobalAdminData(session) && !services.isClosing?.()) {
         meta.capabilities.memoryPreview = true;
       }
       if (typeof services.processManager?.joinCheck === 'function' && isLocalStaticAdmin(req, session, tokenStore)) {
@@ -1478,6 +1478,19 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   }
 
   async function handleRuntimes(req, res, session, parts, requestId) {
+    if (parts.at(-1) === 'references') {
+      if (!canReadGlobalAdminData(session)) throw ERRORS.FORBIDDEN();
+      if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (parts.length !== 5 || req.url !== '/api/v1/runtimes/' + parts[3] + '/references' ||
+          req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0) {
+        throw ERRORS.BAD_REQUEST();
+      }
+      // Managed IDs can contain a build suffix with a literal or encoded '+'.
+      const id = parts[3].replace(/%2B/gi, '+');
+      if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}$/.test(id)) throw ERRORS.BAD_REQUEST();
+      if (typeof services.javaService?.instanceReferences !== 'function') throw ERRORS.NOT_FOUND();
+      return sendJson(res, 200, services.javaService.instanceReferences(id), requestId);
+    }
     if (parts[3] === 'library' && services.javaProvisioner) {
       requireScope(session, 'admin');
       if (session.instanceIds !== null) throw ERRORS.FORBIDDEN();
@@ -1500,7 +1513,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'read');
       const canManage = tokenStore.hasScope(session, 'admin');
       const canDownload = Boolean(services.javaProvisioner && session.instanceIds === null && canManage && tokenStore.hasScope(session, 'operate'));
-      return sendJson(res, 200, { items: services.javaService.list(), canManage, canDownload }, requestId);
+      const canViewReferences = canReadGlobalAdminData(session) && typeof services.javaService.instanceReferences === 'function';
+      return sendJson(res, 200, { items: services.javaService.list(), canManage, canDownload,
+        ...(canViewReferences && { canViewReferences: true }) }, requestId);
     }
     if (parts.length === 4 && parts[3] === 'install' && req.method === 'POST') {
       requireScope(session, 'admin');
@@ -1597,7 +1612,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (session.instanceIds !== null) throw ERRORS.FORBIDDEN('限定会话无法克隆实例');
   }
 
-  function canReadMemoryPreview(session) {
+  function canReadGlobalAdminData(session) {
     return session.instanceIds === null && tokenStore.hasScope(session, 'read') && tokenStore.hasScope(session, 'admin');
   }
 

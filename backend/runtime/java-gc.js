@@ -3,6 +3,10 @@ import path from 'node:path';
 import { ERRORS } from '../core/errors.js';
 
 const MANAGED_ID = /^managed-[a-z0-9._+-]+$/;
+// Match registered aliases exactly, including process rows predating the
+// runtime ID snapshot. Neither projection needs to resolve paths on disk.
+const BINDING_MATCH = '(runtime_id = ? OR resolved_abs_path IN (?, ?))';
+const PROCESS_MATCH = '(bound_runtime_id = ? OR bound_java_path IN (?, ?))';
 
 function stat(entry) {
   return fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
@@ -53,12 +57,36 @@ export class JavaRuntimeGc {
 
   references(runtime) {
     const bindings = this.db.prepare(`SELECT count(*) AS total, count(*) FILTER (WHERE retired_at_ms IS NULL) AS active
-      FROM instance_java_binding WHERE runtime_id = ? OR resolved_abs_path IN (?, ?)`)
+      FROM instance_java_binding WHERE ${BINDING_MATCH}`)
       .get(runtime.id, runtime.absPath, runtime.realPath);
-    const running = this.db.prepare(`SELECT 1 FROM instance_process
-      WHERE bound_runtime_id = ? OR bound_java_path IN (?, ?) LIMIT 1`)
+    const running = this.db.prepare(`SELECT 1 FROM instance_process WHERE ${PROCESS_MATCH} LIMIT 1`)
       .get(runtime.id, runtime.absPath, runtime.realPath);
     return { refCount: bindings.total, activeRefCount: bindings.active, running: Boolean(running) };
+  }
+
+  // Display only. GC still checks all bindings, including history and deleted
+  // instances. Count distinct live instance records before limiting the page.
+  instanceReferences(runtime) {
+    const match = [runtime.id, runtime.absPath, runtime.realPath];
+    const rows = this.db.prepare(`
+      WITH refs AS (
+        SELECT instance_id, 1 AS configured, 0 AS running FROM instance_java_binding
+          WHERE retired_at_ms IS NULL AND ${BINDING_MATCH}
+        UNION ALL
+        SELECT instance_id, 0, 1 FROM instance_process WHERE ${PROCESS_MATCH}
+      )
+      SELECT i.id AS instanceId, i.name, i.mc_version AS mcVersion,
+             max(refs.configured) AS configured, max(refs.running) AS running, count(*) OVER () AS total
+        FROM refs JOIN instance i ON i.id = refs.instance_id
+        WHERE i.deleted_at_ms IS NULL
+        GROUP BY i.id ORDER BY i.name COLLATE NOCASE, i.id LIMIT 100`).all(...match, ...match);
+    return {
+      runtimeId: runtime.id,
+      items: rows.map(({ instanceId, name, mcVersion, configured, running }) => ({
+        instanceId, name, mcVersion, configured: Boolean(configured), running: Boolean(running),
+      })),
+      total: rows[0]?.total ?? 0,
+    };
   }
 
   paths(runtime) {
