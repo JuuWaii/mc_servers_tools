@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { copyFile, link, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -104,7 +105,8 @@ async function fixture(t, core = 'paper') {
     resolver: async () => [{ address: '93.184.216.34', family: 4 }],
     async requestImpl(url, { signal, headers }) {
       calls.push({ url, headers });
-      await control.hook?.(url, signal);
+      const override = await control.hook?.(url, signal);
+      if (override) return override;
       const metadata = api.get(new URL(url).pathname);
       const bytes = files.get(url) ?? (metadata ? Buffer.from(JSON.stringify(metadata)) : null);
       if (!bytes) throw new Error('unknown fixture URL');
@@ -679,6 +681,166 @@ test('bounded batch preserves order and isolates unsupported, missing, offline, 
   assert.doesNotMatch(JSON.stringify(f.calls), /private|unknown|eFg12345|\.jar|[a-f0-9]{64}/);
   assert.ok(f.calls.filter(c => c.url.includes('?')).every(c =>
     new URL(c.url).searchParams.get('loaders') === '["fabric"]'));
+});
+
+const privateError = 'private-ticket https://example.invalid/secret?token=private /private/path';
+const reply = (status, headers = {}) => ({ status, headers, stream: Readable.from([Buffer.from(privateError)]) });
+const unavailable = (id, reason) => ({ componentId: id, status: 'unavailable', ...(reason && { reason }) });
+
+test('per-project and version lookup reasons are isolated, ordered, redacted and read-only', async t => {
+  const f = await fixture(t, 'fabric');
+  const a = await f.install();
+  const b = await f.install('bCd12345');
+  const c = await f.install('cDe12345');
+  const d = await f.install('dEf12345');
+  const e = await f.install('eFg12345');
+  const before = await listComponents(f.root);
+  c.info.status = 'processing';
+  d.versions.pop();
+  f.control.hook = url => {
+    if (url.endsWith(pid)) return reply(404);
+    if (url.includes('/' + b.info.id + '/version?')) return reply(429, { 'retry-after': '47' });
+    if (url.endsWith(e.info.id)) return reply(504);
+  };
+  const result = await f.check([a.entry.id, b.entry.id, c.entry.id, d.entry.id, e.entry.id]);
+  assert.deepEqual(result, { status: 200, body: { items: [
+    unavailable(a.entry.id, 'not-found'), unavailable(b.entry.id, 'rate-limit'),
+    unavailable(c.entry.id, 'unpublished'), { componentId: d.entry.id, status: 'current' },
+    unavailable(e.entry.id, 'timeout'),
+  ] } });
+  assert.equal(f.calls.length, 7);
+  assert.ok(f.calls.every(c => new URL(c.url).hostname === 'api.modrinth.com'));
+  assert.deepEqual(await listComponents(f.root), before);
+});
+
+test('only attested HTTP outcomes and known publication states explain unavailable items', async t => {
+  const f = await fixture(t);
+  const { info, entry } = await f.install();
+  for (const status of ['rejected', 'draft', 'unlisted', 'private', 'withheld', 'scheduled']) {
+    info.status = status;
+    assert.deepEqual((await f.check()).body.items, [unavailable(entry.id, 'unpublished')]);
+  }
+  for (const status of [null, undefined, 'archived', privateError]) {
+    info.status = status;
+    assert.deepEqual((await f.check()).body.items, [unavailable(entry.id)]);
+  }
+  assert.ok(f.calls.every(c => c.url.endsWith(pid)));
+  info.status = 'approved';
+  for (const [response, reason] of [
+    [() => reply(404), 'not-found'], [() => reply(429), 'rate-limit'], [() => reply(408), 'timeout'],
+    [() => reply(403)], [() => reply(401)], [() => reply(503, { 'retry-after': '60' })],
+    [() => reply(200)], [() => reply(200, { 'content-length': '1' })],
+    [() => reply(302, { location: 'https://example.invalid/private-ticket' })],
+    [() => { throw Object.assign(new Error(privateError), { code: 'HTTP_ERROR', detail: { status: 429 } }); }],
+    [() => { throw Object.assign(new Error(privateError), { code: 'EACCES' }); }],
+  ]) {
+    f.calls.length = 0;
+    f.control.hook = url => url.includes('/version?') ? response() : undefined;
+    assert.deepEqual((await f.check()).body.items, [unavailable(entry.id, reason)]);
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test('temporary DNS failure is distinguishable from unavailable, unsafe and permanent addresses', async t => {
+  const f = await fixture(t);
+  const { entry } = await f.install();
+  for (const [code, expectedAttempts, reason] of [
+    ['EAI_AGAIN', 3, 'network'], ['ENOTFOUND', 1], ['EACCES', 1], [null, 1],
+  ]) {
+    let attempts = 0;
+    f.provider.resolver = async () => {
+      attempts++;
+      if (!code) return [{ address: '127.0.0.1', family: 4 }];
+      throw Object.assign(new Error(privateError), { code });
+    };
+    assert.deepEqual((await f.check()).body.items, [unavailable(entry.id, reason)]);
+    assert.equal(attempts, expectedAttempts);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('pinned transport keeps its retry budget and does not guess the cause of generic errors', async t => {
+  const f = await fixture(t);
+  const { entry } = await f.install();
+  const calls = [];
+  let failure;
+  // Keep the production resolver validation and error sanitization. No socket is opened.
+  t.mock.method(https, 'request', options => {
+    calls.push(options);
+    const request = new EventEmitter();
+    request.destroy = error => { request.emit('error', error); request.emit('close'); };
+    request.end = () => {
+      if (failure === 'timeout') request.emit('timeout');
+      else request.destroy(Object.assign(new Error(privateError), { code: failure }));
+    };
+    return request;
+  });
+  delete f.provider.requestImpl;
+  for (const [code, attempts, reason] of [
+    // At this boundary ECONNRESET and EACCES both surface as NETWORK_ERROR.
+    ['ECONNRESET', 3], ['EACCES', 1], ['timeout', 3, 'timeout'], ['ERR_TLS_CERT_ALTNAME_INVALID', 1],
+  ]) {
+    calls.length = 0;
+    failure = code;
+    assert.deepEqual((await f.check()).body.items, [unavailable(entry.id, reason)]);
+    assert.equal(calls.length, attempts);
+    assert.ok(calls.every(o => o.hostname === 'api.modrinth.com' && o.method === 'GET' && o.timeout > 0 && o.timeout <= 8000));
+  }
+});
+
+test('disconnect while reading a version list aborts the body without reporting a network failure', async t => {
+  const f = await fixture(t);
+  await f.install();
+  const started = Promise.withResolvers();
+  const stream = new Readable({ read() { started.resolve(); } });
+  const closed = once(stream, 'close');
+  f.control.hook = url => url.includes('/version?') ? { status: 200, headers: {}, stream } : undefined;
+  const client = new AbortController();
+  const pending = f.check(undefined, { signal: client.signal });
+  await started.promise;
+  client.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await closed;
+  assert.equal(f.calls.length, 2);
+  f.control.hook = null;
+  assert.equal((await f.check()).body.items[0].status, 'available');
+});
+
+test('a broken body cannot misclassify a later refusal, revoked session or confirmed upgrade', async t => {
+  const f = await fixture(t);
+  const { entry, path } = await f.install();
+  const confirm = confirmation((await f.check()).body.items[0]);
+  const reset = () => ({ status: 200, headers: {}, stream: Readable.from((async function* () {
+    yield Buffer.from('[');
+    throw Object.assign(new Error(privateError), { code: 'ECONNRESET' });
+  })()) });
+  f.control.hook = url => url.includes('/version?') ? reset() : undefined;
+  assert.deepEqual((await f.check()).body.items, [unavailable(entry.id, 'network')]);
+  let tries = 0;
+  f.control.hook = () => {
+    if (++tries === 1) return reset();
+    throw new Error(privateError);
+  };
+  assert.deepEqual((await f.check()).body.items, [unavailable(entry.id)]);
+  assert.equal(tries, 2);
+  f.control.hook = () => reply(429);
+  const result = await f.request(action(pid, 'upgrade'), confirm);
+  assert.equal(result.status, 502);
+  assert.equal(result.body.error.code, 'COMPONENT_UPDATE_UNAVAILABLE');
+  assert.doesNotMatch(JSON.stringify(result.body), /private|https:|rate-limit/);
+  f.control.hook = url => {
+    if (url.includes('/version?')) {
+      f.roles.owner.scopes = ['read'];
+      return reply(429);
+    }
+  };
+  const denied = await f.check();
+  assert.equal(denied.status, 403);
+  assert.ok(!denied.body.items);
+  assert.ok(!f.transfers.list().some(task => task.kind === 'components.upgrade'));
+  assert.ok(f.calls.every(c => new URL(c.url).hostname === 'api.modrinth.com'));
+  assert.deepEqual((await listComponents(f.root))[entry.id], entry);
+  assert.equal(sha(await readFile(path)), entry.sha256);
 });
 
 test('no recommendations based on labels, ambiguous identity, unsupported server targets or inconsistent evidence', async t => {
