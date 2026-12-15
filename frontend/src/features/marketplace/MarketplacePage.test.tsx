@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, NetworkError } from "../../api/errors";
@@ -45,7 +45,8 @@ function setup(recoveryScope?: string) {
   }));
   const onOpen = vi.fn();
   const onInstalled = vi.fn();
-  const api = { searchMarketplace, planComponent, planMarketplacePack, installComponent, importMarketplacePack, getMarketplaceInstallAttempt } as unknown as ApiClient;
+  const listCustomSources = vi.fn(async () => ({ sources: [], canManage: false }));
+  const api = { searchMarketplace, planComponent, planMarketplacePack, installComponent, importMarketplacePack, getMarketplaceInstallAttempt, listCustomSources } as unknown as ApiClient;
   const view = (active: boolean, mount = 0) => <MarketplacePage key={mount} api={api} available active={active}
     recoveryScope={recoveryScope} instances={[instance]} onOpen={onOpen} onInstalled={onInstalled} />;
   const { rerender } = render(view(true));
@@ -339,4 +340,89 @@ it("applies a quick target and resets stale results without an implicit search",
   expect(field).toHaveValue("");
   expect(screen.getByLabelText("按实例兼容性筛选")).toHaveValue("");
   expect(api.searchMarketplace).toHaveBeenCalledTimes(1);
+});
+
+it("commits the visible marketplace page and its history only after the requested cursor succeeds", async () => {
+  const user = userEvent.setup();
+  const api = setup();
+  const first: MarketplaceSearchResponse = { kind: "modpack", source: "modrinth", target: null, canInstall: true,
+    incompatibility: null, results: [item], offset: 0, limit: 20, nextOffset: 37, totalHits: 60 };
+  const second = { ...first, offset: 37, nextOffset: null, results: [{ ...item, title: "Second resource" }] };
+  let reject!: (error: Error) => void;
+  api.searchMarketplace.mockResolvedValueOnce(first)
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockResolvedValueOnce(second)
+    .mockRejectedValueOnce(new ApiError({ status: 503, code: "HTTP_ERROR", message: "private" }))
+    .mockResolvedValueOnce(first);
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  await user.click(await screen.findByRole("button", { name: "下一页" }));
+  expect(screen.getByText("第 1 页")).toBeVisible();
+  expect(screen.getByText(item.title)).toBeVisible();
+  expect(screen.getByRole("button", { name: /查看安装计划/ })).toBeDisabled();
+  await act(async () => reject(new NetworkError("private")));
+  expect(screen.getByText(item.title)).toBeVisible();
+  expect(screen.getByText("第 1 页")).toBeVisible();
+  expect(screen.queryByText(/private/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "重试下一页" }));
+  expect(await screen.findByText("第 2 页")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "上一页" }));
+  expect(await screen.findByText(/暂时无法获取/)).toBeVisible();
+  expect(screen.getByText("第 2 页")).toBeVisible();
+  expect(screen.getByText("Second resource")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "重试上一页" }));
+  expect(await screen.findByText("第 1 页")).toBeVisible();
+  expect(screen.getByRole("button", { name: "上一页" })).toBeDisabled();
+  expect(api.searchMarketplace.mock.calls.map(([input]) => input.offset ?? 0)).toEqual([0, 37, 37, 0, 0]);
+  expect(api.planMarketplacePack).not.toHaveBeenCalled();
+});
+
+it("requires a checked release and a new review after a partial result changes, and drops a denied plan", async () => {
+  const user = userEvent.setup();
+  const api = setup();
+  const partial: MarketplaceSearchResponse = { kind: "plugin", source: "modrinth", target, canInstall: true,
+    incompatibility: null, results: [item], offset: 0, limit: 20, incomplete: true, totalHits: 5 };
+  const checked = { ...item, compatibleVersionId: VERSION };
+  api.searchMarketplace.mockResolvedValueOnce(partial).mockResolvedValueOnce({ ...partial, incomplete: false, results: [checked, checked] });
+  api.planComponent.mockRejectedValueOnce(new ApiError({ status: 403, code: "FORBIDDEN", message: "denied" }));
+  await user.selectOptions(screen.getByLabelText("资源类型"), "plugin");
+  await user.selectOptions(screen.getByLabelText("安装目标实例"), ID);
+  await user.click(screen.getByLabelText("核对兼容发行文件"));
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  expect(await screen.findByRole("button", { name: /查看安装计划/ })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "重试本页" }));
+  expect(api.searchMarketplace.mock.calls[0]).toEqual(api.searchMarketplace.mock.calls[1]);
+  await user.click(screen.getByRole("button", { name: /查看安装计划/ }));
+  expect(api.planComponent).toHaveBeenCalledWith(ID, { source: "modrinth", kind: "plugin", projectIdOrSlug: PROJECT, versionId: VERSION });
+  expect(await screen.findByText(/当前会话无权访问/)).toBeVisible();
+  expect(screen.queryByText(item.title)).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(api.installComponent).not.toHaveBeenCalled();
+});
+
+it("does not restore a pending result across a source switch or repeat a search when returning", async () => {
+  const user = userEvent.setup();
+  const api = setup();
+  let finish!: (response: MarketplaceSearchResponse) => void;
+  api.searchMarketplace.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  await user.click(screen.getByRole("button", { name: "自定义来源" }));
+  await user.click(screen.getByRole("button", { name: "Modrinth" }));
+  await act(async () => finish({ kind: "modpack", source: "modrinth", target: null, canInstall: true,
+    incompatibility: null, results: [item], offset: 0, limit: 20, totalHits: 1 }));
+  expect(screen.queryByText(item.title)).toBeNull();
+  expect(api.searchMarketplace).toHaveBeenCalledTimes(1);
+  expect(api.planMarketplacePack).not.toHaveBeenCalled();
+});
+
+it("does not turn a read-only pack search into permission to import from a later plan", async () => {
+  const user = userEvent.setup();
+  const api = setup();
+  api.searchMarketplace.mockResolvedValueOnce({ kind: "modpack", source: "modrinth", target: null, canInstall: false,
+    incompatibility: null, results: [item], offset: 0, limit: 20, totalHits: 1 });
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  await user.click(await screen.findByRole("button", { name: /查看安装计划/ }));
+  expect(await screen.findByText("创建新实例需要管理员权限。")).toBeVisible();
+  await user.click(screen.getByRole("checkbox", { name: /导入为上述新实例/ }));
+  expect(screen.getByRole("button", { name: "确认下载并创建实例" })).toBeDisabled();
+  expect(api.importMarketplacePack).not.toHaveBeenCalled();
 });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { ApiClient } from "../../api/client";
+import { isUnauthorized } from "../../api/errors";
 import type { ComponentPlan, InstanceSummary } from "../../api/types";
 import { useAsync } from "../../app/hooks";
 import { routeToHash } from "../../app/router";
@@ -8,6 +9,7 @@ import { MarketArt, ServerIsland } from "../../components/WorldArt";
 import { IconSearch, IconStore, IconX } from "../../components/icons";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
+import { SearchFeedback, useMarketplaceSearch } from "./useMarketplaceSearch";
 import { ReleasePicker, UnlistedWarning } from "./ReleasePicker";
 import { checkSelection, releaseRequest, selectRelease, type Selection } from "./releaseSelection";
 import type { MarketplaceHit, MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
@@ -26,7 +28,7 @@ const LOADER_LABELS: Record<string, string> = {
   paper: "Paper", purpur: "Purpur", folia: "Folia", bukkit: "Bukkit", spigot: "Spigot", vanilla: "Vanilla",
 };
 
-type Choice = { item: MarketplaceHit; search: MarketplaceSearchResponse; request: MarketplaceSearch };
+type Choice = { item: MarketplaceHit; search: MarketplaceSearchResponse; request: MarketplaceSearch; client: ApiClient };
 type Review = { mode: "pack"; plan: MarketplacePackPlan } |
   { mode: "component"; selection: Selection; target: MarketplaceTarget; kind: "mod" | "plugin"; plan: ComponentPlan & { gameVersions?: string[]; loaders?: string[] } };
 
@@ -67,19 +69,15 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
   const [gameVersion, setGameVersion] = useState("");
   const [loader, setLoader] = useState<MarketplacePackLoader | "">("");
   const [verifyRelease, setVerifyRelease] = useState(false);
-  const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
   const queryField = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [search, setSearch] = useState<MarketplaceSearch | null>(null);
   const [choice, setChoice] = useState<Choice | null>(null);
   const [sourceMode, setSourceMode] = useState<"official" | "custom">(customTarget ? "custom" : "official");
-  const [customOpened, setCustomOpened] = useState(Boolean(customTarget));
   const deepKind = customTarget?.kind;
   const deepId = customTarget?.instanceId;
   useEffect(() => {
     if (!deepKind) return;
     setSourceMode("custom");
-    setCustomOpened(true);
   }, [deepKind, deepId]);
   const installs = useMarketplaceInstalls(api, recoveryScope, available && active, onInstalled);
   const wrapper = useRef<HTMLElement>(null);
@@ -108,28 +106,20 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
     setChoice(null);
     requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
   }, []);
-  const [state, reload] = useAsync(async () => {
-    if (!available || !search) return null;
-    return { search, response: await api.searchMarketplace(search) };
-  }, [api, available, search]);
-  const response = state.data?.search === search ? state.data?.response : null;
-  const result = response && response.kind === search?.kind
-    && (response.target?.id ?? "") === instanceId
-    && (!selectedInstance || (response.target?.gameVersion === selectedInstance.mcVersion
-      && response.target?.core === (typeof selectedInstance.core === "string" ? selectedInstance.core : selectedInstance.core.type)))
-    && !targetMissing ? response : null;
-  const nextOffset = result?.nextOffset !== undefined
-    ? result.nextOffset
-    : result && !search?.verifyRelease && result.offset + result.limit <= 1000 && result.offset + result.limit < result.totalHits
-      ? result.offset + result.limit : null;
-  const canContinue = Boolean(result && nextOffset != null && Number.isSafeInteger(nextOffset) && nextOffset > result.offset && nextOffset <= 1000);
-  const previousOffset = previousOffsets.at(-1);
+  const lookup = useMarketplaceSearch(api, selectedInstance, JSON.stringify([available, sourceMode, recoveryScope]));
+  const result = lookup.page?.data;
+  const search = lookup.page?.request;
+  const canContinue = !!lookup.next;
+  const action = lookup.pending?.action ?? lookup.failure?.read?.action;
+  const paging = action === "previous" || action === "next";
+  useLayoutEffect(() => {
+    if (choice && choice.search !== result) setChoice(null);
+  }, [choice, result]);
   const searchUnavailable = (kind !== "modpack" && !selectedInstance) || targetMissing || invalidVersion;
 
   function clearSearch() {
-    setSearch(null);
+    lookup.clear();
     setChoice(null);
-    setPreviousOffsets([]);
   }
 
   function resetFilters() {
@@ -143,9 +133,9 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
 
   function requestSearch(event: FormEvent) {
     event.preventDefault();
-    if (searchUnavailable) return;
-    clearSearch();
-    setSearch({
+    if (searchUnavailable || lookup.busy) return;
+    setChoice(null);
+    void lookup.search({
       kind, q: query.trim(), instanceId: instanceId || undefined,
       ...(kind !== "modpack" && verifyRelease ? { verifyRelease: true } : {}),
       ...(browsePack && browseVersion ? { gameVersion: browseVersion } : {}),
@@ -163,13 +153,11 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           <button type="button" className="marketplace-mode"
             aria-pressed={sourceMode === "official"} onClick={() => setSourceMode("official")}>Modrinth</button>
           <button type="button" className="marketplace-mode"
-            aria-pressed={sourceMode === "custom"} onClick={() => { setSourceMode("custom"); setCustomOpened(true); }}>自定义来源</button>
+            aria-pressed={sourceMode === "custom"} onClick={() => setSourceMode("custom")}>自定义来源</button>
         </div>
       </header>
-      {customOpened ? <div hidden={sourceMode !== "custom"}>
-        <CustomSourcesPanel api={api} target={customTarget} active={active && sourceMode === "custom"}
-          instances={instances} onInstalled={onInstalled} onOpen={onOpen} />
-      </div> : null}
+      {sourceMode === "custom" && <CustomSourcesPanel api={api} target={customTarget} active={active}
+        instances={instances} onInstalled={onInstalled} onOpen={onOpen} />}
       <div className="marketplace-official" hidden={sourceMode !== "official"}>
         {!choice && installs.attempts.length ? (
           <section className="marketplace-attempts" aria-labelledby="marketplace-attempts-title">
@@ -195,7 +183,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
               {query && <button type="button" className="icon-btn" aria-label="清空搜索词"
                 onClick={() => { setQuery(""); clearSearch(); queryField.current?.focus(); }}><IconX /></button>}
             </div>
-            <Button type="submit" variant="primary" disabled={searchUnavailable}>搜索 Modrinth</Button>
+            <Button type="submit" variant="primary" disabled={searchUnavailable || lookup.busy}>搜索 Modrinth</Button>
           </div>
           <div className="marketplace-filters">
             <label className="field">
@@ -253,7 +241,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           </label> : null}
           {kind !== "modpack" && <p className="field-hint">勾选后可在安装计划中切换兼容版本。</p>}
         </form>
-        {!search && !installs.attempts.length ? (
+        {!search && !lookup.pending && !lookup.failure && !installs.attempts.length ? (
           <div className="marketplace-idle">
             <MarketArt />
             <h2>{kind === "modpack" ? "查找整合包" : `查找服务端${KIND_LABEL[kind]}`}</h2>
@@ -270,21 +258,22 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
             </div>}
           </div>
         ) : null}
-        {search && state.status === "success" && response && !result ? <Banner tone="warning">目标实例有变更，请重新搜索。</Banner> : null}
-        {search && state.status === "loading" ? <Spinner label="正在查询 Modrinth" /> : null}
-        {search && state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
-        {result && search && state.status === "success" ? (
+        {!paging && <SearchFeedback search={lookup} label="正在查询 Modrinth" />}
+        {result && search ? (
           <>
             {result.incompatibility ? <Banner tone="warning">{result.incompatibility}</Banner> : null}
-            {result.incomplete ? <Banner tone="warning">部分发行文件暂时无法核对。可重试本页或继续浏览。 <Button onClick={reload}>重试本页</Button></Banner> : null}
-            {!result.incompatibility && result.results.length === 0 ? <EmptyState
-              title={canContinue ? "本页没有符合条件的资源" : "没有匹配的服务端资源"}
-              description={canContinue ? "下一页仍可能有匹配项。" : "试试其他名称或筛选条件。"} /> : null}
+            {result.incomplete && lookup.failure?.read?.action !== "check" ? <Banner tone="warning">
+              部分发行文件暂时无法核对。可重试本页{canContinue ? "或继续浏览" : ""}。
+              <Button disabled={lookup.busy} onClick={() => void lookup.check(search)}>重试本页</Button>
+            </Banner> : null}
+            {!result.incompatibility && !lookup.pending && !lookup.failure && result.results.length === 0 ? <EmptyState
+              title={canContinue ? "本页没有符合条件的资源" : result.incomplete ? "本页尚未确认匹配项" : "没有匹配的服务端资源"}
+              description={result.incomplete ? "有项目尚未核对，暂时无法确定是否匹配。" : canContinue ? "下一页仍可能有匹配项。" : "试试其他名称或筛选条件。"} /> : null}
             {result.results.length > 0 ? (
               <>
                 <p className="section-hint marketplace-result-summary" role="status">
                   {KIND_LABEL[result.kind]}{search.q ? ` · “${search.q}”` : ""} · {search.verifyRelease
-                    ? `本页 ${result.results.length} 个兼容结果`
+                    ? `本页 ${lookup.page?.verified.size} 个兼容结果`
                     : `显示第 ${result.offset + 1}–${result.offset + result.results.length} 项，共 ${result.totalHits} 项`}
                 </p>
                 <div className="table-wrap marketplace-results">
@@ -303,9 +292,10 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
                         <td role="cell"><span className="marketplace-small-label" aria-hidden="true">服务端支持</span>{item.serverSide === "required" ? "必需" : item.serverSide === "optional" ? "可选" : "未知"}</td>
                         <td role="cell"><span className="marketplace-small-label" aria-hidden="true">许可证</span>{item.license || "以版本计划为准"}</td>
                         <td role="cell" className="marketplace-result-action">
-                          <button className="btn btn--secondary" type="button" aria-label={`查看安装计划 ${item.title}`} onClick={event => {
+                          {!lookup.page?.verified.has(item) && <span className="cell-sub">尚未核对兼容版本</span>}
+                          <button className="btn btn--secondary" type="button" disabled={lookup.locked || !lookup.page?.verified.has(item)} aria-label={`查看安装计划 ${item.title}`} onClick={event => {
                             trigger.current = event.currentTarget;
-                            setChoice({ item, search: result, request: search });
+                            setChoice({ item, search: result, request: search, client: api });
                           }}>查看安装计划</button>
                         </td>
                       </tr>
@@ -314,31 +304,30 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
                 </div>
               </>
             ) : null}
-            {previousOffset != null || canContinue ? <nav className="marketplace-pages" aria-label="搜索结果翻页">
-              <Button disabled={previousOffset == null} onClick={() => {
-                setPreviousOffsets(previous => previous.slice(0, -1));
-                setSearch({ ...search, offset: previousOffset });
-              }}>上一页</Button>
-              <span>第 {previousOffsets.length + 1} 页</span>
-              <Button disabled={!canContinue} onClick={() => {
-                if (nextOffset == null || !canContinue) return;
-                setPreviousOffsets(previous => [...previous, result.offset]);
-                setSearch({ ...search, offset: nextOffset });
-              }}>下一页</Button>
+            {paging && <SearchFeedback search={lookup} label="正在查询 Modrinth" />}
+            {lookup.back || canContinue ? <nav className="marketplace-pages" aria-label="搜索结果翻页">
+              <Button disabled={!lookup.back || lookup.locked || lookup.failure?.read?.action === "previous"}
+                onClick={() => void lookup.back?.()}>上一页</Button>
+              <span>第 {lookup.previous.length + 1} 页</span>
+              <Button disabled={!canContinue || lookup.locked || lookup.failure?.read?.action === "next"}
+                onClick={() => void lookup.next?.()}>下一页</Button>
             </nav> : null}
           </>
         ) : null}
-        {choice && result ? <MarketplaceReview api={api} visible={active && sourceMode === "official"} choice={choice} targetReady={kind === "modpack" || selectedInstance?.state === "stopped"} onClose={closeReview} installs={installs} onOpen={onOpen} /> : null}
+        {choice && choice.client === api && choice.search === result && !lookup.locked && sourceMode === "official" ?
+          <MarketplaceReview api={api} visible={active} choice={choice} targetReady={kind === "modpack" || selectedInstance?.state === "stopped"}
+            onDenied={lookup.denied} onClose={closeReview} installs={installs} onOpen={onOpen} /> : null}
       </div>
     </section>
   );
 }
 
-function MarketplaceReview({ api, visible, choice, targetReady, onClose, installs, onOpen }: {
+function MarketplaceReview({ api, visible, choice, targetReady, onDenied, onClose, installs, onOpen }: {
   api: ApiClient;
   visible: boolean;
   choice: Choice;
   targetReady: boolean;
+  onDenied: () => void;
   onClose: () => void;
   installs: MarketplaceInstalls;
   onOpen: (id: string, tab: "overview" | "components") => void;
@@ -359,6 +348,9 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
     checkSelection(plan, selection);
     return { mode: "component", kind: search.kind, target: search.target, plan, selection };
   }, [api, choice, selection]);
+  useEffect(() => {
+    if (isUnauthorized(review.error)) onDenied();
+  }, [onDenied, review.error]);
   const [name, setName] = useState(() => item.title.slice(0, 80));
   const [confirmed, setConfirmed] = useState(false);
   const [selectedAttempt, setSelectedAttempt] = useState<string>();
@@ -377,7 +369,7 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
     (request.gameVersion && details.plan.gameVersion !== request.gameVersion) ||
     (request.loader && details.plan.loader !== request.loader)
   );
-  const allowed = details?.mode === "pack" ? details.plan.canImport && !filterMismatch && name.trim().length > 0
+  const allowed = details?.mode === "pack" ? search.canInstall === true && details.plan.canImport && !filterMismatch && name.trim().length > 0
     : details?.mode === "component" && targetReady && search.canInstall && details.plan.installable;
   let intent: InstallIntent | undefined;
   if (details && projectId === item.id && versionId && SHA512.test(sha512)) {
@@ -452,7 +444,7 @@ function MarketplaceReview({ api, visible, choice, targetReady, onClose, install
               </label>
               <p className="field-hint">新实例自动分配端口，绑定本机回环，禁用 RCON、查询和 JMX。其余整合包设置会保留。</p>
               <p className="field-hint">首次启动前请配置 Java、准备核心并确认 EULA。</p>
-              {!details.plan.canImport ? <Banner tone="warning">创建新实例需要管理员权限。</Banner> : null}
+              {!details.plan.canImport || !search.canInstall ? <Banner tone="warning">创建新实例需要管理员权限。</Banner> : null}
               {filterMismatch ? <Banner tone="warning">官方计划与已选版本或加载器不一致，请重新搜索。</Banner> : null}
             </>
           ) : selection?.selected ? (
