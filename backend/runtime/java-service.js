@@ -1,11 +1,15 @@
 // Java runtime registry and per-instance binding (R10).
 // Binding changes only affect the NEXT launch; the running binding is never
 // rewritten here (task-13 owns process lifecycle).
+import { createHmac, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { uuidv7 } from '../core/ids.js';
-import { ERRORS } from '../core/errors.js';
-import { assertNativeJavaBinding, buildJavaEnv, isAllowedJavaPath, javaRebindIssue, probeJava, resolveJavaExecutable, STRIPPED_ENV } from './java.js';
+import { isUuid, uuidv7 } from '../core/ids.js';
+import { ApiError, ERRORS } from '../core/errors.js';
+import { assertNativeJava, assertNativeJavaBinding, buildJavaEnv, isAllowedJavaPath, javaRebindIssue, nativeJavaArch,
+  nativeJavaLibraries, probeJava, resolveJavaExecutable, STRIPPED_ENV } from './java.js';
 import { JavaRuntimeGc } from './java-gc.js';
+import { managedLoaderSpec } from './managed-loader-spec.js';
 
 const REQUIRED_MAJOR = [
   [/^26\.3$/, 25],
@@ -22,6 +26,87 @@ const REQUIRED_MAJOR = [
 export function requiredJavaMajor(mcVersion) {
   for (const [re, major] of REQUIRED_MAJOR) if (re.test(mcVersion)) return major;
   return null;
+}
+
+// Shared with provisioning. Batch changes never fall back to an online lookup.
+export function knownJavaRequirement(instance) {
+  const loader = instance.loader ?? (['fabric', 'forge', 'neoforge'].includes(instance.core) ? instance.core : null);
+  const loaderVersion = instance.loaderVersion ?? (['forge', 'neoforge'].includes(loader) ? instance.coreVersion : null);
+  if (['forge', 'neoforge'].includes(loader)) {
+    const requested = loaderVersion === 'latest' ? undefined : loaderVersion ?? undefined;
+    const spec = managedLoaderSpec(loader, instance.mcVersion, requested);
+    return { loader, loaderVersion: spec?.build ?? loaderVersion, major: spec?.javaMajor ?? null, allowOfficialLookup: false };
+  }
+  return { loader, loaderVersion, major: requiredJavaMajor(instance.mcVersion), allowOfficialLookup: true };
+}
+
+function bindingPreview(instance, runtime, current) {
+  const required = requiredJavaMajor(instance.mcVersion);
+  const compatibility = {
+    requiredMajor: required,
+    runtimeMajor: runtime.major,
+    ok: required === null ? null : required === runtime.major,
+  };
+  if (compatibility.ok === false) throw ERRORS.JAVA_VERSION_MAJOR_MISMATCH(required, runtime.major);
+  return {
+    instanceId: instance.id,
+    from: current ? { runtimeId: current.runtimeId, version: current.resolvedVersion, arch: current.resolvedArch } : null,
+    to: { runtimeId: runtime.id, version: runtime.version, arch: runtime.arch },
+    compatibility,
+    affects: 'next-launch-only',
+  };
+}
+
+function validateBatch(input) {
+  const validRuntime = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}$/.test(id);
+  const { fromRuntimeId, toRuntimeId, instanceIds, confirm, planHash } = input;
+  const fields = ['fromRuntimeId', 'toRuntimeId', 'instanceIds', 'confirm'];
+  if (confirm === true) fields.push('planHash');
+  if (Object.keys(input).length !== fields.length || !fields.every(key => Object.hasOwn(input, key)) ||
+      typeof confirm !== 'boolean' || !validRuntime(fromRuntimeId) || !validRuntime(toRuntimeId) ||
+      fromRuntimeId === toRuntimeId || !Array.isArray(instanceIds) || instanceIds.length < 1 || instanceIds.length > 20 ||
+      !instanceIds.every(id => isUuid(id) && id === id.toLowerCase()) || new Set(instanceIds).size !== instanceIds.length ||
+      (confirm && (typeof planHash !== 'string' || !/^[a-f0-9]{64}$/.test(planHash)))) {
+    throw ERRORS.BAD_REQUEST('请选择两个不同的 Java 和 1 至 20 个不同的实例，预览后再确认。');
+  }
+}
+
+function staleBatch() {
+  return ERRORS.CONFLICT('Java、实例或绑定已变化，请重新预览后再确认。');
+}
+
+function fileIdentity(file) {
+  return file && [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':');
+}
+
+// A managed SHA identifies an archive. Pin the installed executable and the
+// native libraries inspected by the launcher check, without running a JVM.
+function targetIdentity(runtime, oldPaths) {
+  const unavailable = () => ERRORS.CONFLICT('目标 Java 不可用，请选择已验证的本机原生 Java。');
+  const host = nativeJavaArch();
+  if (runtime.state !== 'active' || !Number.isSafeInteger(runtime.verifiedAtMs) || runtime.verifiedAtMs <= 0 || runtime.rosetta ||
+      host === 'unknown' || runtime.arch !== host || javaRebindIssue(runtime)) throw unavailable();
+  let file, libraries;
+  try {
+    if (resolveJavaExecutable(runtime.realPath) !== runtime.realPath ||
+        (runtime.absPath !== runtime.realPath && resolveJavaExecutable(runtime.absPath) !== runtime.realPath)) throw unavailable();
+    file = fs.lstatSync(runtime.realPath, { bigint: true });
+    if (!file.isFile() || file.size < 1n || file.nlink !== 1n ||
+        (process.platform === 'darwin' && assertNativeJava(runtime.realPath) !== host)) throw unavailable();
+    libraries = nativeJavaLibraries(runtime.realPath).map(library =>
+      fileIdentity(fs.statSync(library, { bigint: true, throwIfNoEntry: false })));
+  } catch {
+    throw unavailable();
+  }
+  for (const oldPath of oldPaths) {
+    let old;
+    try { old = fs.statSync(oldPath, { bigint: true }); }
+    catch { /* A lost or inaccessible old installation is a valid source. */ }
+    if (oldPath === runtime.realPath || oldPath === runtime.absPath || (old?.ino === file.ino && old.dev === file.dev)) {
+      throw ERRORS.CONFLICT('请选择另一个安装目录中的 Java。');
+    }
+  }
+  return [fileIdentity(file), ...libraries].join('|');
 }
 
 /**
@@ -203,24 +288,14 @@ export class JavaService {
     const runtime = runtimeId ? this.runtimes.get(runtimeId) : null;
     if (runtime?.state !== 'active') throw ERRORS.JAVA_RUNTIME_NOT_FOUND();
     assertNativeJavaBinding(runtime);
-    const required = requiredJavaMajor(instance.mcVersion);
-    const compatibility = {
-      requiredMajor: required,
-      runtimeMajor: runtime.major,
-      ok: required === null ? null : required === runtime.major,
-    };
-    if (compatibility.ok === false) throw ERRORS.JAVA_VERSION_MAJOR_MISMATCH(required, runtime.major);
-
-    const current = this.bindings.activeForInstance(instanceId);
-    const preview = {
-      instanceId,
-      from: current ? { runtimeId: current.runtimeId, version: current.resolvedVersion, arch: current.resolvedArch } : null,
-      to: { runtimeId: runtime.id, version: runtime.version, arch: runtime.arch },
-      compatibility,
-      affects: 'next-launch-only',
-    };
+    const preview = bindingPreview(instance, runtime, this.bindings.activeForInstance(instanceId));
     if (input.confirm !== true) return { applied: false, preview };
+    this.#saveBinding(instance, runtime, preview, { requestId, actor });
+    return { applied: true, preview, binding: this.bindingFor(instanceId).javaBinding };
+  }
 
+  #saveBinding(instance, runtime, preview, { requestId, actor }) {
+    const instanceId = instance.id;
     const now = Date.now();
     const plan = this.launchPlan(runtime, instance);
     this.bindings.retireActive(instanceId, now);
@@ -244,10 +319,86 @@ export class JavaService {
       instanceId,
       actor,
       action: 'instance.javaBinding.set',
-      detail: { from: preview.from, to: preview.to, compatibility },
+      detail: { from: preview.from, to: preview.to, compatibility: preview.compatibility },
       requestId,
     });
-    return { applied: true, preview, binding: this.bindingFor(instanceId).javaBinding };
+    return binding;
+  }
+
+  #batchKey;
+
+  #reviewBatch({ fromRuntimeId, toRuntimeId, instanceIds }, sessionId) {
+    const from = this.gc.runtime(fromRuntimeId);
+    const to = this.gc.runtime(toRuntimeId);
+    if (!Number.isSafeInteger(from.major) || from.major <= 0 || from.major !== to.major) {
+      throw ERRORS.CONFLICT('只能批量更换为同一主版本的 Java。');
+    }
+    if (this.gc.entry(to.id)) throw ERRORS.CONFLICT('请先恢复目标 Java。');
+    const oldPaths = new Set([from.realPath, from.absPath]);
+    // The process lifetime lock does not prevent a next-launch change. An
+    // in-flight mutation does. BEGIN IMMEDIATE excludes new lock acquisitions.
+    const status = this.instances.db.prepare(
+      'SELECT EXISTS(SELECT 1 FROM instance_process WHERE instance_id=?) AS running, ' +
+      'EXISTS(SELECT 1 FROM instance_operation_lock WHERE instance_id=?) AS busy');
+    const rows = instanceIds.map(instanceId => {
+      const instance = this.instances.get(instanceId);
+      if (!instance || instance.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
+      const current = this.bindings.activeForInstance(instanceId);
+      if (current?.runtimeId !== from.id || instance.javaBindingId !== current.id) {
+        throw ERRORS.CONFLICT('所选实例的下次启动配置未绑定这份 Java，请刷新引用列表。');
+      }
+      const { running, busy } = status.get(instanceId, instanceId);
+      if (busy) throw ERRORS.CONFLICT('所选实例有操作正在进行，请稍后重新预览。');
+      const preview = bindingPreview(instance, to, current);
+      if (!preview.compatibility.ok || !/^\d+\.\d+(\.\d+)?$/.test(instance.mcVersion) ||
+          knownJavaRequirement(instance).major !== to.major) {
+        throw ERRORS.CONFLICT('无法确认所有实例与目标 Java 兼容，请单独核对版本。');
+      }
+      oldPaths.add(current.resolvedAbsPath);
+      return { instance, current, preview, running: Boolean(running) };
+    });
+    const file = targetIdentity(to, oldPaths);
+    const planHash = createHmac('sha256', this.#batchKey ??= randomBytes(32))
+      .update(JSON.stringify([sessionId, from, to, file, rows])).digest('hex');
+    const items = rows.map(({ instance, running }) => ({
+      instanceId: instance.id, name: instance.name, mcVersion: instance.mcVersion, running,
+    }));
+    return { to, oldPaths, file, rows, result: { planHash, fromRuntimeId, toRuntimeId, items } };
+  }
+
+  rebindMany(input, { requestId = null, actor = 'local-shell', sessionId } = {}) {
+    validateBatch(input);
+    const db = this.instances.db;
+    const applied = input.confirm;
+    const saved = [];
+    let result;
+    if (db.isTransaction) throw staleBatch();
+    try {
+      db.exec(applied ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      const review = this.#reviewBatch(input, sessionId);
+      result = review.result;
+      if (applied) {
+        if (result.planHash !== input.planHash) throw staleBatch();
+        for (const { instance, preview } of review.rows) {
+          saved.push(this.#saveBinding(instance, review.to, preview, { requestId, actor }));
+        }
+        for (const binding of saved) {
+          if (this.instances.get(binding.instanceId)?.javaBindingId !== binding.id ||
+              this.bindings.activeForInstance(binding.instanceId)?.id !== binding.id) throw staleBatch();
+        }
+        if (targetIdentity(review.to, review.oldPaths) !== review.file) throw staleBatch();
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      // Keep SQLite BUSY, LOCKED and CONSTRAINT diagnostics off the wire.
+      if (error.code === 'ERR_SQLITE_ERROR' && [5, 6, 19].includes(error.errcode & 255)) throw staleBatch();
+      if (!applied) throw error;
+      if (error instanceof ApiError) throw staleBatch();
+      throw ERRORS.INTERNAL('批量换绑未完成，未更改实例配置。请重新预览。');
+    }
+    for (const binding of saved) this.publishBinding(binding.instanceId, binding);
+    return { applied, ...result };
   }
 
   publishBinding(instanceId, binding) {

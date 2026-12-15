@@ -164,6 +164,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const isPackShare = /^\/api\/v1\/(?:instances\/[^/]+\/)?pack-shares(?:\/|$)/.test(url.pathname);
     const isDiscovery = /^\/api\/v1\/instances\/[^/]+\/client-pack\/discover(?:\/|$)/.test(url.pathname);
     const isSourceCheck = url.pathname === '/api/v1/transfers/check-source';
+    const localOnly = isDiscovery || isSourceCheck || url.pathname === '/api/v1/runtimes/rebind';
     const requestId = isWatch || isPackShare || isDiscovery || isSourceCheck ? uuidv4() : pickRequestId(req);
     res.locals = { requestId };
     res.setHeader('x-request-id', requestId);
@@ -173,7 +174,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     const corsOrigin = allowedOrigin(req, config, state.port);
     if (req.headers.origin && corsOrigin === null) throw ERRORS.ORIGIN_REJECTED_ORIGIN();
     if (isWatch) assertWatchTransport(req, url, config);
-    if (req.headers.origin && corsOrigin && !isDiscovery && !isSourceCheck && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
+    if (req.headers.origin && corsOrigin && !localOnly && !GUEST_POLICIES.has(req.url)) res.setHeader('access-control-allow-origin', corsOrigin);
     if (isPackShare) {
       if (!services.instances?.get || !config.dataDir) throw ERRORS.NOT_FOUND();
       if (!packShares) {
@@ -184,7 +185,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       return packShares.handle(req, res, url, (status, body) => sendJson(res, status, body, requestId));
     }
-    if (req.method === 'OPTIONS' && !isDiscovery && !isSourceCheck && url.pathname.startsWith('/api/v1/')) {
+    if (req.method === 'OPTIONS' && !localOnly && url.pathname.startsWith('/api/v1/')) {
       if (!config.remoteEnabled) throw ERRORS.METHOD_NOT_ALLOWED();
       res.writeHead(204, {
         'access-control-allow-origin': corsOrigin ?? req.headers.origin,
@@ -1478,6 +1479,27 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   }
 
   async function handleRuntimes(req, res, session, parts, requestId) {
+    if (parts[3] === 'rebind') {
+      if (!isLocalStaticAdmin(req, session, tokenStore)) throw ERRORS.FORBIDDEN('仅本机完整管理员可批量更换 Java。');
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      if (req.url !== '/api/v1/runtimes/rebind' || req.headers['content-encoding'] !== undefined) {
+        throw ERRORS.BAD_REQUEST('批量换绑不接受附加参数或压缩正文。');
+      }
+      if (typeof services.javaService?.rebindMany !== 'function') throw ERRORS.NOT_FOUND();
+      const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 4096, 4096), text => {
+        // Only a flat set of fields and IDs is accepted. No value contains a
+        // colon, so this also rejects duplicate keys lost during JSON.parse.
+        const data = JSON.parse(text);
+        return text.split(':').length === 1 + Object.keys(data).length ? data : null;
+      });
+      const current = authenticate(req);
+      if (current.sessionId !== session.sessionId || current.actor !== session.actor ||
+          !isLocalStaticAdmin(req, current, tokenStore) || req.aborted || res.destroyed ||
+          !server.listening || services.isClosing?.()) throw ERRORS.FORBIDDEN();
+      return sendJson(res, 200, services.javaService.rebindMany(body, {
+        requestId, actor: current.actor, sessionId: current.sessionId,
+      }), requestId);
+    }
     if (parts.at(-1) === 'references') {
       if (!canReadGlobalAdminData(session)) throw ERRORS.FORBIDDEN();
       if (req.method !== 'GET') throw ERRORS.METHOD_NOT_ALLOWED();
@@ -1514,7 +1536,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const canManage = tokenStore.hasScope(session, 'admin');
       const canDownload = Boolean(services.javaProvisioner && session.instanceIds === null && canManage && tokenStore.hasScope(session, 'operate'));
       const canViewReferences = canReadGlobalAdminData(session) && typeof services.javaService.instanceReferences === 'function';
-      return sendJson(res, 200, { items: services.javaService.list(), canManage, canDownload,
+      const canRebindMany = typeof services.javaService.rebindMany === 'function' && isLocalStaticAdmin(req, session, tokenStore);
+      return sendJson(res, 200, { items: services.javaService.list(), canManage, canDownload, canRebindMany,
         ...(canViewReferences && { canViewReferences: true }) }, requestId);
     }
     if (parts.length === 4 && parts[3] === 'install' && req.method === 'POST') {

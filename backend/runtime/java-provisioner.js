@@ -10,8 +10,7 @@ import { catalogFailure, catalogJson, catalogText } from '../sources/catalog-fee
 import { getJavaMajor } from '../sources/providers/mojang.mjs';
 import { JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from './operations.js';
 import { nativeJavaArch, resolveJavaExecutable } from './java.js';
-import { requiredJavaMajor } from './java-service.js';
-import { managedLoaderSpec } from './managed-loader-spec.js';
+import { knownJavaRequirement } from './java-service.js';
 
 const METADATA_HOSTS = ['api.adoptium.net'];
 const ASSET_HOSTS = [...allowedHostsFor(['adoptium'])].filter(host => host !== METADATA_HOSTS[0]);
@@ -112,17 +111,6 @@ async function discover(major, architecture, signal, transport) {
   return asset;
 }
 
-function knownRequirement(instance) {
-  const loader = instance.loader ?? (['fabric', 'forge', 'neoforge'].includes(instance.core) ? instance.core : null);
-  const loaderVersion = instance.loaderVersion ?? (['forge', 'neoforge'].includes(loader) ? instance.coreVersion : null);
-  if (['forge', 'neoforge'].includes(loader)) {
-    const requested = loaderVersion === 'latest' ? undefined : loaderVersion ?? undefined;
-    const spec = managedLoaderSpec(loader, instance.mcVersion, requested);
-    return { loader, loaderVersion: spec?.build ?? loaderVersion, major: spec?.javaMajor ?? null, allowOfficialLookup: false };
-  }
-  return { loader, loaderVersion, major: requiredJavaMajor(instance.mcVersion), allowOfficialLookup: true };
-}
-
 function sameBuild(probe, asset, plan) {
   const build = value => value.replace(/-LTS$/i, '');
   return probe.vendor === 'Eclipse Adoptium' && probe.major === plan.requiredMajor &&
@@ -149,7 +137,7 @@ export class JavaProvisioner {
   plan(instanceId) {
     const instance = this.java.instances.get(instanceId);
     if (!instance || instance.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
-    const { loader, loaderVersion, major, allowOfficialLookup } = knownRequirement(instance);
+    const { loader, loaderVersion, major, allowOfficialLookup } = knownJavaRequirement(instance);
     const bindingId = this.java.bindings.activeForInstance(instanceId)?.id ?? null;
     const revision = createHash('sha256').update(JSON.stringify([
       instanceId, instance.mcVersion, instance.core, instance.coreVersion, instance.loader,

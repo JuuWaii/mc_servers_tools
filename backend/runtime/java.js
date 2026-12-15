@@ -116,12 +116,16 @@ function nativeGuidance(host, arch = null) {
   return found + '请在「Java 运行时」下载 ' + host + ' 版，或在实例中自动配置 Java。';
 }
 
+export function nativeJavaLibraries(file) {
+  const home = path.dirname(path.dirname(file));
+  return ['lib/libjli.dylib', 'lib/server/libjvm.dylib', 'jre/lib/jli/libjli.dylib', 'jre/lib/server/libjvm.dylib']
+    .map(relative => path.join(home, relative));
+}
+
 export function assertNativeJava(file) {
   if (process.platform !== 'darwin') return;
   const host = nativeJavaArch();
-  const home = path.dirname(path.dirname(file));
-  const paths = [file, ...['lib/libjli.dylib', 'lib/server/libjvm.dylib',
-    'jre/lib/jli/libjli.dylib', 'jre/lib/server/libjvm.dylib'].map(relative => path.join(home, relative))];
+  const paths = [file, ...nativeJavaLibraries(file)];
   let binary = 'unknown';
   for (const current of paths) {
     if (current !== file && !fs.existsSync(current)) continue;
