@@ -88,7 +88,8 @@ enum InstallerDownload {
                         reportMethod: @escaping ReportMethod = { _ in },
                         reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
-        let traffic = InstallerTraffic(reportTraffic)
+        let traffic = InstallerDownloadState(reportTraffic)
+        defer { traffic.releaseAhead() }
         try Task.checkCancellation()
         if rate != .unlimited && release.size == nil { throw Failure.rangeRequired }
         let folder = try InstallerFolder(release, destination)
@@ -113,7 +114,9 @@ enum InstallerDownload {
                                                     reportMethod: reportMethod, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
+                    case .continued: continue
                     case .restart:
+                        traffic.releaseAhead()
                         guard rate == .unlimited else { throw Failure.rangeRequired }
                         fresh = true
                         allowParallel = false
@@ -133,6 +136,7 @@ enum InstallerDownload {
                         url = release.downloadURL
                         fresh = false
                         reconnect(retries, saved, delay)
+                        traffic.reportAhead()
                         try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
                         continue
                     case .finished: break
@@ -553,7 +557,28 @@ private final class InstallerPartial {
 // One counter per explicit receive, shared across redirects and retries. Only
 // the current request's serial delegate queue updates it, before resuming the
 // caller. A disk prefix is not traffic, but receiving it again is.
-private final class InstallerTraffic {
+private final class InstallerDownloadState {
+    // Keep at most one fully completed response during this one receive().
+    // It is not part of the durable prefix or a future manual resume.
+    struct Ahead {
+        let origin, validator: String
+        let total: Int64
+        let range: Range<Int64>
+        let data: Data
+    }
+    var ahead: Ahead?
+
+    func releaseAhead() {
+        guard ahead != nil else { return }
+        ahead = nil
+        emit(buffered: 0)
+    }
+
+    func reportAhead() {
+        // Interrupted resets the panel's counters to the disk checkpoint.
+        if let ahead { report(received, Int64(ahead.data.count)) }
+    }
+
     private let report: InstallerDownload.Traffic
     var received: Int64 = 0
     private var last: (Int64, Int64) = (0, 0)
@@ -575,7 +600,7 @@ private final class InstallerTraffic {
 // write. A completed second lane keeps its slot until the gap closes, bounding
 // the out-of-order buffer to one segment even if the first request stalls.
 private final class InstallerRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    enum Result { case redirect(URL), restart, interrupted, finished }
+    enum Result { case redirect(URL), restart, interrupted, continued, finished }
 
     private final class Lane {
         let task: URLSessionDataTask
@@ -583,6 +608,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         var received: Int64 = 0
         var buffered = Data()
         var accepted = false
+        var completeResponse = false
         var done = false
 
         init(_ task: URLSessionDataTask, range: Range<Int64>?) {
@@ -600,7 +626,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var nextStart = DispatchTime.now()
     private var scheduled = false
     private var splitTotal: Int64?
-    private let traffic: InstallerTraffic
+    private let traffic: InstallerDownloadState
     private var nextSample = DispatchTime.now()
     private var samplePending = false
     private let reportMethod: InstallerDownload.ReportMethod
@@ -613,7 +639,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var lastProgress: TimeInterval = 0
     private var bodyStart: Int64?
 
-    init(part: InstallerPartial, url: URL, fresh: Bool, traffic: InstallerTraffic, parallel: Bool,
+    init(part: InstallerPartial, url: URL, fresh: Bool, traffic: InstallerDownloadState, parallel: Bool,
          rate: InstallerDownload.Rate,
          reportMethod: @escaping InstallerDownload.ReportMethod, progress: @escaping InstallerDownload.Progress) {
         self.part = part
@@ -632,6 +658,17 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         self.rate = rate
         let dual = parallel && (release.size ?? 0) - part.count >= InstallerDownload.minimumParallelSize
         laneLimit = dual ? 2 : 1
+        // Re-enter via the stable release URL. A rotated query is fine, but
+        // never bridge a path, size or validator change, or a fresh replay.
+        if let held = traffic.ahead, url != release.downloadURL {
+            guard !fresh, !parallel, rate == .unlimited, held.origin == origin,
+                  held.validator == validator, release.size == held.total,
+                  part.count > 0, part.count < held.range.lowerBound else {
+                traffic.releaseAhead()
+                return
+            }
+            splitTotal = held.total
+        }
         if dual || rate != .unlimited, !fresh, url != release.downloadURL,
            let size = release.size, part.empty || self.validator != nil {
             splitTotal = size
@@ -676,7 +713,9 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         request.httpShouldHandleCookies = false
         request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let range = splitTotal.map { offset..<min($0, offset + rate.segmentLength) }
+        let range = splitTotal.map { total in
+            offset..<min(traffic.ahead?.range.lowerBound ?? total, offset + rate.segmentLength)
+        }
         if let range {
             request.setValue("bytes=\(offset)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         } else if validator != nil {
@@ -806,6 +845,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             guard bodyStart == nil, header("Content-Range") == nil, sizeLimit.contains(length),
                   part.folder.release.size.map({ $0 == length }) ?? true else { throw Failure.invalid }
             // Range ignored on the initial request: stream this same body.
+            traffic.releaseAhead()
             splitTotal = nil
             lane.range = nil
             try part.begin(total: length, origin: origin, tag: tag, fresh: true)
@@ -848,7 +888,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
 
     private func emitTraffic() {
         // Only the look-ahead lane can hold out-of-order data.
-        traffic.emit(buffered: lanes.last?.buffered.count ?? 0)
+        traffic.emit(buffered: traffic.ahead?.data.count ?? lanes.last?.buffered.count ?? 0)
         nextSample = .now() + .milliseconds(100)
     }
 
@@ -941,6 +981,23 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             return
         }
 
+        lane.completeResponse = true
+        if let held = traffic.ahead {
+            // Only the exact, successful 206 completing the missing prefix may
+            // promote this segment. It already counted as network traffic.
+            guard lanes.count == 1, lane.range?.upperBound == held.range.lowerBound,
+                  origin == held.origin, validator == held.validator,
+                  part.count == held.range.lowerBound, part.total == held.total,
+                  held.data.count == held.range.count, !stopped else { throw Failure.invalid }
+            try part.validateRequest()
+            try part.append(held.data)
+            try part.checkpoint()
+            traffic.releaseAhead()
+            reportProgress()
+            outcome = .success(part.complete ? .finished : .continued)
+            return
+        }
+
         // Promote buffered bytes only after the preceding response completed
         // successfully. The next callback can then stream straight to disk.
         while let first = lanes.first, !stopped {
@@ -979,6 +1036,15 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         if case .success(.interrupted) = outcome,
            let failure = lanes.lazy.compactMap({ Self.refusal($0.task.response) }).first {
             outcome = .failure(failure)
+        }
+        if case .success(.interrupted) = outcome, !stopped,
+           rate == .unlimited, lanes.count == 2, let validator, let total = splitTotal,
+           let tail = lanes.last, tail.completeResponse, let range = tail.range,
+           lanes.first?.range?.upperBound == range.lowerBound,
+           tail.buffered.count == range.count, !tail.buffered.isEmpty,
+           part.count > 0, part.count < range.lowerBound {
+            traffic.ahead = .init(origin: origin, validator: validator, total: total,
+                                  range: range, data: tail.buffered)
         }
         lanes.removeAll()
         emitTraffic()

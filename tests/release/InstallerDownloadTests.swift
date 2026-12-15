@@ -728,6 +728,132 @@ private func parallelPolicyTests() async throws {
     precondition(remaining.isEmpty)
 }
 
+// A completed out-of-order response belongs only to this one Start. An
+// explicit pause or an incomplete peer must still retain just the prefix.
+private func retainedSegmentTests() async throws {
+    for mode in ["rejoin", "new-path", "ignored", "changed", "busy", "damaged", "stop"] {
+        let file = try target(), log = Progress(image.count), retries = ReconnectLog()
+        let a = PendingAsset(), b = PendingAsset()
+        let targetAsset = mode == "new-path" ? asset.replacingOccurrences(of: "1c0ffbee", with: "2c0ffbee") : asset
+        let signed = targetAsset + "?sig=rotated"
+        var steps = [redirect(), a.hold, b.hold]
+        if mode != "stop" {
+            steps.append { retries.checkDelay(1); redirect(signed)($0) }
+            steps.append { server in
+                precondition(server.request.url?.absoluteString == signed)
+                if mode == "new-path" {
+                    server.expectRange(false)
+                    server.fullImage()
+                    return
+                }
+                precondition(server.request.value(forHTTPHeaderField: "Range") == "bytes=\(cut)-\(segment - 1)")
+                precondition(server.request.value(forHTTPHeaderField: "If-Range") == tag)
+                if mode == "ignored" { server.fullImage(); return }
+                if mode == "busy" { server.reply(429); return }
+                let currentTag = mode == "changed" ? "\"other\"" : tag
+                server.reply(206, fields: ["Content-Type": "application/octet-stream", "ETag": currentTag,
+                    "Content-Length": String(segment - cut),
+                    "Content-Range": "bytes \(cut)-\(segment - 1)/\(image.count)"], data: image[cut..<segment])
+            }
+            if mode == "rejoin" || mode == "damaged" {
+                steps.append {
+                    precondition($0.request.url?.absoluteString == signed)
+                    $0.remaining(2 * segment)
+                }
+            }
+        }
+        MockGitHub.script(steps)
+        let job = Task {
+            try await download(file, release: large, log: log, parallel: true) {
+                retries.record(file, $0, $1, $2, payload: image)
+            }
+        }
+        let first = try await a.request(0)
+        first.slice(0, count: cut, hang: true)
+        let second = try await b.request(segment)
+        if mode == "damaged" {
+            var damaged = Data(image[segment..<(2 * segment)])
+            damaged[0] ^= 1
+            second.reply(206, fields: ["Content-Type": "application/octet-stream", "ETag": tag,
+                "Content-Length": String(segment),
+                "Content-Range": "bytes \(segment)-\(2 * segment - 1)/\(image.count)"], data: damaged)
+        } else {
+            second.slice(segment)
+        }
+        try await log.waitForTraffic(cut + segment, buffered: segment)
+        first.fail(.networkConnectionLost)
+        if mode == "stop" {
+            for _ in 0..<100 where retries.values.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+            log.checkTraffic(cut + segment, buffered: segment)
+            job.cancel()
+            do { try await job.value; fatalError("cancelled retry continued") } catch is CancellationError {}
+            log.checkTraffic(cut + segment)
+            try checkSavedImage(file, cut)
+            MockGitHub.script([redirect(), { $0.remaining(cut) }])
+            try await download(file, release: large, log: Progress(image.count))
+            try await verified(file, release: large)
+        } else if mode == "changed" || mode == "busy" {
+            await expect(mode == "busy" ? .limited : .invalid) { try await job.value }
+            log.checkTraffic(cut + segment)
+            try checkSavedImage(file, cut)
+            try await InstallerDownload.discard(large, at: file)
+        } else if mode == "damaged" {
+            await expect(.mismatch) { try await job.value }
+            log.checkTraffic(image.count)
+            let entries = try fs.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+            precondition(entries.isEmpty)
+        } else {
+            try await job.value
+            log.checkTraffic(image.count + (mode == "rejoin" ? 0 : cut + segment))
+            if mode == "rejoin" { precondition(log.values == log.values.sorted()) }
+            try await verified(file, release: large)
+        }
+        precondition(retries.values == [Int64(cut)] && MockGitHub.idle)
+    }
+}
+
+// A short final range can arrive before the middle. Both automatic
+// attempts must share the same budget and never fetch that suffix again.
+private func retainedEndTests() async throws {
+    let file = try target(), log = Progress(image.count), retry = ReconnectLog()
+    let a = PendingAsset(), b = PendingAsset(), c = PendingAsset()
+    let after = segment + cut, later = after + cut, end = 2 * segment
+    func gap(_ start: Int, limit: Int) -> (MockGitHub) -> Void {
+        { server in
+            precondition(server.request.value(forHTTPHeaderField: "Range") == "bytes=\(start)-\(end - 1)")
+            precondition(server.request.value(forHTTPHeaderField: "If-Range") == tag)
+            server.reply(206, fields: ["Content-Type": "application/octet-stream", "ETag": tag,
+                "Content-Length": String(end - start),
+                "Content-Range": "bytes \(start)-\(end - 1)/\(image.count)"], data: image[start..<limit])
+        }
+    }
+    MockGitHub.script([redirect(), a.hold, b.hold, c.hold,
+        { retry.checkDelay(1); redirect()($0) }, gap(after, limit: later),
+        { retry.checkDelay(2); redirect()($0) }, gap(later, limit: end)])
+    let job = Task {
+        try await download(file, release: large, log: log, parallel: true) {
+            retry.record(file, $0, $1, $2, payload: image)
+        }
+    }
+    let first = try await a.request(0)
+    first.slice(0, count: cut, hang: true)
+    let middle = try await b.request(segment)
+    middle.slice(segment, count: cut, hang: true)
+    try await log.waitForTraffic(cut * 2, buffered: cut)
+    first.finish(cut..<segment)
+    let last = try await c.request(end)
+    last.slice(end)
+    let suffix = image.count - end
+    try await log.waitForTraffic(after + suffix, buffered: suffix)
+    middle.fail(.timedOut)
+    try await job.value
+    log.checkTraffic(image.count)
+    precondition(retry.values == [Int64(after), Int64(later)])
+    precondition(log.values.last == Int64(image.count) && log.values == log.values.sorted())
+    precondition(MockGitHub.idle)
+    try await verified(file, release: large)
+}
+
 private func parallelRecoveryTests() async throws {
     let file = try target(), log = Progress(image.count)
     let a = PendingAsset(), b = PendingAsset()
@@ -1165,6 +1291,8 @@ private struct InstallerTests {
                 try await trafficTests()
             case "paced": try await pacedTests()
             case "parallel-policy": try await parallelPolicyTests()
+            case "retained-end": try await retainedEndTests()
+            case "retained-segment": try await retainedSegmentTests()
             case "parallel-recovery": try await parallelRecoveryTests()
             case "reconnect": try await reconnectTests()
             case "reconnect-boundaries": try await reconnectBoundaries()

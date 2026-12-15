@@ -282,6 +282,9 @@ private struct UpdateView: View {
         let read = transfer.reading
         if let received = read.received {
             let tally = "本次接收 " + amount(received)
+            if read.buffered > 0 && (read.reconnect != nil || method == .single) {
+                return tally + " · 已暂存后段 " + amount(read.buffered)
+            }
             if read.buffered > 0 { return tally + " · 其中 " + amount(read.buffered) + " 等待写入" }
             if read.reconnectCount > 0 { return tally + " · 已重连 " + String(read.reconnectCount) + " 次" }
             if method == .single && model.tryParallel { return tally + " · 此次未启用双路" }

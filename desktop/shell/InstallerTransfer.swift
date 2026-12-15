@@ -121,7 +121,8 @@ struct InstallerReading {
         }
         if begins || (received == nil && bytes != self.bytes) { lastByte = now }
         if let received, begins || origin == nil {
-            origin = (bytes, received)
+            // A retained segment may predate this reconnect's network samples.
+            origin = (bytes + min(total - bytes, buffered), received)
             recent.removeAll(keepingCapacity: true)
             observe(received, at: now)
         }

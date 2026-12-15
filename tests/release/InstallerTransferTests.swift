@@ -112,6 +112,24 @@ struct TransferTests {
         // The on-disk prefix, body traffic and uncommitted later range are
         // different counters. Promoting a buffer is not another download.
         let mib: Int64 = 1_048_576
+        // The new attempt counts the held four MiB toward future writes,
+        // but not as new network arrivals or as part of the saved prefix.
+        var recovered = InstallerReading()
+        recovered.recordTraffic(0, buffered: 0, at: 0)
+        recovered.record(0, of: 16 * mib, at: 0)
+        recovered.recordTraffic(5 * mib, buffered: 4 * mib, at: 1)
+        recovered.interrupted(attempt: 1, saved: mib, delay: 1, at: 2)
+        recovered.recordTraffic(5 * mib, buffered: 4 * mib, at: 2.1)
+        precondition(recovered.bytes == mib && recovered.buffered == 4 * mib)
+        precondition(recovered.estimate(at: 2.5, rate: .unlimited) == nil)
+        recovered.record(mib, of: 16 * mib, at: 3)
+        recovered.recordTraffic(7 * mib, buffered: 4 * mib, at: 5)
+        precondition(recovered.estimate(at: 5, rate: .unlimited)?.bytes == 9 * mib)
+        recovered.recordTraffic(8 * mib, buffered: 0, at: 6)
+        recovered.record(8 * mib, of: 16 * mib, at: 6)
+        precondition(recovered.estimate(at: 6, rate: .unlimited)?.bytes == 8 * mib)
+        precondition(recovered.received == 8 * mib && recovered.bytes == 8 * mib && recovered.buffered == 0)
+
         var forecast = InstallerReading()
         forecast.recordTraffic(0, buffered: 0, at: 0)
         forecast.record(4 * mib, of: 16 * mib, at: 1)
