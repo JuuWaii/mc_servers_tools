@@ -1,14 +1,12 @@
 // Only the public IDs in a matching Modrinth receipt can reach the provider.
 // No arbitrary filenames, hashes, URLs or user-supplied search terms leave here.
-import { lookup } from 'node:dns/promises';
-import { errorMonitor } from 'node:events';
 import { join } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { ApiError, ERRORS } from '../core/errors.js';
 import { isUuid } from '../core/ids.js';
 import { fileChecks } from '../runtime/client-pack/inventory.js';
 import { publicFile } from '../runtime/client-pack/modrinth.js';
-import { MetadataHttpError, pinnedHttpsRequest, SourcePolicyError, withMetadataCleanup } from '../sources/http.mjs';
+import { MetadataHttpError, metadataTransportReason, SourcePolicyError, withMetadataCleanup } from '../sources/http.mjs';
 import { getProject, getVersions, pluginLoadersFor, publicationTime, verifiedServerJar } from '../sources/providers/modrinth.mjs';
 import { MOD_CORES, preflightComponent } from './preflight.mjs';
 import { dependencyCheck } from './dependencies.mjs';
@@ -23,15 +21,8 @@ const stale = () => new ApiError('COMPONENT_UPDATE_STALE', '组件、实例或�
 const valid = (pattern, value) => typeof value === 'string' && pattern.test(value);
 const supported = value => value === 'required' || value === 'optional';
 const unpublished = new Set(['draft', 'processing', 'rejected', 'withheld', 'scheduled', 'private', 'unlisted']);
-const connectionErrors = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ECONNREFUSED',
-  'EHOSTUNREACH', 'ENETUNREACH', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN']);
 
-function transportReason(error) {
-  if (['ETIMEDOUT', 'ETIMEOUT', 'ERR_TLS_HANDSHAKE_TIMEOUT'].includes(error?.code)) return 'timeout';
-  if (connectionErrors.has(error?.code)) return 'network';
-}
-
-function lookupReason(error, attempt) {
+function lookupReason(error) {
   if (error instanceof MetadataHttpError) {
     const { status } = error.detail;
     if (status === 429) return 'rate-limit';
@@ -40,40 +31,7 @@ function lookupReason(error, attempt) {
   }
   if (!(error instanceof SourcePolicyError)) return;
   if (error.code === 'TIMEOUT') return 'timeout';
-  if (error.code === 'NETWORK_ERROR') return attempt?.transport;
-  if (error.code === 'DNS_FAILED') return attempt?.dns;
-}
-
-// The HTTPS adapter and metadataGet both collapse unrelated errors (including
-// permanent failures) into NETWORK_ERROR. Observe only explicit codes, scoped
-// to the last hop of the last attempt. Leave retries and cancellation to them.
-function componentLookup(provider, signal) {
-  const { resolver = lookup, requestImpl = pinnedHttpsRequest } = provider ?? {};
-  let lastAttempt;
-  const opts = {
-    signal, allowedHosts: ['api.modrinth.com'], timeoutMs: 8000,
-    async resolver(host, options) {
-      const attempt = {};
-      lastAttempt = attempt;
-      try { return await resolver(host, options); }
-      catch (error) { attempt.dns = transportReason(error); throw error; }
-    },
-    async requestImpl(url, options) {
-      const attempt = {};
-      lastAttempt = attempt;
-      try {
-        const response = await requestImpl(url, options);
-        if (response.status === 200) {
-          response.stream?.once?.(errorMonitor, error => { attempt.transport = transportReason(error); });
-        }
-        return response;
-      } catch (error) {
-        attempt.transport = transportReason(error);
-        throw error;
-      }
-    },
-  };
-  return { opts, reason: error => lookupReason(error, lastAttempt) };
+  return metadataTransportReason(error);
 }
 
 function ensure(ok) {
@@ -205,19 +163,20 @@ async function inspectOne(ctx, componentId) {
     proof = await verifyLocal(checks, root, entry, componentId);
     if (expected && expected.expectedCurrentSha256 !== proof.actual.sha256) throw stale();
   } catch { return result('unverified'); }
-  const { opts, reason } = componentLookup(services.marketplaceModrinthOptions, signal);
+  const { resolver, requestImpl } = services.marketplaceModrinthOptions ?? {};
+  const opts = { resolver, requestImpl, signal, allowedHosts: ['api.modrinth.com'], timeoutMs: 8000 };
   authorize();
   let project, versions;
   try {
     project = await getProject(proof.projectId, opts);
-  } catch (error) { return result('unavailable', reason(error)); }
+  } catch (error) { return result('unavailable', lookupReason(error)); }
   if (project?.id !== proof.projectId) return result('unverified');
   if (project.status !== 'approved') return result('unavailable', unpublished.has(project.status) ? 'unpublished' : undefined);
   if (!supported(project.server_side)) return result('unverified');
   authorize();
   try {
     versions = await getVersions(proof.projectId, { loaders, gameVersions: [instance.mcVersion], opts });
-  } catch (error) { return result('unavailable', reason(error)); }
+  } catch (error) { return result('unavailable', lookupReason(error)); }
   try {
     const match = chooseUpdate({ project, versions, proof, entry, instance, installed, loaders });
     if (!match) return result('current');

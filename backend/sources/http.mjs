@@ -105,9 +105,23 @@ const transientCodes = new Set([
   "ERR_TLS_HANDSHAKE_TIMEOUT", "TIMEOUT",
 ]);
 
+// Propagate only a coarse cause through sanitization. Keep it separate from
+// retry eligibility: a sanitized final failure must not acquire a new budget.
+const transportReasons = new WeakMap();
+export function metadataTransportReason(error) { return transportReasons.get(error); }
+function rememberTransport(error, cause) {
+  const known = metadataTransportReason(cause);
+  if (known) transportReasons.set(error, known);
+  else if (transientCodes.has(cause?.code)) {
+    const timeout = ["TIMEOUT", "ETIMEDOUT", "ETIMEOUT", "ERR_TLS_HANDSHAKE_TIMEOUT"].includes(cause.code);
+    transportReasons.set(error, timeout ? "timeout" : "network");
+  }
+}
+
 function transportFailure(code, cause) {
   const error = new SourcePolicyError(code, code === "DNS_FAILED" ? "DNS resolution failed" : "HTTPS request failed");
   if (transientCodes.has(cause?.code)) transientFailures.add(error);
+  rememberTransport(error, cause);
   if (code === "NETWORK_ERROR" && [
     "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "CERT_REVOKED", "ERR_TLS_CERT_ALTNAME_INVALID",
     "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
@@ -501,6 +515,7 @@ function metadataError(error) {
   const code = metadataFailures.has(error?.code) ? error.code : "NETWORK_ERROR";
   const clean = new SourcePolicyError(code, "无法读取下载源元数据。");
   if (isCertificateFailure(error)) certificateFailures.add(clean);
+  if (code === "NETWORK_ERROR" || code === "DNS_FAILED") rememberTransport(clean, error);
   return clean;
 }
 

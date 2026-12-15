@@ -777,8 +777,10 @@ test('pinned transport keeps its retry budget and does not guess the cause of ge
   });
   delete f.provider.requestImpl;
   for (const [code, attempts, reason] of [
-    // At this boundary ECONNRESET and EACCES both surface as NETWORK_ERROR.
-    ['ECONNRESET', 3], ['EACCES', 1], ['timeout', 3, 'timeout'], ['ERR_TLS_CERT_ALTNAME_INVALID', 1],
+    // The HTTPS adapter redacts socket errors. Only verified transient
+    // causes survive privately, never permissions or trust failures.
+    ['ECONNRESET', 3, 'network'], ['EACCES', 1], ['timeout', 3, 'timeout'], ['ERR_TLS_CERT_ALTNAME_INVALID', 1],
+    ['ETIMEDOUT', 3, 'timeout'], ['ERR_TLS_HANDSHAKE_TIMEOUT', 3, 'timeout'], ['NETWORK_ERROR', 1],
   ]) {
     calls.length = 0;
     failure = code;
