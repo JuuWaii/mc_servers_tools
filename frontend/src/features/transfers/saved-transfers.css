@@ -54,6 +54,8 @@
 .saved-transfers__actions { gap: var(--space-1); }
 .saved-transfers [role="alert"] { color: var(--color-danger); }
 .saved-transfer { padding: var(--space-3) 0; }
+.saved-transfer .transfer-inspect { justify-self: start; }
+.saved-transfer .transfer-name a { color: var(--color-accent); }
 @media (max-width: 620px) {
   .saved-transfers__switch { width: 100%; }
   .saved-transfers__switch button { min-height: 38px; flex: 1 1 auto; padding: 0 var(--space-1); }

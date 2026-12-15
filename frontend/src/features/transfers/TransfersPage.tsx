@@ -436,7 +436,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
-      {canArchive ? <SavedTransfers client={client}>{recent}</SavedTransfers> : recent}
+      {canArchive ? <SavedTransfers client={client} activeKinds={active.map(item => item.kind)} reload={reload}>{recent}</SavedTransfers> : recent}
     </>}
   </section>;
 }

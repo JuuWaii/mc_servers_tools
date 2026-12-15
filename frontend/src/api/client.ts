@@ -439,8 +439,8 @@ export class ApiClient extends ConsoleClient {
     return this.request(`/sources/core-library/builds?${new URLSearchParams({ source, gameVersion })}`, { method: "GET" }, true);
   }
 
-  planCoreLibrary(input: CoreLibrarySelection): Promise<{ plan: CoreLibraryPlan }> {
-    return this.request("/sources/core-library/plan", { method: "POST", body: JSON.stringify(input) });
+  planCoreLibrary(input: CoreLibrarySelection, signal?: AbortSignal): Promise<{ plan: CoreLibraryPlan }> {
+    return this.request("/sources/core-library/plan", { method: "POST", body: JSON.stringify(input), signal });
   }
 
   downloadCoreLibrary(input: CoreLibrarySelection, expectedKey: string): Promise<{ operation: OperationRecord }> {
@@ -821,8 +821,8 @@ export class ApiClient extends ConsoleClient {
     return this.request("/runtimes/library", { method: "GET" }, true);
   }
 
-  planJavaLibrary(major: number, architecture: LibraryJavaArchitecture): Promise<{ plan: JavaLibraryPlan }> {
-    return this.request("/runtimes/library/plan", { method: "POST", body: JSON.stringify({ major, architecture }) });
+  planJavaLibrary(major: number, architecture: LibraryJavaArchitecture, signal?: AbortSignal): Promise<{ plan: JavaLibraryPlan }> {
+    return this.request("/runtimes/library/plan", { method: "POST", body: JSON.stringify({ major, architecture }), signal });
   }
 
   installJavaLibrary(plan: JavaLibraryPlan): Promise<{ operation: OperationRecord }> {

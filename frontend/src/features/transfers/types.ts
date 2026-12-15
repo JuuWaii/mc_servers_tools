@@ -82,6 +82,8 @@ export interface DailyLimit {
 export interface SavedTransfer extends Pick<Transfer, "kind" | "id" | "instanceId" | "instanceName" |
   "createdAtMs" | "updatedAtMs" | "receivedBytes" | "elapsedMs"> {
   state: "succeeded" | "cancelled" | "failed";
+  selection?: { source: "mojang" | "paper" | "folia"; gameVersion: string; build: string } |
+    { major: number; architecture: "arm64" | "x86_64"; version: string };
   label?: string | null;
   resumedBytes?: number;
 }

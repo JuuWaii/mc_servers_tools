@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import { ApiError, NetworkError } from "../../api/errors";
+import { repeatSelection } from "./RepeatDownload";
 import { TransfersPage } from "./TransfersPage";
 import type { SavedTransfer, TransferList } from "./types";
 
@@ -23,6 +24,7 @@ function mock(extra: Partial<TransferList> = {}) {
     getTransferHistory: vi.fn().mockResolvedValue(records),
     setTransferHistory: vi.fn().mockImplementation(async enabled => ({ enabled, items: [] })),
     clearTransferHistory: vi.fn().mockResolvedValue({ enabled: true, items: [] }),
+    planCoreLibrary: vi.fn(), downloadCoreLibrary: vi.fn(), planJavaLibrary: vi.fn(), installJavaLibrary: vi.fn(),
     controlTransfer: vi.fn(), cancelOperation: vi.fn(), removeTransferPartial: vi.fn(),
   };
 }
@@ -58,7 +60,7 @@ it("enables only after a click and treats a saved receipt as a read-only result"
   expect(screen.getByText(/已开启保存/)).toBeVisible();
   await click("刷新记录");
   expect(screen.getByText("Temurin 21")).toBeVisible();
-  expect(screen.getByText("续传时已有 1.0 KiB")).toBeVisible();
+  expect(screen.getByText("最近一次续传时已有 1.0 KiB")).toBeVisible();
   expect(screen.getByText(/另有 1 项无统计/)).toBeVisible();
   expect(screen.queryByText("0 B")).toBeNull();
   const region = within(screen.getByRole("region", { name: "已保存的下载" }));
@@ -165,4 +167,107 @@ it("uses the local same-origin client, no cache or redirects, and no automatic m
       headers: { Authorization: "Bearer fixture" } });
     expect(call[1].body).toBe(body);
   }
+});
+
+const vanilla = { source: "mojang", gameVersion: "1.21.4", build: "1.21.4" } as const;
+const core = { ...example, label: "Mojang 原版 1.21.4", kind: "core.library.download", selection: vanilla };
+const temurin = { major: 21, architecture: "arm64", version: "21.0.12+3" } as const;
+const corePlan = { ...vanilla, key: "f".repeat(64), artifact: { size: 1024, hashes: { sha1: "c".repeat(40) } } };
+const javaPlan = { ...temurin, version: "21.0.13+2-LTS", fileName: "from-upstream.tar.gz",
+  provider: "Eclipse Adoptium", size: 567, sha256: "d".repeat(64) };
+
+function withSlot(item: SavedTransfer = core) {
+  const api = mock();
+  api.getTransferHistory.mockResolvedValue({ enabled: true, items: [item] });
+  api.planCoreLibrary.mockResolvedValue({ plan: corePlan });
+  api.planJavaLibrary.mockResolvedValue({ plan: javaPlan });
+  api.installJavaLibrary.mockResolvedValue({ operation: { id: "fresh", kind: example.kind, instanceId: null } });
+  api.downloadCoreLibrary.mockResolvedValue({ operation: { id: "fresh", kind: core.kind, instanceId: null } });
+  return api;
+}
+
+it("only accepts a structured library selection, never parses names or forwards arbitrary fields", () => {
+  expect(repeatSelection(core)).toEqual(vanilla);
+  const paper = { ...vanilla, source: "paper", build: "7" } as const;
+  expect(repeatSelection({ ...core, selection: paper })).toEqual(paper);
+  expect(repeatSelection({ ...core, selection: { ...paper, source: "folia" } })).toEqual({ ...paper, source: "folia" });
+  expect(repeatSelection({ ...example, selection: temurin })).toEqual(temurin);
+  for (const x of [
+    { ...core, selection: undefined }, { ...core, instanceId: "x" }, { ...core, kind: "core.install" },
+    { ...core, selection: { ...vanilla, build: "26.3" } }, { ...core, selection: { ...vanilla, url: "hidden" } },
+    { ...core, selection: { ...paper, build: "../12" } }, { ...example, selection: vanilla },
+    { ...example, selection: { ...temurin, major: 17 } }, { ...example, selection: { ...temurin, architecture: "native" } },
+  ]) expect(repeatSelection(x as SavedTransfer)).toBeUndefined();
+});
+
+it("looks up a fresh official core only on request, then submits once with its current key", async () => {
+  const api = withSlot();
+  render(page(api));
+  await click("保存的记录");
+  expect(screen.getByRole("link", { name: "核心库" })).toHaveAttribute("href", "#/library/cores");
+  expect(api.planCoreLibrary).not.toHaveBeenCalled();
+  expect(button("再次下载…")).toHaveAccessibleDescription("Mojang 原版 1.21.4");
+  await click("再次下载…");
+  expect(api.planCoreLibrary).toHaveBeenCalledExactlyOnceWith(vanilla, expect.any(AbortSignal));
+  expect(api.downloadCoreLibrary).not.toHaveBeenCalled();
+  expect(button("取消")).toHaveFocus();
+  await click("取消");
+  expect(api.downloadCoreLibrary).not.toHaveBeenCalled();
+  await click("再次下载…");
+  expect(screen.getByText("c".repeat(40))).toBeInTheDocument();
+  const submit = button("确认下载核心");
+  await act(async () => { fireEvent.click(submit); fireEvent.click(submit); });
+  expect(api.downloadCoreLibrary).toHaveBeenCalledExactlyOnceWith(vanilla, corePlan.key);
+  expect(screen.getByText(/已提交到下载队列/)).toBeVisible();
+  expect(api.getTransfers).toHaveBeenCalledTimes(2);
+});
+
+it("calls attention to a different Temurin patch and submits the new digest after explicit review", async () => {
+  const api = withSlot({ ...example, selection: temurin });
+  render(page(api));
+  await click("保存的记录");
+  expect(screen.getByRole("link", { name: "Java 运行时" })).toHaveAttribute("href", "#/library/runtimes");
+  await click("再次下载…");
+  expect(api.planJavaLibrary).toHaveBeenCalledExactlyOnceWith(21, "arm64", expect.any(AbortSignal));
+  expect(screen.getByRole("alert")).toHaveTextContent("21.0.12+3");
+  expect(screen.getByText("Temurin 21.0.13+2-LTS · arm64")).toBeVisible();
+  expect(api.installJavaLibrary).not.toHaveBeenCalled();
+  await click("确认下载并安装 Java");
+  expect(api.installJavaLibrary).toHaveBeenCalledExactlyOnceWith(javaPlan);
+});
+
+it("never confirms a mismatched Java, never repeats a write with a lost response", async () => {
+  const api = withSlot({ ...example, selection: temurin });
+  api.planJavaLibrary.mockResolvedValueOnce({ plan: { ...javaPlan, architecture: "x86_64" } });
+  api.installJavaLibrary.mockRejectedValueOnce(new NetworkError("/private/detail"));
+  render(page(api));
+  await click("保存的记录");
+  await click("再次下载…");
+  expect(screen.getByRole("alert")).toHaveTextContent("未提交下载");
+  expect(screen.queryByRole("button", { name: "确认下载并安装 Java" })).toBeNull();
+  await click("重新核对");
+  await click("确认下载并安装 Java");
+  expect(screen.getByRole("alert")).toHaveTextContent("无法确认提交结果");
+  expect(screen.queryByText(/private/)).toBeNull();
+  expect(api.installJavaLibrary).toHaveBeenCalledTimes(1);
+  expect(api.getTransfers).toHaveBeenCalledTimes(2);
+});
+
+it("rejects wrong builds and missing host digests, then cancels an outstanding review on close", async () => {
+  const api = withSlot();
+  api.planCoreLibrary.mockResolvedValueOnce({ plan: { ...corePlan, build: "26.3" } })
+    .mockResolvedValueOnce({ plan: { ...corePlan, artifact: { hashes: {} } } })
+    .mockReturnValueOnce(new Promise(() => {}));
+  render(page(api));
+  await click("保存的记录");
+  await click("再次下载…");
+  expect(screen.getByRole("alert")).toHaveTextContent("未提交下载");
+  await click("重新核对");
+  expect(screen.queryByRole("button", { name: "确认下载核心" })).toBeNull();
+  await click("重新核对");
+  const signal = api.planCoreLibrary.mock.calls[2]![1];
+  expect(signal.aborted).toBe(false);
+  await click("取消");
+  expect(signal.aborted).toBe(true);
+  expect(api.downloadCoreLibrary).not.toHaveBeenCalled();
 });

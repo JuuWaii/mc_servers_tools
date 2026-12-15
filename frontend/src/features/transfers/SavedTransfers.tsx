@@ -1,6 +1,8 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
+import { routeToHash } from "../../app/router";
+import { RepeatDownload, repeatSelection } from "./RepeatDownload";
 import { Dialog } from "../../components/dialog";
 import { IconClock, IconRefresh } from "../../components/icons";
 import { Button, Spinner } from "../../components/primitives";
@@ -23,14 +25,23 @@ function checked(data: SavedTransferList) {
   return data;
 }
 
-function SavedRow({ item }: { item: SavedTransfer }) {
+type Choice = NonNullable<SavedTransfer["selection"]>;
+function SavedRow({ item, active, onReview }: { item: SavedTransfer; active: boolean; onReview: (choice: Choice) => void }) {
+  const titleId = useId();
+  const selection = repeatSelection(item);
+  const java = item.kind === "runtime.library.install";
+  const destination = item.instanceId
+    ? routeToHash({ kind: "instance", id: item.instanceId, tab: "overview" })
+    : java || item.kind === "core.library.download"
+      ? routeToHash({ kind: "library", section: java ? "runtimes" : "cores" }) : undefined;
   const { receivedBytes, elapsedMs, resumedBytes, updatedAtMs } = item;
   const name = transferTitle(item);
   const hint = transferHint(item, true);
   return <article className="transfer-row saved-transfer" data-state={item.state}>
     <div className="transfer-name">
-      <h3>{item.label || name}</h3>
-      <span>{transferContext(item)}{item.label && " · " + name}</span>
+      <h3 id={titleId}>{item.label || name}</h3>
+      <span>{destination ? <a href={destination}>{item.instanceName || (java ? "Java 运行时" : "核心库")}</a>
+        : transferContext(item)}{item.label && " · " + name}</span>
     </div>
     <div className="transfer-meter">
       <div className="transfer-line">
@@ -38,11 +49,14 @@ function SavedRow({ item }: { item: SavedTransfer }) {
         {hint && <span>{hint}</span>}
       </div>
       <time dateTime={new Date(updatedAtMs).toISOString()}>结束于 {when.format(updatedAtMs)}</time>
+      {selection && (active ? <span>同类下载正在进行</span> :
+        <button className="transfer-inspect" type="button" aria-haspopup="dialog" aria-describedby={titleId}
+          onClick={e => { e.currentTarget.focus(); onReview(selection); }}>再次下载…</button>)}
     </div>
     <div className="transfer-receipt">
       {measured(receivedBytes) && <span title={receivedBytes + " B"}>本次接收 <b>{size(receivedBytes)}</b></span>}
       {measured(elapsedMs) && <span title={elapsedMs + " ms"}>总耗时 <b>{elapsed(elapsedMs)}</b></span>}
-      {measured(resumedBytes) && resumedBytes > 0 && <span>续传时已有 {size(resumedBytes)}</span>}
+      {measured(resumedBytes) && resumedBytes > 0 && <span>最近一次续传时已有 {size(resumedBytes)}</span>}
     </div>
   </article>;
 }
@@ -55,7 +69,10 @@ function failure(action: Action, error: unknown) {
 
 // Opening the archive is an explicit local read. Queue polling never fetches
 // these rows. A mutation returns its own snapshot and is never replayed.
-export function SavedTransfers({ client, children }: { client: ApiClient; children: ReactNode }) {
+export function SavedTransfers({ client, children, activeKinds, reload }: {
+  client: ApiClient; children: ReactNode; activeKinds: string[]; reload: () => void;
+}) {
+  const [choice, setChoice] = useState<Choice>();
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<SavedTransferList>();
   const [busy, setBusy] = useState<Action>();
@@ -122,7 +139,7 @@ export function SavedTransfers({ client, children }: { client: ApiClient; childr
     }
   }
 
-  const disabled = Boolean(busy || confirm);
+  const disabled = Boolean(busy || confirm || choice);
   return <section className="saved-transfers" aria-label="下载记录">
     <div className="saved-transfers__bar">
       <div className="saved-transfers__switch" role="group" aria-label="记录范围">
@@ -153,10 +170,18 @@ export function SavedTransfers({ client, children }: { client: ApiClient; childr
         <Button variant="primary" disabled={disabled} onClick={() => void run("enable")}>开启保存</Button>
       </div>}
       {data?.enabled && <>
-        <p>本机最多保留 50 条。记录只反映任务结束时的结果。要找已安装的文件，请到资源库或实例中查看。</p>
-        {data.items.length ? <TransferHistory saved history={data.items} renderRow={item => <SavedRow key={item.id} item={item} />} />
+        <p>最多保留 50 条。要核对当前文件，请点资源库或实例名称。</p>
+        {data.items.length ? <TransferHistory saved history={data.items} renderRow={item =>
+          <SavedRow key={item.id} item={item} active={activeKinds.includes(item.kind)} onReview={setChoice} />} />
           : <p role="status">已开启保存。下载结束后，点「刷新记录」查看。</p>}
       </>}
+      {choice && <RepeatDownload client={client} selection={choice} onClose={() => setChoice(undefined)}
+        onResult={({ message, error }) => {
+          setChoice(undefined);
+          setError(error ? message : "");
+          setNote(error ? "" : message);
+          reload();
+        }} />}
       {confirm && <Dialog open destructive title={confirm === "disable" ? "停止保存并清空记录？" : "清空所有已保存的记录？"}
         description={confirm === "disable" ? "以后的下载将只显示在「本次运行」中。" : "包括筛选后隐藏的记录。以后的下载仍会保存。"}
         onClose={() => setConfirm(undefined)} footer={<>
