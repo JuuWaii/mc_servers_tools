@@ -189,6 +189,7 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 ## 玩家下载工具
 
+- [为新实例组包](docs/CLIENT_PACK.md#为新实例组包)仅由玩家在核对后选择。[ChooseMods](frontend/src/features/player-download/ChooseMods.tsx) 按项目暂存第一个准确匹配的 `File`，不按文件名推断。只向当前批次传入勾选的文件，交给 [engine](frontend/src/features/player-download/engine.ts) 再做一次大小和 SHA-512 校验。`startBatch` 的本机输入为空数组时也要等待联网确认，传 `undefined` 才会进入下载流程。文件引用不能进入进度文件、共享摘要或 URL。
 - [玩家下载页](frontend/src/features/player-download/DownloadPage.tsx)由 `frontend/src/player-download.tsx` 单独启动。构建脚本的 `--mods` 模式输出 `frontend/dist/BlockIsle-Mods.html`。不要把它打进四文件玩家套件，也不要给离线核对页增加网络权限。
 - `/app/BlockIsle-Mods.html` 在独立的沙箱中运行，脚本和样式由内容哈希固定。文件版本也要能从本地打开。先在浏览器校验清单，用户明确选择下载后才访问 Modrinth CDN，省略凭据，拒绝重定向。下载器不调用控制台 API，不保存文件夹权限。
 - `/app/#get-pack` 通过 [固定入口](frontend/src/features/pack-receive/ReceiveLink.tsx)打开[单独构建的领取页](frontend/src/player-receive.tsx)。只有 `/app/player-receive.html` 需要 `frame-src` 中的 `blob:`，供 WebKit 保存嵌入工具生成的 ZIP。不要改动控制台策略。领取 POST 保留同源限制和固定根地址来源，以免 WebKit 把请求来源序列化为 `null`。

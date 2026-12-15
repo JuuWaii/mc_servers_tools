@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
+import { IconArchive, IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { CheckError, checkPlayerMods, type ExpectedMod, type PlayerManifest } from "../client-pack/verify";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { droppedMods, pickedFolder } from "../player-check/folder";
@@ -17,13 +17,16 @@ interface Props {
   restoring: boolean;
   restore: (file: File) => void;
   cancelRead: () => void;
-  start: (groups: ExpectedMod[][], jars?: File[]) => void;
+  start: (groups: ExpectedMod[][], jars?: File[], assembly?: ReadonlyMap<string, File>) => void;
 }
 
 export function ChooseMods({ manifest, network, busy, select, restoring, restore, cancelRead, start }: Props) {
   const progress = useRef<HTMLInputElement>(null);
   const { mods } = manifest;
-  const [matched, setMatched] = useState<Set<string>>(new Set());
+  const [copies, setCopies] = useState<ReadonlyMap<string, File>>(new Map());
+  const [assemble, setAssemble] = useState(false);
+  const matched = useMemo(() => new Set(copies.keys()), [copies]);
+  const excluded = assemble ? new Set<string>() : matched;
   const [selected, setSelected] = useState(() => choose(mods, matched, false));
   const [showMatched, setShowMatched] = useState(true);
   const [search, setSearch] = useState("");
@@ -43,6 +46,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
   const showing = mods.filter(m => showMatched || !matched.has(m.project));
   const view = showing.filter(m => !key || [m.title, m.project, m.version].some(v => v.toLowerCase().includes(key)));
   const hiddenSelections = mods.filter(m => !showMatched && matched.has(m.project) && selected.has(m.project)).length;
+  const reused = mods.filter(m => matched.has(m.project) && selected.has(m.project));
+  const remaining = plan.total - reused.reduce((n, m) => n + m.size, 0);
   const visible = view.slice(page * PAGE, (page + 1) * PAGE);
 
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -54,6 +59,32 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     setSelected(next);
   }
 
+  function changeMode(include: boolean) {
+    if (include === assemble || disabled) return;
+    const next = new Set(selected);
+    for (const mod of mods) {
+      if (!matched.has(mod.project)) continue;
+      if (!include) next.delete(mod.project);
+      else if (mod.client === "required") next.add(mod.project);
+    }
+    setAssemble(include);
+    setSelected(next);
+    setShowMatched(include);
+    setSearch("");
+    setPage(0);
+  }
+
+  function forget() {
+    setCopies(new Map());
+    setChecked(false);
+    setAssemble(false);
+    setShowMatched(true);
+    setSelected(choose(mods, new Set(), false));
+    setSearch("");
+    setPage(0);
+    setProblem("");
+  }
+
   async function inspect(get: (signal: AbortSignal) => File[] | Promise<File[]>) {
     if (active.current || disabled) return;
     const current = new AbortController();
@@ -63,13 +94,15 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     setProblem("");
     try {
       const local = await get(signal);
+      const candidates = new Map<string, File>();
       const result = await checkPlayerMods(manifest, local, signal, (i, n) => {
         if (!signal.aborted) setChecking("正在核对 " + i + " / " + n);
-      });
+      }, undefined, (project, file) => candidates.set(project, file));
       if (signal.aborted) return;
       if (result.unreadable.length) throw new CheckError("部分文件无法读取，暂未更改选择。请检查读取权限后重新核对。");
-      const found = new Set(result.matches.filter(m => m.files.length > 0).map(m => m.mod.project));
-      setMatched(found);
+      const found = new Set(candidates.keys());
+      setCopies(candidates);
+      setAssemble(false);
       setShowMatched(!found.size);
       setSelected(choose(mods, found, false));
       setChecked(true);
@@ -102,7 +135,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     <section className="pd-existing" {...drop}>
       <div>
         <h2>{checked ? "已匹配 " + matched.size + " / " + mods.length + " 个模组" : "已有模组？可以先排除相同的文件"}</h2>
-        <p>可选。拖入游戏的 <code>mods</code> 文件夹或 JAR，核对后只勾选缺少的必需项。</p>
+        <p>{checked ? "重新核对会重置选择。文件只在本页使用。" :
+          <>可选。拖入游戏的 <code>mods</code> 文件夹或 JAR，核对后只勾选缺少的必需项。</>}</p>
       </div>
       <div className="pd-actions">
         {supportsFolder && <>
@@ -126,12 +160,21 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         <button type="button" onClick={() => active.current?.abort()}>取消核对</button></div>}
       {problem && <p role="alert">{problem}</p>}
       {checked && <div className="pd-split">
-        <span role="status">漏选本机文件也会显示为缺少。</span>
-        {!!matched.size && <button type="button" disabled={disabled} onClick={() => {
-          setShowMatched(!showMatched);
-          setPage(0);
-        }}>{showMatched ? "隐藏已匹配项" : "查看已匹配项"}</button>}
+        {matched.size > 0 ? <div role="group" aria-label="使用已匹配的模组" className="pd-purpose">
+          <button type="button" disabled={disabled} aria-pressed={!assemble} onClick={() => changeMode(false)}>只补缺</button>
+          <button type="button" disabled={disabled} aria-pressed={assemble} onClick={() => changeMode(true)}>为新实例组包</button>
+        </div> : <span role="status">漏选本机文件也会显示为缺少。</span>}
+        <div className="pd-actions">
+          {!!matched.size && <button type="button" disabled={disabled} onClick={() => {
+            setShowMatched(!showMatched);
+            setPage(0);
+          }}>{showMatched ? "隐藏已匹配项" : "查看已匹配项"}</button>}
+          <button type="button" className="pd-quiet" disabled={disabled} onClick={forget}>清除核对</button>
+        </div>
       </div>}
+      {checked && !!matched.size && <p role="status">{assemble
+        ? "把勾选的模组另存到 ZIP，不改动原文件。请为新实例单独安装游戏和加载器。"
+        : "默认跳过匹配项。漏选的文件也会显示为缺少。"}</p>}
     </section>
     <section className="pd-choose" aria-labelledby="pd-choose">
       <div className="pd-split">
@@ -141,8 +184,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
       {oversized > 0 && <p className="pd-warning">{oversized} 个文件超过 128 MiB，请从对应版本页手动下载。</p>}
       <div className="pd-split">
         <div className="pd-actions">
-          <button type="button" disabled={disabled} onClick={() => setSelected(choose(mods, matched, false))}>{matched.size ? "只选缺少的必需项" : "只选必需"}</button>
-          {required < mods.length && <button type="button" disabled={disabled} onClick={() => setSelected(choose(mods, matched, true))}>包含可选</button>}
+          <button type="button" disabled={disabled} onClick={() => setSelected(choose(mods, excluded, false))}>{excluded.size ? "只选缺少的必需项" : "只选必需"}</button>
+          {required < mods.length && <button type="button" disabled={disabled} onClick={() => setSelected(choose(mods, excluded, true))}>包含可选</button>}
           <button type="button" className="pd-quiet" disabled={disabled} onClick={() => setSelected(new Set())}>取消全选</button>
         </div>
         <label className="pd-search"><IconSearch size={16} />
@@ -175,17 +218,28 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     <section className="pd-order">
       <div>
         <h2 aria-live="polite">已选 {selected.size} 个 · {size(plan.total)}</h2>
-        {hiddenSelections > 0 && <p>含 {hiddenSelections} 个手动勾选的已匹配项。</p>}
+        {assemble && !!selected.size && <p className="pd-reuse-count">{remaining
+          ? <>可复用 {reused.length} 个 · 待补齐 {selected.size - reused.length} 个（{size(remaining)}）</>
+          : <>所选 {reused.length} 个都已匹配，可离线组包。</>}</p>}
+        {hiddenSelections > 0 && <p>含 {hiddenSelections} 个已隐藏的匹配项。</p>}
         {plan.groups.length > 1 && <p>分 {plan.groups.length} 批，每批最多 128 MiB。每批单独保存，可跳过失败项。</p>}
-        {network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
-        <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>
-        <p id="pd-offline">先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，重复的模组只保留一份。</p>
+        {!assemble && network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
+        {(!assemble || remaining > 0) && <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>}
+        <p id="pd-offline">{!assemble
+          ? "先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，重复的模组只保留一份。"
+          : remaining ? "每批先在本机重新校验。缺少的文件可另选本地 JAR 或模组 ZIP，也可以确认后下载。"
+          : "先在本机重新校验每个文件，再按清单里的名称保存。"}</p>
       </div>
       <div className="pd-actions pd-order-buttons">
-        <LocalJars label="先用本地 JAR" offerArchive disabled={disabled || !plan.groups.length} description="pd-offline"
-          onChoose={files => start(plan.groups, files)} />
-        <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length || network?.cooldown.waiting}
-          onClick={() => start(plan.groups)}><IconDownload size={18} />{plan.groups.length > 1 ? "下载第 1 批" : "下载并校验"}</button>
+        {assemble ? <button type="button" className="pd-primary" aria-describedby="pd-offline"
+          disabled={disabled || !plan.groups.length} onClick={() => start(plan.groups, undefined, copies)}>
+          <IconArchive size={18} />{plan.groups.length > 1 ? "准备第 1 批" : "准备模组包"}
+        </button> : <>
+          <LocalJars label="先用本地 JAR" offerArchive disabled={disabled || !plan.groups.length} description="pd-offline"
+            onChoose={files => start(plan.groups, files)} />
+          <button type="button" className="pd-primary" aria-describedby="pd-privacy" disabled={disabled || !plan.groups.length || network?.cooldown.waiting}
+            onClick={() => start(plan.groups)}><IconDownload size={18} />{plan.groups.length > 1 ? "下载第 1 批" : "下载并校验"}</button>
+        </>}
       </div>
     </section>
   </>;

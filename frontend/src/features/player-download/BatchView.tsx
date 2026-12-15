@@ -56,7 +56,7 @@ const FileRow = memo(function FileRow({
   </li>;
 });
 
-export function BatchView({ network, run: { batch, groups, index }, version, onBack, onNext, onBatchChange }: Props) {
+export function BatchView({ network, run: { batch, groups, index, assembly }, version, onBack, onNext, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
   const complete = verified === items.length;
@@ -77,6 +77,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const matching = phase === "matching";
   const active = phase === "active", saving = matching || phase === "saving" || phase === "exporting";
   const nextGroup = groups[index + 1];
+  const waitForNext = !assembly && cooling;
   const missing = items.length - verified;
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
@@ -172,7 +173,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   }
 
   function leave(action: "next" | "back") {
-    if (action === "next" && cooling) return;
+    if (action === "next" && waitForNext) return;
     if (intent !== action && (verified > saved || kept > 0 || (action === "next" && !complete))) {
       setIntent(action);
       return;
@@ -312,16 +313,18 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         {intent === "next" && !complete && <p>跳过 {missing} 个未完成的文件后，下一批不会包含它们。</p>}
         <div className="pd-actions">
           <button type="button" onClick={() => setIntent(null)}>留在本批</button>
-          <button type="button" disabled={intent === "next" && cooling} onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : "跳过并下载下一批"}</button>
+          <button type="button" disabled={intent === "next" && waitForNext} onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : assembly ? "跳过并准备下一批" : "跳过并下载下一批"}</button>
         </div>
       </div>}
-      {nextGroup && complete && saved === verified && <small id="pd-next-local">下一批也可以先选本地 JAR 或最多 8 份方屿模组 ZIP。</small>}
+      {nextGroup && complete && saved === verified && <small id="pd-next-local">
+        {assembly ? "下一批先校验本机已有的模组。需要下载时会请你确认。" : "下一批也可以先选本地 JAR 或最多 8 份方屿模组 ZIP。"}
+      </small>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
-        {nextGroup && complete && saved === verified &&
+        {!assembly && nextGroup && complete && saved === verified &&
           <LocalJars label={`本机补齐第 ${index + 2} 批`} description="pd-next-local" disabled={saving} onChoose={onNext} />}
-        {nextGroup && <button type="button" disabled={saving || cooling || (complete && saved !== verified)}
-          className="pd-primary" onClick={() => leave("next")}>下载第 {index + 2} 批 · {nextGroup.length} 个</button>}
+        {nextGroup && <button type="button" disabled={saving || waitForNext || (complete && saved !== verified)}
+          className="pd-primary" onClick={() => leave("next")}>{assembly ? "准备" : "下载"}第 {index + 2} 批 · {nextGroup.length} 个</button>}
       </div>
     </div>}
   </>;

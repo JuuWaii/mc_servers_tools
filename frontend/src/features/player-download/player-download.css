@@ -99,6 +99,30 @@
 .pd [data-drop-active] { background: var(--color-accent-subtle); outline: 2px solid var(--color-accent); }
 .pd-choose, .pd-batch, .pd-exit { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .pd-choose { margin-block: 18px; }
+.pd-purpose {
+  display: inline-flex;
+  padding: 3px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  max-width: 100%;
+}
+.pd .pd-purpose button {
+  font-size: 14px;
+  padding-inline: 12px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.pd .pd-purpose button[aria-pressed="true"] {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-weight: 600;
+}
+.pd-reuse-count { font-weight: 600; font-variant-numeric: tabular-nums; }
+@media (forced-colors: active) {
+  .pd .pd-purpose button[aria-pressed="true"] { border-color: Highlight; text-decoration: underline; }
+}
 .pd-search {
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-md);

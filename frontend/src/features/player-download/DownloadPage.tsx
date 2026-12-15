@@ -115,14 +115,20 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
 
   // Each batch starts from a real click. React rerenders, Strict Mode and
   // selection changes cannot start downloads. The next batch is opt-in.
-  function start(groups: ExpectedMod[][], index = 0, localFiles?: readonly File[]) {
+  function start(groups: ExpectedMod[][], index = 0, jars?: readonly File[], assembly?: Run["assembly"]) {
+    // Only this group's candidates go back through the bounded local JAR
+    // reader. It verifies length and digest again before accepting a copy.
+    const localFiles = assembly ? groups[index]?.flatMap(({ project }) => {
+      const file = assembly.get(project);
+      return file ? [file] : [];
+    }) : jars;
     if ((localFiles === undefined && cooldown.waiting) || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
     try {
       const next = startBatch(groups[index]!, options, localFiles);
       batch.current?.dispose();
       batch.current = next;
       setError("");
-      setJob({ batch: next, index, groups });
+      setJob({ batch: next, index, groups, assembly });
     } catch (e) {
       setError(e instanceof DownloadError ? e.message : "无法读取选中的模组。");
     }
@@ -169,14 +175,14 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
         </section> : <>
           <div hidden={!!job}>
             <ChooseMods key={revision} network={job ? undefined : network} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
-              restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars) => start(groups, 0, jars)} />
+              restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars, assembly) => start(groups, 0, jars, assembly)} />
           </div>
           {job && <BatchView key={job.index} network={network} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");
             setJob(undefined);
-          }} onNext={jars => start(job.groups, job.index + 1, jars)} />}
+          }} onNext={jars => start(job.groups, job.index + 1, jars, job.assembly)} />}
         </>}
       </div>
       <footer>

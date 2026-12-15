@@ -19,7 +19,9 @@ export type SessionView = DownloadProgress & {
 // React effects and the verified buffers outside of rendered state.
 export function startBatch(files: ExpectedMod[], options: DownloadOptions, localFiles?: readonly File[]) {
   const batch = session(createDownloadBatch(files, options), localFiles === undefined ? "network" : "local", options);
-  if (localFiles !== undefined) void batch.addLocal(localFiles);
+  // An empty local pass prepares a batch with no reusable JARs. A player
+  // still has to explicitly authorize any network requests for that batch.
+  if (localFiles?.length) void batch.addLocal(localFiles);
   return batch;
 }
 
@@ -167,4 +169,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
 }
 
 export type Session = ReturnType<typeof startBatch>;
-export type Run = { batch: Session; index: number; groups: ExpectedMod[][] };
+export type Run = {
+  batch: Session;
+  index: number;
+  groups: ExpectedMod[][];
+  // Local to this page only. Never included in a checkpoint or ZIP.
+  assembly?: ReadonlyMap<string, File>;
+};

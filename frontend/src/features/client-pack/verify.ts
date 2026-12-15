@@ -132,6 +132,7 @@ export async function checkPlayerMods(
   signal: AbortSignal,
   onProgress: (checked: number, total: number) => void,
   previous?: PlayerManifest,
+  onFirstMatch?: (project: string, file: File) => void,
 ): Promise<PlayerCheck> {
   try {
     active(signal);
@@ -158,8 +159,12 @@ export async function checkPlayerMods(
         active(signal);
         const match = hash === null ? undefined : byHash.get(hash);
         if (hash === null && sizes.has(size)) unreadable.push(name);
-        else if (match?.mod.size === size) match.files.push(name);
-        else {
+        else if (match?.mod.size === size) {
+          // A display name cannot identify a File. The downloader keeps a
+          // reference to one exact candidate, never the bytes or a path.
+          if (!match.files.length) onFirstMatch?.(match.mod.project, file);
+          match.files.push(name);
+        } else {
           const index = extras.push(name) - 1;
           const prior = hash === null ? undefined : before?.get(hash)?.mod;
           if (hash === null) skipped++;

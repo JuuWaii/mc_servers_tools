@@ -92,6 +92,126 @@ it("only the explicit download button starts a transfer; matching is local and i
   expect(get).toHaveBeenCalledTimes(1);
 });
 
+const matchingFiles = "核对已有的 JAR";
+const assembled = (n: number) => new File([String(n)], "private-local.jar");
+
+it("prepares a new instance from first local copies even with duplicate names and fetches only the confirmed remainder", async () => {
+  await load(pack([row(3), row(1), row(4, "optional"), row(2)]));
+  const first = assembled(1), spare = assembled(1);
+  input(matchingFiles, first, assembled(2), spare, assembled(4), assembled(5));
+  await screen.findByText("已匹配 3 / 4 个模组");
+  expect(button("只补缺")).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByText("已选 1 个 · 1 B")).toBeVisible();
+  press("为新实例组包");
+  expect(screen.getByText("可复用 2 个 · 待补齐 1 个（1 B）")).toBeVisible();
+  expect(screen.getByLabelText("public-4.jar")).not.toBeChecked();
+  const extra = vi.fn(async () => Uint8Array.of(49).buffer);
+  Object.defineProperty(spare, "arrayBuffer", { value: extra });
+  press("准备模组包");
+  await screen.findByText(/本次补齐 2 个/);
+  expect(get).not.toHaveBeenCalled();
+  expect(extra).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(response(3));
+  press("下载剩余 1 个");
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(3)]);
+  press("保存 3 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  const result = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(result)).toEqual(storedArchive([3, 1, 2].map(i => [row(i).path, Buffer.from(String(i))])));
+});
+
+it("honours an explicit subset, including optional files, and never reads a deselected match again", async () => {
+  await load(pack([row(1), row(2, "optional"), row(3)]));
+  const unpicked = assembled(1);
+  input(matchingFiles, unpicked, assembled(2), assembled(3));
+  await screen.findByText("已匹配 3 / 3 个模组");
+  const read = vi.fn(async () => { throw new Error("not selected"); });
+  Object.defineProperty(unpicked, "arrayBuffer", { value: read });
+  press("为新实例组包");
+  press("包含可选");
+  fireEvent.click(screen.getByLabelText("public-1.jar"));
+  expect(screen.getByText("所选 2 个都已匹配，可离线组包。")).toBeVisible();
+  expect(screen.queryByText("cdn.modrinth.com")).toBeNull();
+  press("隐藏已匹配项");
+  expect(screen.getByText(/含 2 个已隐藏的匹配项/)).toBeVisible();
+  press("准备模组包");
+  await screen.findByText("全部通过校验");
+  expect(get).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  press("保存 2 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive([[row(2).path, Buffer.from("2")], [row(3).path, Buffer.from("3")]]));
+});
+
+it("revalidates changed JARs on a new local pass and leaves the download choice to the player", async () => {
+  await load(pack([row(1), row(2)]));
+  const changed = assembled(2);
+  input(matchingFiles, assembled(1), changed);
+  await screen.findByText("已匹配 2 / 2 个模组");
+  Object.defineProperty(changed, "arrayBuffer", { value: async () => Uint8Array.of(88).buffer });
+  press("为新实例组包");
+  press("准备模组包");
+  await screen.findByText(/已跳过 1 个重复或不匹配/);
+  expect(get).not.toHaveBeenCalled();
+  expect(button("下载剩余 1 个")).toBeEnabled();
+  press("保存 1 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive([[row(1).path, Buffer.from("1")]]));
+});
+
+it("clears previous file references and resets the mode on inspection, forgetting or changing the manifest", async () => {
+  await load(pack([row(1), row(2), row(3)]));
+  input(matchingFiles, assembled(1), assembled(2));
+  await screen.findByText("已匹配 2 / 3 个模组");
+  press("为新实例组包");
+  fireEvent.click(screen.getByLabelText("public-3.jar"));
+  press("只补缺");
+  expect(button("下载并校验")).toBeDisabled();
+  press("为新实例组包");
+  expect(screen.getByLabelText("public-3.jar")).not.toBeChecked();
+  input(matchingFiles, assembled(3));
+  await screen.findByText("已匹配 1 / 3 个模组");
+  expect(button("只补缺")).toHaveAttribute("aria-pressed", "true");
+  press("为新实例组包");
+  expect(screen.getByText("可复用 1 个 · 待补齐 2 个（2 B）")).toBeVisible();
+  press("清除核对");
+  expect(screen.queryByText("为新实例组包")).toBeNull();
+  expect(screen.getByText("已选 3 个 · 3 B")).toBeVisible();
+  input(matchingFiles, assembled(3));
+  await screen.findByText("已匹配 1 / 3 个模组");
+  press("为新实例组包");
+  input("选择方屿清单", pack([row(3)]));
+  await waitFor(() => expect(screen.queryByText("为新实例组包")).toBeNull());
+  expect(screen.getByLabelText("public-3.jar")).toBeChecked();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("prepares every batch locally including one with no matches, skipping only on confirmation", async () => {
+  await load(pack([row(1), row(2, "required", MAX_BATCH_BYTES), row(3)]));
+  input(matchingFiles, assembled(1), assembled(3));
+  await screen.findByText("已匹配 2 / 3 个模组");
+  press("为新实例组包");
+  press("准备第 1 批");
+  await screen.findByText("第 1 / 3 批 · 全部通过校验");
+  expect(button("准备第 2 批 · 1 个")).toBeDisabled();
+  press("保存 1 个模组 ZIP");
+  await waitFor(() => expect(button("准备第 2 批 · 1 个")).toBeEnabled());
+  press("准备第 2 批 · 1 个");
+  await screen.findByText("第 2 / 3 批 · 还差 1 个模组");
+  expect(button("下载剩余 1 个")).toBeEnabled();
+  press("准备第 3 批 · 1 个");
+  press("跳过并准备下一批");
+  await screen.findByText("第 3 / 3 批 · 全部通过校验");
+  press("保存 1 个模组 ZIP");
+  await waitFor(() => expect(clicked[1]).toMatch(/-03\.zip$/));
+  expect(get).not.toHaveBeenCalled();
+  expect(Buffer.from(await readLocalFile(save.mock.calls[1]![0], new AbortController().signal)))
+    .toEqual(storedArchive([[row(3).path, Buffer.from("3")]]));
+});
+
 it("keeps mismatched data out of partial ZIPs and retries only failed items", async () => {
   await load(pack([row(1), row(2)]));
   get.mockResolvedValueOnce(response(1)).mockResolvedValueOnce(response(2, "x")).mockResolvedValueOnce(response(2));
