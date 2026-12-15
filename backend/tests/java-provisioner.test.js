@@ -8,6 +8,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import tar from 'tar-stream';
 
@@ -19,9 +20,10 @@ import { JavaInstaller } from '../runtime/java-installer.js';
 import { JavaDownloadBudget, JavaProvisioner } from '../runtime/java-provisioner.js';
 import { JavaService } from '../runtime/java-service.js';
 import { nativeJavaArch } from '../runtime/java.js';
-import { OperationService } from '../runtime/operations.js';
+import { JAVA_PROVISION_OPERATION, OperationService } from '../runtime/operations.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
+import { TransferCenter, transferFor } from '../sources/transfer-center.mjs';
 
 const migrations = fileURLToPath(new URL('../db/migrations', import.meta.url));
 const architecture = nativeJavaArch();
@@ -33,7 +35,7 @@ const ASSET_URL = `https://github.com/adoptium/temurin25-binaries/releases/downl
 const SHASUM = `${ASSET_URL}.sha256.txt`;
 const LIVE = process.env.MC001_ADOPTIUM_LIVE === '1';
 
-async function setup(t, transport, overrides = {}) {
+async function setup(t, transport, { withTransfers = false, ...overrides } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-adoptium-test-'));
   const dbFile = path.join(root, 'mc.sqlite');
   const db = openDatabase(dbFile, migrations);
@@ -42,7 +44,8 @@ async function setup(t, transport, overrides = {}) {
   const runtimes = new RuntimeRepository(db);
   const bindings = new JavaBindingRepository(db);
   const audit = new AuditRepository(db);
-  const operations = new OperationService({ db, bus, audit });
+  const transfers = withTransfers ? new TransferCenter(root) : null;
+  const operations = new OperationService({ db, bus, audit, transfers });
   const locks = new InstanceLocks({ db });
   const context = { instances, runtimes, bindings, audit, bus, dataDir: root };
   const instanceService = new InstanceService(context);
@@ -68,6 +71,7 @@ async function setup(t, transport, overrides = {}) {
   });
   t.after(async () => {
     try {
+      if (transfers) operations.beginShutdown();
       await provisioner.stop();
       if (app.server.listening) await new Promise(resolve => app.server.close(resolve));
       db.close();
@@ -75,6 +79,7 @@ async function setup(t, transport, overrides = {}) {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+  await transfers?.initialize();
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}/api/v1`;
   const route = id => `/instances/${id}/java-binding/provision`;
@@ -358,15 +363,48 @@ test('installer rollback includes binding rows and retry reuses one verified run
   assert.equal(f.locks.inspect(f.b.id), null);
 });
 
-test('live Adoptium origin discovers, downloads, verifies and binds macOS Java for Forge without launching Minecraft', {
-  skip: !LIVE || platform !== 'darwin', timeout: 90 * 60_000,
-}, async t => {
-  const f = await setup(t);
+async function provisionWithMeter(f) {
   const peer = f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id);
-  const started = await f.start();
-  assert.equal(started.status, 202);
-  const done = await f.settled(started.value.operation);
-  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  // Capture the asset size before extraction changes progress.total to a step
+  // count. The speed meter is live only and can still be warming up at EOF.
+  let asset;
+  let metered = false;
+  let speedSamples = 0;
+  const unsubscribe = f.bus.subscribe(({ topic, instanceId, data }) => {
+    if (topic !== 'operation.progress' || instanceId !== f.a.id ||
+        data.kind !== JAVA_PROVISION_OPERATION || data.progress?.phase !== 'download') return;
+    asset ??= { id: data.operationId, size: data.progress.total };
+    const row = f.operations.transfers.list().find(item => item.id === asset.id);
+    if (row?.state !== 'downloading' || !row.bytes) return;
+    metered ||= row.meter === 'starting' || row.meter === 'active';
+    if (row.meter === 'active' && row.speed > 0) speedSamples++;
+  });
+  let done;
+  try {
+    const started = await f.start();
+    assert.equal(started.status, 202);
+    done = await f.settled(started.value.operation);
+  } finally {
+    unsubscribe();
+  }
+  assert.equal(done.state, 'succeeded', done.error?.code);
+  assert.ok(asset && asset.id === done.id && Number.isSafeInteger(asset.size) && asset.size > 0);
+  assert.ok(metered, 'no live download meter for this Java installation');
+  const { status, value } = await f.request('/transfers');
+  assert.equal(status, 200);
+  assert.equal(value.resumable, true);
+  assert.equal(value.items.length, 1);
+  const [row] = value.items;
+  assert.ok(row.id === done.id && row.instanceId === f.a.id && row.kind === JAVA_PROVISION_OPERATION);
+  assert.equal(row.state, 'succeeded');
+  assert.equal(row.total, asset.size);
+  assert.equal(row.bytes, row.total);
+  // A fresh data directory has no reusable prefix. Retries can add traffic.
+  assert.ok(Number.isSafeInteger(row.receivedBytes) && row.receivedBytes >= row.total);
+  assert.ok(Number.isSafeInteger(row.elapsedMs) && row.elapsedMs > 0);
+  assert.ok(!transferFor(f.operations.runs.get(done.id).controller.signal));
+  assert.equal(fs.readdirSync(f.operations.transfers.store.root).length, 0);
+
   const [runtime] = f.runtimes.list();
   assert.equal(runtime.major, 25);
   assert.equal(runtime.arch, architecture);
@@ -374,14 +412,25 @@ test('live Adoptium origin discovers, downloads, verifies and binds macOS Java f
   assert.equal(runtime.vendor, 'Eclipse Adoptium');
   assert.equal(runtime.sourceKind, 'adoptium_api');
   assert.match(runtime.sha256, /^[a-f0-9]{64}$/);
-  assert.equal(f.bindings.activeForInstance(f.a.id).runtimeId, runtime.id);
-  assert.deepEqual(f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id), peer);
-  assert.equal(f.bindings.activeForInstance(f.b.id), null);
+  const binding = f.bindings.activeForInstance(f.a.id);
+  assert.ok(done.result.instanceId === f.a.id && done.result.bindingId === binding.id);
+  assert.ok(binding.runtimeId === runtime.id && done.result.runtimeId === runtime.id);
+  assert.ok(isDeepStrictEqual(f.db.prepare('SELECT * FROM instance WHERE id=?').get(f.b.id), peer));
+  assert.ok(f.bindings.activeForInstance(f.b.id) === null);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM instance_process').get().n, 0);
-  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')), []);
-  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtimes', '.staging')), []);
+  assert.equal(fs.readdirSync(path.join(f.root, 'runtimes', 'downloads', '.adoptium')).length, 0);
+  assert.equal(fs.readdirSync(path.join(f.root, 'runtimes', '.staging')).length, 0);
+  return { done, runtime, row, speedSamples };
+}
+
+test('live Adoptium origin discovers, downloads, verifies and binds macOS Java for Forge without launching Minecraft', {
+  skip: !LIVE || platform !== 'darwin', timeout: 90 * 60_000,
+}, async t => {
+  const f = await setup(t, undefined, { withTransfers: true });
+  const { done, runtime, row, speedSamples } = await provisionWithMeter(f);
   t.diagnostic(JSON.stringify({ java: runtime.version, major: runtime.major, architecture, sha256: runtime.sha256,
-    operation: done.state, reused: false, peerUnchanged: true, instanceProcesses: 0, stagingEmpty: true }));
+    operation: done.state, reused: false, peerUnchanged: true, instanceProcesses: 0, stagingEmpty: true,
+    totalBytes: row.total, receivedBytes: row.receivedBytes, elapsedMs: row.elapsedMs, speedSamples }));
 });
 
 test('global official Java review and install require unscoped admin and leave both bindings untouched', { skip: platform !== 'darwin' }, async t => {
@@ -567,6 +616,44 @@ test('cancel closes a stalled Java body with partial bytes and never retries', {
 });
 
 const MiB = 1024 * 1024;
+
+test('instance Java provisioning uses the download center for ranges and full-response fallback', {
+  skip: platform !== 'darwin',
+}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mc001-java-meter-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = await buildArchive(root, 8 * MiB);
+  const cut = Math.floor(bytes.length / 2);
+  const first = 'bytes=0-' + (cut - 1);
+  const second = 'bytes=' + cut + '-' + (bytes.length - 1);
+  for (const status of [206, 200]) {
+    await t.test('archive responds with ' + status, async sub => {
+      const { transport, ranges } = archiveTransport(bytes, n => {
+        if (status === 200) {
+          // Reuse the first response. Space writes past the meter's 500 ms
+          // sampling interval so the test also observes a positive rate.
+          return { status, headers: { 'content-length': String(bytes.length) }, stream: (async function* () {
+            yield bytes.subarray(0, cut);
+            await delay(550);
+            yield bytes.subarray(cut);
+          })() };
+        }
+        const [start, end] = n === 1 ? [0, cut] : [cut, bytes.length];
+        return responseBytes(bytes.subarray(start, end), status, {
+          'content-range': 'bytes ' + start + '-' + (end - 1) + '/' + bytes.length, etag: '"fixture"',
+        });
+      });
+      const f = await setup(sub, transport, { withTransfers: true });
+      const { runtime, row, speedSamples } = await provisionWithMeter(f);
+      assert.deepEqual(ranges, status === 206 ? [first, second] : [first]);
+      assert.equal(row.fallback, status === 206 ? null : 'range');
+      if (status === 200) assert.ok(speedSamples > 0);
+      assert.equal(row.total, bytes.length);
+      assert.equal(row.receivedBytes, bytes.length);
+      assert.equal(runtime.sha256, createHash('sha256').update(bytes).digest('hex'));
+    });
+  }
+});
 
 test('Java retry ceiling and progress are measured against the highest useful prefix', () => {
   const advancing = new JavaDownloadBudget();
