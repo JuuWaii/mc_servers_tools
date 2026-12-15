@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { IconCheck, IconDownload, IconSearch } from "../../components/icons";
+import { IconArchive, IconCheck, IconDownload, IconSearch } from "../../components/icons";
 import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { useFileDrop } from "../client-pack/fileDrop";
@@ -14,7 +14,7 @@ interface Props {
   network: NetworkControl;
   version: string;
   onBack: () => void;
-  onNext: (jars?: File[]) => void;
+  onNext: (jars?: readonly File[]) => void;
   onBatchChange?: (pending: boolean) => void;
 }
 
@@ -96,6 +96,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
   const matching = phase === "matching";
   const active = phase === "active", saving = matching || phase === "saving" || phase === "exporting";
   const nextGroup = groups[index + 1];
+  const zipCount = !assembly && nextGroup ? batch.archives.length : 0;
   const waitForNext = !assembly && cooling;
   const missing = items.length - verified;
   const rejected = items.filter(item => item.status === "failed" && item.dual === "rejected").length;
@@ -347,12 +348,20 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         </div>
       </div>}
       {nextGroup && complete && saved === verified && <small id="pd-next-local">
-        {assembly ? "下一批先校验本机已有的模组。需要下载时会请你确认。" : "下一批也可以先选本地 JAR 或最多 8 份方屿模组 ZIP。"}
+        {assembly ? "下一批先校验本机已有的模组。需要下载时会请你确认。" : zipCount
+          ? "上次选的 ZIP 只在这次操作中保留。复用时会重新核对，缺少的文件由你确认后再下载。"
+          : "下一批也可以先选本地 JAR 或最多 8 份方屿模组 ZIP。"}
       </small>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
-        {!assembly && nextGroup && complete && saved === verified &&
-          <LocalJars label={`本机补齐第 ${index + 2} 批`} description="pd-next-local" disabled={saving} onChoose={onNext} />}
+        {!assembly && nextGroup && complete && saved === verified && <div className="pd-actions">
+          {zipCount > 0 && <button type="button" aria-describedby="pd-next-local" disabled={saving}
+            onClick={() => {
+              const files = batch.archives;
+              if (files.length) onNext(files);
+            }}><IconArchive size={17} />用上次的 {zipCount} 份 ZIP 核对第 {index + 2} 批</button>}
+          <LocalJars label={`本机补齐第 ${index + 2} 批`} description="pd-next-local" disabled={saving} onChoose={onNext} />
+        </div>}
         {nextGroup && <button type="button" disabled={saving || waitForNext || (complete && saved !== verified)}
           className="pd-primary" onClick={() => leave("next")}>{assembly ? "准备" : "下载"}第 {index + 2} 批 · {nextGroup.length} 个</button>}
       </div>

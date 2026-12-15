@@ -406,6 +406,51 @@ const savedMods = (...ids: number[]) => new File([Uint8Array.from(
   storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))]))
 )], "my-private-previous-partial.ZIP");
 
+it("checks the last ZIP selection again only on request and exports separate batches offline", async () => {
+  const bytes = Buffer.alloc(8 * 1024 ** 2, 4);
+  const large = row(2, "required", bytes.byteLength);
+  large.hashes.sha1 = createHash("sha1").update(bytes).digest("hex");
+  large.hashes.sha512 = createHash("sha512").update(bytes).digest("hex");
+  const second = new File([Uint8Array.from(storedArchive([[large.path, bytes]]))], "PRIVATE-other.zip");
+  await load(pack([row(1), large, row(3)]));
+  fireEvent.change(screen.getByRole("combobox", { name: "每批目标" }), { target: { value: "8" } });
+  input(pickZip, savedMods(3, 1), second);
+  await screen.findByText("第 1 / 3 批 · 全部通过校验");
+  expect(screen.queryByRole("button", { name: /用上次的/ })).toBeNull();
+  for (const n of [2, 3]) {
+    press("保存 1 个模组 ZIP");
+    const reuse = await screen.findByRole("button", { name: "用上次的 2 份 ZIP 核对第 " + n + " 批" });
+    expect(reuse).toHaveAccessibleDescription(/重新核对/);
+    expect(get).not.toHaveBeenCalled();
+    fireEvent.click(reuse);
+    await screen.findByText("第 " + n + " / 3 批 · 全部通过校验");
+    expect(screen.queryByText(/PRIVATE/)).toBeNull();
+  }
+  expect(screen.queryByRole("button", { name: /用上次的/ })).toBeNull();
+  press("保存 1 个模组 ZIP");
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(3));
+  for (const [i, expected] of [Buffer.from("1"), bytes, Buffer.from("3")].entries()) {
+    const actual = await readLocalFile(save.mock.calls[i]![0], new AbortController().signal);
+    expect(Buffer.from(actual).equals(storedArchive([[row(i + 1).path, expected]]))).toBe(true);
+  }
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("keeps the last working ZIP set after a malformed selection and waits for missing files", async () => {
+  await load(pack([row(1), row(2), row(3, "required", MAX_BATCH_BYTES)]));
+  input(pickZip, savedMods(1));
+  await screen.findByText(/第 1 \/ 2 批 · 还差 1 个模组/);
+  input(moreJars, new File(["not an archive"], "PRIVATE-invalid.zip"), savedMods(2));
+  await screen.findByRole("alert");
+  input(moreJars, new File(["2"], "two.jar"));
+  await screen.findByText("第 1 / 2 批 · 全部通过校验");
+  press("保存 2 个模组 ZIP");
+  fireEvent.click(await screen.findByRole("button", { name: "用上次的 1 份 ZIP 核对第 2 批" }));
+  await screen.findByText("第 2 / 2 批 · 还差 1 个模组");
+  expect(button("下载剩余 1 个")).toBeEnabled();
+  expect(get).not.toHaveBeenCalled();
+});
+
 it("combines previous ZIPs offline and writes just the matching JARs in new manifest order", async () => {
   await load(pack([row(3), row(1), row(2), row(4, "optional")]));
   expect(button("复用模组 ZIP")).toHaveAccessibleDescription(/8 份 ZIP/);

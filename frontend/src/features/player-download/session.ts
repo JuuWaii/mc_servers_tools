@@ -45,6 +45,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
   const restored = start === "restored" ? first.receivedBytes : 0;
   let archiveCheck: SessionView["archiveCheck"];
   let localResult: SessionView["localResult"];
+  // Keep only the latest successful group of file handles. A real click
+  // starts a new local verification. Never carry any parsed ZIP or JAR bytes
+  // to the next batch, or persist file references in .biresume.
+  let archives: readonly File[] = [];
   let fromStart = false;
   let extended = false;
   let reordered = false;
@@ -120,12 +124,14 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     archiveCheck = undefined;
     update("matching");
     try {
-      const result = await batch.addLocal(files, controller.signal, (index, total) => {
+      const selected = Object.freeze(files.slice());
+      const result = await batch.addLocal(selected, controller.signal, (index, total) => {
         if (closed || current !== controller || controller.signal.aborted) return;
         archiveCheck = { index, total };
         update("matching");
       });
       if (closed) return;
+      if (result.archive) archives = selected;
       localResult = result;
       const snapshot = batch.snapshot();
       update(snapshot.verified === snapshot.items.length ? "finished" : before, snapshot);
@@ -145,6 +151,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     },
     resume: run,
     addLocal,
+    get archives() { return archives; },
     prioritize: (project: string) =>
       !closed && view.phase === "active" && !view.sourceBusy && !!current && !current.signal.aborted && batch.prioritize(project),
     setConnections: (count: DownloadOptions["connections"]) =>
@@ -160,6 +167,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     },
     dispose() {
       closed = true;
+      archives = [];
       stopMeter();
       current?.abort();
       listeners.clear();
