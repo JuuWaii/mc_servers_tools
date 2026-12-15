@@ -36,6 +36,14 @@ export function reassignmentNote({ reassignedSegments: count }: Transfer) {
   return measured(count) && count > 0 ? "已向空闲连接分配 " + count + " 段" : undefined;
 }
 
+// Only a measured overlap on an actual handoff can explain this part of the traffic.
+// A resumed file may have fewer received bytes than its size despite such an overlap.
+export function handoffBytes({ receivedBytes, reassignedSegments, handoffOverlapBytes }: Transfer) {
+  return measured(reassignedSegments) && reassignedSegments > 0 && measured(receivedBytes) &&
+    measured(handoffOverlapBytes) && handoffOverlapBytes > 0 && handoffOverlapBytes <= receivedBytes
+    ? handoffOverlapBytes : undefined;
+}
+
 // A resumed offset may include data written earlier within this operation.
 export function resumedAt(item: Transfer) {
   if (item.kind !== "core.library.download" && item.kind !== "runtime.library.install") return;

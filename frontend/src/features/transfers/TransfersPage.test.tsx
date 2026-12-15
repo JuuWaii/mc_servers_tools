@@ -1290,6 +1290,33 @@ it("distinguishes reassignments in a task from reconnecting a slow segment", asy
   expect(text).toContain("已向空闲连接分配 2 段\n慢速分段重连 1 次");
 });
 
+it.each([
+  [1_024_000, "本次少接收 24,576 B"], [1_048_576, "接收量与文件大小一致"], [1_082_576, "本次多接收 34,000 B"],
+] as const)("explains measured handoffs independently of final size and retry writes (%d)", async (receivedBytes, label) => {
+  show(client([transfer({ kind: "runtime.library.install", state: "succeeded", bytes: MiB, total: MiB,
+    receivedBytes, elapsedMs: 4000, reassignedSegments: 2, retryWrittenBytes: 4096,
+    handoffOverlapBytes: 15637, resumedBytes: 45812, label: "private-file" })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  const note = screen.getByRole("note", { name: "接收量说明" });
+  expect(note).toHaveTextContent(label);
+  expect(note).toHaveTextContent("旧连接多读了 15,637 B");
+  expect(note).toHaveTextContent("不重复写入文件");
+  expect(note).toHaveTextContent("从缓冲写入 4.0 KiB");
+  const copy = screen.getByLabelText<HTMLTextAreaElement>("可复制的统计内容").value;
+  expect(copy).toContain("本次接收 " + receivedBytes + " B");
+  expect(copy).toContain("分段交接时多读 15637 B（已计入本次接收）");
+  expect(copy).toContain("重试时从缓冲写入 4096 B");
+  expect(copy).not.toContain("private-file");
+});
+
+it("does not infer an overlap or copy a value larger than all received bytes", async () => {
+  show(client([transfer({ state: "failed", kind: "components.install", receivedBytes: 88,
+    elapsedMs: 137, handoffOverlapBytes: 89, reassignedSegments: 1 })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("可复制的统计内容").value).not.toContain("多读");
+  expect(screen.queryByRole("note", { name: "接收量说明" })).toBeNull();
+});
+
 it("keeps the preview selectable if clipboard access fails and omits unsupported metrics", async () => {
   vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockRejectedValue(new Error("private text")) } });
   show(client([transfer({ state: "cancelled", kind: "__proto__", receivedBytes: -4, elapsedMs: 7200000,

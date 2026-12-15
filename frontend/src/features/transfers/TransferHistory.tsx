@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { Dialog } from "../../components/dialog";
 import { IconSearch } from "../../components/icons";
 import { Button } from "../../components/primitives";
-import { elapsed, measured, reassignmentNote, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
+import { elapsed, handoffBytes, measured, reassignmentNote, resumedAt, size, transferContext, transferHint, transferTitle } from "./transferSummary";
 import type { SavedTransfer, Transfer } from "./types";
 import "./transfer-history.css";
 
@@ -21,9 +21,10 @@ function retryBytes({ receivedBytes, retryWrittenBytes }: Transfer) {
 function TransferComparison({ item }: { item: Transfer }) {
   const { kind, state, bytes, total, receivedBytes } = item;
   const recovered = retryBytes(item);
+  const overlap = handoffBytes(item);
   const file = (kind === "core.library.download" || kind === "runtime.library.install") && state === "succeeded" &&
     !item.files && !item.pack && !item.libraries && measured(total) && total > 0 && bytes === total && measured(receivedBytes);
-  if (!file && !recovered) return null;
+  if (!file && !recovered && !overlap) return null;
   const delta = file ? receivedBytes - total : 0;
   const difference = Math.abs(delta).toLocaleString("zh-CN") + " B";
   return <div className="transfer-comparison" role="note" aria-label="接收量说明">
@@ -32,9 +33,10 @@ function TransferComparison({ item }: { item: Transfer }) {
         <strong>文件 {size(total)}</strong>
         <span>{delta === 0 ? "接收量与文件大小一致" : (delta > 0 ? "本次多接收 " : "本次少接收 ") + difference}</span>
       </div>
-      {delta > 0 && <p>重试或分段交接可能读到重叠内容，文件已通过校验。</p>}
+      {delta > 0 && <p>{overlap ? "文件已通过校验。" : "重试或分段交接可能读到重叠内容，文件已通过校验。"}</p>}
       {delta < 0 && <p>本次接收不含已有的本地数据。续传位置可能包含这次已写的内容，不能和接收量相加。</p>}
     </>}
+    {overlap && <p>分段交接时，旧连接多读了 {overlap.toLocaleString("zh-CN")} B。这部分计入本次接收，不重复写入文件。</p>}
     {recovered && <p>短时重试从缓冲写入 {size(recovered)}，这部分已计入本次接收。</p>}
   </div>;
 }
@@ -46,6 +48,7 @@ function summary(item: Transfer) {
   const { receivedBytes, elapsedMs, slowRestarts, fallback } = item;
   const resumed = resumedAt(item);
   const recovered = retryBytes(item);
+  const overlap = handoffBytes(item);
   return [
     "方屿 · " + transferTitle(item) + " · " + result,
     measured(receivedBytes) && "本次接收 " + receivedBytes + " B",
@@ -53,6 +56,7 @@ function summary(item: Transfer) {
     resumed && "最近一次续传时已有 " + resumed + " B",
     recovered && "重试时从缓冲写入 " + recovered + " B（已计入本次接收）",
     reassignmentNote(item),
+    overlap && "分段交接时多读 " + overlap + " B（已计入本次接收）",
     item.manualRestarts === 1 && "手动重连 1 次",
     measured(slowRestarts) && slowRestarts > 0 && "慢速分段重连 " + slowRestarts + " 次",
     fallback && Object.hasOwn(fallbacks, fallback) && "改用单连接 · " + fallbacks[fallback],

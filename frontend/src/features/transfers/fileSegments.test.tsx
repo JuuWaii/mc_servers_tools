@@ -96,6 +96,18 @@ it("reports new tail assignments only when this operation provides a valid measu
   }
 });
 
+it("counts only a measured handoff within actual received traffic", () => {
+  const record = { reassignedSegments: 2, receivedBytes: 13742, handoffOverlapBytes: 3502 };
+  const view = render(progress(file(record)));
+  fireEvent.click(screen.getByText(/分段详情/));
+  expect(screen.getByTitle("3502 B")).toHaveTextContent("多读 3.4 KiB");
+  for (const patch of [{ reassignedSegments: 0 }, { reassignedSegments: undefined }, { receivedBytes: undefined },
+    ...[0, -1, undefined, NaN, Infinity, 5.2, 13743].map(handoffOverlapBytes => ({ handoffOverlapBytes }))]) {
+    view.rerender(progress(file({ ...record, ...patch })));
+    expect(screen.queryByText(/多读/)).toBeNull();
+  }
+});
+
 function progress(item: Transfer) {
   return <FileProgress item={item} label="下载" total={item.total!} size={size} />;
 }

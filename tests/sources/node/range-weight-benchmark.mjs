@@ -62,10 +62,14 @@ for (const name of args.length ? args : Object.keys(cases)) {
     } });
     assert.equal(last, f.size);
     const ms = Math.round(performance.now() - start);
-    const { receivedBytes, bytes, slowRestarts = 0, reassignedSegments = 0 } = file.view();
+    const { receivedBytes, bytes, handoffOverlapBytes = 0, slowRestarts = 0, reassignedSegments = 0 } = file.view();
     const ranges = f.requests.map(r => +((r.end - r.start) / MiB).toFixed(3));
     t.diagnostic(JSON.stringify({ name, version: before ? baseline.slice(0, 12) : 'current',
-      size, suffix, parallelism, ms, reassignedSegments, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size }));
+      size, suffix, parallelism, ms, reassignedSegments, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size,
+      ...(!before && { handoffOverlapBytes }) }));
+    // In this fixture there is no previous progress, pause or failed request.
+    // Don't infer an overlap from the total in a real download.
+    if (!before && !slowRestarts) assert.equal(handoffOverlapBytes, receivedBytes - f.size);
     assert.equal(bytes, f.size);
     assert.equal(result.hashes.sha256, f.sha256);
     assert.equal(result.attempts, 1);

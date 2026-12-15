@@ -107,6 +107,15 @@ node --test --test-concurrency=1 tests/sources/node/{range-balance,transfers,htt
 
 下载器会分别记录文件写入进度和应用实际读到的响应正文。比如新连接接走尾部后，旧连接最后读到的 32 KiB 可能只有 20 KiB 属于自己的区间。下载器只提交这 20 KiB，但接收量包含完整的 32 KiB。文件完整性最终由大小和摘要校验，不从接收量判断。
 
+从 0.77 起，下载器在旧连接读入每一块数据时核对分段终点。如果分界出现在这块数据中间，只把分界以后的部分记入 `handoffOverlapBytes`。如果数据已读入、刚好在等限速额度，交接时也会核对这块数据。同一块分多次获准写入时不会重复计数。用下面的命令可以在本机验证。
+
+```sh
+node --test tests/sources/node/range-handoff-cost.test.mjs tests/sources/node/range-replay.test.mjs
+node tests/sources/node/range-weight-benchmark.mjs duo24 quad48 uniform
+```
+
+[边界测试](../tests/sources/node/range-handoff-cost.test.mjs)给旧连接喂入一块 32,768 字节的数据，特意改变它越过分界的部分。示例中，56,880,250 字节的合成文件有 15,637 字节越过分界。应用记录收到 56,895,887 字节，落盘文件仍为 56,880,250 字节，SHA-256 与原文件一致。分界正好对齐时不会报告多读。把它与普通重试分开统计，避免靠最终文件长度猜测原因。
+
 不同阶段看见的数字也不同。来源端写进发送缓冲区的字节可能还在路上。HTTP 解析器已收到的内容，下载器也可能还没读取。这两部分不能算成应用已经接收的正文。接收量不含 TCP、TLS 和 HTTP 头部开销。
 
 在项目根目录，使用项目支持的 Node.js 版本运行以下回环实验。

@@ -38,6 +38,8 @@ export interface Transfer {
   retryWrittenBytes?: number;
   /** Newly assigned tail subranges over this operation. Not a connection or success count. */
   reassignedSegments?: number;
+  /** Already in receivedBytes. Excess read on the donor side of a segment handoff. */
+  handoffOverlapBytes?: number;
   /** Monotonic operation time, including queue time and pauses. */
   elapsedMs?: number;
   state: TransferState;

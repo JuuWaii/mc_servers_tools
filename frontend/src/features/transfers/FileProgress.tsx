@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { intervalWrites, readSegments, writeSample } from "./fileSegments";
-import { reassignmentNote } from "./transferSummary";
+import { handoffBytes, reassignmentNote } from "./transferSummary";
 import type { Transfer } from "./types";
 import "./segments.css";
 
@@ -56,6 +56,7 @@ function SegmentDetails({ item, parts, size }: {
   const canFilter = parts.length > 2 && item.state === "downloading";
   const filtered = canFilter && onlyActive;
   const note = reassignmentNote(item);
+  const overlap = handoffBytes(item);
   const complete = parts.filter(p => p.state === "complete").length;
   function writeLabel(bytes: number, ms: number) {
     if (!bytes) return "本次无新增";
@@ -85,6 +86,7 @@ function SegmentDetails({ item, parts, size }: {
         </span>
       </li>)}
     </ol>
+    {overlap && <p title={overlap + " B"}>本次交接累计多读 {size(overlap)}，只计入接收量，不增加写入进度。</p>}
     <p>{note ? <>本次任务{note}。分段数可能随之变化。</> : "空闲连接接手后，分段数可能变化。"}填色表示已经写入的部分，写满后还要校验文件。</p>
   </details>;
 }
