@@ -22,6 +22,15 @@ struct InstallerReading {
     // buffered is a subset of received. Neither is a durable checkpoint.
     private(set) var received: Int64?
     private(set) var buffered: Int64 = 0
+    // Bytes retained during a manual pause were paid for by a prior start.
+    private(set) var carried: Int64 = 0
+
+    mutating func recordCarry(_ size: Int64) {
+        guard (0...4 * 1024 * 1024).contains(size), size != carried else { return }
+        carried = size
+        origin = nil
+        recent.removeAll(keepingCapacity: true)
+    }
     private(set) var reconnect: InstallerReconnect?
     private(set) var reconnectCount = 0
     private var last: (time: TimeInterval, bytes: Int64)?
@@ -122,7 +131,7 @@ struct InstallerReading {
         if begins || (received == nil && bytes != self.bytes) { lastByte = now }
         if let received, begins || origin == nil {
             // A retained segment may predate this reconnect's network samples.
-            origin = (bytes + min(total - bytes, buffered), received)
+            origin = (bytes + min(total - bytes, buffered + carried), received)
             recent.removeAll(keepingCapacity: true)
             observe(received, at: now)
         }
@@ -144,6 +153,8 @@ final class InstallerTransfer: ObservableObject {
     struct Request: Sendable {
         let parallel: Bool
         let rate: InstallerDownload.Rate
+        let pauseBuffer: InstallerDownload.PauseBuffer
+        let reportCarry: InstallerDownload.Carry
         let reportMethod: InstallerDownload.ReportMethod
         let reportTraffic: InstallerDownload.Traffic
     }
@@ -153,6 +164,7 @@ final class InstallerTransfer: ObservableObject {
     private enum Update: Sendable {
         case method(InstallerDownload.Method)
         case traffic(Int64, Int64, TimeInterval)
+        case carry(Int64)
         case progress(Int64, Int64, TimeInterval)
         case interrupted(Int, Int64, Int, TimeInterval)
     }
@@ -176,11 +188,14 @@ final class InstallerTransfer: ObservableObject {
     private(set) var target: URL?
     private var task: Task<Void, Never>?
     private var session: UUID?
+    private var pauseBuffer = InstallerDownload.PauseBuffer()
+    var pausedBytes: Int64 { phase == .paused ? pauseBuffer.byteCount : 0 }
     private let receive: Receive
     private let discard: Discard
 
     init(receive: @escaping Receive = { release, file, request, progress, reconnect in
         try await InstallerDownload.receive(release, to: file, parallel: request.parallel, rate: request.rate,
+                                            pauseBuffer: request.pauseBuffer, reportCarry: request.reportCarry,
                                             reportMethod: request.reportMethod, reportTraffic: request.reportTraffic,
                                             progress: progress, reconnect: reconnect)
     },
@@ -206,13 +221,16 @@ final class InstallerTransfer: ObservableObject {
         let tryParallel = parallel && Self.allowsParallel(item)
         let file = folder.appendingPathComponent(item.fileName, isDirectory: false)
         let id = UUID()
+        if phase != .paused || !matches(item) || target != file || !tryParallel || rate != .unlimited {
+            pauseBuffer = InstallerDownload.PauseBuffer()
+        }
         release = item
         target = file
         reading = InstallerReading()
         method = nil
         phase = .running
         session = id
-        task = Task { [weak self, receive] in
+        task = Task { [weak self, receive, pauseBuffer] in
             // A checkpoint may immediately follow the last progress sample.
             // Deliver all callbacks in order and close the old stream before
             // a manual retry can start. Late callbacks have no live receiver.
@@ -223,6 +241,8 @@ final class InstallerTransfer: ObservableObject {
                     switch event {
                     case let .method(selected):
                         self.method = selected
+                    case let .carry(size):
+                        self.reading.recordCarry(size)
                     case let .traffic(received, buffered, now):
                         self.reading.recordTraffic(received, buffered: buffered, at: now)
                     case let .progress(bytes, total, now):
@@ -235,7 +255,9 @@ final class InstallerTransfer: ObservableObject {
             }
             let result: Phase
             do {
-                let request = Request(parallel: tryParallel, rate: rate, reportMethod: { method in
+                let request = Request(parallel: tryParallel, rate: rate, pauseBuffer: pauseBuffer, reportCarry: { size in
+                    sink.yield(.carry(size))
+                }, reportMethod: { method in
                     sink.yield(.method(method))
                 }, reportTraffic: { received, buffered in
                     sink.yield(.traffic(received, buffered, ProcessInfo.processInfo.systemUptime))
@@ -273,13 +295,21 @@ final class InstallerTransfer: ObservableObject {
     // Normal app termination waits for the same final checkpoint as Pause.
     // A previously requested discard must also finish before the process exits.
     func prepareToQuit() -> Task<Void, Never>? {
-        pause()
+        closePanel()
         return task
+    }
+
+    func closePanel() {
+        pause()
+        // A finishing task may still place a segment into its captured
+        // buffer. Once detached it cannot reach a reopened panel.
+        pauseBuffer = InstallerDownload.PauseBuffer()
     }
 
     func discardPartial(_ item: MacRelease) {
         guard matches(item), let target, !phase.active, phase != .saved else { return }
         let id = UUID()
+        pauseBuffer = InstallerDownload.PauseBuffer()
         phase = .discarding
         session = id
         task = Task { [weak self, discard] in
@@ -299,6 +329,7 @@ final class InstallerTransfer: ObservableObject {
         task = nil
         session = nil
         if reading.reconnect != nil { reading.endReconnect() }
+        if next != .paused { pauseBuffer = InstallerDownload.PauseBuffer() }
         if next == .idle {
             target = nil
             release = nil

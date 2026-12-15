@@ -59,7 +59,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     }
 
     func windowWillClose(_ notification: Notification) {
-        transfer.pause()
+        transfer.closePanel()
         tryParallel = false
         downloadRate = .unlimited
         task?.cancel()
@@ -282,6 +282,7 @@ private struct UpdateView: View {
         let read = transfer.reading
         if let received = read.received {
             let tally = "本次接收 " + amount(received)
+            if read.carried > 0 { return tally + " · 上次暂存 " + amount(read.carried) }
             if read.buffered > 0 && (read.reconnect != nil || method == .single) {
                 return tally + " · 已暂存后段 " + amount(read.buffered)
             }
@@ -306,7 +307,8 @@ private struct UpdateView: View {
         if phase == .running || phase == .pausing {
             if let method = transfer.method {
                 HStack(spacing: 10) {
-                    Label(method == .segmented ? "双路分段下载" : "单路下载",
+                    let label = method == .segmented ? "双路分段下载" : "单路下载"
+                    Label(transfer.reading.carried > 0 ? "正在补齐前段" : label,
                           systemImage: method == .segmented ? "rectangle.split.2x1" : "arrow.down")
                     if model.downloadRate != .unlimited {
                         Text("限 " + model.downloadRate.title)
@@ -325,7 +327,7 @@ private struct UpdateView: View {
                 HStack(spacing: 12) {
                     Toggle("尝试双路下载", isOn: $model.tryParallel)
                         .toggleStyle(.checkbox)
-                        .help("最多同时下载两段。暂停后可能需要重下未按顺序写入的部分。")
+                        .help("最多同时下载两段。不限速时，暂停可在本窗口暂存已收齐的后段。")
                     Spacer()
                     Picker("安装包限速", selection: $model.downloadRate) {
                         ForEach(InstallerDownload.Rate.allCases, id: \.self) { rate in
@@ -480,6 +482,10 @@ private struct UpdateView: View {
                     let detail = read.total > 0 ? " · " + amount(read.bytes) + " / " + amount(read.total)
                         : (read.bytes > 0 ? " · 已保留 " + amount(read.bytes) : "")
                     Label("已暂停" + detail + "。继续时会核对断点。", systemImage: "pause.circle")
+                    if transfer.pausedBytes > 0 {
+                        Text("另有 " + amount(transfer.pausedBytes) + " 暂存于内存。保持双路和不限速可复用，关窗后释放。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 HStack {
                     if let folder = transfer.target?.deletingLastPathComponent().lastPathComponent {

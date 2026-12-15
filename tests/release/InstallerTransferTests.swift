@@ -47,9 +47,11 @@ private actor Writer {
 }
 
 private actor TransferModes {
+    private(set) var buffers: [InstallerDownload.PauseBuffer] = []
     private(set) var values: [Bool] = []
     private(set) var rates: [InstallerDownload.Rate] = []
     func append(_ request: InstallerTransfer.Request) {
+        buffers.append(request.pauseBuffer)
         values.append(request.parallel)
         rates.append(request.rate)
     }
@@ -154,6 +156,20 @@ struct TransferTests {
         precondition(forecast.estimate(at: 12.1, rate: .one) == nil)
         forecast.recordTraffic(23 * mib, buffered: 0, at: 15)
         precondition(forecast.estimate(at: 15, rate: .one) == nil)
+        var resumed = InstallerReading()
+        resumed.recordTraffic(0, buffered: 0, at: 0)
+        resumed.recordCarry(4 * mib)
+        resumed.recordCarry(4 * mib + 1)
+        resumed.record(mib, of: 12 * mib, at: 1)
+        resumed.recordTraffic(2 * mib, buffered: 0, at: 3)
+        precondition(resumed.carried == 4 * mib && resumed.buffered == 0 && resumed.received == 2 * mib)
+        precondition(resumed.speed == mib && resumed.estimate(at: 3, rate: .unlimited)?.bytes == 5 * mib)
+        resumed.recordCarry(0)
+        precondition(resumed.estimate(at: 3, rate: .unlimited) == nil)
+        resumed.record(7 * mib, of: 12 * mib, at: 3)
+        resumed.recordTraffic(4 * mib, buffered: 0, at: 5)
+        precondition(resumed.speed == mib && resumed.estimate(at: 5, rate: .unlimited)?.bytes == 3 * mib)
+
         var wire = InstallerReading()
         wire.recordTraffic(0, buffered: 0, at: 0)
         wire.record(4 * mib, of: 16 * mib, at: 1)
@@ -229,6 +245,40 @@ struct TransferTests {
         precondition(!InstallerTransfer.allowsParallel(small))
         precondition(InstallerTransfer.allowsParallel(large))
         precondition(!InstallerTransfer.allowsParallel(release(withSize: false)))
+        // Only Continue in the same panel and mode can see a previous task's buffer.
+        for step in ["continue", "close", "closing", "quit", "single", "rate", "version", "folder", "discard"] {
+            let observed = TransferModes()
+            let controller = InstallerTransfer(receive: { _, _, request, progress, _ in
+                await observed.append(request)
+                request.reportTraffic(0, 0)
+                request.reportCarry(mib)
+                progress(mib, 8 * mib)
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            }, discard: { _, _ in })
+            controller.start(large, in: here, parallel: true)
+            try await wait { controller.reading.carried == mib && controller.reading.bytes == mib }
+            if step == "quit" { await controller.prepareToQuit()?.value }
+            else if step == "closing" { controller.closePanel() }
+            else { controller.pause() }
+            try await wait { controller.phase == .paused }
+            if step == "close" { controller.closePanel() }
+            if step == "discard" {
+                controller.discardPartial(large)
+                try await wait { controller.phase == .idle }
+                controller.start(large, in: here, parallel: true)
+            } else if step == "version" {
+                controller.start(release(digest: "b", bytes: 8 * mib), in: here, parallel: true)
+            } else if step == "folder" {
+                controller.start(large, in: here.appendingPathComponent("other"), parallel: true)
+            } else {
+                controller.retry(large, parallel: step != "single", rate: step == "rate" ? .two : .unlimited)
+            }
+            try await wait { controller.reading.carried == mib }
+            let buffers = await observed.buffers
+            precondition(buffers.count == 2 && (buffers[0] === buffers[1]) == (step == "continue"), step)
+            await controller.prepareToQuit()?.value
+        }
+
         let modes = TransferModes()
         let configurable = InstallerTransfer(receive: { _, _, request, _, _ in
             await modes.append(request)

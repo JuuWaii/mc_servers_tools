@@ -26,6 +26,31 @@ enum InstallerDownload {
         }
     }
 
+    // One per open update panel. Only hand off a completed second response
+    // between two serialized user requests. No URLs or extra files on disk.
+    final class PauseBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: (identity: String, ahead: InstallerDownloadState.Ahead)?
+
+        var byteCount: Int64 { lock.withLock { Int64(stored?.ahead.data.count ?? 0) } }
+
+        fileprivate func take(for part: InstallerPartial) -> InstallerDownloadState.Ahead? {
+            lock.withLock {
+                defer { stored = nil }
+                guard let stored, stored.identity == part.resumeIdentity else { return nil }
+                return stored.ahead
+            }
+        }
+
+        fileprivate func keep(_ ahead: InstallerDownloadState.Ahead, for part: InstallerPartial) {
+            guard let identity = part.resumeIdentity, part.count < ahead.range.lowerBound,
+                  part.total == ahead.total, part.validator(for: ahead.origin) == ahead.validator,
+                  ahead.data.count == ahead.range.count, (1...Int(segmentBytes)).contains(ahead.data.count) else { return }
+            lock.withLock { stored = (identity, ahead) }
+        }
+    }
+
+    typealias Carry = @Sendable (_ retained: Int64) -> Void
     typealias ReportMethod = @Sendable (Method) -> Void
     typealias Traffic = @Sendable (_ received: Int64, _ buffered: Int64) -> Void
     fileprivate static let segmentBytes: Int64 = 4 * 1024 * 1024
@@ -66,11 +91,13 @@ enum InstallerDownload {
     }
 
     static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false, rate: Rate = .unlimited,
+                        pauseBuffer: PauseBuffer? = nil, reportCarry: @escaping Carry = { _ in },
                         reportMethod: @escaping ReportMethod = { _ in },
                         reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel, rate: rate,
-                          reportMethod: reportMethod, reportTraffic: reportTraffic, progress: progress, reconnect: reconnect)
+                          pauseBuffer: pauseBuffer, reportCarry: reportCarry, reportMethod: reportMethod,
+                          reportTraffic: reportTraffic, progress: progress, reconnect: reconnect)
     }
 
     static func discard(_ release: MacRelease, at destination: URL) async throws {
@@ -85,10 +112,11 @@ enum InstallerDownload {
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
                         parallel: Bool = false, rate: Rate = .unlimited,
+                        pauseBuffer: PauseBuffer? = nil, reportCarry: @escaping Carry = { _ in },
                         reportMethod: @escaping ReportMethod = { _ in },
                         reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
-        let traffic = InstallerDownloadState(reportTraffic)
+        let traffic = InstallerDownloadState(reportTraffic, reportCarry)
         defer { traffic.releaseAhead() }
         try Task.checkCancellation()
         if rate != .unlimited && release.size == nil { throw Failure.rangeRequired }
@@ -100,6 +128,9 @@ enum InstallerDownload {
         defer { part.releaseFile() }
         try part.restore()
         do {
+            if let carried = pauseBuffer?.take(for: part), parallel, rate == .unlimited {
+                traffic.restore(carried)
+            }
             if !part.complete {
                 var url = release.downloadURL
                 var fresh = false
@@ -110,7 +141,7 @@ enum InstallerDownload {
                     try Task.checkCancellation()
                     try part.validateRequest()
                     let transfer = InstallerRequest(part: part, url: url, fresh: fresh, traffic: traffic,
-                                                    parallel: allowParallel, rate: rate,
+                                                    parallel: allowParallel && traffic.ahead == nil, rate: rate,
                                                     reportMethod: reportMethod, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
@@ -156,7 +187,12 @@ enum InstallerDownload {
                     try part.remove()
                 } else {
                     try part.checkpoint()
-                    if Task.isCancelled { try part.reportSavedProgress(progress) }
+                    if Task.isCancelled {
+                        try part.reportSavedProgress(progress)
+                        if error is CancellationError, let ahead = traffic.ahead {
+                            pauseBuffer?.keep(ahead, for: part)
+                        }
+                    }
                 }
             }
             try Task.checkCancellation()
@@ -424,6 +460,16 @@ private final class InstallerPartial {
         return tag
     }
 
+    // Binding covers the release digest, directory, inode, prefix hash,
+    // origin, strong ETag and total. Reuse only after rehashing a closed
+    // receipt. In-flight bytes from a crashed writer are never sufficient.
+    var resumeIdentity: String? {
+        guard record.inFlight == false, count > 0, count < total,
+              record.length == count, observed.st_size == count,
+              record.total == folder.release.size, record.binding == record.stamp(scope) else { return nil }
+        return record.binding
+    }
+
     func validator(for origin: String) -> String? {
         count > 0 && record.origin == origin ? Self.strong(record.validator) : nil
     }
@@ -558,8 +604,8 @@ private final class InstallerPartial {
 // the current request's serial delegate queue updates it, before resuming the
 // caller. A disk prefix is not traffic, but receiving it again is.
 private final class InstallerDownloadState {
-    // Keep at most one fully completed response during this one receive().
-    // It is not part of the durable prefix or a future manual resume.
+    // A completed response may outlive this receive() only through the
+    // update panel's PauseBuffer. It is never part of the durable prefix.
     struct Ahead {
         let origin, validator: String
         let total: Int64
@@ -567,29 +613,42 @@ private final class InstallerDownloadState {
         let data: Data
     }
     var ahead: Ahead?
+    private let reportCarry: InstallerDownload.Carry
+    private var carried = false
+
+    func restore(_ previous: Ahead) {
+        ahead = previous
+        carried = true
+        reportCarry(Int64(previous.data.count))
+    }
 
     func releaseAhead() {
         guard ahead != nil else { return }
         ahead = nil
+        if carried {
+            carried = false
+            reportCarry(0)
+        }
         emit(buffered: 0)
     }
 
     func reportAhead() {
         // Interrupted resets the panel's counters to the disk checkpoint.
-        if let ahead { report(received, Int64(ahead.data.count)) }
+        if let ahead, !carried { report(received, Int64(ahead.data.count)) }
     }
 
     private let report: InstallerDownload.Traffic
     var received: Int64 = 0
     private var last: (Int64, Int64) = (0, 0)
 
-    init(_ report: @escaping InstallerDownload.Traffic) {
+    init(_ report: @escaping InstallerDownload.Traffic, _ reportCarry: @escaping InstallerDownload.Carry) {
         self.report = report
+        self.reportCarry = reportCarry
         report(0, 0)
     }
 
     func emit(buffered: Int) {
-        let sample = (received, Int64(buffered))
+        let sample = (received, carried ? 0 : Int64(buffered))
         guard sample != last else { return }
         last = sample
         report(sample.0, sample.1)
@@ -1026,6 +1085,11 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         finishIfDrained()
     }
 
+    private var interrupted: Bool {
+        if case .success(.interrupted) = outcome { return true }
+        return false
+    }
+
     private func finishIfDrained() {
         // Do not give the file back to the caller (or a reconnect) until
         // every task has drained, including a slower or cancelled sibling.
@@ -1033,11 +1097,12 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         else if scheduled { return }
         guard lanes.allSatisfy(\.done), let reply = continuation else { return }
         continuation = nil
-        if case .success(.interrupted) = outcome,
+        if stopped || interrupted,
            let failure = lanes.lazy.compactMap({ Self.refusal($0.task.response) }).first {
             outcome = .failure(failure)
         }
-        if case .success(.interrupted) = outcome, !stopped,
+        if stopped, outcome != nil && !interrupted { traffic.releaseAhead() }
+        if interrupted || (stopped && outcome == nil),
            rate == .unlimited, lanes.count == 2, let validator, let total = splitTotal,
            let tail = lanes.last, tail.completeResponse, let range = tail.range,
            lanes.first?.range?.upperBound == range.lowerBound,
