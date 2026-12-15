@@ -75,7 +75,7 @@ async function setup(t) {
     task.measure(400, 1000);
     return op;
   }
-  return { center, sessions, request, register };
+  return { center, sessions, request, register, origin: 'http://127.0.0.1:' + app.server.address().port + '/api/v1/transfers' };
 }
 
 test('elapsed time includes the queue, pause and processing and freezes even while cancellation drains', t => {
@@ -894,4 +894,79 @@ test('upgrading a previous data root never backfills old operations or revives o
   assert.deepEqual(await restarted.history(), { enabled: false, items: [] });
   assert.deepEqual(await restarted.history(true), { enabled: true, items: [] });
   assert.deepEqual(restarted.db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('single-file reconnect requires the current lease, live permissions and exact task scope', async t => {
+  const { center, sessions, request, origin } = await setup(t);
+  const calls = [];
+  const item = { id: 'first', kind: 'core.install', instanceId: 'A', state: 'downloading',
+    pausable: true, connections: 1, reconnectRevision: 888 };
+  const library = { ...item, id: 'library', instanceId: null, kind: 'runtime.library.install' };
+  const java = { ...item, id: 'java', kind: 'runtime.provision' };
+  const rows = [item, library, java, { ...item, id: 'gone', instanceId: 'deleted' },
+    { ...item, id: 'private' }, { ...item, id: 'pack', kind: 'import.commit' },
+    { ...item, id: 'several', connections: 2 }, { ...item, id: 'group', files: { total: 2 } },
+    { ...item, id: 'paused', state: 'paused' }, { ...item, id: 'busy', fallback: 'limit' }];
+  center.list = () => rows.map(row => ({ ...row }));
+  center.reconnect = (id, revision) => {
+    calls.push({ id, revision });
+    const row = rows.find(r => r.id === id);
+    delete row.reconnectRevision;
+    row.manualRestarts = 1;
+  };
+  const post = async (id = 'first', role = 'operator', data = { revision: 888 }, suffix = '', headers = {}) => {
+    const r = await fetch(origin + '/' + id + '/reconnect' + suffix, { method: 'POST',
+      headers: { authorization: 'Bearer ' + role, 'content-type': 'application/json', ...headers },
+      body: typeof data === 'string' ? data : JSON.stringify(data) });
+    const body = await r.json();
+    if (!r.ok) assert.doesNotMatch(JSON.stringify(body), /secret-path|private-url|\b888\b/);
+    return { status: r.status, body };
+  };
+  const offered = async role => (await request(role)).body.items.filter(r => r.reconnectRevision).map(r => r.id);
+  assert.deepEqual(await offered('reader'), []);
+  assert.deepEqual(await offered('viewer'), []);
+  assert.deepEqual(await offered('limited'), []);
+  assert.deepEqual(await offered('owner'), ['first', 'library', 'java']);
+  assert.deepEqual(await offered('operator'), ['first', 'private']);
+  for (const role of ['reader', 'viewer', 'noRead']) assert.equal((await post('first', role)).status, 403);
+  for (const [id, role] of [['missing', 'owner'], ['first', 'limited'], ['gone', 'owner'],
+    ['private', 'owner'], ['library', 'globalOperator'], ['library', 'limited']]) {
+    assert.equal((await post(id, role)).status, 404);
+  }
+  assert.equal((await post('java')).status, 403);
+  for (const id of ['pack', 'several', 'group', 'paused', 'busy']) assert.equal((await post(id)).status, 409);
+  assert.equal((await post('first', 'operator', { revision: 887 })).status, 409);
+  for (const bad of [{}, { revision: 0 }, { revision: -1 }, { revision: 0.2 }, { revision: '888' },
+    { revision: 888, path: 'secret-path' }, { revision: 2 ** 54 }, '{"revision":7,"revision":888}', 'null']) {
+    assert.equal((await post('first', 'operator', bad)).status, 400);
+  }
+  assert.equal((await post('first', 'operator', undefined, '?site=private-url')).status, 400);
+  assert.equal((await post('first', 'operator', undefined, '', { 'content-encoding': 'identity' })).status, 400);
+  assert.equal((await post('first', 'operator', ' '.repeat(180))).status, 413);
+  assert.deepEqual(calls, []);
+  // The HTTP handler must fetch a fresh session after reading the body.
+  Object.defineProperty(sessions, 'revoked', { configurable: true, get() {
+    delete sessions.revoked;
+    return sessions.operator;
+  } });
+  assert.equal((await post('first', 'revoked')).status, 401);
+  for (const [name, replacement, status] of [
+    ['hidden', sessions.limited, 404], ['readonly', sessions.reader, 403],
+  ]) {
+    let lookups = 0;
+    Object.defineProperty(sessions, name, { get() {
+      if (++lookups === 1) return sessions.operator;
+      return replacement;
+    } });
+    const response = await post('first', name);
+    assert.equal(response.status, status);
+    assert.ok(lookups >= 2);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await post(), { status: 200, body: { ok: true } });
+  assert.equal((await post()).status, 409);
+  assert.deepEqual(await offered('operator'), ['private']);
+  assert.equal((await post('library','owner')).status, 200);
+  assert.equal((await post('java','owner')).status, 200);
+  assert.deepEqual(calls, ['first','library','java'].map(id => ({ id, revision: 888 })));
 });

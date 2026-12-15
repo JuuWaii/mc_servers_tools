@@ -25,6 +25,12 @@ const kinds = new Set(['core.install', 'core.fabric.prepare', 'core.library.down
   'components.install', 'components.upgrade', 'import.commit', 'runtime.provision', 'runtime.library.install']);
 export const isTransferKind = kind => kinds.has(kind);
 
+// Only a single verified file can hand off its response. Keep this list
+// shared by the transfer engine and HTTP permission projection.
+const reconnectKinds = new Set(['core.install', 'core.library.download', 'core.fabric.prepare',
+  'core.installer.download', 'runtime.provision', 'runtime.library.install']);
+export const isReconnectKind = kind => reconnectKinds.has(kind);
+
 // Do not copy a display name or a filename to disk. Accept a version only if
 // the public Adoptium repository, release tag and Java major agree exactly.
 const temurin = /^Temurin ((11|17|21|25)(?:\.\d{1,3}){0,3}\+\d{1,4})(?:-LTS)?$/;

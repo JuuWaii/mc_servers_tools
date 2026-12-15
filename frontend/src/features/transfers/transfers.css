@@ -159,6 +159,15 @@
   accent-color: var(--color-accent);
 }
 .transfer-meter p { margin: 0; }
+.transfer-reconnect {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  color: var(--color-text-secondary);
+}
+.transfer-reconnect span { flex: 1 1 16rem; min-width: 0; }
+.transfer-reconnect .btn { color: var(--color-accent); }
 .transfer-saved {
   color: var(--color-success);
   font-weight: var(--weight-semibold);

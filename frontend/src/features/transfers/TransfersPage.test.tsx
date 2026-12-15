@@ -17,6 +17,7 @@ function response(items: Transfer[], extra: Partial<TransferList> = {}): Transfe
 }
 function client(items: Transfer[]) {
   return {
+    reconnectTransfer: vi.fn().mockResolvedValue({ ok: true }),
     prioritizeTransfer: vi.fn().mockResolvedValue({ ok: true }),
     setGameTransferLimit: vi.fn().mockResolvedValue({}),
     setTransferLimit: vi.fn().mockResolvedValue({}), controlTransferQueue: vi.fn().mockResolvedValue({ changed: 1 }),
@@ -583,6 +584,72 @@ it("sends one empty priority POST with an encoded ID and no automatic retry", as
     method: "POST", redirect: "error", cache: "no-store",
   }));
   expect(fetchImpl.mock.calls[0]![1].body).toBeUndefined();
+});
+
+it("lets the operator reconnect one lease without changing the queue, cap or task", async () => {
+  const item = transfer({ connections: 1, reconnectRevision: 930184 });
+  const api = client([item]);
+  let ack!: () => void;
+  api.reconnectTransfer.mockImplementationOnce(() => new Promise(resolve => { ack = () => resolve({ ok: true }); }));
+  show(api);
+  const button = await screen.findByRole("button", { name: "重新连接" });
+  expect(screen.getByText(/每项任务限一次/)).toBeVisible();
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  expect(api.reconnectTransfer).toHaveBeenCalledExactlyOnceWith("job", 930184);
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(api.cancelOperation).not.toHaveBeenCalled();
+  expect(api.setTransferLimit).not.toHaveBeenCalled();
+  await act(async () => { ack(); });
+  expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+  expect(screen.getByText(/已请求重连/)).toBeVisible();
+  api.getTransfers.mockResolvedValue(response([{ ...item, reconnectRevision: undefined, manualRestarts: 1 }]));
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  expect(await screen.findByText("手动重连 1 次")).toBeVisible();
+  expect(screen.queryByText(/已请求重连/)).toBeNull();
+});
+
+it("hides reconnect without a current, authorized and single-file offer", async () => {
+  const rows: Partial<Transfer>[] = [{ reconnectRevision: undefined }, { connections: 2 }, { pausable: false },
+    { state: "paused" }, { fallback: "limit" }, { manualRestarts: 1 }, { reconnectRevision: 0 },
+    { reconnectRevision: 1.5 }, { files: { completed: 1, total: 3 } }];
+  const api = client(rows.map((x, i) => transfer({ id: "row-" + i, reconnectRevision: 147, connections: 1, ...x })));
+  show(api);
+  await screen.findAllByRole("button", { name: "取消" });
+  expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+  expect(api.reconnectTransfer).not.toHaveBeenCalled();
+});
+
+it.each([409, 403, 404])("refreshes a refused reconnect without exposing the server response (%i)", async status => {
+  const api = client([transfer({ connections: 1, reconnectRevision: 332 })]);
+  api.reconnectTransfer.mockRejectedValue(new ApiError({ status, code: "ERROR", message: "private URL" }));
+  show(api);
+  const request = await screen.findByRole("button", { name: "重新连接" });
+  api.getTransfers.mockResolvedValue(response([transfer({ connections: 1 })]));
+  fireEvent.click(request);
+  expect(await screen.findByRole("alert")).toHaveTextContent(status === 409 ? "连接已变化" :
+    status === 403 ? "请检查权限" : "没有找到可重连的任务");
+  expect(screen.queryByText(/private URL/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+  expect(api.reconnectTransfer).toHaveBeenCalledOnce();
+});
+
+it("sends only the current revision and never replays reconnect after a lost ACK", async () => {
+  const fetchImpl = vi.fn().mockRejectedValue(new TypeError("lost"));
+  await expect(new ApiClient({ fetchImpl, retries: 3 }).reconnectTransfer("a/b", 834)).rejects.toBeInstanceOf(NetworkError);
+  expect(fetchImpl).toHaveBeenCalledExactlyOnceWith("/api/v1/transfers/a%2Fb/reconnect", expect.objectContaining({
+    method: "POST", body: '{"revision":834}', redirect: "error", mode: "same-origin", cache: "no-store",
+  }));
+});
+
+it("records manual and automatic reconnects separately, omitting the ephemeral revision", async () => {
+  show(client([transfer({ state: "succeeded", receivedBytes: 100, elapsedMs: 4010,
+    reconnectRevision: 6408201, manualRestarts: 1, slowRestarts: 1 })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  const note = (screen.getByLabelText("可复制的统计内容") as HTMLTextAreaElement).value;
+  expect(note).toContain("手动重连 1 次\n慢速分段重连 1 次");
+  expect(note).not.toContain("6408201");
 });
 
 const MiB = 1024 ** 2;

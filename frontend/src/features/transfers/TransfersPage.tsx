@@ -10,7 +10,7 @@ import { PackCacheSettings } from "./PackCacheSettings";
 import { SavedTransfers } from "./SavedTransfers";
 import { SourceChecks } from "./SourceChecks";
 import { SavedPartials } from "./SavedPartials";
-import { IconChevronRight, IconSliders } from "../../components/icons";
+import { IconChevronRight, IconRefresh, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
 import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
 import { LiveConnections } from "./LiveConnections";
@@ -161,7 +161,8 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
   const row = useRef<HTMLElement>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
+  const [requested, setRequested] = useState(false);
   const pending = useRef(false);
   const done = isFinished(item);
   const paused = item.state === "paused";
@@ -188,15 +189,30 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
   const hint = transferHint(item);
   const context = transferContext(item);
 
-  async function act(action: "pause" | "resume" | "cancel") {
+  const reconnect = active && !files && !item.fallback && item.connections === 1 &&
+    item.pausable && !item.manualRestarts && !requested && Number.isSafeInteger(item.reconnectRevision) &&
+    (item.reconnectRevision ?? 0) > 0 ? item.reconnectRevision : undefined;
+
+  async function act(action: "pause" | "resume" | "cancel" | "reconnect") {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
-    setError(false);
+    setError("");
     try {
       if (action === "cancel") await api.cancelOperation(item.id);
-      else await api.controlTransfer(item.id, action);
-    } catch { setError(true); }
+      else if (action === "reconnect") {
+        if (reconnect == null) return;
+        row.current?.focus({ preventScroll: true });
+        await api.reconnectTransfer(item.id, reconnect);
+        setRequested(true);
+      } else await api.controlTransfer(item.id, action);
+    } catch (reason) {
+      const failure = action === "reconnect" && reason instanceof ApiError ? reason.status : null;
+      setError(failure === 409 ? "连接已变化或正在写入，请核对当前进度。" :
+        failure === 403 || failure === 401 ? "当前会话无法重新连接，请检查权限。" :
+        failure === 404 ? "没有找到可重连的任务，请核对最新列表。" :
+        "操作结果待核对，正在重新读取进度。");
+    }
     finally {
       pending.current = false;
       setBusy(false);
@@ -229,6 +245,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
           {!rate.whole && rate.meter === "stalled" && <span>等待来源继续传输</span>}
           {!rate.whole && rate.speed > 0 && <span>{size(rate.speed)}/s</span>}
           {!rate.whole && rate.eta != null && <span>{(files || item.kind === "import.commit") && "当前文件"}约剩 {remaining(rate.eta)}</span>}
+          {item.manualRestarts === 1 && <span>手动重连 1 次</span>}
           {Number.isSafeInteger(item.slowRestarts) && (item.slowRestarts ?? 0) > 0 &&
             <span>慢速分段已重连 {item.slowRestarts} 次</span>}
           {active && item.resumedBytes > 0 && <span>断点续传 {size(item.resumedBytes)}</span>}
@@ -237,7 +254,14 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
         {pack && (!libraries || active || paused || item.state === "retrying") && fileMeter}
       </>}
       {message && <p role={paused ? "status" : undefined}>{message}</p>}
-      {error && !done && <p role="alert">操作结果待核对，正在重新读取进度。</p>}
+      {reconnect != null && !confirm && <div className="transfer-reconnect">
+        <Button disabled={busy || prioritizing} onClick={() => void act("reconnect")}>
+          <IconRefresh size={14} />重新连接
+        </Button>
+        <span>从已写入处继续，限速不变。每项任务限一次。</span>
+      </div>}
+      {requested && !done && !item.manualRestarts && <p role="status">已请求重连，正在核对进度。</p>}
+      {error && !done && <p role="alert">{error}</p>}
     </div>
     {done && <TransferReceipt item={item} />}
     {!done && (prioritize || item.pausable || item.cancellable) && <div className="transfer-actions">

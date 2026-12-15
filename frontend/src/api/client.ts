@@ -1008,6 +1008,12 @@ export class ApiClient extends ConsoleClient {
     });
   }
 
+  reconnectTransfer(id: string, revision: number): Promise<{ ok: true }> {
+    return this.request(`/transfers/${encodeURIComponent(id)}/reconnect`, {
+      method: "POST", body: JSON.stringify({ revision }), cache: "no-store", mode: "same-origin", redirect: "error",
+    });
+  }
+
   controlTransfer(id: string, action: "pause" | "resume"): Promise<{ ok: true }> {
     return this.request(`/transfers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
   }

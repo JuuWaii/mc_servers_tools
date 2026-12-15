@@ -18,6 +18,7 @@ import { buildStartupEligibility } from '../runtime/startup-eligibility.js';
 import { buildMigrationPublicationStatus } from '../runtime/migration-publication-status.js';
 import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from '../runtime/operations.js';
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
+import { isReconnectKind } from '../sources/transfer-checkpoint.mjs';
 import { numberWaitingTransfers, prioritizeTransfer } from '../sources/operations.mjs';
 import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin, readGuestJson } from '../auth/watch-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
@@ -1221,7 +1222,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       }
       try {
         const result = services.operations.downloadHistory(sessionId, action);
-        const items = result.items.map(visibleTransfer).filter(Boolean);
+        const items = result.items.map(item => visibleTransfer(item, session)).filter(Boolean);
         return sendJson(res, 200, { enabled: result.enabled, items }, requestId);
       } catch {
         throw new ApiError('TRANSFER_HISTORY_UNAVAILABLE', '无法读写下载记录，请检查数据目录和可用空间后重试。', { status: 503 });
@@ -1342,11 +1343,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const daily = Object.hasOwn(input, 'dailyLimit');
       return sendJson(res, 200, center.preferences(daily || Object.hasOwn(input, 'gameLimitKiBps'), daily), requestId);
     }
-    function visibleTransfer(task) {
+    function visibleTransfer(task, actor) {
       if (task.instanceId === null) {
-        if (!admin || session.instanceIds !== null) return null;
-      } else if (session.instanceIds && !session.instanceIds.includes(task.instanceId)) return null;
-      try { services.marketplaceAttempts?.assertOperationAccess(session, task.id); }
+        if (!tokenStore.hasScope(actor, 'admin') || actor.instanceIds !== null) return null;
+      } else if (actor.instanceIds && !actor.instanceIds.includes(task.instanceId)) return null;
+      try { services.marketplaceAttempts?.assertOperationAccess(actor, task.id); }
       catch (error) {
         if (error.code === 'OPERATION_NOT_FOUND') return null;
         throw error;
@@ -1355,12 +1356,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (task.instanceId && (!instance || instance.deletedAtMs)) return null;
       return { ...task, instanceName: instance?.name ?? null };
     }
+    function canReconnect(item) {
+      // The engine owns the live, exact 206 lease. Do not extend its offer
+      // to packs, file groups, or a backend shutting down between polls.
+      return Number.isSafeInteger(item.reconnectRevision) && item.reconnectRevision > 0 &&
+        item.pausable && item.state === 'downloading' && item.connections === 1 &&
+        !item.pack && !item.libraries && !item.files && !item.fallback && !item.manualRestarts &&
+        !center.closing && !services.isClosing?.() && typeof center.reconnect === 'function' &&
+        isReconnectKind(item.kind);
+    }
     function visible(task) {
-      const item = visibleTransfer(task);
+      const item = visibleTransfer(task, session);
       if (!item) return null;
       const control = operate && (task.kind !== JAVA_PROVISION_OPERATION || admin);
       item.cancellable = control && task.cancellable;
       item.pausable = control && task.pausable;
+      if (Object.hasOwn(item, 'reconnectRevision') && !canReconnect(item)) delete item.reconnectRevision;
       return item;
     }
     const visibleItems = () => center.list(sessionId).map(visible).filter(Boolean);
@@ -1400,6 +1411,35 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const action = parts[3] === 'pause-all' ? 'pause' : 'resume';
       const changed = center.controlQueue(items, action, session.sessionId);
       return sendJson(res, 200, { changed }, requestId);
+    }
+    if (parts.length === 5 && parts[4] === 'reconnect') {
+      requireScope(session, 'operate');
+      if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+      const id = parts[3];
+      if (req.url !== '/api/v1/transfers/' + id + '/reconnect' || req.headers['content-encoding'] !== undefined) {
+        throw ERRORS.BAD_REQUEST('重新连接不能附加参数或压缩正文。');
+      }
+      // A sole numeric value has one colon. Reject duplicate keys, including
+      // escaped spellings, before parsing loses that distinction.
+      const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 128, 128),
+        text => text.split(':').length === 2 ? JSON.parse(text) : null);
+      if (Object.keys(body).length !== 1 || !Number.isSafeInteger(body.revision) || body.revision <= 0) {
+        throw ERRORS.BAD_REQUEST('请使用当前下载分段的连接编号。');
+      }
+      const current = authenticate(req);
+      if (current.sessionId !== sessionId) throw ERRORS.FORBIDDEN();
+      requireScope(current, 'read');
+      requireScope(current, 'operate');
+      if (services.operations?.transfers !== center) throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试。');
+      const item = center.list(sessionId).find(row => row.id === id);
+      if (!item || !visibleTransfer(item, current)) throw ERRORS.OPERATION_NOT_FOUND();
+      if (item.kind === JAVA_PROVISION_OPERATION) requireScope(current, 'admin');
+      if (!canReconnect(item) || item.reconnectRevision !== body.revision) {
+        throw ERRORS.CONFLICT('连接已变化或正在处理数据，请核对最新进度。');
+      }
+      // No await between refreshing permissions and claiming this exact response.
+      center.reconnect(id, body.revision);
+      return sendJson(res, 200, { ok: true }, requestId);
     }
     if (parts.length === 5 && ['pause', 'resume'].includes(parts[4]) && req.method === 'POST') {
       requireScope(session, 'operate');

@@ -53,6 +53,7 @@ function summary(item: Transfer) {
     resumed && "最近一次续传时已有 " + resumed + " B",
     recovered && "重试时从缓冲写入 " + recovered + " B（已计入本次接收）",
     reassignmentNote(item),
+    item.manualRestarts === 1 && "手动重连 1 次",
     measured(slowRestarts) && slowRestarts > 0 && "慢速分段重连 " + slowRestarts + " 次",
     fallback && Object.hasOwn(fallbacks, fallback) && "改用单连接 · " + fallbacks[fallback],
   ].filter(Boolean).join("\n");

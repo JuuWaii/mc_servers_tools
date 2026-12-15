@@ -70,6 +70,9 @@ export interface Transfer {
   pauseCheckpoint?: { state: "saving" | "unavailable" } | { state: "saved"; bytes: number };
   /** Only present after an observed slow range was reconnected. */
   slowRestarts?: number;
+  /** Identifies one live, replaceable response. Never carry this value to another segment. */
+  reconnectRevision?: number;
+  manualRestarts?: number;
   fallback: "range" | "limit" | "network" | null;
   cancellable: boolean;
   pausable: boolean;

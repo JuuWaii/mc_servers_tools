@@ -5,13 +5,11 @@ import { segmentSnapshot } from './range-progress.mjs';
 import { TransferRate } from './transfer-rate.mjs';
 import { PackWindow } from './pack-window.mjs';
 import { TransferStore } from './transfer-store.mjs';
-import { checkpointLibrary, isTransferKind } from './transfer-checkpoint.mjs';
+import { checkpointLibrary, isReconnectKind, isTransferKind } from './transfer-checkpoint.mjs';
 import { throwIfSourceAborted } from './http.mjs';
 
 const tasks = new WeakMap();
 const terminal = new Set(['failed', 'cancelled', 'succeeded']);
-const reconnectKinds = new Set(['core.install', 'core.library.download', 'core.fabric.prepare',
-  'core.installer.download', 'runtime.provision', 'runtime.library.install']);
 const preferences = 'preferences.json';
 export const transferFor = signal => tasks.get(signal);
 
@@ -282,7 +280,7 @@ class Task {
   get reconnectOffer() {
     if (!this.rangeOffer || !this.#held || this.#group || this.window || this.cacheIO ||
         this.#finishedAt !== undefined || this.center.closing || this.signal.aborted || this.pause ||
-        !reconnectKinds.has(this.op.kind) || this.op.state !== 'running' || !this.op.cancellable ||
+        !isReconnectKind(this.op.kind) || this.op.state !== 'running' || !this.op.cancellable ||
         this.op.committing || this.manualRestarts || this.status !== 'downloading' || this.fallback ||
         this.retryState?.window || this.retryState?.rangeRejected) return;
     return this.rangeOffer();
