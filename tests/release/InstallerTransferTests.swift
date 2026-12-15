@@ -65,9 +65,34 @@ struct TransferTests {
         meter.record(8_000_000, of: 8_000_000, at: 10)
         precondition(meter.complete && !meter.waiting(at: 18))
 
+        // A late throttled progress update can be behind the saved checkpoint.
+        var reconnecting = InstallerReading()
+        reconnecting.record(1_000_000, of: 8_000_000, at: 0)
+        reconnecting.record(1_500_000, of: 8_000_000, at: 1)
+        precondition(reconnecting.speed == 500_000)
+        reconnecting.interrupted(attempt: 1, saved: 1_750_000, delay: 1, at: 2)
+        precondition(reconnecting.bytes == 1_750_000 && reconnecting.speed == nil)
+        precondition(!reconnecting.waiting(at: 20))
+        precondition(reconnecting.reconnect?.title(at: 2).contains("1 秒后") == true)
+        precondition(reconnecting.reconnect?.title(at: 3) == "正在重连（第 1 次）…")
+        reconnecting.record(1_750_000, of: 8_000_000, at: 20)
+        precondition(reconnecting.reconnect == nil && !reconnecting.waiting(at: 21))
+        precondition(reconnecting.speed == nil)
+        reconnecting.record(1_875_000, of: 8_000_000, at: 21)
+        precondition(reconnecting.speed == 125_000)
+        reconnecting.interrupted(attempt: 2, saved: 1_875_000, delay: 3, at: 22)
+        reconnecting.interrupted(attempt: 1, saved: 0, delay: 1, at: 22.5)
+        precondition(reconnecting.reconnectCount == 2 && reconnecting.bytes == 1_875_000)
+        precondition(reconnecting.reconnect?.title(at: 23.5) == "网络中断，2 秒后重连（第 2 次）")
+        reconnecting.record(0, of: 8_000_000, at: 26)
+        precondition(reconnecting.bytes == 0 && reconnecting.reconnect == nil && reconnecting.speed == nil)
+        var unknown = InstallerReading()
+        unknown.interrupted(attempt: 1, saved: 5_000_000, delay: 1, at: 0)
+        precondition(unknown.bytes == 5_000_000 && unknown.total == 0 && !unknown.complete)
+
         let item = release()
         let writer = Writer()
-        let transfer = InstallerTransfer(receive: { try await writer.write($0, $1, $2) },
+        let transfer = InstallerTransfer(receive: { item, url, report, _ in try await writer.write(item, url, report) },
                                          discard: { _, _ in fatalError("discard while active or after save") })
         transfer.start(item, in: URL(string: "https://example.org")!)
         precondition(transfer.phase == .idle)
@@ -96,7 +121,7 @@ struct TransferTests {
         let n = await writer.count()
         precondition(n == 2)
 
-        let failed = InstallerTransfer(receive: { _, _, _ in throw InstallerDownload.Failure.space },
+        let failed = InstallerTransfer(receive: { _, _, _, _ in throw InstallerDownload.Failure.space },
                                        discard: { current, file in
             precondition(current == item && file == here.appendingPathComponent(item.fileName))
         })
@@ -109,7 +134,54 @@ struct TransferTests {
         try await wait { failed.phase == .idle }
         precondition(failed.target == nil && failed.release == nil)
 
-        let published = InstallerTransfer(receive: { _, _, _ in
+        // Closing the window or quitting while waiting must interrupt the
+        // delay without throwing away the last confirmed on-disk position.
+        let interrupted = InstallerTransfer(receive: { _, _, progress, reconnect in
+            progress(1_000_000, 8_000_000)
+            reconnect(1, 1_300_000, 1)
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+        })
+        interrupted.start(item, in: here)
+        try await wait { interrupted.reading.reconnect != nil }
+        precondition(interrupted.phase.active && interrupted.reading.bytes == 1_300_000)
+        interrupted.retry(item)
+        interrupted.discardPartial(item)
+        let drain = interrupted.prepareToQuit()
+        precondition(interrupted.phase == .pausing && drain != nil)
+        await drain?.value
+        precondition(interrupted.phase == .paused && interrupted.reading.bytes == 1_300_000)
+        precondition(interrupted.reading.reconnect == nil)
+        interrupted.retry(item)
+        precondition(interrupted.reading.reconnectCount == 0 && interrupted.reading.bytes == 0)
+        try await wait { interrupted.reading.reconnectCount == 1 }
+        interrupted.pause()
+        try await wait { interrupted.phase == .paused }
+
+        let rapid = InstallerTransfer(receive: { _, _, progress, reconnect in
+            progress(50_000, 8_000_000)
+            reconnect(1, 60_000, 1)
+            progress(60_000, 8_000_000)
+            reconnect(2, 100_000, 3)
+            progress(100_000, 8_000_000)
+            progress(8_000_000, 8_000_000)
+        })
+        rapid.start(item, in: here)
+        try await wait { rapid.phase == .saved }
+        precondition(rapid.reading.complete && rapid.reading.reconnectCount == 2 && rapid.reading.reconnect == nil)
+
+        let exhausted = InstallerTransfer(receive: { _, _, progress, reconnect in
+            progress(1_000_000, 8_000_000)
+            reconnect(1, 1_000_000, 1)
+            reconnect(2, 1_000_000, 3)
+            throw InstallerDownload.Failure.network
+        })
+        exhausted.start(item, in: here)
+        try await wait { exhausted.phase == .failed(.network) }
+        precondition(exhausted.reading.reconnectCount == 2 && exhausted.reading.reconnect == nil)
+        precondition(exhausted.reading.bytes == 1_000_000 && exhausted.prepareToQuit() == nil)
+        print("Installer reconnect countdown, ordered checkpoints, pause and exhaustion passed")
+
+        let published = InstallerTransfer(receive: { _, _, _, _ in
             // Simulate cancellation after the exclusive rename has committed.
             while !Task.isCancelled { await Task.yield() }
         })

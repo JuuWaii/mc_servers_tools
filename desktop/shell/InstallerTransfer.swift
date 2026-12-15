@@ -3,10 +3,23 @@
 import Foundation
 import Combine
 
+struct InstallerReconnect: Equatable {
+    let attempt: Int
+    let deadline: TimeInterval
+
+    func title(at now: TimeInterval) -> String {
+        let seconds = Int(ceil(max(0, deadline - now)))
+        return seconds > 0 ? "网络中断，\(seconds) 秒后重连（第 \(attempt) 次）"
+                           : "正在重连（第 \(attempt) 次）…"
+    }
+}
+
 struct InstallerReading {
     private(set) var bytes: Int64 = 0
     private(set) var total: Int64 = 0
     private(set) var speed: Int64?
+    private(set) var reconnect: InstallerReconnect?
+    private(set) var reconnectCount = 0
     private var last: (time: TimeInterval, bytes: Int64)?
     private var lastByte: TimeInterval?
 
@@ -16,9 +29,29 @@ struct InstallerReading {
 
     var complete: Bool { total > 0 && bytes == total }
 
+    // A disconnect can occur before the next throttled progress update or
+    // before we know this release's length. Use the checkpoint, not an estimate.
+    mutating func interrupted(attempt: Int, saved: Int64, delay: Int,
+                              at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard attempt > reconnectCount, saved >= 0, saved <= 536_870_912, delay >= 0 else { return }
+        if saved > total { total = 0 }
+        bytes = saved
+        last = nil
+        speed = nil
+        lastByte = nil
+        reconnectCount = attempt
+        reconnect = InstallerReconnect(attempt: attempt, deadline: now + Double(delay))
+    }
+
+    mutating func endReconnect() { reconnect = nil }
+
     mutating func record(_ bytes: Int64, of total: Int64,
                          at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard total > 0, total <= 536_870_912, (0...total).contains(bytes) else { return }
+        if reconnect != nil {
+            endReconnect()
+            lastByte = now
+        }
         if self.total != total || bytes < self.bytes {
             last = nil
             speed = nil
@@ -38,7 +71,12 @@ struct InstallerReading {
 
 @MainActor
 final class InstallerTransfer: ObservableObject {
-    typealias Receive = @Sendable (MacRelease, URL, @escaping InstallerDownload.Progress) async throws -> Void
+    typealias Receive = @Sendable (MacRelease, URL, @escaping InstallerDownload.Progress,
+                                   @escaping InstallerDownload.Reconnect) async throws -> Void
+    private enum Update: Sendable {
+        case progress(Int64, Int64, TimeInterval)
+        case interrupted(Int, Int64, Int, TimeInterval)
+    }
     typealias Discard = @Sendable (MacRelease, URL) async throws -> Void
     enum Phase: Equatable {
         case idle, running, pausing, paused, discarding, saved
@@ -61,7 +99,7 @@ final class InstallerTransfer: ObservableObject {
     private let receive: Receive
     private let discard: Discard
 
-    init(receive: @escaping Receive = { try await InstallerDownload.receive($0, to: $1, progress: $2) },
+    init(receive: @escaping Receive = { try await InstallerDownload.receive($0, to: $1, progress: $2, reconnect: $3) },
          discard: @escaping Discard = { try await InstallerDownload.discard($0, at: $1) }) {
         self.receive = receive
         self.discard = discard
@@ -85,14 +123,28 @@ final class InstallerTransfer: ObservableObject {
         phase = .running
         session = id
         task = Task { [weak self, receive] in
-            let result: Phase
-            do {
-                try await receive(item, file) { [weak self] bytes, total in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.session == id, self.phase == .running else { return }
-                        self.reading.record(bytes, of: total)
+            // A checkpoint may immediately follow the last progress sample.
+            // Deliver both callbacks in order and close the old stream before
+            // a manual retry can start. Late callbacks have no live receiver.
+            let (events, sink) = AsyncStream<Update>.makeStream()
+            let reader = Task { @MainActor [weak self] in
+                for await event in events {
+                    guard let self, self.session == id else { return }
+                    switch event {
+                    case let .progress(bytes, total, now):
+                        self.reading.record(bytes, of: total, at: now)
+                    case let .interrupted(attempt, saved, delay, now):
+                        self.reading.interrupted(attempt: attempt, saved: saved, delay: delay, at: now)
                     }
                 }
+            }
+            let result: Phase
+            do {
+                try await receive(item, file, { bytes, total in
+                    sink.yield(.progress(bytes, total, ProcessInfo.processInfo.systemUptime))
+                }, { attempt, saved, delay in
+                    sink.yield(.interrupted(attempt, saved, delay, ProcessInfo.processInfo.systemUptime))
+                })
                 // Publication may have finished just before the pause request.
                 // Report the committed file even in that narrow window.
                 result = .saved
@@ -101,6 +153,8 @@ final class InstallerTransfer: ObservableObject {
             } catch {
                 result = .failed(error as? InstallerDownload.Failure ?? .network)
             }
+            sink.finish()
+            await reader.value
             self?.finish(id, result)
         }
     }
@@ -144,6 +198,7 @@ final class InstallerTransfer: ObservableObject {
         guard session == id else { return }
         task = nil
         session = nil
+        if reading.reconnect != nil { reading.endReconnect() }
         if next == .idle {
             target = nil
             release = nil

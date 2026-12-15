@@ -23,5 +23,6 @@ test('the Mac updater can pause and retry a saved transfer without overlapping w
     'desktop/shell/UpdatePanel.swift', 'tests/release/InstallerTransferTests.swift', '-o', program,
   ], { cwd, timeout: 145000 });
   const { stdout } = await run(program, [], { cwd: dir, timeout: 25000 });
+  assert.match(stdout, /Installer reconnect countdown, ordered checkpoints, pause and exhaustion passed/);
   assert.match(stdout, /Installer progress, pause, single writer, private retry and cleanup passed/);
 });

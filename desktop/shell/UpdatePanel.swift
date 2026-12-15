@@ -326,6 +326,16 @@ private struct UpdateView: View {
             HStack {
                 if phase == .pausing {
                     Text("正在保存断点…")
+                } else if let reconnect = read.reconnect {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Label(reconnect.title(at: ProcessInfo.processInfo.systemUptime),
+                              systemImage: "arrow.clockwise")
+                            .monospacedDigit()
+                    }
+                    if read.bytes > 0 {
+                        Spacer()
+                        Text("已保留 " + amount(read.bytes)).monospacedDigit()
+                    }
                 } else if read.complete {
                     Text("正在核对安装包和 SHA-256…")
                 } else if read.total > 0 {
@@ -361,10 +371,15 @@ private struct UpdateView: View {
         case .paused, .failed:
             VStack(alignment: .leading, spacing: 6) {
                 if case let .failed(issue) = phase {
-                    Label(issue.explanation, systemImage: "exclamationmark.triangle")
+                    let retries = transfer.reading.reconnectCount
+                    let reason = issue == .network && retries > 0
+                        ? "已尝试重连 \(retries) 次，下载仍中断。请检查网络后点「重试」。"
+                        : issue.explanation
+                    Label(reason, systemImage: "exclamationmark.triangle")
                 } else {
                     let read = transfer.reading
-                    let detail = read.total > 0 ? " · " + amount(read.bytes) + " / " + amount(read.total) : ""
+                    let detail = read.total > 0 ? " · " + amount(read.bytes) + " / " + amount(read.total)
+                        : (read.bytes > 0 ? " · 已保留 " + amount(read.bytes) : "")
                     Label("已暂停" + detail + "。继续时会核对断点。", systemImage: "pause.circle")
                 }
                 HStack {
