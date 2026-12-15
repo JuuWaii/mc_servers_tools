@@ -1,0 +1,24 @@
+.runtime-uses { display: grid; min-width: 0; gap: 10px; overflow-wrap: anywhere; }
+.runtime-uses p, .runtime-uses small { font-size: var(--text-sm); line-height: 1.6; color: var(--color-text-secondary); }
+.runtime-uses ul { list-style: none; margin: 0; padding: 0; }
+.runtime-uses li {
+  border-top: 1px solid var(--color-divider);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding-block: 12px;
+}
+.runtime-uses li > div { flex: 1 1 165px; min-width: 0; }
+.runtime-uses small { display: block; margin-block: 2px 4px; }
+.runtime-uses li span {
+  display: inline-block;
+  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+}
+.runtime-uses li a { color: var(--color-accent); padding-block: 6px; text-underline-offset: 3px; }
+.runtime-uses input { min-width: 0; width: 100%; }
+.runtime-uses > .btn { justify-self: start; }

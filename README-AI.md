@@ -261,6 +261,11 @@ arm64 应用输出为 `desktop/shell/.build/BlockIsle.app`。将 `MC001_PACKAGE_
 - `backend/runtime/maintenance-countdown.js` 管理本进程内的计划。以服务器时间为准，后台停止不补跑。涉及身份、维护锁、回执或正常退出时，请保留[到期检查](docs/API.md#延时正常停服与重启)。状态查询和撤销与单个实例、单个计划绑定。
 - 运行 `node --test backend/tests/maintenance-countdown.test.js` 和 `npm --prefix frontend test -- src/api/maintenance.contract.test.ts src/features/instances/InstanceActions`。实机验证应使用隔离服务器，在倒计时时关闭浏览器，检查游戏通知、新旧进程切换、保存和失效请求。
 
+## Java 运行时引用
+
+- [JavaReferences](frontend/src/features/library/JavaReferences.tsx)按需读取 `GET /runtimes/{id}/references`，入口依赖 `canViewReferences`。服务端在 [app.js](backend/server/app.js)检查全局 read 与 admin，[JavaRuntimeGc](backend/runtime/java-gc.js)按运行时 ID 或登记路径合并当前绑定与进程记录。回收判断仍走原预检。
+- [选择官方 Java](frontend/src/features/library/JavaLibraryDownload.tsx)仅依据运行时的 `major` 和服务端提供的 `preferredArchitecture` 预选。没有可用主版本时留空，不能从版本文本推断。禁止因预选自动下载、改绑、重启或回收。回归覆盖 `backend/tests/java-runtime-references.test.js` 和 `frontend/src/features/library/JavaReferences.test.tsx`。
+
 ## 多服内存预演
 
 - 入口由 `meta.capabilities.memoryPreview` 控制。全局 `admin` 和 `read` 才能使用 [POST /api/v1/memory/preview](docs/API.md)。按顺序提交 1 到 16 个不同的实例 ID，一次采样，结果不可用于实际启动授权。

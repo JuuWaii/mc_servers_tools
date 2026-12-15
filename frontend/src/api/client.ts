@@ -28,6 +28,7 @@ import type {
   JoinStatus,
   InstanceResponse,
   RuntimeListResponse,
+  RuntimeReferences,
   RuntimeRecord,
   RuntimeDeletePreview,
   RuntimeInstallInput,
@@ -880,6 +881,10 @@ export class ApiClient extends ConsoleClient {
 
   cancelRuntimeInstall(operationId: string): Promise<{ operation: OperationRecord }> {
     return this.request(`/operations/${encodeURIComponent(operationId)}/cancel`, { method: "POST" });
+  }
+
+  runtimeReferences(runtimeId: string, signal?: AbortSignal): Promise<RuntimeReferences> {
+    return this.request<RuntimeReferences>(`/runtimes/${encodeURIComponent(runtimeId)}/references`, { method: "GET", signal }, true);
   }
 
   previewRuntimeDelete(runtimeId: string): Promise<RuntimeDeletePreview> {

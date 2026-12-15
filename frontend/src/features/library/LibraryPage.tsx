@@ -14,7 +14,8 @@ import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { javaRebindMessage } from "./javaRebind";
 import { JavaRuntimeSetup } from "./JavaRuntimeSetup";
-import { JavaLibraryDownload } from "./JavaLibraryDownload";
+import { JavaLibraryDownload, type JavaSelection } from "./JavaLibraryDownload";
+import { JavaReferences } from "./JavaReferences";
 import { CoreLibraryPanel } from "./CoreLibraryPanel";
 import { DownloadSourcesPanel } from "./DownloadSourcesPanel";
 import { ResourceFileActions } from "./ResourceFileActions";
@@ -101,15 +102,22 @@ function LibraryFrame({ section, actions, children }: { section: LibrarySection;
 }
 
 function LibraryRuntimes({ api, meta, onNotify }: { api: ApiClient; meta: Meta | null; onNotify: (message: string) => void }) {
-  const [runtimes, reload] = useAsync(() => api.listRuntimes(), [api]);
+  // A reload may keep a previous snapshot while fetching. Never render
+  // another session's records or carry its management controls across.
+  const [snapshot, reload] = useAsync(async () => ({ owner: api, list: await api.listRuntimes() }), [api]);
+  const runtimes: AsyncState<RuntimeListResponse> = snapshot.data && snapshot.data.owner !== api
+    ? { status: "loading", data: null, error: null, loadedAtMs: null }
+    : { ...snapshot, data: snapshot.data?.list ?? null };
+  const selection = useRef<JavaSelection>(null);
   return <LibraryFrame section="runtimes" actions={<Button variant="ghost" onClick={reload} title="重新读取运行时列表">
     <IconRefresh size={14} /> 刷新
   </Button>}>
     <div className="library-panels">
-      {runtimes.data?.canDownload ? <JavaLibraryDownload api={api} reload={reload} /> : null}
+      {runtimes.data?.canDownload ? <JavaLibraryDownload api={api} reload={reload} selection={selection} /> : null}
       <section className="library-section" aria-labelledby="registered-java-title">
         <h2 className="section-title" id="registered-java-title">已登记的 Java</h2>
-        <RuntimeTable api={api} state={runtimes} meta={meta} reload={reload} onNotify={onNotify} />
+        <RuntimeTable api={api} state={runtimes} meta={meta} reload={reload} onNotify={onNotify}
+          chooseNative={major => selection.current?.chooseNative(major)} />
       </section>
       {runtimes.data?.canManage ? <section className="library-section" aria-labelledby="java-maintenance-title">
         <h2 className="section-title" id="java-maintenance-title">维护本机 Java</h2>
@@ -472,6 +480,7 @@ const RUNTIME_DELETE_REASONS: Record<string, string> = {
 const RUNTIME_STATES = { active: "可用", deprecated: "旧版本", staged: "暂存", missing: "文件缺失" };
 
 function RuntimeTable({
+  chooseNative,
   api,
   state,
   meta,
@@ -480,6 +489,7 @@ function RuntimeTable({
 }: {
   api: ApiClient;
   state: AsyncState<RuntimeListResponse>;
+  chooseNative: JavaSelection["chooseNative"];
   meta: Meta | null;
   reload: () => void;
   onNotify: (message: string) => void;
@@ -565,11 +575,13 @@ function RuntimeTable({
                   <strong>需重新绑定</strong>
                   <p>{javaRebindMessage(runtime)}</p>
                   {state.data?.canDownload && <button className="linkish" type="button"
-                    onClick={() => document.getElementById("library-java-download")?.focus()}>选择官方 Java</button>}
+                    onClick={() => chooseNative(runtime.major)}>选择官方 Java</button>}
                 </div> : runtime.recoverable ? runtime.quarantinedAtMs ? "已回收" : "回收中断" :
                   runtime.state ? RUNTIME_STATES[runtime.state] : "未提供"}
                 {runtime.pinnedByUser || runtime.pinned ? <span className="cell-sub">已锁定</span> : null}
-                <span className="cell-sub">引用 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>
+                {state.data?.canViewReferences && state.status === "success" &&
+                  <JavaReferences key={runtime.id} api={api} runtime={runtime} />}
+                <span className="cell-sub">累计绑定 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>
               </td>
               <td>
                 {meta?.canInspectDownloadResources && state.data?.canDownload ? (

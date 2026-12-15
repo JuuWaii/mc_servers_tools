@@ -280,6 +280,7 @@ export interface SseEventPayload {
 /** Java 运行时登记记录（R10；GET /api/v1/runtimes） */
 export interface RuntimeRecord {
   id: string;
+  major?: number;
   vendor: string;
   version: string;
   build?: string | null;
@@ -304,8 +305,21 @@ export interface RuntimeRecord {
   rebindReason?: string | null;
 }
 
+export interface RuntimeReferences {
+  runtimeId: string;
+  items: {
+    instanceId: string;
+    name: string;
+    mcVersion: string;
+    configured: boolean;
+    running: boolean;
+  }[];
+  total: number;
+}
+
 export interface RuntimeListResponse {
   items: RuntimeRecord[];
+  canViewReferences?: boolean;
   canManage?: boolean;
   canDownload?: boolean;
 }

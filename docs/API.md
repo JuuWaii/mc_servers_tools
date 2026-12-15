@@ -510,7 +510,8 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/runtimes` | read | 返回运行时的完整 build、架构、来源、校验、所有权、引用计数和回收状态。`refCount` 含当前及历史绑定，`activeRefCount` 仅含当前绑定。`canManage` 表示当前会话是否有管理员权限。 |
+| GET | `/api/v1/runtimes` | read | 返回运行时的完整 build、架构、来源、校验、所有权、引用计数和回收状态。`refCount` 含当前及历史绑定，`activeRefCount` 仅含当前绑定。`canManage` 表示当前会话是否有管理员权限。支持查看引用且具备全局读取和管理权限时附带 `canViewReferences: true`。 |
+| GET | `/api/v1/runtimes/{id}/references` | 全局 read + admin | 仅按需读取，返回 `{runtimeId,items:[{instanceId,name,mcVersion,configured,running}],total}`。见下文。 |
 | GET | `/api/v1/runtimes/library` | 不限实例范围的 admin | 列出可选 Java 主版本、macOS 架构、本机推荐架构及活动任务 ID。 |
 | POST | `/api/v1/runtimes/library/plan` | 不限实例范围的 admin | 提交 `{major,architecture}`，核对 Adoptium 对应主版本的当前发行包，返回 `{plan}`，包含构建号、文件名、字节数和 SHA-256。 |
 | POST | `/api/v1/runtimes/library` | 不限实例范围的 admin + operate | 提交 `{major,architecture,expectedSha256,confirm:true}`，返回 `202 {operation}`。校验并安装到 Java 全局库，实例绑定由用户另行选择。 |
@@ -523,6 +524,8 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | PUT | `/api/v1/instances/{id}/java-binding` | operate | `{runtimeId,confirm}`；返回预检差异；仅影响下次启动 |
 | GET | `/api/v1/instances/{id}/java-binding/provision` | read + 实例授权 | 返回所需 Java 主版本（由官方游戏元数据决定时为 `null`）、macOS 本机架构、实例版本和绑定的修订值，以及当前会话是否可以确认。 |
 | POST | `/api/v1/instances/{id}/java-binding/provision` | admin + 实例授权 | 提交 `{confirm:true,revision}` 获得 `runtime.provision` Operation。发现、校验并安装官方 Temurin 后绑定本实例，或复用同一已验证归档。绑定在下次启动生效。 |
+
+**Java 引用实例**　`configured` 表示当前未退役的绑定，`running` 表示后台登记的服务端进程引用了这份 Java，并不探测进程是否存活。二者都按登记 ID 或绑定路径匹配。每个未删除的实例只出现一次，按名称和实例 ID 排序，最多返回前 100 项。`total` 为截取前的实例总数。接口不接收查询参数或请求体，不返回路径、历史绑定和进程参数，也不决定能否回收。运行时 ID 中的加号可编码为 `%2B`。
 
 `GET /api/v1/instances/{id}/java-binding/provision` 的 `activeOperationId` 可找回当前配置任务。Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
 
