@@ -1275,6 +1275,29 @@ select:enabled { cursor: pointer; }
   background: var(--color-surface-subtle);
   color: var(--color-text-secondary);
 }
+.loader-choices { grid-column: 1 / -1; display: grid; gap: 8px; min-width: 0; }
+.loader-choices p { margin: 0; }
+.loader-choices__list { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+.loader-choices__list button {
+  display: grid;
+  gap: 4px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.loader-choices__list small { color: var(--color-text-secondary); font-weight: 400; font-size: var(--text-xs); }
+.loader-choices__list button:hover, .loader-choices__list button[aria-pressed="true"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  background: var(--color-surface-subtle);
+}
 .create-instance [aria-invalid="true"] { border-color: var(--color-danger); }
 @media (max-width: 480px) {
   .create-instance { grid-template-columns: minmax(0, 1fr); }

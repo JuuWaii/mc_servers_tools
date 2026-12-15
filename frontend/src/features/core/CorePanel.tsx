@@ -189,6 +189,9 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
     const message = typeof warning === "string" ? warning : warning.message;
     return code === "EXPERIMENTAL_BUILD" || /\b(ALPHA|BETA|EXPERIMENTAL)\b/i.test(message);
   }) ?? [];
+  const otherWarnings = plan?.warnings.filter(warning => !experimentalWarnings.includes(warning)) ?? [];
+  const needsMappings = executeInstaller && ((plan.source === "forge" && plan.gameVersion === "1.20.1" && installerBuild === "47.4.28")
+    || (plan.source === "neoforge" && plan.gameVersion === "1.21.1" && installerBuild === "21.1.268"));
   const hint = code === "USE_RUNTIME_MIGRATION" ? "如需替换现有核心，请先停止服务器，在概览中打开「版本迁移与回退」。" :
     code === "INSTALLER_TRUST_REQUIRED" || code === "INSTALLER_TRUST_NOT_CONFIRMED" ? "请确认信任此安装器。" :
     code === "INSTALLER_CONFIRM_REQUIRED" || code === "INSTALLER_PLAN_STALE" ? "请重新生成计划并确认新的构建和官方 SHA-1。" :
@@ -284,16 +287,19 @@ function InstanceCorePanel({ api, meta, instance, onNotify, onTask, hasReceipt }
           ) : null}
           {experimentalWarnings.length > 0 ? (
             <Banner tone="warning">
-              后端真实警告：这是 **ALPHA/EXPERIMENTAL** 构建，**不称为 stable**；生产环境应优先 STABLE 渠道。
+              这是测试构建，可能存在兼容性问题。正式开服建议选择稳定版（STABLE）。
               {experimentalWarnings.map((w, i) => <span key={i} className="block-note">{typeof w === "string" ? w : `${w.code ? `[${w.code}] ` : ""}${w.message}`}</span>)}
             </Banner>
           ) : null}
-          {plan.warnings.length > 0 ? <ul className="plan__warnings">{plan.warnings.map((w, i) => <li key={i}>{typeof w === "string" ? w : `${w.code ? `[${w.code}] ` : ""}${w.message}`}</li>)}</ul> : null}
+          {otherWarnings.length > 0 ? <ul className="plan__warnings">{otherWarnings.map((w, i) => <li key={i}>{typeof w === "string" ? w : `${w.code ? `[${w.code}] ` : ""}${w.message}`}</li>)}</ul> : null}
           {plan.note ? <p className="field-hint">{plan.note}</p> : null}
-          {!stopped ? <Banner tone="warning">实例不是 stopped：安装会被后端拒绝，请先停服（不做热安装）。</Banner> : null}
+          {!stopped ? <Banner tone="warning">请先停服，再安装核心。</Banner> : null}
           {executeInstaller ? (
             <>
-              <Banner tone="info">方屿先校验并复用已下载的 Mojang 原版服务端。需要下载时，可在下载中心暂停或继续。随后会运行官方安装器，准备其他依赖。</Banner>
+              <Banner tone="info">
+                方屿会核对并复用原版服务端和依赖文件。缺少的文件可在下载中心查看进度、暂停或继续。
+                {needsMappings && "安装器还会联网获取版本映射，请保持网络连接。"}
+              </Banner>
               {installerBlocker ? <Banner tone="warning">{installerBlocker}</Banner> : null}
             </>
           ) : plan.executable ? (

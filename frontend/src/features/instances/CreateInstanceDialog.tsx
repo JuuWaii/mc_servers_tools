@@ -2,7 +2,7 @@
 import { useEffect, useId, useState } from "react";
 import { ApiError } from "../../api/errors";
 import type { ConsoleClient } from "../../api/console-client";
-import type { CoreType } from "../../api/types";
+import type { CoreType, ManagedLoaderChoice } from "../../api/types";
 import { Button } from "../../components/primitives";
 import { Dialog } from "../../components/dialog";
 
@@ -12,9 +12,25 @@ const CORES = {
   fabric: { label: "Fabric", hint: "适合 Fabric 模组。先准备 Fabric 核心，再选择与游戏版本匹配的服务端模组。" },
   purpur: { label: "Purpur", hint: "基于 Paper，提供更多玩法设置，可使用兼容的 Bukkit、Spigot 和 Paper 插件。" },
   folia: { label: "Folia", hint: "使用区域线程，适合玩家分散活动的服务器。请选择明确支持 Folia 的插件。" },
-  forge: { label: "Forge", hint: "适合 Forge 模组。macOS 受管安装支持 Minecraft 26.3 的 Forge 66.1.8，需要绑定 Java 25 并确认官方安装器。其他构建以安装计划为准，可能仅可下载。" },
-  neoforge: { label: "NeoForge", hint: "适合 NeoForge 模组。macOS 受管安装支持 Minecraft 26.3 的 NeoForge 26.3.0.109，需要绑定 Java 25 并确认官方安装器。其他构建以安装计划为准，可能仅可下载。" },
+  forge: { label: "Forge", hint: "适合 Forge 模组。" },
+  neoforge: { label: "NeoForge", hint: "适合 NeoForge 模组。" },
 } satisfies Record<CoreType, { label: string; hint: string }>;
+// Older managers expose no list. Only offer the two previously documented
+// macOS builds, and leave the actual installation decision to the server.
+const priorChoices: ManagedLoaderChoice[] = [
+  { source: "forge", gameVersion: "26.3", build: "66.1.8", javaMajor: 25 },
+  { source: "neoforge", gameVersion: "26.3", build: "26.3.0.109", javaMajor: 25 },
+];
+
+function choicesFor(core: CoreType, rows: ManagedLoaderChoice[]) {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter(row => row?.source === core && typeof row.gameVersion === "string" &&
+    /^\d{1,4}(?:\.\d{1,4}){1,2}$/.test(row.gameVersion) && typeof row.build === "string" &&
+    /^\d{1,5}(?:\.\d{1,5}){1,4}$/.test(row.build) && Number.isInteger(row.javaMajor) &&
+    row.javaMajor > 0 && row.javaMajor < 100)
+    .filter((row, i, all) => all.findIndex(r => r.gameVersion === row.gameVersion) === i).slice(0, 8);
+}
+
 const CORE_OPTIONS = Object.entries(CORES);
 const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 const DEFAULT_VERSION = "1.21.4";
@@ -26,11 +42,13 @@ export interface CreatedInstance {
 
 export function CreateInstanceDialog({
   open,
+  managedLoaders = priorChoices,
   api,
   onClose,
   onCreated,
 }: {
   open: boolean;
+  managedLoaders?: ManagedLoaderChoice[];
   api: ConsoleClient;
   onClose: () => void;
   onCreated: (instance: CreatedInstance) => void;
@@ -55,6 +73,10 @@ export function CreateInstanceDialog({
 
   // Keep the chosen core/version, but skip constructing the closed form.
   if (!open) return null;
+
+  const family = core === "forge" || core === "neoforge";
+  const choices = family ? choicesFor(core, managedLoaders) : [];
+  const activeChoice = choices.find(row => row.gameVersion === mcVersion.trim());
 
   async function submit() {
     if (submitting) return;
@@ -152,12 +174,30 @@ export function CreateInstanceDialog({
             ))}
           </select>
         </label>
-        <p className="field__hint" id={coreHintId}>{CORES[core].hint}
-          {(core === "forge" || core === "neoforge") && mcVersion.trim() !== "26.3" &&
-            <button type="button" className="linkish" onClick={() => { setMcVersion("26.3"); setError(null); }}>
-              改用 Minecraft 26.3
-            </button>}
-        </p>
+        {family && choices.length ? (
+          <div className="loader-choices" role="group" aria-label="可受管安装的版本">
+            <p className="field__hint" id={coreHintId}>
+              {CORES[core].hint}请选择与模组匹配的游戏版本。
+              <span className="sr-only">{choices.map(row => `Minecraft ${row.gameVersion} · ${CORES[core].label} ${row.build} · Java ${row.javaMajor}`).join("。")}</span>
+            </p>
+            <div className="loader-choices__list">
+              {choices.map(({ gameVersion, build, javaMajor }) => {
+                const selected = activeChoice?.gameVersion === gameVersion;
+                return <button type="button" key={gameVersion} aria-pressed={selected}
+                  aria-label={`改用 Minecraft ${gameVersion}`} aria-describedby={coreHintId + "-" + gameVersion}
+                  onClick={() => { setMcVersion(gameVersion); setError(null); }}>
+                  <span>Minecraft {gameVersion}{selected && <span> · 已选</span>}</span>
+                  <small id={coreHintId + "-" + gameVersion}>{CORES[core].label} {build} · Java {javaMajor}</small>
+                </button>;
+              })}
+            </div>
+            <p className="field__hint" role="status">{activeChoice
+              ? `创建后先绑定 Java ${activeChoice.javaMajor}，再确认运行官方安装器。`
+              : "也可以保留输入的版本。其他构建可能仅可下载，请查看安装计划。"}</p>
+          </div>
+        ) : <p className="field__hint" id={coreHintId}>{CORES[core].hint}
+          {family && "当前管理器没有提供可受管安装的构建，请先查看安装计划。"}
+        </p>}
         <label className="field">
           <span className="field__label">端口</span>
           <input

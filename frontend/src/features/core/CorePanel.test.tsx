@@ -32,14 +32,14 @@ function apiWithWarnings(): ApiClient {
 }
 
 describe("CorePanel ALPHA/EXPERIMENTAL 警告", () => {
-  it("按真实 warnings 结构显示 ALPHA 警告，不称为 stable", async () => {
+  it("提示测试构建风险并只显示一次上游原文", async () => {
     const user = userEvent.setup();
     render(<CorePanel api={apiWithWarnings()} meta={meta} instance={instance} onNotify={() => {}} />);
     await user.click(await screen.findByRole("button", { name: /生成安装计划/ }));
-    const banner = await screen.findByText(/不称为 stable/);
+    const banner = await screen.findByText(/这是测试构建/);
     expect(banner).toBeInTheDocument();
-    expect(screen.getByText(/ALPHA\/EXPERIMENTAL/)).toBeInTheDocument();
-    expect(screen.getAllByText(/EXPERIMENTAL_BUILD/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/channel=ALPHA/)).toBeInTheDocument();
+    expect(screen.getAllByText(/EXPERIMENTAL_BUILD/)).toHaveLength(1);
     expect(screen.getByText("GPL-3.0-only · restricted")).toBeInTheDocument();
   });
 });

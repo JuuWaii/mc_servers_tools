@@ -430,6 +430,7 @@ function AppShell({
 
       {paletteOpen && <CommandPalette currentId={route.kind === "instance" ? route.id : undefined} meta={meta} open instances={instanceItems} onClose={() => setPaletteOpen(false)} onNavigate={(next) => navigate(next)} />}
       <CreateInstanceDialog
+        managedLoaders={meta?.capabilities.core?.managedLoaders}
         open={createOpen}
         api={api}
         onClose={() => setCreateOpen(false)}

@@ -24,8 +24,8 @@ function executablePlan(source: InstallerSource): CorePlan {
   };
 }
 
-function setup(plan: CorePlan, initialState: InstanceDetail["state"] = "stopped") {
-  const instance = { id: "fixture-a", name: "Fixture A", state: initialState, mcVersion: "26.3", core: { type: plan.source } } as InstanceDetail;
+function setup(plan: CorePlan, initialState: InstanceDetail["state"] = "stopped", mcVersion = "26.3") {
+  const instance = { id: "fixture-a", name: "Fixture A", state: initialState, mcVersion, core: { type: plan.source } } as InstanceDetail;
   const operation: OperationRecord = { id: "op-1", kind: installKind, instanceId: instance.id, state: "queued" };
   const planCore = vi.fn<ApiClient["planCore"]>(async () => ({ plan }));
   const getInstanceCore = vi.fn<ApiClient["getInstanceCore"]>(async () => ({ core: null }));
@@ -44,6 +44,31 @@ const runButton = () => screen.findByRole("button", { name: "执行官方安装�
 const trust = () => screen.getByRole("checkbox", { name: /授权执行/ });
 
 describe("official Forge-family installer preparation", () => {
+  it.each([
+    ["forge", "1.20.1", "47.4.28", 17],
+    ["neoforge", "1.21.1", "21.1.268", 21],
+  ] as const)("uses the reviewed %s ModLauncher version and keeps execution opt-in", async (source, gameVersion, build, javaMajor) => {
+    const user = userEvent.setup();
+    const plan = executablePlan(source);
+    const { planCore, installCore } = setup({
+      ...plan, gameVersion, javaMajor, java: { requiredMajor: javaMajor, compatible: true },
+      artifact: { ...plan.artifact, upstream: { [source]: build } },
+    }, "stopped", gameVersion);
+    await user.click(planButton());
+    const execute = await runButton();
+    expect(planCore).toHaveBeenCalledWith("fixture-a", { source, gameVersion });
+    expect(screen.getByText(/安装器还会联网获取版本映射/)).toBeVisible();
+    expect(screen.getByText(build)).toBeVisible();
+    expect(trust()).not.toBeChecked();
+    expect(execute).toBeDisabled();
+    expect(installCore).not.toHaveBeenCalled();
+    await user.click(trust());
+    await user.click(execute);
+    expect(installCore).toHaveBeenCalledWith("fixture-a", {
+      source, gameVersion, build, expectedSha1: sha1, installerTrusted: true, confirm: true, downloadOnly: false,
+    });
+  });
+
   it.each(["forge", "neoforge"] as const)("reviews and executes the exact %s build through a successful Operation", async (source) => {
     const user = userEvent.setup();
     const { planCore, installCore, getOperation, getInstanceCore, onNotify } = setup(executablePlan(source));

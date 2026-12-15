@@ -13,6 +13,13 @@ export type InstanceState =
   | "unknown";
 
 export type CoreType = "vanilla" | "paper" | "purpur" | "folia" | "fabric" | "forge" | "neoforge";
+export interface ManagedLoaderChoice {
+  source: "forge" | "neoforge";
+  gameVersion: string;
+  build: string;
+  javaMajor: number;
+}
+
 export type CoreSource = Exclude<CoreType, "vanilla"> | "mojang";
 
 export interface CoreDetail {
@@ -200,6 +207,7 @@ export interface Capabilities {
     plan?: boolean;
     install?: boolean;
     installerDownloadOnly?: boolean;
+    managedLoaders?: ManagedLoaderChoice[];
     foliaInstall?: boolean;
     replaceExisting?: boolean;
     eulaStartGate?: boolean;
