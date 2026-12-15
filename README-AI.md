@@ -140,6 +140,8 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
 
 上述两项还会复核版本映射并验证修改后无法启动。第二个实例应复用已核验的外置依赖，文件副本应互相独立。核对[版本、摘要与来源](docs/MANAGED_LOADERS.md)和[保存回执](backend/runtime/save-confirmation.js)。测试本地构建时需要配套的 release 清单。对于已独立核验的 DMG，`MC001_LOADER_INSTALLER_PROOF` 可指向验收记录，脚本会比对版本、架构、提交、原生 Node 测试和内嵌清单摘要。
 
+在上述命令前追加环境变量 `MC001_LOADER_CLONE=1` 可启用[新世界克隆测试](tests/acceptance/managed-loader-clone.mjs)。同时设置 `MC001_LOADER_CLONE_UI` 为装有 playwright-core 的项目目录，脚本会用本机 Chrome [模拟丢失响应并刷新找回原任务](tests/ui/loader-clone.mjs)。如需截图，将 `MC001_LOADER_CLONE_EVIDENCE` 指向父目录存在的新目录。四种构建分别运行，每次使用独立目录。核对 `clone` 中的新凭证、不同端口、独立文件、原服未改动、单独确认 EULA 和信任、首启、保存及停服。完整范围见[克隆文档](docs/INSTANCE_CLONE.md)。
+
 测试 26.3 时也可将 `MC001_LOADER_SOURCES` 换为 `forge`。设 `MC001_LOADER_WARM_CACHE=1` 会先通过核心库 API 获取并验证相同原版文件，随后检查安装阶段是否复用。输出中的 `prefetch` 记录各阶段、观察到的峰值连接数和字节数，以及安装器执行前后文件标识、时间戳与摘要是否保持一致。瞬时阶段可能落在两个采样点之间。
 
 设 `MC001_LOADER_REPEAT=1` 可在同一测试数据目录新建第二个实例，重新安装相同构建。`libraries` 给出首次与第二次安装耗时、受管文件数、外部缓存复用数。脚本比较两份输出的 SHA-256 和文件标识，并确认重复安装没有改写缓存或共用可写副本。

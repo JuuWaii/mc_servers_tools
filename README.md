@@ -55,7 +55,7 @@
 
 | 想做什么 | 在哪里操作 |
 | --- | --- |
-| 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。可[克隆实例](docs/INSTANCE_CLONE.md)、[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
+| 管理多台服务器 | 在「实例概览」筛选状态，按 ⌘K 搜索实例或页面。想测试新模组？[克隆实例](docs/INSTANCE_CLONE.md)可为已安装的受管 Forge 和 NeoForge 创建独立的新世界。也可[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
 | 一起开几台服 | 在「实例概览 → [内存预演](docs/USER_GUIDE.md#多服内存预演)」排好开服顺序，看看哪台还差多少内存，比较均衡分配建议。 |
 | 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)调整顺序、[分段续传](docs/DOWNLOADS.md#哪些文件会分段)。[四连接](docs/DOWNLOADS.md#加快整合包的首次导入)可并行下载小模组和加载器依赖，开服后或[每天固定时段](docs/DOWNLOADS.md#每天定时限速)可自动限速。 |
 | 下载快结束时变慢 | 大文件可以用 1、2 或 4 个连接。空闲连接会分担剩余工作，速度持续过低时会[尝试重连](docs/DOWNLOADS.md#下载快结束时突然变慢)。导入整合包支持[并行下载](docs/DOWNLOADS.md#加快整合包的首次导入)和[复用已校验的小文件](docs/DOWNLOADS.md#再次导入整合包时复用小文件)。 |

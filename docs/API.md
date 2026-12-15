@@ -394,7 +394,7 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| POST | `/api/v1/instances/{id}/clone` | 不限实例范围的 read + operate + admin | 停服后提交 `{name,port:null,copyWorld:false,attemptId}`，自动选端口，默认新世界。返回源实例的 `202 {operation}`。同一源和 UUID 重发须保持参数不变。 |
+| POST | `/api/v1/instances/{id}/clone` | 不限实例范围的 read + operate + admin | 停服后提交 `{name,port:null,copyWorld:false,attemptId}`，自动选端口，默认新世界。返回源实例的 `202 {operation}`。同一源和 UUID 重发须保持参数不变。受管 Forge 或 NeoForge 仅在 `capabilities.core.managedLoaderClone === true` 且已安装受支持构建并绑定对应 Java 时可克隆。省略 `copyWorld` 或传 `false`，传 `true` 返回 `409 CLONE_SOURCE_INVALID`。 |
 | GET | `/api/v1/instances/{id}/clone?attemptId=…` | 同上 | 按请求 UUID 查询原任务。成功的 `operation.result.instanceId` 指向副本。[克隆范围与恢复](INSTANCE_CLONE.md) |
 | GET | `/api/v1/instances/{id}/join-check` | 本机全局静态管理员 | 仅在 `capabilities.joinCheck` 为真时显示，按需[检查游戏状态](#本机游戏状态检查)。 |
 | GET | `/api/v1/instances/{id}/port-status` | read + 实例 ACL | `configuredPort` 是实例配置，`listenPort` 是当前已核实归属的监听端口或 `null`。 `listener` 为 `owned`、`free`、`occupied-or-unavailable` 或 `unconfigured`。 |
