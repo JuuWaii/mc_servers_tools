@@ -16,6 +16,14 @@ export function validTail(size: number, received: number, tail: number, tagged: 
     tail > 0 && tail <= size - middle && tail <= received && received - tail < middle;
 }
 
+// A disjoint checkpoint already needs two requests. It can use a spare
+// connection without inventing another boundary or re-requesting any byte.
+export function canPair(size: number, bytes: number, tail = 0) {
+  if (size < MIN_DUAL_BYTES) return false;
+  const middle = Math.floor(size / 2);
+  return bytes === 0 || (tail > 0 && tail < size - middle && bytes >= tail && bytes - tail < middle);
+}
+
 export type SecondLane = () => "start" | "serial" | "closed";
 type BufferState = { data: Uint8Array<ArrayBuffer>; tag: string; crc: number; tailBytes?: number };
 type Transfer = DownloadItem & { url: string; transferred: number; buffered?: number };
@@ -36,14 +44,18 @@ function checkPart(response: Response, from: number, end: number, total: number,
   return tag;
 }
 
-// A pair is only created on an empty row. The first response already passed
-// the common CORS and HTTP checks. A 200 is handled by the single stream path.
+// The first response already passed the common CORS and HTTP checks.
+// A saved split must also match its previous strong validator before entry.
+// A 200 is handled by the single-stream path instead.
 export async function readPair(
   row: Transfer, first: Response, middle: number, lane: SecondLane, extended: boolean,
   parent: AbortSignal, report: (force: boolean) => void, throttled: Throttled,
-  keep: (prefix: BufferState) => void,
+  keep: (prefix: BufferState) => void, saved?: Pick<BufferState, "data" | "crc" | "tailBytes">,
 ) {
   const { size } = row.mod;
+  const previous = row.bytes;
+  const tail = saved?.tailBytes ?? 0;
+  const start = previous - tail;
   const child = new AbortController();
   const { signal } = child;
   const stop = () => child.abort();
@@ -52,9 +64,13 @@ export async function readPair(
   let prefix: BufferState;
   let timeout: "body" | "response" | undefined;
   try {
-    const tag = checkPart(first, 0, middle, size);
+    const tag = checkPart(first, start, middle, size);
     active(parent);
-    prefix = { data: new Uint8Array(size), tag, crc: 0 };
+    prefix = { data: saved?.data ?? new Uint8Array(size), tag, crc: saved?.crc ?? 0 };
+    // Move the saved second run out of the contiguous byte count. Rejoin
+    // only after both readers have stopped, even if another pause arrives.
+    row.bytes = start;
+    row.buffered = tail;
   } catch (error) {
     void head.cancel().catch(() => {});
     throw error;
@@ -78,7 +94,8 @@ export async function readPair(
       if (!reply) {
         if (lane() === "closed") throw new AttemptError(busySource, false);
         arm("response");
-        reply = await requestFile(row.url, signal, "bytes=" + from + "-" + (end - 1));
+        const range = "bytes=" + from + "-" + (saved ? "" : end - 1);
+        reply = await requestFile(row.url, signal, range);
         active(signal);
         checkResponse(reply, row.url, throttled);
         checkPart(reply, from, end, size, prefix.tag);
@@ -101,8 +118,10 @@ export async function readPair(
         if (initial) {
           prefix.crc = updateCrc(prefix.crc, bytes);
           row.bytes = offset;
-        } else row.buffered = offset - from;
-        report(false);
+        } else row.buffered = offset - middle;
+        const firstNewByte = previous > 0 && !row.resumedBytes;
+        if (firstNewByte) row.resumedBytes = previous;
+        report(firstNewByte);
       }
       if (offset !== end) throw new DownloadError(wrongSize);
       report(true);
@@ -135,9 +154,9 @@ export async function readPair(
   try {
     const parallel = lane() === "start";
     row.dual = parallel ? "parallel" : "serial";
-    jobs.push(read(0, middle, first));
+    jobs.push(read(start, middle, first));
     if (!parallel) await jobs[0];
-    jobs.push(read(middle, size));
+    jobs.push(read(middle + tail, size));
     report(true);
     await Promise.all(jobs);
     active(parent);
@@ -151,10 +170,13 @@ export async function readPair(
     if (resumable) settleParts();
     if (resumable && row.bytes > 0 && row.bytes < size) {
       keep(prefix);
-    } else row.bytes = 0;
+    } else {
+      row.bytes = 0;
+      delete row.resumedBytes;
+    }
     delete row.dual;
     active(parent);
-    if (error instanceof AttemptError) throw new AttemptError(error.message, error.interruptedBody && row.bytes > 0, error.timeout);
+    if (error instanceof AttemptError) throw new AttemptError(error.message, error.interruptedBody && row.bytes > previous, error.timeout);
     throw error;
   } finally {
     delete row.buffered;

@@ -6,7 +6,7 @@ import {
   AttemptError, DownloadError, RangeRejected, busySource, checkResponse, extendedSeconds, interruptible, network, requestFile,
   resumableTag, type Throttled, wrongRange, wrongSize,
 } from "./cdn";
-import { MIN_DUAL_BYTES, readPair, validTail, type SecondLane } from "./dual";
+import { canPair, readPair, validTail, type SecondLane } from "./dual";
 import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
@@ -15,7 +15,7 @@ const MAX_LOCAL_ARCHIVES = 8;
 const readLimit = "一次最多核对 256 MiB 本地文件。请分次选择。";
 type ReportArchive = (index: number, total: number) => void;
 export { DownloadError, extendedSeconds } from "./cdn";
-export { MIN_DUAL_BYTES } from "./dual";
+export { canPair, MIN_DUAL_BYTES } from "./dual";
 export type DownloadOptions = {
   connections: 1 | 2 | 4;
   retryInterrupted: boolean;
@@ -30,7 +30,7 @@ export interface DownloadItem {
   bytes: number;
   /** Verified against the manifest from a local selection in this session. */
   local?: boolean;
-  /** Actual delivery of a fresh, optional two-part request (never a resume). */
+  /** Actual delivery of an optional two-part request, including split checkpoints. */
   dual?: "parallel" | "serial" | "single" | "rejected";
   /** This file declined parallel ranges. Limited to this in-memory selection. */
   singleOnly?: boolean;
@@ -192,7 +192,7 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
   try {
     let current: Prefix;
     // One request normally suffices. A saved pair can have exactly one hole.
-    // Fill it first, then fetch only the suffix after the saved second part.
+    // Validate the hole first. A spare connection can fetch the suffix in parallel.
     for (;;) {
       const tail = ranged ? row.prefix?.tailBytes ?? 0 : 0;
       const from = ranged ? row.bytes - tail : 0;
@@ -207,10 +207,24 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
       catch (error) { transient = error instanceof AttemptError; throw error; }
       if (full && response.status !== 200) throw new DownloadError("下载源未返回完整文件，请稍后重试或检查 Modrinth 版本页。");
       if (pair && response.status === 206) {
+        let saved: Prefix | undefined;
+        if (tail) {
+          // Authenticate the gap against the saved tag or its checkpoint
+          // digest before admitting a second request or modifying either run.
+          arm(60);
+          try { saved = await selectBuffer(row, response, signal, from, end); }
+          catch (error) {
+            if (error instanceof DownloadError) throw new RangeRejected(error.message);
+            throw error;
+          }
+          active(signal);
+          delete row.prefix;
+        }
         clearTimeout(timer);
         // The pair owns both streams and both deadlines until it has stopped.
         pairing = true;
-        current = await readPair(row, response, middle, lane, extendedWait, signal, report, throttled, prefix => { row.prefix = prefix; });
+        current = await readPair(row, response, middle, lane, extendedWait, signal, report, throttled,
+          prefix => { row.prefix = prefix; }, saved);
         pairing = false;
         ended = true;
         break;
@@ -779,7 +793,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           // Use only a spare lane after reserving one per waiting file. Both
           // connections count against the live cap. A downshift before the
           // second GET drains the first half before asking for the rest.
-          const pair = config.dual && !row.singleOnly && !retry && !full && !row.bytes && row.mod.size >= MIN_DUAL_BYTES &&
+          const pair = config.dual && !row.singleOnly && !retry && !full && canPair(row.mod.size, row.bytes, row.prefix?.tailBytes) &&
             workers + (queue.length - cursor) + waiting.length < limit;
           if (pair) workers++;
           const lane: SecondLane = () => sourceBusy || batch.signal.aborted ? "closed" : workers > limit ? "serial" : "start";

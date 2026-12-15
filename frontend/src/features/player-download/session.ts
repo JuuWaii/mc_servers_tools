@@ -86,9 +86,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
     extended = options?.extendedWait === true;
     reordered = willReorderDownloads(view.items, options, mode);
     measure = createMeter(view.transferredBytes);
-    // A quiet stream has no callbacks. Let the speed reach zero even then.
+    // The last few reads before a stall may have fallen inside the 100 ms
+    // report interval. Sample the actual byte counts before aging the rate.
     tick = setInterval(() => {
-      if (current === controller && view.phase === "active") update("active", view);
+      if (current === controller && view.phase === "active") update("active");
     }, 1000);
     update("active");
     try {

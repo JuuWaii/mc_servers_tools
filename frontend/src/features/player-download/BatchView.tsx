@@ -4,7 +4,7 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { LocalJars } from "./LocalJars";
-import { extendedSeconds, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
+import { canPair, extendedSeconds, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
@@ -48,12 +48,14 @@ const FileRow = memo(function FileRow({
         {status === "verified" && <IconCheck size={14} />}
         {local ? "本机补齐 · 校验通过" : partial ? "进度已保留" : label[status]} · {inFlight && size(bytes) + " / "}{size(mod.size)}
         {tailBytes !== undefined && !dual && (partial ? " · 已保留后段" : " · 正在补齐前段")}
-        {dual === "parallel" && (status === "verified" ? " · 已用双路下载" : " · 双路分段")}
+        {dual === "parallel" && <> · <span className="pd-mode">
+          {status === "verified" ? "已用双路下载" : resumedBytes ? "双路续传" : "双路分段"}
+        </span></>}
         {dual === "serial" && " · 已调至单路"}
         {dual === "single" && " · 来源返回完整文件，使用单路"}
         {singleOnly && !local && (status === "verified" ? " · 已用单路重试" :
           status === "downloading" || status === "verifying" ? " · 使用单路" : "")}
-        {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
+        {!!resumedBytes && !partial && <> · <span className="pd-mode">续传复用 {size(resumedBytes)}</span></>}
         {autoRetry === "waiting" && " · 等待自动续传"}
         {autoRetry === "attempted" && " · 已尝试自动续传"}
         {fullRestarted && !partial && !resumedBytes && " · 已按选择从头接收"}
@@ -242,7 +244,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving}
         dualEligible={complete ? nextGroup?.some(mod => mod.size >= MIN_DUAL_BYTES)
-          : items.some(item => item.status !== "verified" && !item.singleOnly && !item.bytes && item.mod.size >= MIN_DUAL_BYTES)}
+          : items.some(item => item.status !== "verified" && !item.singleOnly && canPair(item.mod.size, item.bytes, item.tailBytes))}
         batchSize={complete ? nextGroup?.length : missing} />}
       {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR 或模组 ZIP。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">
@@ -293,7 +295,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         已从本机读取 {size(batch.restored)}。{!complete && "请核对本批文件，再点「继续下载」。"}
       </p>}
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
-      {!active && items.some(item => item.tailBytes) && <p className="pd-kept">已保留后段数据。保存后请使用支持双段进度的新版工具打开，继续下载时会先补齐前段。</p>}
+      {!active && items.some(item => item.tailBytes) && <p className="pd-kept">已保留后段数据。继续下载时会跳过已有部分。保存进度后，请用支持双段进度的新版工具打开。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
       {phase === "finished" && !sourceBusy && !complete && rejected !== missing && timedOut === 0 && <p className="pd-warning">还有 {missing} 个模组未通过校验。{verified > 0 && "ZIP 中只包含已验证的文件。"}可以重试，或到对应版本页手动下载。</p>}
       {timedOut > 0 && verified > 0 && <p>当前 ZIP 只包含已验证的 {verified} 个文件。</p>}

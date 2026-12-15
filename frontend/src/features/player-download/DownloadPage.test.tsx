@@ -719,6 +719,55 @@ it("offers dual mode only for selected large files and makes its single connecti
   expect(get).not.toHaveBeenCalled();
 });
 
+it("restores both split runs without auto-enabling dual mode and only requests the two gaps on click", async () => {
+  const data = new Uint8Array(MIN_DUAL_BYTES).fill(5);
+  const mid = data.length / 2;
+  const large = row(1, "required", data.byteLength);
+  large.hashes.sha1 = createHash("sha1").update(data).digest("hex");
+  large.hashes.sha512 = createHash("sha512").update(data).digest("hex");
+  const select = () => screen.getByRole("checkbox", { name: "大文件双路" });
+  const segment = (from: number, to: number, body: BodyInit) => Object.defineProperties(new Response(body, {
+    status: 206, headers: { "content-range": "bytes " + from + "-" + (to - 1) + "/" + data.length,
+      "content-length": String(to - from), etag: '"fixed"' },
+  }), { url: { value: source(1) }, type: { value: "cors" } });
+  const first = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(data.slice(0, 111)); } });
+  const second = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(data.slice(mid, mid + 321)); } });
+  get.mockResolvedValueOnce(segment(0, mid, first)).mockResolvedValueOnce(segment(mid, data.length, second));
+  await load(pack([large]));
+  fireEvent.click(select());
+  press("下载并校验");
+  const bar = await screen.findByRole("progressbar", { name: "本批已读取" });
+  // Both tiny reads can arrive between progress reports, then go quiet.
+  await waitFor(() => expect(bar).toHaveValue(432), { timeout: 3000 });
+  press("暂停下载");
+  await screen.findByRole("button", { name: "保存下载进度" });
+  expect(select()).toBeChecked();
+  press("保存下载进度");
+  await waitFor(() => expect(clicked[0]).toMatch(/\.biresume$/));
+  const progress = save.mock.calls[0]![0];
+  fireEvent(window, new Event("pagehide"));
+  input("选择方屿清单", pack([large]));
+  await screen.findByText("选择模组");
+  input("选择下载进度文件", new File([progress], "saved.biresume"));
+  await screen.findByRole("button", { name: "继续下载" });
+  expect(select()).not.toBeChecked();
+  fireEvent.click(select());
+  expect(select()).toHaveAccessibleDescription(/双路补齐/);
+  expect(get).toHaveBeenCalledTimes(2);
+  let head!: ReadableStreamDefaultController<Uint8Array>;
+  const gap = new ReadableStream<Uint8Array>({ start(c) { head = c; } });
+  get.mockResolvedValueOnce(segment(111, mid, gap)).mockResolvedValueOnce(segment(mid + 321, data.length, data.slice(mid + 321)));
+  press("继续下载");
+  expect(await screen.findByText(/双路续传/)).toBeVisible();
+  expect(get.mock.calls.slice(2).map(([, init]) => new Headers(init.headers).get("Range"))).toEqual([
+    "bytes=111-" + (mid - 1), "bytes=" + (mid + 321) + "-",
+  ]);
+  head.enqueue(data.slice(111, mid));
+  head.close();
+  await screen.findByRole("button", { name: "保存 1 个模组 ZIP" });
+  expect(get).toHaveBeenCalledTimes(4);
+});
+
 it("offers a single-stream retry only for rejected pairs and keeps verified siblings", async () => {
   const data = new Uint8Array(MIN_DUAL_BYTES).fill(7);
   const large = row(1, "required", data.byteLength);
