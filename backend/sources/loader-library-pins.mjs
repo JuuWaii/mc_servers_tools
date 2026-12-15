@@ -1,10 +1,13 @@
-// Audited server libraries of the two exact installers. No runtime repository,
+import { modLauncherReleases } from './loader-modlauncher-pins.mjs';
+
+// Audited server libraries of the exact installers. No runtime repository,
 // URL, path or checksum is accepted from a request, pack or installer output.
 // [repository, Maven coordinate, bytes, installer SHA-1, SHA-256]
 // SHA-256 from Forge bootstrap-shim.list, Maven .sha256 or a measured
 // SHA-1-verified official object (see docs/MANAGED_LOADERS.md).
 const releases = {
-  forge: {
+  ...modLauncherReleases,
+  'forge@26.3': {
     build: '66.1.8', installerSha256: 'a3b613a0e1ed8eb5e3df405affd2cc09a578e899beb7db932703f1175bf163e2',
     rows: [
       ['bundled', 'com.google.guava:guava:33.6.0-jre', 3064793, 'c376b13067cc99a5774403530953f7b05a91e218', 'dc573e1fca4fd5454f4a5fd3d7da2df03002876a4175bafc14a95980dd7713b3'],
@@ -58,7 +61,7 @@ const releases = {
       ['maven', 'net.minecraftforge:bootstrap-api:2.1.8', 2059, 'f77d6527282dfc12e2460a3155467f40f9a2673b', 'b9b5b5b3b441a42920eeaf181395e858642874f09f64cd7f9e4a0cd7a34b8938'],
     ],
   },
-  neoforge: {
+  'neoforge@26.3': {
     build: '26.3.0.109', installerSha256: '9bb6677b68ee500f48a636dc4b354bb672eec87446f26ef68814ad39df0a45bb',
     rows: [
       ['maven', 'net.neoforged:neoforge:26.3.0.109:universal', 7181613, 'aa48a2a5215dac3bf26b2f7808d0f301ebc1323a', 'f686cc384737aa29df9441fe79d18eb2df31ac2381f022221ee2d7b4f8aab7e3'],
@@ -99,23 +102,45 @@ function check(valid) {
   if (!valid) throw Object.assign(new Error('依赖清单与已核验的官方构建不一致'), { code: 'HASH_MISMATCH' });
 }
 
+function releaseFor(spec) {
+  check((spec?.source === 'forge' || spec?.source === 'neoforge') &&
+    typeof spec.gameVersion === 'string' && /^\d+\.\d+(?:\.\d+)?$/.test(spec.gameVersion));
+  const key = spec.source + '@' + spec.gameVersion;
+  const release = Object.hasOwn(releases, key) && releases[key];
+  check(release && spec.build === release.build && spec.installerSha256 === release.installerSha256);
+  return release;
+}
+
+export function serverMappings(spec) {
+  const mappings = releaseFor(spec).mappings;
+  return mappings ? { ...mappings } : null;
+}
+
 export function loaderLibraries(spec, rows) {
-  const release = Object.hasOwn(releases, spec.source) && releases[spec.source];
-  check(release && spec.gameVersion === '26.3' && spec.build === release.build &&
-    spec.installerSha256 === release.installerSha256);
+  const release = releaseFor(spec);
   const maven = spec.source === 'forge' ? 'https://maven.minecraftforge.net/' : 'https://maven.neoforged.net/releases/';
   const paths = new Set();
   return (rows ?? release.rows).map(([repo, name, size, sha1, sha256]) => {
-    const [group, artifact, version, ...classifier] = name.split(':');
+    check(typeof name === 'string');
+    const zip = name.endsWith('@zip');
+    const [group, artifact, version, ...classifier] = (zip ? name.slice(0, -4) : name).split(':');
+    check(group && artifact && version && (!zip || (release.mappings && repo === 'maven' && !classifier.length)));
+    if (zip) {
+      const config = spec.source === 'forge' ? 'de.oceanlabs.mcp:mcp_config' : 'net.neoforged:neoform';
+      check(group + ':' + artifact === config && version.startsWith(spec.gameVersion + '-'));
+    }
     const parts = [...group.split('.'), artifact, version, ...classifier];
     check(classifier.length <= 1 && parts.every(part => part && /^[a-z0-9_][a-z0-9_.+-]*$/i.test(part)));
-    check(['bundled', 'minecraft', 'maven'].includes(repo) && Number.isSafeInteger(size) && size > 0 &&
+    const embedded = repo === 'installer';
+    check(!embedded || (release.mappings && spec.source === 'forge' && group === 'net.minecraftforge'));
+    check(['bundled', 'installer', 'minecraft', 'maven'].includes(repo) && Number.isSafeInteger(size) && size > 0 &&
       /^[a-f0-9]{40}$/.test(sha1) && /^[a-f0-9]{64}$/.test(sha256));
-    const file = [artifact, version, ...classifier].join('-') + '.jar';
+    const file = [artifact, version, ...classifier].join('-') + (zip ? '.zip' : '.jar');
     const path = [group.replaceAll('.', '/'), artifact, version, file].join('/');
     check(!paths.has(path.toLowerCase()));
     paths.add(path.toLowerCase());
-    const url = repo === 'bundled' ? null : (repo === 'minecraft' ? 'https://libraries.minecraft.net/' : maven) + path;
-    return { path: 'libraries/' + path, url, bundled: repo === 'bundled', size, sha1, sha256 };
+    const bundled = repo === 'bundled' || embedded;
+    const url = bundled ? null : (repo === 'minecraft' ? 'https://libraries.minecraft.net/' : maven) + path;
+    return { path: 'libraries/' + path, url, bundled, ...(embedded && { fromInstaller: true }), size, sha1, sha256 };
   });
 }

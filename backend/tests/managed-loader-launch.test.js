@@ -169,7 +169,8 @@ for (const [core, mcVersion, build, major, mapping] of profiles) {
     const proof = await verifyManagedLoaderLaunch(instance, receipt);
     assert.equal(proof.javaMajor, major);
     assert.equal(proof.shim, null);
-    assert.equal(saveFormatFor(instance, { loader: proof, receipt }), null);
+    assert.equal(saveFormatFor(instance, { loader: proof, receipt }), 'classic-loader');
+    assert.equal(saveFormatFor(instance, { loader: proof, receipt: { ...receipt, instanceId: 'other' } }), null);
     const { argv } = proof;
     const mapped = paths => paths.map(p => path.join(payload, p)).join(':');
     assert.equal(argv[argv.indexOf('-p') + 1], mapped(modules));

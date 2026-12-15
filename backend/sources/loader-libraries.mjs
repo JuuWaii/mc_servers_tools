@@ -130,11 +130,13 @@ async function stageLibraries(options, entries) {
     const label = '[' + (index + 1) + ' of ' + entries.length + '] ' + basename(entry.path);
     let source, reused = false;
     if (entry.bundled) {
-      // Two exact Forge inputs already exist inside the verified Mojang JAR.
-      const server = join(work, spec.serverJarPath);
-      check(await realpath(server) === server);
+      // Both archives have already been verified. Pick the exact member from
+      // the static release table, then independently verify the extracted bytes.
+      const archive = entry.fromInstaller ? options.installer : join(work, spec.serverJarPath);
+      const member = entry.fromInstaller ? 'maven/' + entry.path.slice('libraries/'.length) : 'META-INF/' + entry.path;
+      check(archive && await realpath(archive) === archive);
       const temp = await mkdtemp(join(options.job, 'bundled-'));
-      const extracted = await extractEntryToFile(server, 'META-INF/' + entry.path, temp, 'blob', {
+      const extracted = await extractEntryToFile(archive, member, temp, 'blob', {
         limits: { maxFileUncompressed: entry.size }, signal, mode: 0o400,
       });
       check(extracted.size === entry.size && extracted.sha1 === entry.sha1 && extracted.sha256 === entry.sha256);
@@ -154,7 +156,7 @@ async function stageLibraries(options, entries) {
     }
     // A temporary pause can drain a verified copy. Keep the operation signal
     // for this O_EXCL write so resuming never replays it in the same job.
-    // Forge BUNDLER_EXTRACT may refresh the two private Mojang copies.
+    // The installer may refresh private copies extracted from its archives.
     const copied = await copyFileDurable(source, join(work, entry.path), {
       signal, mode: entry.bundled ? 0o600 : 0o400,
     });

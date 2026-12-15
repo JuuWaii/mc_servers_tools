@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { managedLoaderSpec } from './managed-loader-spec.js';
+import { installedLoaderSpec, managedLoaderSpec } from './managed-loader-spec.js';
 
 // Folia 1.21.4 build 6 has no save-all command. Never infer this
 // restriction or its shutdown protocol from a family or version alone.
@@ -18,7 +18,16 @@ export function saveFormatFor(instance, verified) {
   if (hasFoliaShutdownReceipt(instance, verified.receipt) && verified.jarSha256 === 'sha256:' + FOLIA_SHA256) {
     return FOLIA_SHUTDOWN;
   }
-  if (instance.mcVersion !== '26.3' || verified.receipt.gameVersion !== instance.mcVersion) return null;
+  if (verified.receipt.gameVersion !== instance.mcVersion) return null;
+  if (instance.mcVersion !== '26.3') {
+    const spec = verified.loader && installedLoaderSpec(instance, verified.receipt);
+    // These two MinecraftServer versions omit the "System chat: " prefix.
+    // Do not infer a log dialect from an installer family or an arbitrary mod.
+    if (spec?.bootstrap === 'modlauncher' && spec.javaMajor === verified.loader.javaMajor &&
+        ((spec.source === 'forge' && spec.gameVersion === '1.20.1' && spec.build === '47.4.28') ||
+         (spec.source === 'neoforge' && spec.gameVersion === '1.21.1' && spec.build === '21.1.268'))) return 'classic-loader';
+    return null;
+  }
   const source = verified.receipt.provider;
   if (source === 'mojang' && instance.core === 'vanilla' && !verified.loader && !instance.loader) return 'vanilla';
   const supported = (source === 'forge' && instance.loaderVersion === '66.1.8')
@@ -33,18 +42,18 @@ const VANILLA = /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\]: (.+)$/;
 const LOADER = /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\] \[minecraft\/MinecraftServer\]: (.+)$/;
 const DEDICATED = /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\] \[minecraft\/DedicatedServer\]: (.+)$/;
 const READY = /^Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/;
-const BEGIN = 'System chat: Saving the game (this may take a moment!)';
-const SAVED = 'System chat: Saved the game';
+const BEGIN = 'Saving the game (this may take a moment!)';
+const SAVED = 'Saved the game';
 const FAILED = /\b(?:(?:failed to|could not|couldn't) (?:save|flush|write)|sav(?:ing|e)(?: the game)? failed|(?:error|exception) (?:while )?(?:saving|flushing))\b/i;
 const WARNING = /^\[\d{2}:\d{2}:\d{2}\] \[[^\]]+\/(?:WARN|ERROR|FATAL)\]/;
 
 function serverMessage(format, text) {
   if (format === 'vanilla') return VANILLA.exec(text)?.[1];
-  if (format === 'loader') return LOADER.exec(text)?.[1];
+  if (format === 'loader' || format === 'classic-loader') return LOADER.exec(text)?.[1];
 }
 
 export function isSaveReady(format, text) {
-  const message = serverMessage(format, text) ?? (format === 'loader' ? DEDICATED.exec(text)?.[1] : null);
+  const message = serverMessage(format, text) ?? (format === 'loader' || format === 'classic-loader' ? DEDICATED.exec(text)?.[1] : null);
   return Boolean(message && READY.test(message));
 }
 
@@ -71,8 +80,10 @@ export class SaveConfirmation {
     if (this.#discard) { this.#discard = false; return; }
     if (this.failed) return;
     const message = serverMessage(this.format, text);
+    const classic = this.format === 'classic-loader';
+    const prefix = classic ? '' : 'System chat: ';
     if (this.#stage === 'barrier') {
-      if (!truncated && message === 'System chat: Unknown function ' + this.#marker) this.#stage = 'begin';
+      if (!truncated && message === prefix + 'Unknown function ' + this.#marker) this.#stage = 'begin';
       return;
     }
     const diagnostic = (message && !message.startsWith('<')) || WARNING.test(text);
@@ -80,9 +91,12 @@ export class SaveConfirmation {
       this.#stage = 'failed';
       return;
     }
-    if (!message?.startsWith('System chat: ') || this.confirmed) return;
-    if (this.#stage === 'begin' && message === BEGIN) this.#stage = 'saving';
-    else if (this.#stage === 'saving' && message === SAVED) {
+    if (!message?.startsWith(prefix) || this.confirmed) return;
+    // Only the chunk progress reports can intervene in the old protocol.
+    if (classic && this.#stage === 'saving' &&
+        /^ThreadedAnvilChunkStorage(?: \(.+\): All chunks|: All dimensions) are saved$/.test(message)) return;
+    if (this.#stage === 'begin' && message === prefix + BEGIN) this.#stage = 'saving';
+    else if (this.#stage === 'saving' && message === prefix + SAVED) {
       this.#receipt = text;
       this.#stage = 'confirmed';
     } else this.#stage = 'failed';

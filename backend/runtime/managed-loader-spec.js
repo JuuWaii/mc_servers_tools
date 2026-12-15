@@ -86,6 +86,12 @@ export function installedLoaderSpec(instance, receipt) {
     typeof instance.id === 'string' && instance.id.length > 0 && receipt.instanceId === instance.id ? spec : null;
 }
 
+// Public UI hints expose the supported pairings only. Neither local file
+// paths nor the pinned installer inventory are needed to choose a version.
+export function managedLoaderChoices() {
+  return SPECS.map(({ source, gameVersion, build, javaMajor }) => ({ source, gameVersion, build, javaMajor }));
+}
+
 export function validCoreReceiptPath(provider, relativePath) {
   if (SPECS.some(spec => spec.source === provider)) return relativePath === MANAGED_LOADER_MANIFEST;
   return relativePath === 'server/server.jar';

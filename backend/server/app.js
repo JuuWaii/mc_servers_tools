@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERRORS, ApiError, errorBody } from '../core/errors.js';
+import { managedLoaderChoices } from '../runtime/managed-loader-spec.js';
 import { startClone, lookupClone } from '../runtime/instance-clone.js';
 import { isUuid, uuidv4 } from '../core/ids.js';
 import { DEFAULT_HTTP_TIMEOUTS } from '../core/config.js';
@@ -1740,6 +1741,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
         plan: true,
         install: true,
         installerDownloadOnly: true,
+        managedLoaders: process.platform === 'darwin' ? managedLoaderChoices() : [],
         foliaInstall: true,
         replaceExisting: false,
         eulaStartGate: true,

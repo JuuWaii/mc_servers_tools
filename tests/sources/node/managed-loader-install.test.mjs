@@ -8,7 +8,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
-import { loaderLibraries } from '../../../backend/sources/loader-library-pins.mjs';
+import { zip } from '../../../backend/tests/fixtures/component-audit.js';
+import { loaderLibraries, serverMappings } from '../../../backend/sources/loader-library-pins.mjs';
 import { prepareLoaderLibraries } from '../../../backend/sources/loader-libraries.mjs';
 import { InstallerDiagnostics } from '../../../backend/sources/installer-diagnostics.mjs';
 import { executeManagedInstaller, installManagedLoader, publicInstallerError, preferredLoaderBuild, registeredLoaderJava } from '../../../backend/sources/managed-loader.mjs';
@@ -562,6 +563,99 @@ test('reviewed installer plans pin only unique server inputs and prioritize the 
     ...['g:../other:1', 'g:leaf:1?token', 'g:leaf:ver%2f', 'g:leaf:1:client:more'].map(name =>
       [['minecraft', name, ...valid.slice(2)]]),
   ]) assert.throws(() => planFor('forge', invalid), { code: 'HASH_MISMATCH' });
+});
+
+test('pinned ModLauncher profiles select the right Java, archives, mappings and Maven servers', () => {
+  for (const [source, game, build, java, count, embedded, vanilla, downloadBytes, mapBytes, archive] of [
+    ['forge', '1.20.1', '47.4.28', 17, 63, 7, 1, 12427057, 6154195, 'mcp_config-1.20.1-20230612.114412.zip'],
+    ['neoforge', '1.21.1', '21.1.268', 21, 70, 0, 11, 19734809, 7456063, 'neoform-1.21.1-20240808.144430.zip'],
+  ]) {
+    const spec = managedLoaderSpec(source, game);
+    assert.equal(preferredLoaderBuild(source, game), build);
+    assert.equal(preferredLoaderBuild(source, game, 'older'), 'older');
+    assert.equal(spec.javaMajor, java);
+    assert.equal(spec.bootstrap, 'modlauncher');
+    assert.equal(spec.shim, null);
+    assert.equal(managedLoaderSpec(source, game, 'older'), null);
+    const libs = loaderLibraries(spec);
+    assert.equal(libs.length, count);
+    assert.equal(libs.filter(l => l.fromInstaller).length, embedded);
+    assert.equal(libs.filter(l => l.bundled && !l.fromInstaller).length, vanilla);
+    assert.equal(new Set(libs.map(l => l.path.toLowerCase())).size, count);
+    assert.ok(libs.filter(l => l.bundled).every(l => l.url === null));
+    const external = libs.filter(l => !l.bundled);
+    assert.equal(external.reduce((sum, l) => sum + l.size, 0), downloadBytes);
+    assert.deepEqual(external.filter(l => l.path.endsWith('.zip')).map(l => l.path.split('/').at(-1)), [archive]);
+    const origin = new URL(spec.installerUrl).origin;
+    for (const row of external) {
+      assert.ok(['https://libraries.minecraft.net', origin].includes(new URL(row.url).origin));
+      assert.ok(row.url.endsWith('/' + row.path.slice('libraries/'.length)));
+    }
+    const mapping = serverMappings(spec);
+    assert.equal(mapping.size, mapBytes);
+    assert.ok(mapping.path.includes('/server-' + game + '-') && mapping.path.endsWith('-mappings.txt'));
+    assert.match(mapping.sha256, /^[0-9a-f]{64}$/);
+    mapping.size = 0;
+    assert.equal(serverMappings(spec).size, mapBytes);
+    assert.equal(serverMappings(managedLoaderSpec(source, '26.3')), null);
+    for (const changes of [{ source: 'minecraft' }, { gameVersion: [game] }, { gameVersion: '26.3' },
+      { build: 'latest' }, { installerSha256: '0'.repeat(64) }]) {
+      for (const lookup of [loaderLibraries, serverMappings]) {
+        assert.throws(() => lookup({ ...spec, ...changes }), { code: 'HASH_MISMATCH' });
+      }
+    }
+  }
+});
+
+test('embedded libraries and zipped profiles are limited to the reviewed packaging', () => {
+  const forge = managedLoaderSpec('forge', '1.20.1');
+  const neo = managedLoaderSpec('neoforge', '1.21.1');
+  const hash = [1, sha1('x'), sha('x')];
+  for (const [spec, repo, name] of [
+    [neo, 'installer', 'net.minecraftforge:test:1'],
+    [forge, 'installer', 'foreign:test:1'],
+    [forge, 'installer', 'net.minecraftforge:test:1@zip'],
+    [forge, 'maven', 'de.oceanlabs.mcp:mcp_config:1.21.1-1@zip'],
+    [forge, 'maven', 'de.oceanlabs.mcp:mcp_config:1.20.1-123:client@zip'],
+    [forge, 'maven', 'de.oceanlabs.mcp:mcp_config:1.20.1-../config@zip'],
+    [neo, 'minecraft', 'net.neoforged:neoform:1.21.1-123@zip'],
+    [neo, 'maven', 'net.neoforged:neoform:1.21.1-123@tar'],
+    [neo, 'maven', 'net.neoforged:neoform:1.21.1-123@zip@zip'],
+    [neo, 'maven', 'foreign:other:1.21.1-123@zip'],
+    [neo, 'maven', null],
+  ]) assert.throws(() => loaderLibraries(spec, [[repo, name, ...hash]]), { code: 'HASH_MISMATCH' });
+});
+
+test('Forge extracts only the expected Maven member from the installer and rechecks both digests', async t => {
+  const job = await mkdtemp(join(await realpath(tmpdir()), 'mc001-maven-fixture-'));
+  t.after(() => rm(job, { recursive: true, force: true }));
+  const spec = managedLoaderSpec('forge', '1.20.1');
+  const installer = join(job, 'installer.jar');
+  const content = 'official fixture content';
+  const fake = 'x'.repeat(content.length);
+  const rows = [['installer', 'net.minecraftforge:sample:1', content.length, sha1(content), sha(content)]];
+  const [entry] = loaderLibraries(spec, rows);
+  const member = 'maven/net/minecraftforge/sample/1/sample-1.jar';
+  for (const [index, [bytes, altered]] of [[fake, null], [content, 3], [content, 4], [content, null]].entries()) {
+    const work = join(job, 'work' + index);
+    await mkdir(work);
+    await mkdir(dirname(join(work, spec.serverJarPath)), { recursive: true });
+    await writeFile(join(work, spec.serverJarPath), zip([['META-INF/' + entry.path, content]]));
+    await writeFile(installer, zip([[member, bytes], ['META-INF/' + entry.path, content]]));
+    const pins = rows.map(row => [...row]);
+    if (altered !== null) pins[0][altered] = '0'.repeat(pins[0][altered].length);
+    const prepared = prepareLoaderLibraries({ managerRoot: job, work, job, installer, spec,
+      requestImpl: () => assert.fail('archive members must not be downloaded') }, pins);
+    const dest = join(work, entry.path);
+    if (bytes === fake || altered !== null) {
+      await assert.rejects(prepared, { code: 'HASH_MISMATCH' });
+      await assert.rejects(lstat(dest), { code: 'ENOENT' });
+    } else {
+      await prepared;
+      assert.equal(await readFile(dest, 'utf8'), content);
+      assert.ok((await lstat(dest)).isFile());
+    }
+  }
 });
 
 test('wrong length for the actual universal pin rejects the response and a truncated cache before Java', async t => {

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
 import { LogLineFramer } from '../runtime/log-buffer.js';
 import { SaveConfirmation, isSaveReady, saveFormatFor } from '../runtime/save-confirmation.js';
 
@@ -27,6 +28,61 @@ test('26.3 protocol requires a matching verified vanilla or managed loader relea
     for (const changes of [{ core: 'paper' }, { loaderVersion: 'next' }, { loader: 'fabric' }]) {
       assert.equal(saveFormatFor({ ...game, ...changes }, { receipt, loader: {} }), null);
     }
+  }
+});
+
+test('classic receipt format requires the sealed loader build, Java and instance identity', () => {
+  for (const [provider, gameVersion, build, javaMajor] of [['forge', '1.20.1', '47.4.28', 17], ['neoforge', '1.21.1', '21.1.268', 21]]) {
+    const game = { id: 'mine', mcVersion: gameVersion, core: provider, loader: provider, loaderVersion: build };
+    const spec = managedLoaderSpec(provider, gameVersion, build);
+    const receipt = { provider, gameVersion, instanceId: game.id,
+      artifactPathRelative: MANAGED_LOADER_MANIFEST, artifactSourceUrl: spec.installerUrl };
+    const proof = { receipt, loader: { javaMajor } };
+    assert.equal(saveFormatFor(game, proof), 'classic-loader');
+    for (const changes of [{loaderVersion: 'latest'}, {loaderVersion: undefined}, {loader: 'fabric'}, {id: 'other'}]) {
+      assert.equal(saveFormatFor({ ...game, ...changes }, proof), null);
+    }
+    for (const changes of [{ provider: 'mojang' }, { gameVersion: '26.3' }, { artifactSourceUrl: '' }, { artifactPathRelative: 'unknown' }]) {
+      assert.equal(saveFormatFor(game, { ...proof, receipt: { ...receipt, ...changes } }), null);
+    }
+    assert.equal(saveFormatFor(game, { receipt }), null);
+    assert.equal(saveFormatFor(game, { receipt, loader: { javaMajor: 25 } }), null);
+  }
+});
+
+test('1.20.1 and 1.21.1 saves accept only live unprefixed MinecraftServer confirmations after a fresh marker', () => {
+  const format = 'classic-loader';
+  const intro = begin.slice('System chat: '.length);
+  const end = saved.slice('System chat: '.length);
+  const classicMarker = proof => barrier(proof).slice('System chat: '.length);
+  const dedicated = loader.replace('MinecraftServer', 'DedicatedServer');
+  assert.ok(isSaveReady(format, dedicated + done));
+  assert.ok(!isSaveReady(format, dedicated + '<Alex> ' + done));
+  const progress = ['ThreadedAnvilChunkStorage (world): All chunks are saved',
+    'ThreadedAnvilChunkStorage (DIM-1): All chunks are saved', 'ThreadedAnvilChunkStorage: All dimensions are saved'];
+  for (const [success, messages] of [
+    [true, [null, intro, ...progress, end]], [true, [null, intro, end]],
+    [false, [classicMarker(new SaveConfirmation(format)), intro, end]],
+    [false, [null, intro, '<Alex> ' + end]], [false, [null, begin, saved]],
+    [false, [null, end, intro, end]], [false, [null, intro, 'Failed to save level', end]],
+    [false, [null, intro, end + ' ']], [false, [null, intro, 'Unknown function mc001:other', end]],
+    [false, [null, intro, 'ThreadedAnvilChunkStorage: All dimensions are saved']],
+  ]) {
+    const proof = new SaveConfirmation(format);
+    const framer = new LogLineFramer();
+    for (const byte of Buffer.from(messages.map(msg => loader + (msg ?? classicMarker(proof))).join('\r\n') + '\r\n')) {
+      for (const line of framer.read(Buffer.from([byte]))) proof.observe(line);
+    }
+    assert.equal(proof.confirmed, success);
+    if (success) assert.equal(proof.receipt, loader + end);
+  }
+  for (const [formatName, prefix, discard, truncated] of [
+    ['loader', loader, false, false], [format, dedicated, false, false],
+    [format, loader, true, false], [format, loader, false, true],
+  ]) {
+    const proof = new SaveConfirmation(formatName, discard);
+    for (const msg of [classicMarker(proof), intro, end]) proof.observe({ text: prefix + msg, truncated: msg === end && truncated });
+    assert.equal(proof.confirmed, false);
   }
 });
 

@@ -86,6 +86,12 @@ test('meta exposes real capabilities, remote=false in M1', async () => {
   assert.equal(r.body.capabilities.remote, false);
   assert.equal(r.body.capabilities.instances.create, true);
   assert.equal(Boolean(r.body.capabilities.backups), false);
+  const builds = r.body.capabilities.core.managedLoaders;
+  assert.deepEqual(builds.map(b => [b.source, b.gameVersion, b.build, b.javaMajor]).sort(), process.platform === 'darwin' ? [
+    ['forge', '1.20.1', '47.4.28', 17], ['forge', '26.3', '66.1.8', 25],
+    ['neoforge', '1.21.1', '21.1.268', 21], ['neoforge', '26.3', '26.3.0.109', 25],
+  ] : []);
+  for (const row of builds) assert.deepEqual(Object.keys(row).sort(), ['build', 'gameVersion', 'javaMajor', 'source']);
 });
 
 test('create instance writes isolated skeleton and is retrievable', async () => {

@@ -11,6 +11,7 @@ import { assertNativeJava, buildJavaEnv, probeJava, resolveJavaExecutable } from
 import { MANAGED_LOADER_MANIFEST, managedLoaderSpec } from '../runtime/managed-loader-spec.js';
 import { downloadCoreArtifact } from './core-library.mjs';
 import { isTransientDownload } from './verified-transfer.mjs';
+import { serverMappings } from './loader-library-pins.mjs';
 import { prepareLoaderLibraries } from './loader-libraries.mjs';
 import { fetchLoaderServer } from './loader-server.mjs';
 import { InstallerDiagnostics, INSTALLER_GUIDANCE } from './installer-diagnostics.mjs';
@@ -147,8 +148,8 @@ async function prepareServerInput({ managerRoot, spec, work, signal, downloadImp
   // install_profile.json selects this path. Only the two fixed release
   // layouts are accepted. Refuse any pre-existing directory or leaf.
   const directory = 'libraries/net/minecraft/server/' + spec.gameVersion;
-  const leaf = 'server-' + spec.gameVersion + (spec.source === 'forge' ? '-bundled.jar' : '.jar');
-  if (spec.serverJarPath !== directory + '/' + leaf || !/^\d+\.\d+$/.test(spec.gameVersion)) {
+  const leaf = 'server-' + spec.gameVersion + (spec.shim ? '-bundled.jar' : '.jar');
+  if (spec.serverJarPath !== directory + '/' + leaf || !/^\d+\.\d+(?:\.\d+)?$/.test(spec.gameVersion)) {
     throw diagnostic('INSTALLER_INTEGRITY_FAILED');
   }
   let parent = work;
@@ -407,7 +408,7 @@ export async function installManagedLoader({
     const serverIdentity = await lstat(serverPath);
     let libraries;
     try {
-      libraries = await prepareLibraries({ managerRoot, job, work, spec, signal, progress });
+      libraries = await prepareLibraries({ managerRoot, job, work, installer, spec, signal, progress });
     } catch (error) {
       signal?.throwIfAborted();
       if (['SIZE_MISMATCH', 'RESPONSE_TOO_LARGE'].includes(error.code)) {
@@ -453,7 +454,10 @@ export async function installManagedLoader({
 
     const files = await publishableFiles(payload, spec, signal);
     const sealed = new Map(files.map(file => [file.path, file]));
-    for (const input of [{ path: spec.serverJarPath, ...vanilla }, ...libraries]) {
+    // ModLauncher processors fetch their own Mojang mappings. Verify the
+    // exact resulting file as well as every staged input before publishing.
+    const mappings = spec.bootstrap === 'modlauncher' ? serverMappings(spec) : null;
+    for (const input of [{ path: spec.serverJarPath, ...vanilla }, ...libraries, ...(mappings ? [mappings] : [])]) {
       const output = sealed.get(input.path);
       if (output?.sha256 !== input.sha256 || output.size !== input.size) throw diagnostic('INSTALLER_INTEGRITY_FAILED');
     }

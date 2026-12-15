@@ -1,4 +1,4 @@
-// Run both supported loader builds through the actual product API with
+// Run exact supported loader builds through the actual product API with
 // an isolated profile, official source network access and explicit test EULA.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const [authorization, launcher, legacyLauncher] = process.argv.slice(2);
 assert.equal(authorization, '--authorized-loader-test-eula');
 const java = fs.realpathSync(launcher);
-const java17 = legacyLauncher ? fs.realpathSync(legacyLauncher) : null;
+const incompatibleJava = legacyLauncher ? fs.realpathSync(legacyLauncher) : null;
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const app = process.env.MC001_LOADER_TEST_APP ? fs.realpathSync(process.env.MC001_LOADER_TEST_APP) : null;
 const backend = app ? path.join(app, 'Contents/Resources/backend') : path.join(repo, 'backend');
@@ -23,14 +23,34 @@ const dirty = Boolean(git('status', '--porcelain'));
 let treeHash = null;
 if (app) {
   assert.equal(fs.realpathSync(process.execPath), path.join(app, 'Contents/Resources/runtime/node'));
-  const released = JSON.parse(fs.readFileSync(app + '.manifest.release.json'));
-  assert.equal(released.sourceIdentity.commit, revision);
-  assert.equal(released.sourceIdentity.dirty, false);
   assert.equal(dirty, false);
-  treeHash = released.artifact.treeHash;
+  const proofPath = process.env.MC001_LOADER_INSTALLER_PROOF;
+  const manifest = fs.readFileSync(path.join(app, 'Contents/Resources/BUILD_MANIFEST.json'));
+  const identity = JSON.parse(manifest);
+  assert.equal(identity.sourceIdentity.commit, revision);
+  assert.equal(identity.sourceIdentity.dirty, false);
+  const manifestHash = createHash('sha256').update(manifest).digest('hex');
+  if (proofPath) {
+    // A mounted release DMG has no build-directory sidecar. Its independently
+    // verified installer record must bind to this app and this exact revision.
+    const proof = JSON.parse(fs.readFileSync(proofPath));
+    assert.equal(proof.nativeNodeTest, true);
+    assert.equal(proof.manifest, manifestHash);
+    assert.equal(proof.arch, process.arch);
+    assert.equal(proof.commit, revision);
+    assert.equal(proof.version, identity.appVersion);
+    treeHash = proof.tree;
+  } else {
+    const released = JSON.parse(fs.readFileSync(app + '.manifest.release.json'));
+    assert.equal(released.sourceIdentity.commit, revision);
+    assert.equal(released.sourceIdentity.dirty, false);
+    assert.equal(released.artifact.manifestSha256, manifestHash);
+    treeHash = released.artifact.treeHash;
+  }
+  assert.match(treeHash, /^[0-9a-f]{64}$/);
 }
 const { MANAGED_LOADER_MANIFEST, managedLoaderSpec } = await import(pathToFileURL(path.join(backend, 'runtime/managed-loader-spec.js')));
-const { loaderLibraries } = await import(pathToFileURL(path.join(backend, 'sources/loader-library-pins.mjs')));
+const { loaderLibraries, serverMappings } = await import(pathToFileURL(path.join(backend, 'sources/loader-library-pins.mjs')));
 const RIPE = /Done \([^)]+\)! For help/;
 const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
@@ -63,7 +83,10 @@ function portHasNoListener(port) {
 }
 
 async function acceptance(source) {
-  const spec = managedLoaderSpec(source, '26.3');
+  const gameVersion = process.env.MC001_LOADER_GAME_VERSION ?? '26.3';
+  const spec = managedLoaderSpec(source, gameVersion);
+  assert.ok(spec, 'Unsupported managed release');
+  const mapping = serverMappings(spec);
   const fixture = isolatedEulaFixture(authorization);
   const { data } = fixture;
   const token = randomBytes(32).toString('hex');
@@ -71,7 +94,7 @@ async function acceptance(source) {
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8',
     HOME: path.join(data, 'home'), TMPDIR: path.join(data, 'tmp'),
     MC001_DATA_DIR: data, MC001_SHELL_NONCE: fixture.nonce, MC001_PORT: '0', MC001_TOKEN: token,
-    MC001_JAVA_ROOTS: [java, java17].filter(Boolean).map(bin => path.dirname(path.dirname(bin))).join(':'),
+    MC001_JAVA_ROOTS: [java, incompatibleJava].filter(Boolean).map(bin => path.dirname(path.dirname(bin))).join(':'),
   };
   const info = { revision, dirty, treeHash, source, gameVersion: spec.gameVersion, build: spec.build, phase: 'preparation' };
   let daemon;
@@ -110,8 +133,8 @@ async function acceptance(source) {
     const peerHash = sha256(peerMarker);
     const { root } = fixture.inspect(game.id);
     prefix = '/instances/' + game.id;
-    if (java17) {
-      const incompatible = (await request('/runtimes/import', 'POST', { absPath: java17, consentToProbeJava: true }, 201)).runtime;
+    if (incompatibleJava) {
+      const incompatible = (await request('/runtimes/import', 'POST', { absPath: incompatibleJava, consentToProbeJava: true }, 201)).runtime;
       const refused = await request(prefix + '/java-binding', 'PUT', { runtimeId: incompatible.id, confirm: true }, 409);
       assert.equal(refused.error.code, 'JAVA_VERSION_MAJOR_MISMATCH');
       info.wrongJavaRejected = true;
@@ -163,7 +186,8 @@ async function acceptance(source) {
     }
     const libraries = loaderLibraries(spec);
     const external = libraries.filter(entry => !entry.bundled);
-    assert.equal(libraries.length, source === 'forge' ? 49 : 30);
+    const expectedInputs = { 'forge@26.3': 49, 'neoforge@26.3': 30, 'forge@1.20.1': 63, 'neoforge@1.21.1': 70 };
+    assert.equal(libraries.length, expectedInputs[source + '@' + gameVersion]);
     const cacheFile = entry => path.join(data, 'cache', 'loader-libraries', entry.sha256, 'blob');
     const stats = file => fs.lstatSync(file, { bigint: true });
     const sameFile = (a, b) => b.ino === a.ino && b.dev === a.dev && b.mtimeNs === a.mtimeNs;
@@ -241,6 +265,14 @@ async function acceptance(source) {
     assert.equal(manifest.files.find(file => file.path === spec.argsFile)?.sha256, spec.argsSha256);
     assert.equal(manifest.files.find(file => file.path === spec.serverJarPath)?.sha256, spec.vanilla.sha256);
     const serverFile = path.join(spec.shim ? root : path.dirname(manifestFile), spec.serverJarPath);
+    if (spec.bootstrap === 'modlauncher') {
+      assert.ok(mapping);
+      const file = path.join(path.dirname(manifestFile), mapping.path);
+      assert.equal(fs.statSync(file).size, mapping.size);
+      assert.equal(sha256(file), mapping.sha256);
+      assert.equal(manifest.files.find(entry => entry.path === mapping.path)?.sha256, mapping.sha256);
+      info.mappingVerified = true;
+    }
     const published = fs.lstatSync(serverFile, { bigint: true });
     assert.equal(sha256(serverFile), spec.vanilla.sha256);
     assert.ok(stagedServer && published.ino === stagedServer.ino && published.dev === stagedServer.dev);
@@ -289,6 +321,7 @@ async function acceptance(source) {
         assert.notEqual(stats(file).ino, stats(path.join(libraryBase, item.path)).ino);
       }
       assert.equal(sha256(path.join(againBase, spec.serverJarPath)), spec.vanilla.sha256);
+      if (mapping) assert.equal(sha256(path.join(againBase, mapping.path)), mapping.sha256);
       for (const [i, item] of external.entries()) {
         assert.ok(sameFile(previous[i], stats(cacheFile(item))));
         assert.equal(sha256(cacheFile(item)), item.sha256);
@@ -307,7 +340,9 @@ async function acceptance(source) {
     info.phase = 'EULA and receipt';
     fs.writeFileSync(path.join(root, 'server.properties'), [
       'server-ip=127.0.0.1', 'server-port=' + gamePort, 'level-name=world',
-      'level-type=minecraft:flat', 'online-mode=false', 'enable-rcon=false', 'enable-query=false',
+      'level-type=minecraft:flat',
+      'generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:grass_block","height":2}]}',
+      'online-mode=false', 'enable-rcon=false', 'enable-query=false',
       'view-distance=3', 'simulation-distance=3', '',
     ].join('\n'), { mode: 0o600 });
     const gated = await request(prefix + '/startup-eligibility');
@@ -331,6 +366,25 @@ async function acceptance(source) {
     } finally {
       fs.writeFileSync(dataFile, original);
       fs.chmodSync(dataFile, mode);
+    }
+
+    if (mapping) {
+      info.phase = 'reject modified server mappings';
+      const file = path.join(libraryBase, mapping.path);
+      const bytes = fs.readFileSync(file);
+      const permissions = fs.statSync(file).mode & 0o777;
+      fs.chmodSync(file, permissions | 0o200);
+      try {
+        const changed = Buffer.from(bytes);
+        changed[changed.length - 1] ^= 1;
+        fs.writeFileSync(file, changed);
+        const rejected = await request(prefix + '/actions', 'POST', launchInput, 409);
+        assert.equal(rejected.error.details.code, 'CORE_LOADER_UNVERIFIED');
+        info.changedMappingRejected = true;
+      } finally {
+        fs.writeFileSync(file, bytes);
+        fs.chmodSync(file, permissions);
+      }
     }
 
     info.phase = 'managed server start and readiness';
