@@ -141,7 +141,7 @@ private final class Progress: @unchecked Sendable {
 }
 
 private func download(_ file: URL, release: MacRelease = source, log: Progress = Progress(),
-                      parallel: Bool = false,
+                      parallel: Bool = false, rate: InstallerDownload.Rate = .unlimited,
                       reconnect: @escaping InstallerDownload.Reconnect = { _, _, _ in
                           fatalError("unexpected reconnect")
                       }) async throws {
@@ -149,7 +149,7 @@ private func download(_ file: URL, release: MacRelease = source, log: Progress =
     config.protocolClasses = [MockGitHub.self]
     config.httpAdditionalHeaders = ["Authorization": "must-not-be-used", "Cookie": "a=b"]
     defer { log.finishTraffic() }
-    try await InstallerDownload.receive(release, to: file, configuration: config, parallel: parallel,
+    try await InstallerDownload.receive(release, to: file, configuration: config, parallel: parallel, rate: rate,
                                         reportMethod: { log.method($0) }, reportTraffic: { log.traffic($0, $1) },
                                         progress: { log.add($0, $1) }, reconnect: reconnect)
 }
@@ -498,6 +498,88 @@ private func checkSavedImage(_ file: URL, _ count: Int) throws {
     precondition(meta["inFlight"] as? Bool == false && meta["validator"] as? String == tag)
     let text = String(decoding: raw, as: UTF8.self)
     precondition(!text.contains("PRIVATE") && !text.contains("https:"))
+}
+
+private func pacedTests() async throws {
+    // 8 MiB/s issues no more than one 4 MiB range per half-second,
+    // including the second lane while it overtakes a stalled first one.
+    let file = try target(), log = Progress(image.count)
+    let a = PendingAsset(), b = PendingAsset(), c = PendingAsset()
+    MockGitHub.script([redirect(), a.hold, b.hold, c.hold])
+    let start = DispatchTime.now()
+    let run = Task { try await download(file, release: large, log: log, parallel: true, rate: .eight) }
+    let front = try await a.request(0)
+    front.slice(0, count: cut, hang: true)
+    let ahead = try await b.request(segment)
+    precondition(DispatchTime.now() >= start + .milliseconds(500))
+    ahead.slice(segment)
+    try await log.waitForTraffic(segment + cut, buffered: segment)
+    precondition(!c.started)
+    front.finish(cut..<segment)
+    let last = try await c.request(2 * segment)
+    precondition(DispatchTime.now() >= start + .seconds(1))
+    last.slice(2 * segment)
+    try await run.value
+    log.checkTraffic(image.count)
+    precondition(log.methods == [.segmented])
+    try await verified(file, release: large)
+
+    // A fast first request may complete before the next admission. A pause
+    // must then relinquish the file and disarm the old queued callback.
+    let stopped = try target(), partialLog = Progress(image.count)
+    MockGitHub.script([redirect(), { server in
+        precondition(server.request.value(forHTTPHeaderField: "Range") == "bytes=0-\(mib - 1)")
+        precondition(server.request.value(forHTTPHeaderField: "If-Range") == nil)
+        server.reply(206, fields: [
+            "Content-Type": "application/octet-stream", "Content-Length": String(mib), "ETag": tag,
+            "Content-Range": "bytes 0-\(mib - 1)/\(image.count)",
+        ], data: image.prefix(mib))
+    }])
+    let pause = Task { try await download(stopped, release: large, log: partialLog, rate: .one) }
+    try await partialLog.waitForTraffic(mib, buffered: 0)
+    try await Task.sleep(nanoseconds: 30_000_000)
+    pause.cancel()
+    do { try await pause.value; fatalError("pacing ignored pause") } catch is CancellationError {}
+    try checkSavedImage(stopped, mib)
+    precondition(partialLog.methods == [.single])
+
+    // Resume at the committed offset with a different target rate. Keep
+    // validating the entity and the exact interval even on the short tail.
+    let resume = Progress(image.count)
+    let steps: [(MockGitHub) -> Void] = stride(from: mib, to: image.count, by: 2 * mib).map { offset in
+        let end = min(offset + 2 * mib, image.count)
+        return { server in
+            precondition(server.request.value(forHTTPHeaderField: "Range") == "bytes=\(offset)-\(end - 1)")
+            precondition(server.request.value(forHTTPHeaderField: "If-Range") == tag)
+            server.reply(206, fields: [
+                "Content-Type": "application/octet-stream", "Content-Length": String(end - offset), "ETag": tag,
+                "Content-Range": "bytes \(offset)-\(end - 1)/\(image.count)",
+            ], data: image[offset..<end])
+        }
+    }
+    MockGitHub.script([redirect()] + steps)
+    let began = DispatchTime.now()
+    try await download(stopped, release: large, log: resume, rate: .four)
+    precondition(DispatchTime.now() >= began + .seconds(2))
+    precondition(resume.methods == [.single] && resume.values.first == Int64(mib))
+    resume.checkTraffic(image.count - mib)
+    try await verified(stopped, release: large)
+
+    // Never silently take the full-speed body when a cap was requested.
+    let denied = try target()
+    for respond: (MockGitHub) -> Void in [{ $0.fullImage() }, { $0.reply(416) },
+                                        { $0.slice(0, fields: ["ETag": "W/" + tag]) }] {
+        MockGitHub.script([redirect(), respond])
+        await expect(.rangeRequired) {
+            try await download(denied, release: large, log: Progress(image.count), parallel: true, rate: .eight)
+        }
+        let remains = try fs.contentsOfDirectory(atPath: denied.deletingLastPathComponent().path)
+        precondition(remains.isEmpty)
+    }
+    MockGitHub.script([{ $0.body() }])
+    await expect(.rangeRequired) { try await download(denied, rate: .two) }
+    await expect(.rangeRequired) { try await download(denied, release: release(size: nil), rate: .two) }
+    precondition(MockGitHub.idle)
 }
 
 private func parallelTests() async throws {
@@ -1081,6 +1163,7 @@ private struct InstallerTests {
             case "parallel":
                 try await parallelTests()
                 try await trafficTests()
+            case "paced": try await pacedTests()
             case "parallel-policy": try await parallelPolicyTests()
             case "parallel-recovery": try await parallelRecoveryTests()
             case "reconnect": try await reconnectTests()

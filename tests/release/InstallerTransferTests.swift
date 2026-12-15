@@ -48,7 +48,11 @@ private actor Writer {
 
 private actor TransferModes {
     private(set) var values: [Bool] = []
-    func append(_ parallel: Bool) { values.append(parallel) }
+    private(set) var rates: [InstallerDownload.Rate] = []
+    func append(_ request: InstallerTransfer.Request) {
+        values.append(request.parallel)
+        rates.append(request.rate)
+    }
 }
 
 @main
@@ -108,6 +112,30 @@ struct TransferTests {
         // The on-disk prefix, body traffic and uncommitted later range are
         // different counters. Promoting a buffer is not another download.
         let mib: Int64 = 1_048_576
+        var forecast = InstallerReading()
+        forecast.recordTraffic(0, buffered: 0, at: 0)
+        forecast.record(4 * mib, of: 16 * mib, at: 1)
+        forecast.recordTraffic(2 * mib, buffered: 2 * mib, at: 2)
+        precondition(forecast.estimate(at: 2, rate: .two) == nil)
+        forecast.recordTraffic(4 * mib, buffered: 4 * mib, at: 3)
+        let bounded = forecast.estimate(at: 3, rate: .one)
+        precondition(bounded?.bytes == 8 * mib && bounded?.seconds == 8)
+        precondition(forecast.estimate(at: 3, rate: .unlimited)?.seconds == 4)
+        forecast.recordTraffic(4 * mib, buffered: 0, at: 3.1)
+        forecast.record(8 * mib, of: 16 * mib, at: 3.1)
+        precondition(forecast.estimate(at: 3.1, rate: .one)?.bytes == 8 * mib)
+        precondition(forecast.estimate(at: 7.2, rate: .unlimited) == nil)
+        forecast.recordTraffic(5 * mib, buffered: 0, at: 8)
+        precondition(forecast.estimate(at: 8, rate: .one) == nil)
+        forecast.interrupted(attempt: 1, saved: 9 * mib, delay: 1, at: 9)
+        precondition(forecast.estimate(at: 9, rate: .one) == nil)
+        forecast.record(9 * mib, of: 16 * mib, at: 10)
+        forecast.recordTraffic(7 * mib, buffered: mib, at: 12)
+        precondition(forecast.estimate(at: 12, rate: .unlimited)?.seconds == 5)
+        forecast.record(0, of: 16 * mib, at: 12.1)
+        precondition(forecast.estimate(at: 12.1, rate: .one) == nil)
+        forecast.recordTraffic(23 * mib, buffered: 0, at: 15)
+        precondition(forecast.estimate(at: 15, rate: .one) == nil)
         var wire = InstallerReading()
         wire.recordTraffic(0, buffered: 0, at: 0)
         wire.record(4 * mib, of: 16 * mib, at: 1)
@@ -185,24 +213,26 @@ struct TransferTests {
         precondition(!InstallerTransfer.allowsParallel(release(withSize: false)))
         let modes = TransferModes()
         let configurable = InstallerTransfer(receive: { _, _, request, _, _ in
-            await modes.append(request.parallel)
+            await modes.append(request)
             request.reportMethod(request.parallel ? .segmented : .single)
             throw InstallerDownload.Failure.network
         })
         configurable.start(large, in: here)
         try await wait { configurable.phase == .failed(.network) }
         precondition(configurable.method == .single)
-        configurable.retry(large, parallel: true)
+        configurable.retry(large, parallel: true, rate: .two)
         precondition(configurable.method == nil)
         try await wait { configurable.phase == .failed(.network) }
         precondition(configurable.method == .segmented)
-        configurable.retry(large, parallel: false)
+        configurable.retry(large, parallel: false, rate: .eight)
         try await wait { configurable.phase == .failed(.network) }
         precondition(configurable.method == .single)
         configurable.retry(release(withSize: false), parallel: true)
         try await wait { configurable.phase == .failed(.network) }
         configurable.start(small, in: here, parallel: true)
         try await wait { configurable.phase == .failed(.network) }
+        let requested = await modes.rates
+        precondition(requested == [.unlimited, .two, .eight, .unlimited, .unlimited])
         let attempted = await modes.values
         precondition(attempted == [false, true, false, false, false])
 

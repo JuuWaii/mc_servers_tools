@@ -26,6 +26,33 @@ struct InstallerReading {
     private(set) var reconnectCount = 0
     private var last: (time: TimeInterval, bytes: Int64)?
     private var lastByte: TimeInterval?
+    private var origin: (written: Int64, received: Int64)?
+    private var recent: [(time: TimeInterval, received: Int64)] = []
+
+    // Count network arrivals once. The second lane may already own bytes
+    // that have not reached the contiguous disk prefix shown by the bar.
+    func estimate(at now: TimeInterval, rate: InstallerDownload.Rate) -> (bytes: Int64, seconds: Int)? {
+        guard now.isFinite, reconnect == nil, !complete, !waiting(at: now),
+              let origin, let received, let first = recent.first, let last = recent.last,
+              last.time - first.time >= 1.5, last.time <= now, received > first.received else { return nil }
+        let remaining = total - origin.written - (received - origin.received)
+        guard remaining > 0 else { return nil }
+        let measured = Double(received - first.received) / (now - first.time)
+        let pace = rate == .unlimited ? measured : min(measured, Double(rate.rawValue) * 1_048_576)
+        let seconds = ceil(Double(remaining) / pace)
+        guard seconds.isFinite, (1...86_400).contains(seconds) else { return nil }
+        return (remaining, Int(seconds))
+    }
+
+    private mutating func observe(_ count: Int64, at now: TimeInterval) {
+        guard origin != nil, now.isFinite else { return }
+        if let previous = recent.last {
+            if now - previous.time > 4 { recent.removeAll(keepingCapacity: true) }
+            else if now - previous.time < 0.125 { return }
+        }
+        recent.removeAll { now - $0.time > 6 }
+        recent.append((now, count))
+    }
 
     func waiting(at now: TimeInterval) -> Bool {
         !complete && (lastByte.map { now - $0 > 4 } ?? false)
@@ -44,6 +71,8 @@ struct InstallerReading {
         last = nil
         speed = nil
         lastByte = nil
+        origin = nil
+        recent.removeAll(keepingCapacity: true)
         reconnectCount = attempt
         reconnect = InstallerReconnect(attempt: attempt, deadline: now + Double(delay))
     }
@@ -59,7 +88,10 @@ struct InstallerReading {
             last = nil
             speed = nil
         }
-        if count > (received ?? 0) { lastByte = now }
+        if count > (received ?? 0) {
+            lastByte = now
+            observe(count, at: now)
+        }
         received = count
         buffered = pending
         updateSpeed(count, at: now)
@@ -88,6 +120,11 @@ struct InstallerReading {
             speed = nil
         }
         if begins || (received == nil && bytes != self.bytes) { lastByte = now }
+        if let received, begins || origin == nil {
+            origin = (bytes, received)
+            recent.removeAll(keepingCapacity: true)
+            observe(received, at: now)
+        }
         self.bytes = bytes
         self.total = total
         if let received {
@@ -105,6 +142,7 @@ struct InstallerReading {
 final class InstallerTransfer: ObservableObject {
     struct Request: Sendable {
         let parallel: Bool
+        let rate: InstallerDownload.Rate
         let reportMethod: InstallerDownload.ReportMethod
         let reportTraffic: InstallerDownload.Traffic
     }
@@ -141,7 +179,7 @@ final class InstallerTransfer: ObservableObject {
     private let discard: Discard
 
     init(receive: @escaping Receive = { release, file, request, progress, reconnect in
-        try await InstallerDownload.receive(release, to: file, parallel: request.parallel,
+        try await InstallerDownload.receive(release, to: file, parallel: request.parallel, rate: request.rate,
                                             reportMethod: request.reportMethod, reportTraffic: request.reportTraffic,
                                             progress: progress, reconnect: reconnect)
     },
@@ -162,7 +200,7 @@ final class InstallerTransfer: ObservableObject {
         (item.size ?? 0) >= InstallerDownload.minimumParallelSize
     }
 
-    func start(_ item: MacRelease, in folder: URL, parallel: Bool = false) {
+    func start(_ item: MacRelease, in folder: URL, parallel: Bool = false, rate: InstallerDownload.Rate = .unlimited) {
         guard !phase.active, folder.isFileURL else { return }
         let tryParallel = parallel && Self.allowsParallel(item)
         let file = folder.appendingPathComponent(item.fileName, isDirectory: false)
@@ -196,7 +234,7 @@ final class InstallerTransfer: ObservableObject {
             }
             let result: Phase
             do {
-                let request = Request(parallel: tryParallel, reportMethod: { method in
+                let request = Request(parallel: tryParallel, rate: rate, reportMethod: { method in
                     sink.yield(.method(method))
                 }, reportTraffic: { received, buffered in
                     sink.yield(.traffic(received, buffered, ProcessInfo.processInfo.systemUptime))
@@ -220,9 +258,9 @@ final class InstallerTransfer: ObservableObject {
         }
     }
 
-    func retry(_ item: MacRelease, parallel: Bool = false) {
+    func retry(_ item: MacRelease, parallel: Bool = false, rate: InstallerDownload.Rate = .unlimited) {
         guard matches(item), let target, phase != .saved else { return }
-        start(item, in: target.deletingLastPathComponent(), parallel: parallel)
+        start(item, in: target.deletingLastPathComponent(), parallel: parallel, rate: rate)
     }
 
     func pause() {

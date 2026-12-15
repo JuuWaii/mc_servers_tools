@@ -22,6 +22,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     @Published private(set) var browserUnavailable = false
     // The user opts in for this window. A saved checkpoint stores file identity only.
     @Published var tryParallel = false
+    @Published var downloadRate = InstallerDownload.Rate.unlimited
     private var window: NSWindow?
     private var task: Task<Void, Never>?
     private var selection: NSOpenPanel?
@@ -38,7 +39,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let frame = NSRect(x: 0, y: 0, width: 540, height: 416)
+        let frame = NSRect(x: 0, y: 0, width: 540, height: 440)
         let panel = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable],
                              backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -60,6 +61,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     func windowWillClose(_ notification: Notification) {
         transfer.pause()
         tryParallel = false
+        downloadRate = .unlimited
         task?.cancel()
         task = nil
         let previous = selection
@@ -80,6 +82,10 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
             do { result = .available(try await MacUpdateFeed.shared.current()) }
             catch { result = .failed(error as? UpdateFailure ?? .offline) }
             guard !Task.isCancelled, let self else { return }
+            if case .available(let release) = result, !InstallerTransfer.allowsParallel(release) {
+                self.tryParallel = false
+                self.downloadRate = .unlimited
+            }
             self.stage = result
             self.task = nil
         }
@@ -111,7 +117,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
                   self.stage == .available(release), self.task == nil else { return }
             self.check = .idle
             self.browserUnavailable = false
-            self.transfer.start(release, in: url, parallel: self.tryParallel)
+            self.transfer.start(release, in: url, parallel: self.tryParallel, rate: self.downloadRate)
         }
     }
 
@@ -120,7 +126,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
               task == nil, let installed, installed <= item.version else { return }
         check = .idle
         browserUnavailable = false
-        transfer.retry(item, parallel: tryParallel)
+        transfer.retry(item, parallel: tryParallel, rate: downloadRate)
     }
 
     func returnToDownload() {
@@ -240,7 +246,7 @@ private struct UpdateView: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
             }
-            if let item = release, canDownload, InstallerTransfer.allowsParallel(item) {
+            if let item = release, canDownload, phase != .saved, InstallerTransfer.allowsParallel(item) {
                 downloadMethod
             }
             status
@@ -250,7 +256,7 @@ private struct UpdateView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(22)
-        .frame(width: 540, height: 416, alignment: .topLeading)
+        .frame(width: 540, height: 440, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         .alert("清除这次下载的断点？", isPresented: $confirmRemoval) {
             Button("取消", role: .cancel) {}
@@ -278,12 +284,19 @@ private struct UpdateView: View {
             let tally = "本次接收 " + amount(received)
             if read.buffered > 0 { return tally + " · 其中 " + amount(read.buffered) + " 等待写入" }
             if read.reconnectCount > 0 { return tally + " · 已重连 " + String(read.reconnectCount) + " 次" }
-            if method == .single && model.tryParallel { return tally + " · 此次未启用分段" }
+            if method == .single && model.tryParallel { return tally + " · 此次未启用双路" }
             return tally
         }
         if method == .segmented { return "按顺序保存，进度只统计已写入的数据。" }
         if transfer.reading.reconnectCount > 0 { return "已重新连接，完成后会核对整个文件。" }
-        return model.tryParallel ? "此次未启用分段，暂停后可更改选项。" : "暂停后可以切换下载方式。"
+        return model.tryParallel ? "此次未启用双路，暂停后可更改选项。" : "暂停后可以切换下载方式。"
+    }
+
+    private var methodHint: String {
+        if model.downloadRate != .unlimited {
+            return "两路共享上限，瞬时速度会波动。暂停后可改，关闭窗口后重置。"
+        }
+        return model.tryParallel ? "剩余不足 8 MiB 或来源不支持分段时使用单路。" : "下载慢时可以试试双路，暂停后也能切换。"
     }
 
     @ViewBuilder private var downloadMethod: some View {
@@ -292,6 +305,11 @@ private struct UpdateView: View {
                 HStack(spacing: 10) {
                     Label(method == .segmented ? "双路分段下载" : "单路下载",
                           systemImage: method == .segmented ? "rectangle.split.2x1" : "arrow.down")
+                    if model.downloadRate != .unlimited {
+                        Text("限 " + model.downloadRate.title)
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            .help("按分段请求控制总量，瞬时速度会波动。暂停后可以更改。")
+                    }
                     Text(methodDetail(method)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         .help("从点击下载或继续时起，统计本次接收的安装包数据，包括自动重连时重复接收的部分。进度条只统计按顺序写入的部分。")
                 }
@@ -300,18 +318,26 @@ private struct UpdateView: View {
                 Color.clear.frame(height: 16).accessibilityHidden(true)
             }
         } else {
-            HStack(spacing: 10) {
-                Toggle("尝试双路下载", isOn: $model.tryParallel)
-                    .toggleStyle(.checkbox)
-                    .disabled(transfer.phase.active || model.check == .reading)
-                    .accessibilityHint("只在本次窗口生效。暂停后可更改，断点仍然保留。")
-                Text(model.tryParallel
-                     ? "开始时剩余不足 8 MiB 或来源不支持分段，将使用单路。"
-                     : "下载慢时可以试试，暂停后也能切换。")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Toggle("尝试双路下载", isOn: $model.tryParallel)
+                        .toggleStyle(.checkbox)
+                        .help("最多同时下载两段。暂停后可能需要重下未按顺序写入的部分。")
+                    Spacer()
+                    Picker("安装包限速", selection: $model.downloadRate) {
+                        ForEach(InstallerDownload.Rate.allCases, id: \.self) { rate in
+                            Text(rate.title).tag(rate)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .accessibilityHint("仅当前更新窗口有效。两路共享，暂停后可更改。")
+                }
+                .disabled(transfer.phase.active || model.check == .reading)
+                Text(methodHint)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .help("最多同时下载两段。暂停后可能需要重下未按顺序写入的部分。")
         }
     }
 
@@ -362,6 +388,18 @@ private struct UpdateView: View {
         value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
+    private func speedLabel(_ value: Int64) -> String {
+        if value < 1024 { return "\(value) B/s" }
+        if value < 1_048_576 { return String(format: "%.1f KiB/s", Double(value) / 1024) }
+        return String(format: "%.2f MiB/s", Double(value) / 1_048_576)
+    }
+
+    private func timeLabel(_ seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds) 秒" }
+        if seconds < 3600 { return "\(seconds / 60) 分 \(seconds % 60) 秒" }
+        return "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分"
+    }
+
     private var meter: some View {
         let read = transfer.reading
         return VStack(alignment: .leading, spacing: 7) {
@@ -394,11 +432,20 @@ private struct UpdateView: View {
                         if read.waiting(at: ProcessInfo.processInfo.systemUptime) {
                             Text(read.buffered > 0 ? "等待前段数据…" : "等待网络响应…").foregroundStyle(.secondary)
                         } else if let speed = read.speed, speed > 0 {
-                            Text((read.received == nil ? "" : "接收 ") + amount(speed) + "/s").monospacedDigit()
+                            Text((read.received == nil ? "" : "接收 ") + speedLabel(speed)).monospacedDigit()
                         }
                     }
                 } else {
                     Text("正在检查保存位置和可用断点…")
+                }
+            }
+            if phase == .running && !read.complete && read.reconnect == nil {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if let estimate = read.estimate(at: ProcessInfo.processInfo.systemUptime, rate: model.downloadRate) {
+                        Text("还需接收 " + amount(estimate.bytes) + " · 预计 " + timeLabel(estimate.seconds))
+                            .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                            .help("按最近一段时间的接收速度和本次限速估算。已接收但等待写入的部分不会重复计算。")
+                    }
                 }
             }
             Text("关闭窗口会暂停。再次下载同一版时，选择原来的文件夹即可续传。")

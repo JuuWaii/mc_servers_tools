@@ -6,6 +6,26 @@ import Darwin
 
 enum InstallerDownload {
     enum Method: Equatable, Sendable { case single, segmented }
+    // Reserve a bounded GET before issuing it. Delaying writes or delegate
+    // callbacks lets URLSession buffer the download at full network speed.
+    enum Rate: Int, CaseIterable, Sendable {
+        case unlimited = 0, one = 1, two = 2, four = 4, eight = 8
+
+        var title: String { self == .unlimited ? "不限速" : "\(rawValue) MiB/s" }
+
+        fileprivate var segmentLength: Int64 {
+            guard self != .unlimited else { return InstallerDownload.segmentBytes }
+            // At most two new requests per second, even with both lanes free.
+            return Int64(max(1, rawValue / 2)) * 1024 * 1024
+        }
+
+        fileprivate func interval(for bytes: Int64) -> DispatchTimeInterval {
+            guard self != .unlimited else { return .nanoseconds(0) }
+            let rate = Int64(rawValue) * 1024 * 1024
+            return .nanoseconds(Int((bytes * 1_000_000_000 + rate - 1) / rate))
+        }
+    }
+
     typealias ReportMethod = @Sendable (Method) -> Void
     typealias Traffic = @Sendable (_ received: Int64, _ buffered: Int64) -> Void
     fileprivate static let segmentBytes: Int64 = 4 * 1024 * 1024
@@ -15,13 +35,14 @@ enum InstallerDownload {
     typealias Reconnect = @Sendable (_ attempt: Int, _ savedBytes: Int64, _ delaySeconds: Int) -> Void
 
     enum Failure: Error, LocalizedError, Equatable {
-        case invalid, unavailable, limited, network, busy, exists, destination, space, changed, mismatch, quarantine
+        case invalid, unavailable, limited, rangeRequired, network, busy, exists, destination, space, changed, mismatch, quarantine
 
         var explanation: String {
             switch self {
             case .invalid: return "无法核验本机版本、安装包来源或下载响应。请重新检查更新。"
             case .unavailable: return "安装包已不可用。请重新检查更新。"
             case .limited: return "GitHub 暂时拒绝了下载请求。请稍后重试。"
+            case .rangeRequired: return "来源未提供限速所需的分段响应。可选择不限速后重试，或在浏览器下载。"
             case .network: return "下载中断。请检查网络，在同一位置重试以继续下载。"
             case .busy: return "此位置正在下载。请先暂停下载或选择其他文件夹。"
             case .exists: return "已有同名文件，未覆盖。请选择其他文件夹，或校验本地 DMG。"
@@ -44,11 +65,11 @@ enum InstallerDownload {
         }
     }
 
-    static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false,
+    static func receive(_ release: MacRelease, to destination: URL, parallel: Bool = false, rate: Rate = .unlimited,
                         reportMethod: @escaping ReportMethod = { _ in },
                         reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
-        try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel,
+        try await receive(release, to: destination, configuration: .ephemeral, parallel: parallel, rate: rate,
                           reportMethod: reportMethod, reportTraffic: reportTraffic, progress: progress, reconnect: reconnect)
     }
 
@@ -63,12 +84,13 @@ enum InstallerDownload {
 
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
-                        parallel: Bool = false,
+                        parallel: Bool = false, rate: Rate = .unlimited,
                         reportMethod: @escaping ReportMethod = { _ in },
                         reportTraffic: @escaping Traffic = { _, _ in }, progress: @escaping Progress,
                         reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         let traffic = InstallerTraffic(reportTraffic)
         try Task.checkCancellation()
+        if rate != .unlimited && release.size == nil { throw Failure.rangeRequired }
         let folder = try InstallerFolder(release, destination)
         try folder.requireVacant()
         guard let part = try InstallerPartial(folder, create: true) else { throw Failure.destination }
@@ -87,10 +109,15 @@ enum InstallerDownload {
                     try Task.checkCancellation()
                     try part.validateRequest()
                     let transfer = InstallerRequest(part: part, url: url, fresh: fresh, traffic: traffic,
-                                                    parallel: allowParallel, reportMethod: reportMethod, progress: progress)
+                                                    parallel: allowParallel, rate: rate,
+                                                    reportMethod: reportMethod, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
-                    case .restart: fresh = true; allowParallel = false; continue
+                    case .restart:
+                        guard rate == .unlimited else { throw Failure.rangeRequired }
+                        fresh = true
+                        allowParallel = false
+                        continue
                     case .interrupted:
                         guard retries < delays.count else { throw Failure.network }
                         let saved = try part.checkpointForReconnect()
@@ -99,7 +126,7 @@ enum InstallerDownload {
                         retries += 1
                         // Once an asset request drops, do not spend another
                         // retry on a stalled look-ahead lane. Keep If-Range
-                        // for the contiguous prefix, but ask for one suffix.
+                        // for the contiguous prefix. Paced ranges still use one lane.
                         if url != release.downloadURL { allowParallel = false }
                         // Signed asset URLs expire. Re-enter via the exact release
                         // endpoint, with the same locked file and operation budget.
@@ -568,6 +595,10 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private let url: URL
     private let origin: String
     private var validator: String?
+    private let rate: InstallerDownload.Rate
+    private let laneLimit: Int
+    private var nextStart = DispatchTime.now()
+    private var scheduled = false
     private var splitTotal: Int64?
     private let traffic: InstallerTraffic
     private var nextSample = DispatchTime.now()
@@ -583,6 +614,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var bodyStart: Int64?
 
     init(part: InstallerPartial, url: URL, fresh: Bool, traffic: InstallerTraffic, parallel: Bool,
+         rate: InstallerDownload.Rate,
          reportMethod: @escaping InstallerDownload.ReportMethod, progress: @escaping InstallerDownload.Progress) {
         self.part = part
         self.url = url
@@ -597,13 +629,21 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         // Resolve the signed asset through the normal release GET. Never
         // probe an unknown size or try to splice a prefix of another object.
         let release = part.folder.release
-        if parallel, !fresh, url != release.downloadURL, let size = release.size,
-           size - part.count >= InstallerDownload.minimumParallelSize, part.empty || validator != nil {
+        self.rate = rate
+        let dual = parallel && (release.size ?? 0) - part.count >= InstallerDownload.minimumParallelSize
+        laneLimit = dual ? 2 : 1
+        if dual || rate != .unlimited, !fresh, url != release.downloadURL,
+           let size = release.size, part.empty || self.validator != nil {
             splitTotal = size
         }
     }
 
     func run(protocols: [AnyClass]?) async throws -> Result {
+        // A known prefix without a usable validator must not be spliced
+        // into another response. Let the user opt out of pacing explicitly.
+        if rate != .unlimited && url != part.folder.release.downloadURL && splitTotal == nil {
+            throw Failure.rangeRequired
+        }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = protocols
         config.urlCredentialStorage = nil
@@ -627,7 +667,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             self.lock.withLock { self.cancelled = true }
             // Task creation, buffering and completion all live on the same
             // serial delegate queue after the initial request above.
-            session.delegateQueue.addOperation { self.cancelPending() }
+            session.delegateQueue.addOperation { self.finishIfDrained() }
         }
     }
 
@@ -636,7 +676,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         request.httpShouldHandleCookies = false
         request.setValue("BlockIsle-macOS", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let range = splitTotal.map { offset..<min($0, offset + InstallerDownload.segmentBytes) }
+        let range = splitTotal.map { offset..<min($0, offset + rate.segmentLength) }
         if let range {
             request.setValue("bytes=\(offset)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         } else if validator != nil {
@@ -645,19 +685,42 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
         let lane = Lane(session.dataTask(with: request), range: range)
         lanes.append(lane)
+        if let range, rate != .unlimited { nextStart = .now() + rate.interval(for: range.upperBound - range.lowerBound) }
         lane.task.resume()
     }
 
     private func fill(_ session: URLSession) throws {
-        guard let total = splitTotal, validator != nil else { return }
-        while lanes.count < 2 {
+        guard !scheduled, let total = splitTotal, validator != nil else { return }
+        while lanes.count < laneLimit {
             let offset = lanes.last?.range?.upperBound ?? part.count
             guard offset < total else { return }
+            if rate != .unlimited && DispatchTime.now() < nextStart {
+                scheduleNextRange(session)
+                return
+            }
             try part.validateRequest()
             lock.lock()
             defer { lock.unlock() }
             guard !cancelled else { return }
             start(session, at: offset)
+        }
+    }
+
+    // One clock is shared by both lanes. A slow response does not earn
+    // credit for a later burst. Cancellation can drain an empty queue now,
+    // without waiting for this timer or retaining the open file.
+    private func scheduleNextRange(_ session: URLSession) {
+        scheduled = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: nextStart) { [weak self, weak session] in
+            session?.delegateQueue.addOperation { [weak self, weak session] in
+                guard let self, let session, self.continuation != nil else { return }
+                self.scheduled = false
+                if !self.stopped && self.outcome == nil {
+                    do { try self.fill(session) }
+                    catch { self.outcome = .failure(error as? Failure ?? .network) }
+                }
+                self.finishIfDrained()
+            }
         }
     }
 
@@ -713,6 +776,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
               (header("Content-Encoding")?.lowercased() ?? "identity") == "identity",
               header("Transfer-Encoding") == nil, let field = header("Content-Length"),
               let length = Int64(field), length > 0, String(length) == field else { throw Failure.invalid }
+        if rate != .unlimited && (lane.range == nil || http.statusCode != 206) { throw Failure.rangeRequired }
         let tag = header("ETag")
         if http.statusCode == 206 {
             if let range = lane.range, let total = splitTotal {
@@ -749,7 +813,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         bodyStart = part.count
         // Announce what the source actually accepted, including a full
         // response to a Range request or a single-lane recovery.
-        reportMethod(lane.range == nil ? .single : .segmented)
+        reportMethod(lane.range != nil && laneLimit == 2 ? .segmented : .single)
         progress(part.count, part.total)
         return nil
     }
@@ -902,9 +966,14 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
             do { try advance(session, lane: lane, error: error) }
             catch { outcome = .failure(error as? Failure ?? .network) }
         }
+        finishIfDrained()
+    }
+
+    private func finishIfDrained() {
         // Do not give the file back to the caller (or a reconnect) until
         // every task has drained, including a slower or cancelled sibling.
         if outcome != nil || stopped { cancelPending() }
+        else if scheduled { return }
         guard lanes.allSatisfy(\.done), let reply = continuation else { return }
         continuation = nil
         if case .success(.interrupted) = outcome,
