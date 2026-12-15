@@ -1640,7 +1640,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         'x-accel-buffering': 'no',
         ...securityHeaderValues(),
       });
-      let last = cursor;
+      // Compare with this instance's log sequence before the first write can
+      // block. A cursor from a previous daemon may be ahead of the new ring.
+      let last = cursor > buffer.seq ? null : cursor;
       let blocked = !res.write(': connected\n\n');
       const send = (line) => {
         last = line.seq;
@@ -1651,7 +1653,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         // Reuse the instance ring when the socket drains. Slow connections hold
         // only their cursor, even while the process continues producing logs.
         const { firstSeq } = buffer.info();
-        if (last + 1 < firstSeq) {
+        if (last === null) {
+          last = firstSeq - 1;
+          blocked = !writeStreamReset(res, firstSeq, instanceId);
+        } else if (last + 1 < firstSeq) {
           const dropped = firstSeq - last - 1;
           last = firstSeq - 1;
           blocked = !res.write(`event: stream.dropped\ndata: ${JSON.stringify({ dropped })}\n\n`);
@@ -1734,11 +1739,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       };
 
       const first = bus.firstSeq();
-      if (lastEventId > 0 && lastEventId < first - 1) {
-        writeEvent(res, { seq: first, topic: 'stream.reset', instanceId: null, atMs: Date.now(), data: { firstSeq: first } });
+      if (lastEventId > bus.seq || (lastEventId > 0 && lastEventId < first - 1)) {
         lastSent = first - 1;
+        writeStreamReset(res, first, null);
       }
-      for (const event of bus.since(lastEventId)) {
+      for (const event of bus.since(lastSent)) {
         if (!allow(event)) continue;
         writeEvent(res, event);
         lastSent = Math.max(lastSent, event.seq);
@@ -1795,6 +1800,14 @@ function topicAllowed(topics, topic) {
 function writeEvent(res, event) {
   if (!res.writable) return true;
   return res.write(`id: ${event.seq}\nevent: ${event.topic}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+function writeStreamReset(res, firstSeq, instanceId) {
+  // A disconnect right after reset must replay the first retained item.
+  // Both rings resume strictly after the last received SSE id, including 0.
+  return writeEvent(res, {
+    seq: firstSeq - 1, topic: 'stream.reset', instanceId, atMs: Date.now(), firstSeq, data: { firstSeq },
+  });
 }
 
 function metaBody(config, hasStatic, hasAiRoutes, services) {
