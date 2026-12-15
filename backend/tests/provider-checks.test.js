@@ -1,0 +1,374 @@
+import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setImmediate as turn } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { SessionStore } from '../auth/sessions.js';
+import { ALL_SCOPES, generateToken } from '../auth/token.js';
+import { openDatabase } from '../db/database.js';
+import { OperationService } from '../runtime/operations.js';
+import { createApp } from '../server/app.js';
+import { EventBus } from '../server/events.js';
+import { TransferCenter } from '../sources/transfer-center.mjs';
+
+const endpoint = '/api/v1/transfers/check-source';
+const addresses = [{ address: '93.184.216.34', family: 4 }, { address: '1.1.1.1', family: 4 }];
+const catalogs = {
+  mojang: ['launchermeta.mojang.com/mc/game/version_manifest_v2.json',
+    { latest: { release: '1.21.4' }, versions: [{ type: 'release', id: '1.21.4', url: 'https://ignored.invalid/name' }] }],
+  paper: ['fill.papermc.io/v3/projects/paper', { project: { id: 'paper' }, versions: { '1.21': ['1.21.4'] } }],
+  fabric: ['meta.fabricmc.net/v2/versions/game', [{ stable: true, version: '1.21.4' }]],
+  modrinth: ['api.modrinth.com/v2/search?limit=1&offset=0', { total_hits: 1, hits: [{ project_id: '123456Ab' }] }],
+  adoptium: ['api.adoptium.net/v3/assets/latest/21/hotspot?image_type=jdk&vendor=eclipse',
+    [{ version: { major: 21 }, vendor: 'eclipse', binary: { image_type: 'jdk', jvm_impl: 'hotspot', package: { size: 42 } } }]],
+  forge: ['files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json', { promos: { '1.20.1-latest': '47.4.28' } }],
+  neoforge: ['maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<metadata><groupId>net.neoforged</groupId><artifactId>neoforge</artifactId>' +
+    '<versioning><versions><version>21.1.268</version></versions></versioning></metadata>'],
+};
+const sources = Object.keys(catalogs);
+function respond(req, res) {
+  const [, data] = Object.values(catalogs).find(([path]) => path === req.headers.host + req.url);
+  const xml = typeof data === 'string';
+  res.setHeader('content-type', xml ? 'application/xml' : 'application/json; charset=utf-8');
+  res.end(xml ? data : JSON.stringify(data));
+}
+
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return server.address().port;
+}
+
+async function setup(t) {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-checks-'));
+  const db = openDatabase(join(root, 'db.sqlite'), fileURLToPath(new URL('../db/migrations/', import.meta.url)));
+  const tokens = Object.fromEntries(['admin', 'other', 'limited', 'noRead', 'noOperate', 'noAdmin'].map(k => [k, generateToken()]));
+  const tokenStore = new SessionStore({ db, staticToken: [
+    { token: tokens.admin }, { token: tokens.other }, { token: tokens.limited, instanceIds: ['fixture'] },
+    { token: tokens.noRead, scopes: ['operate', 'admin'] }, { token: tokens.noOperate, scopes: ['read', 'admin'] },
+    { token: tokens.noAdmin, scopes: ['read', 'operate'] },
+  ] });
+  const { code } = tokenStore.createPairingCode({ scopes: ALL_SCOPES });
+  tokens.paired = tokenStore.redeem({ code, clientName: 'static-local' }).token;
+  const bus = new EventBus();
+  const transfers = new TransferCenter(root);
+  await transfers.initialize();
+  const operations = new OperationService({ db, bus, transfers });
+  const logs = [];
+  const services = { operations, instances: { get() { assert.fail('no instance reads'); } } };
+  const remote = 'https://paired.example';
+  const { server, activeRequests } = createApp({ config: { dataDir: root, remoteEnabled: true, remoteOrigins: [remote],
+    limits: { authFailuresPerMinute: 100, maxBodyBytes: 8192 } }, services, tokenStore, bus,
+    logger: { error: (...args) => logs.push(args) } });
+  const base = 'http://127.0.0.1:' + await listen(server);
+  const calls = [], queries = [];
+  // Real REST server, auth, DNS/HTTPS policy and streams. Substitute only
+  // the DNS reply and socket so even the retry path stays on loopback.
+  const f = { respond, resolve: async () => addresses };
+  const upstream = http.createServer((req, res) => f.respond(req, res));
+  const port = await listen(upstream);
+  const lookup = t.mock.method(dns, 'lookup', async (host, options) => {
+    queries.push(host);
+    return f.resolve(host, options);
+  });
+  syncBuiltinESMExports();
+  t.mock.method(https, 'request', (options, callback) => {
+    options.lookup(options.hostname, {}, (err, ip) => {
+      assert.ifError(err);
+      calls.push({ ...options, ip });
+    });
+    const req = http.request({ hostname: '127.0.0.1', port, method: options.method, path: options.path,
+      agent: false, headers: options.headers }, callback);
+    if (f.transportError) req.destroy(Object.assign(new Error('private-ticket /private/path'), { code: f.transportError }));
+    return req;
+  });
+  t.after(async () => {
+    await Promise.all([server, upstream].map(s => new Promise(resolve => {
+      s.close(resolve);
+      s.closeAllConnections();
+    })));
+    lookup.mock.restore();
+    syncBuiltinESMExports();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+    assert.deepEqual(logs, []);
+  });
+  async function request({ path = endpoint, method = 'POST', as = 'admin', headers, body, signal } = {}) {
+    const res = await fetch(base + path, { method, headers: {
+      ...(tokens[as] && { authorization: 'Bearer ' + tokens[as] }), 'content-type': 'application/json',
+      'x-request-id': 'private-ticket', ...headers,
+    }, body: typeof body === 'string' ? body : JSON.stringify(body), signal });
+    const data = await res.json();
+    if (path === endpoint) {
+      assert.equal(res.headers.get('access-control-allow-origin'), null);
+      assert.doesNotMatch(JSON.stringify(data), /private-ticket|\/private\/|127\.0\.0\.1|https?:|\.com|\.net|\.io/);
+    }
+    return { status: res.status, data };
+  }
+  const check = (source, opts) => request({ body: { source }, ...opts });
+  const list = opts => request({ path: '/api/v1/transfers', method: 'GET', ...opts });
+  return Object.assign(f, { calls, queries, remote, request, check, list, tokenStore, operations, services, activeRequests, db });
+}
+
+function reported({ status, data }, source, expected = 'ok', retryAfterMs) {
+  assert.equal(status, 200, JSON.stringify(data));
+  const { elapsedMs, checkedAtMs } = data.result;
+  assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0);
+  assert.ok(Number.isSafeInteger(checkedAtMs) && checkedAtMs > 0 && checkedAtMs <= Date.now());
+  assert.deepEqual(data, { result: { source, status: expected, elapsedMs, checkedAtMs, ...(retryAfterMs && { retryAfterMs }) } });
+}
+
+test('seven explicitly requested catalogs in pairs, only pinned public metadata, no ambient credentials, queue or storage writes', async t => {
+  const f = await setup(t);
+  const changes = () => f.db.prepare('SELECT total_changes() AS n').get().n;
+  const before = changes();
+  const list = await f.list();
+  assert.equal(list.data.canCheckSources, true);
+  assert.equal(f.queries.length, 0);
+  for (let i = 0; i < sources.length; i += 2) {
+    await Promise.all(sources.slice(i, i + 2).map(async source => {
+      const result = await f.check(source, { headers: { cookie: 'private-ticket', referer: 'https://private.example/',
+        'user-agent': 'private-ticket', 'x-identifier': 'private-ticket' } });
+      reported(result, source);
+    }));
+  }
+  assert.equal(f.calls.length, 7);
+  assert.equal(f.queries.length, 7);
+  assert.deepEqual(f.calls.map(call => call.hostname + call.path).sort(), sources.map(k => catalogs[k][0]).sort());
+  for (const call of f.calls) {
+    assert.equal(call.method, 'GET');
+    assert.equal(call.protocol, 'https:');
+    assert.equal(call.port, 443);
+    assert.equal(call.servername, call.hostname);
+    assert.equal(call.ip, addresses[0].address);
+    assert.deepEqual(Object.keys(call.headers).sort(), ['accept-encoding', 'host', 'user-agent']);
+    assert.doesNotMatch(JSON.stringify(call.headers), /private-ticket|private\.example/);
+    assert.ok(call.timeout > 0 && call.timeout <= 12_000);
+  }
+  assert.deepEqual((await f.list()).data, list.data);
+  assert.equal(f.operations.runs.size, 0);
+  assert.equal(changes(), before);
+});
+
+test('only direct full local static admins may see or use the check; strict path, method, and single-field body', async t => {
+  const f = await setup(t);
+  for (const opts of [
+    ...['limited', 'noAdmin', 'noOperate', 'paired'].map(as => ({ as })),
+    { headers: { origin: f.remote } }, { headers: { via: 'gateway' } },
+    { headers: { 'x-forwarded-host': 'forwarded.example' } }, { headers: { 'sec-fetch-site': 'cross-site' } },
+  ]) {
+    const list = await f.list(opts);
+    assert.equal(list.status, 200);
+    assert.ok(!('canCheckSources' in list.data));
+    assert.equal((await f.check('paper', opts)).status, 403);
+  }
+  assert.equal((await f.check('paper', { as: 'noRead' })).status, 403);
+  assert.equal((await f.check('paper', { as: 'anonymous' })).status, 401);
+  for (const body of [null, [], {}, { source: false }, { source: ['paper'] }, { source: 'Paper' },
+    { source: 'https://api.modrinth.com/v2' }, { source: 'modrinth', query: '' }, { source: 'paper', port: 443 },
+    { source: '__proto__' }, { source: 'constructor' }, { source: 'purpur' },
+    '{"source":"paper","source":"fabric"}', '{"source":"paper","\\u0073ource":"fabric"}', '{']) {
+    assert.equal((await f.request({ body })).status, 400);
+  }
+  for (const path of [endpoint + '?port=443', endpoint + '/']) {
+    assert.equal((await f.check('paper', { path })).status, 400);
+  }
+  assert.equal((await f.check('paper', { path: endpoint.replace('source', '%73ource') })).status, 404);
+  assert.equal((await f.request({ body: ' '.repeat(129) })).status, 413);
+  assert.equal((await f.request({ method: 'GET' })).status, 405);
+  assert.equal((await f.check('paper', { method: 'PUT' })).status, 405);
+  assert.equal((await f.check('paper', { headers: { 'content-type': 'text/plain' } })).status, 400);
+  assert.equal((await f.check('paper', { headers: { 'content-encoding': 'gzip' } })).status, 400);
+  assert.equal(f.queries.length, 0);
+});
+
+test('successful status alone is insufficient for every provider', async t => {
+  const f = await setup(t);
+  const malformed = {
+    mojang: { latest: { release: '1.21.4' }, versions: [{ id: '1.21.4', type: 'snapshot' }] },
+    paper: { project: { id: 'folia' }, versions: { '1.21': ['1.21.4'] } },
+    fabric: [{ stable: 'true', version: '1.21' }],
+    modrinth: { total_hits: 1, hits: [{ project_id: 'private-ticket' }] },
+    adoptium: [{ vendor: 'eclipse', version: { major: 21 }, binary: { image_type: 'jdk' } }],
+    forge: { promos: { '1.20.1-latest': 'unknown' } },
+    neoforge: '<!DOCTYPE metadata SYSTEM "https://ignored.invalid/">' + catalogs.neoforge[1],
+  };
+  for (const source of sources) {
+    f.respond = (_, res) => {
+      res.setHeader('content-type', source === 'neoforge' ? 'text/xml' : 'application/json');
+      res.end(source === 'neoforge' ? malformed[source] : JSON.stringify(malformed[source]));
+    };
+    reported(await f.check(source), source, 'invalid');
+  }
+  assert.equal(f.calls.length, 7);
+});
+
+test('rejects error pages, bad encodings, duplicate types, truncated syntax, declared and streamed oversize without retries', async t => {
+  const f = await setup(t);
+  for (const [source, headers, body] of [
+    ['mojang', { 'content-type': 'text/html' }, JSON.stringify(catalogs.mojang[1])],
+    ['paper', { 'content-encoding': 'gzip' }, JSON.stringify(catalogs.paper[1])],
+    ['fabric', { 'content-type': ['application/json', 'text/html'] }, JSON.stringify(catalogs.fabric[1])],
+    ['modrinth', {}, '{"total_hits":1,"hits":['],
+    ['adoptium', {}, Buffer.concat([Buffer.from('[{"x":"'), Buffer.of(0xff), Buffer.from('"},' + JSON.stringify(catalogs.adoptium[1][0]) + ']')])],
+    ['forge', { 'content-length': 1024 * 1024 }, 'short'],
+    ['neoforge', { 'content-type': 'application/xml', 'transfer-encoding': 'chunked' }, catalogs.neoforge[1] + ' '.repeat(256 * 1024)],
+  ]) {
+    f.respond = (_, res) => res.writeHead(200, { 'content-type': 'application/json', ...headers }).end(body);
+    reported(await f.check(source), source, 'invalid');
+  }
+  assert.equal(f.calls.length, 7);
+});
+
+test('no redirects, cooldown for 429/503, no ambiguity between upstream HTTP and local rate limit', async t => {
+  const f = await setup(t);
+  for (const [source, code, headers, expected, cooldown] of [
+    ['mojang', 302, { location: '/private/other.jar' }, 'unavailable'],
+    ['paper', 301, { location: 'https://fill-data.papermc.io/private/path' }, 'unavailable'],
+    ['fabric', 502, {}, 'unavailable'],
+    ['adoptium', 403, {}, 'unavailable'],
+    ['modrinth', 429, { 'retry-after': '75' }, 'rate-limited', 75_000],
+    ['forge', 503, { 'retry-after': '31' }, 'unavailable', 31_000],
+    ['neoforge', 429, { 'retry-after': ['0', 'private-ticket'] }, 'rate-limited', 60_000],
+  ]) {
+    f.respond = (_, res) => res.writeHead(code, headers).end('private-ticket /private/path');
+    reported(await f.check(source), source, expected, cooldown);
+    const again = await f.check(source, { as: 'other' });
+    assert.equal(again.status, 429);
+    assert.equal(again.data.error.code, 'RATE_LIMITED');
+  }
+  assert.equal(f.calls.length, 7);
+  assert.equal(f.queries.length, 7);
+  const now = performance.now.bind(performance);
+  let offset = 32_000;
+  t.mock.method(performance, 'now', () => now() + offset);
+  f.respond = respond;
+  reported(await f.check('forge'), 'forge');
+  assert.equal((await f.check('modrinth')).status, 429);
+  offset = 76_000;
+  reported(await f.check('modrinth'), 'modrinth');
+});
+
+test('refuses mixed DNS, distinguishes certificate rejection, preserves official retry and IP rotation', async t => {
+  const f = await setup(t);
+  f.resolve = async () => [...addresses, { address: '127.0.0.1', family: 4 }];
+  reported(await f.check('mojang'), 'mojang', 'network');
+  f.resolve = async () => { throw Object.assign(new Error('/private/path'), { code: 'ENOTFOUND' }); };
+  reported(await f.check('modrinth'), 'modrinth', 'network');
+  assert.equal(f.calls.length, 0);
+  f.resolve = async () => addresses;
+  f.transportError = 'ERR_TLS_CERT_ALTNAME_INVALID';
+  reported(await f.check('adoptium'), 'adoptium', 'tls');
+  f.transportError = 'UNKNOWN_ERROR';
+  reported(await f.check('fabric'), 'fabric', 'network');
+  assert.equal(f.calls.length, 2);
+  f.transportError = null;
+  let tries = 0;
+  f.respond = (req, res) => {
+    if (++tries === 1) return req.socket.destroy();
+    if (tries === 2) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"private-ticket":');
+      return setImmediate(() => res.destroy());
+    }
+    respond(req, res);
+  };
+  reported(await f.check('paper'), 'paper');
+  assert.deepEqual(f.calls.slice(2).map(call => call.ip), [addresses[0].address, addresses[1].address, addresses[0].address]);
+  f.respond = (req, res) => res.destroy();
+  reported(await f.check('forge'), 'forge', 'network');
+  assert.equal(f.calls.length, 8);
+});
+
+test('two slots across local sessions, no duplication, aborted body closes upstream and releases only its slot', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const reached = Promise.withResolvers(), closed = Promise.withResolvers();
+  let paper, fabric;
+  f.respond = (req, res) => {
+    if (req.headers.host === 'fill.papermc.io') {
+      paper = res;
+      res.once('close', closed.resolve);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"private-ticket":');
+    } else if (req.headers.host === 'meta.fabricmc.net') {
+      fabric = () => respond(req, res);
+    } else return respond(req, res);
+    if (paper && fabric) reached.resolve();
+  };
+  const abort = new AbortController();
+  const a = f.check('paper', { signal: abort.signal });
+  const b = f.check('fabric', { as: 'other' });
+  await reached.promise;
+  assert.equal((await f.check('paper', { as: 'other' })).status, 429);
+  assert.equal((await f.check('forge')).status, 429);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual((await f.list()).data.items, []);
+  const rejected = assert.rejects(a, { name: 'AbortError' });
+  abort.abort();
+  await Promise.all([rejected, closed.promise]);
+  assert.equal((await f.check('paper')).status, 429);
+  reported(await f.check('forge'), 'forge');
+  fabric();
+  reported(await b, 'fabric');
+  assert.equal(f.calls.length, 3);
+});
+
+test('a disconnected client cannot open a socket from a late DNS answer', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const reached = Promise.withResolvers(), finish = Promise.withResolvers();
+  f.resolve = () => { reached.resolve(); return finish.promise; };
+  const abort = new AbortController();
+  const pending = f.check('paper', { signal: abort.signal });
+  await reached.promise;
+  abort.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  while (f.activeRequests()) await turn();
+  finish.resolve(addresses);
+  await turn();
+  assert.equal(f.calls.length, 0);
+});
+
+test('live caller and transfer center checked after DNS and again after receiving a valid result', async t => {
+  const f = await setup(t);
+  const original = f.tokenStore.staticStore;
+  f.resolve = async () => { f.tokenStore.staticStore = null; return addresses; };
+  assert.equal((await f.check('paper')).status, 401);
+  assert.equal(f.calls.length, 0);
+  f.tokenStore.staticStore = original;
+  f.resolve = async () => addresses;
+  f.respond = (req, res) => { f.tokenStore.staticStore = null; respond(req, res); };
+  assert.equal((await f.check('fabric')).status, 401);
+  f.tokenStore.staticStore = original;
+  f.respond = (req, res) => { f.services.operations.transfers.closing = true; respond(req, res); };
+  assert.equal((await f.check('forge')).status, 409);
+  assert.ok(!('canCheckSources' in (await f.list()).data));
+  assert.equal(f.calls.length, 2);
+});
+
+test('one 12 second budget covers a hung directory response and closes the upstream', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const started = Promise.withResolvers(), closed = Promise.withResolvers();
+  f.respond = (_, res) => {
+    res.once('close', closed.resolve);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('[', started.resolve);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const check = f.check('fabric');
+    await started.promise;
+    await turn();
+    t.mock.timers.tick(12_000);
+    reported(await check, 'fabric', 'timeout');
+    await closed.promise;
+    assert.equal(f.calls.length, 1);
+  } finally { t.mock.timers.reset(); }
+});
