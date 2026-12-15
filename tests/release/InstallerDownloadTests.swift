@@ -619,13 +619,25 @@ private func parallelRecoveryTests() async throws {
     let resumed = Progress(image.count)
     MockGitHub.script([redirect(), next.hold, waiting.hold])
     let pause = Task { try await download(file, release: large, log: resumed, parallel: true) }
-    try await next.request(start3).slice(start3, count: last - start3, hang: true)
+    let live = try await next.request(start3)
+    live.slice(start3, count: last - start3, hang: true)
     _ = try await waiting.request(start3 + segment)
     for _ in 0..<200 where resumed.values.last != Int64(last) { try await Task.sleep(nanoseconds: 5_000_000) }
+
+    // One more write may land within the 100 ms progress throttle. A pause
+    // must report the committed checkpoint, even if the next tick never fires.
+    let settled = last + 2047
+    live.client!.urlProtocol(live, didLoad: image[last..<settled])
+    let temporary = try partial(file)
+    for _ in 0..<200 {
+        if try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize == settled { break }
+        try await Task.sleep(nanoseconds: 5_000_000)
+    }
     pause.cancel()
     do { try await pause.value; fatalError("pause ignored") } catch is CancellationError {}
-    try checkSavedImage(file, last)
-    MockGitHub.script([redirect(), { $0.remaining(last) }])
+    try checkSavedImage(file, settled)
+    precondition(resumed.values.last == Int64(settled), "paused meter must equal the saved receipt")
+    MockGitHub.script([redirect(), { $0.remaining(settled) }])
     try await download(file, release: large, log: Progress(image.count), parallel: true)
     try await verified(file, release: large)
 

@@ -121,6 +121,7 @@ enum InstallerDownload {
                     try part.remove()
                 } else {
                     try part.checkpoint()
+                    if Task.isCancelled { try part.reportSavedProgress(progress) }
                 }
             }
             try Task.checkCancellation()
@@ -395,6 +396,14 @@ private final class InstallerPartial {
     func validateRequest() throws {
         try validate()
         try folder.requireVacant()
+    }
+
+    // The last progress callback may have been throttled. Only report
+    // durable bytes, never the replay cursor or a queued second segment.
+    func reportSavedProgress(_ report: InstallerDownload.Progress) throws {
+        guard record.length > 0 else { return }
+        try validate()
+        report(record.length, record.total)
     }
 
     func checkpointForReconnect() throws -> Int64 {
