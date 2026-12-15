@@ -26,9 +26,25 @@
   padding-top: 12px;
   border-top: 1px solid var(--color-divider);
 }
-.client-pack__kit > svg { color: var(--pack-sea); }
+.client-pack__kit > svg { color: var(--pack-sea); align-self: start; margin-top: 2px; }
 .client-pack__kit p { margin: 0; }
-.client-pack__kit strong { display: block; color: var(--pack-sea); }
+.client-pack__kit strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 2px;
+  color: var(--color-text-primary);
+  font-size: 15px;
+}
+.client-pack__extension {
+  color: var(--pack-sea);
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 0 5px;
+  letter-spacing: .04em;
+}
 .client-pack__kit button { color: var(--pack-sea); }
 .client-pack__mods-option {
   display: inline-flex;
@@ -50,12 +66,42 @@
 .client-pack__mods-option input:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 @media (max-width: 720px) {
   .client-pack__kit { grid-template-columns: auto minmax(0, 1fr); }
-  .client-pack__kit > svg { align-self: start; }
   .client-pack__kit > button { grid-column: 1 / -1; }
+}
+@media (max-width: 430px) {
+  .client-pack__row > .client-pack__buttons {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .client-pack__row .client-pack__download:nth-child(3) { grid-column: 1 / -1; }
+  .client-pack__row > .client-pack__buttons > button { padding-inline: 4px; }
+  .client-pack__tools { column-gap: 14px; }
 }
 .client-pack h3 { font-size: 16px; margin-bottom: 4px; }
 .client-pack p { color: var(--color-text-secondary); font-size: var(--text-sm); line-height: 1.65; }
-.client-pack__check-link { color: var(--color-accent); text-underline-offset: 3px; }
+.client-pack__tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 20px;
+  margin-block: -4px;
+}
+.client-pack__check-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  gap: 6px;
+  color: var(--pack-sea);
+  font-weight: 550;
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+.client-pack__check-link:hover, .client-pack__check-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .client-pack button {
   padding: 8px 12px;
   background: var(--color-surface);

@@ -3,7 +3,7 @@ import { checkClientPack, MissingModSource, saveClientKit, saveClientPack, type 
 import type { ApiClient } from "../../api/client";
 import { deferredPanel } from "../../app/deferredPanel";
 import type { InstanceDetail } from "../../api/types";
-import { IconArchive } from "../../components/icons";
+import { IconArchive, IconDownload, IconShield } from "../../components/icons";
 import { formatBytes } from "../../components/primitives";
 import { PlayerReport } from "./PlayerReport";
 import { PackComparison } from "./PackComparison";
@@ -121,6 +121,7 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, kitMods, reference
   }, []);
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
+  const loader = instance.core.type === "fabric" ? loaders["fabric-loader"] : loaders[instance.core.type];
   const offerDownloadPage = kit && kitMods && !plain;
   const canReference = reference && !plain;
   const canShare = !adding || (referenceShare === true && !!reviewed);
@@ -214,7 +215,7 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, kitMods, reference
     <div className="client-pack__row">
       <div>
         <h3>玩家客户端</h3>
-        <p>Minecraft {instance.mcVersion} · {plain ? "原版客户端，不含服务端插件" : "核对加载器与 Modrinth 公开模组"}</p>
+        <p>Minecraft {instance.mcVersion} · {plain ? "原版客户端" : (loader ?? "模组") + " 客户端"}</p>
       </div>
       <div className="client-pack__buttons">
         <button type="button" ref={checkButton} disabled={blocked} onClick={() => run("check")}>{busy === "check" ? "检查中…" : plan ? "重新检查" : "查看清单"}</button>
@@ -224,15 +225,20 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, kitMods, reference
         </button>
       </div>
     </div>
-    <p>把 .mrpack 文件发给朋友，用 Prism Launcher 等兼容启动器导入。不含游戏本体、存档或配置。{" "}
-      <a href="/app/#check-pack" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">在浏览器核对模组或保存离线版</a>
-      {!plain && <> · <a href="/app/BlockIsle-Mods.html" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">下载缺少的模组</a></>}
-    </p>
+    <p>把 <code>.mrpack</code> 发给朋友，用 Prism Launcher 等兼容启动器导入。包内不含游戏、存档{plain ? "、插件" : ""}或配置。</p>
+    <div className="client-pack__tools" role="group" aria-label="玩家工具">
+      <a href="/app/#check-pack" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">
+        <IconShield size={16} />核对模组或保存离线版
+      </a>
+      {!plain && <a href="/app/BlockIsle-Mods.html" className="client-pack__check-link" target="_blank" rel="noopener noreferrer">
+        <IconDownload size={16} />下载缺少的模组
+      </a>}
+    </div>
     {kit && <div className="client-pack__kit">
       <IconArchive size={20} />
       <div>
-        <p id="player-kit-note"><strong>发给初次加入的玩家</strong>
-          <span>把客户端包、安装说明、离线核对工具和校验值一起保存为 ZIP。解压后只导入 .mrpack。</span></p>
+        <p id="player-kit-note"><strong>玩家套件 <span className="client-pack__extension">ZIP</span></strong>
+          <span>包含客户端包、安装说明、离线核对工具和校验值。</span></p>
         {offerDownloadPage && <>
           <label className="client-pack__mods-option">
             <input type="checkbox" checked={addDownloadPage} disabled={!!busy} aria-describedby="player-kit-mods-note"
@@ -244,8 +250,8 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, kitMods, reference
             附带模组下载页
           </label>
           <p id="player-kit-mods-note">{addDownloadPage
-            ? "解压后打开 BlockIsle-Mods.html，选择同包的 .mrpack。玩家确认后才从 Modrinth 下载。"
-            : "供已装好游戏和加载器的玩家补齐模组，ZIP 里不含模组文件。"}</p>
+            ? "玩家打开 BlockIsle-Mods.html，确认后从 Modrinth 补齐模组。"
+            : "适合已装好游戏和加载器的玩家。套件里不含模组文件。"}</p>
         </>}
       </div>
       <button ref={kitButton} type="button" disabled={blocked}

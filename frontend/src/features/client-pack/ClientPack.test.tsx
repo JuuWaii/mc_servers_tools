@@ -75,6 +75,8 @@ describe("玩家客户端", () => {
     const enable = screen.getByRole("checkbox", { name: "附带模组下载页" });
     const save = screen.getByRole("button", { name: "导出玩家套件" });
     expect(enable).not.toBeChecked();
+    expect(screen.getByText("Minecraft 1.21.4 · Fabric 客户端")).toBeVisible();
+    expect(screen.getByRole("link", { name: "下载缺少的模组" })).toHaveAttribute("href", "/app/BlockIsle-Mods.html");
     fireEvent.click(enable);
     expect(enable).toHaveAccessibleDescription(/BlockIsle-Mods.html.*Modrinth/);
     fireEvent.click(save);
