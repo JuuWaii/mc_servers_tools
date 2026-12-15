@@ -107,7 +107,7 @@ describe("borrowing a spare player connection", () => {
     expect(ranges()).toEqual(both);
   });
 
-  it.each([false, true])("saves both ranges through pause, disk restore and serial repair (first finished %s)", async done => {
+  it.each([false, true])("saves both ranges through pause, disk restore and repair (first finished %s)", async done => {
     const a = stream(), b = stream(), signal = new AbortController();
     const end = done ? middle : 32768;
     const tail = 65536;
@@ -314,6 +314,142 @@ describe("repairing a saved split transfer", () => {
     await b.restore([{ project: mod.project, tagHash, bytes, tailBytes: tail }], fresh());
     return b;
   }
+
+  it.each([0, start])("repairs both missing intervals at once after restoring %i front bytes", async head => {
+    const b = await opened(head);
+    const gap = stream();
+    get.mockResolvedValueOnce(piece(head, middle, gap.body)).mockResolvedValueOnce(piece(offset, total));
+    const run = b.run(fresh(), undefined, options);
+    await vi.waitFor(() => expect(b.snapshot()).toMatchObject({
+      receivedBytes: head + total - middle, transferredBytes: total - offset,
+      items: [{ dual: "parallel", resumedBytes: head + count, tailBytes: total - middle }],
+    }));
+    expect(ranges()).toEqual([range(head, middle), "bytes=" + offset + "-"]);
+    for (const [, init] of get.mock.calls) expect(Object.keys(init.headers!)).toEqual(["Range"]);
+    gap.controller.enqueue(data.slice(head, middle));
+    gap.controller.close();
+    expect(await run).toMatchObject({ verified: 1, receivedBytes: total, transferredBytes: total - head - count });
+    const solo = batch({ ...options, dual: false });
+    get.mockResolvedValueOnce(reply(data));
+    await solo.run(fresh());
+    expect(await archive(b)).toBe(await archive(solo));
+  });
+
+  it("keeps exactly two growing runs through a second pause, disk round trip and dual continuation", async () => {
+    const b = await opened();
+    const a = stream(), z = stream(), pause = new AbortController();
+    get.mockResolvedValueOnce(piece(start, middle, a.body)).mockResolvedValueOnce(piece(offset, total, z.body));
+    const run = b.run(pause.signal, undefined, options);
+    a.controller.enqueue(data.slice(start, start + 111));
+    z.controller.enqueue(data.slice(offset, offset + 233));
+    const saved = start + count + 344;
+    await vi.waitFor(() => expect(b.snapshot()).toMatchObject({
+      receivedBytes: saved, transferredBytes: 344, items: [{ tailBytes: count + 233 }],
+    }));
+    pause.abort();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    expect(a.cancel).toHaveBeenCalledOnce();
+    expect(z.cancel).toHaveBeenCalledOnce();
+    const pieces = await b.savePieces(fresh());
+    expect(pieces[0]).toMatchObject({ tagHash, tailBytes: count + 233 });
+    const blob = await writeCheckpoint("1".repeat(64), [[mod]], 0, pieces, fresh());
+    const check = await readCheckpoint(new File([blob], "again.biresume"),
+      { versionId: "1".repeat(64), dependencies: { minecraft: "1.21.4" }, mods: [mod] }, fresh());
+    const next = batch();
+    await next.restore(check.pieces, fresh());
+    get.mockResolvedValueOnce(piece(start + 111, middle)).mockResolvedValueOnce(piece(offset + 233, total));
+    expect(await next.run(fresh())).toMatchObject({
+      verified: 1, transferredBytes: total - saved, items: [{ dual: "parallel", resumedBytes: saved }],
+    });
+    expect(ranges()).toEqual([range(start, middle), "bytes=" + offset + "-",
+      range(start + 111, middle), "bytes=" + (offset + 233) + "-"]);
+  });
+
+  it.each(["gap", "suffix"])("discards the split and offers a single-stream retry for a changed %s ETag", async which => {
+    const b = await opened();
+    const changed = { etag: '"changed"' };
+    if (which === "gap") get.mockResolvedValueOnce(piece(start, middle, undefined, changed));
+    else get.mockResolvedValueOnce(piece(start, middle)).mockResolvedValueOnce(piece(offset, total, undefined, changed));
+    expect(await b.run(fresh(), undefined, options)).toMatchObject({
+      receivedBytes: 0, failed: 1, items: [{ singleOnly: true, dual: "rejected" }],
+    });
+    expect(get).toHaveBeenCalledTimes(which === "gap" ? 1 : 2);
+    await expect(b.savePieces(fresh())).rejects.toThrow(DownloadError);
+    get.mockResolvedValueOnce(reply(data));
+    expect(await b.run(fresh(), undefined, options)).toMatchObject({ verified: 1 });
+    expect(ranges().at(-1)).toBeNull();
+  });
+
+  it("only accepts a full 200 before the split is re-opened, never as its parallel suffix", async () => {
+    const first = await opened();
+    get.mockResolvedValueOnce(reply(data));
+    expect(await first.run(fresh(), undefined, options)).toMatchObject({
+      verified: 1, transferredBytes: total, items: [{ dual: "single", restarted: true }],
+    });
+    expect(get).toHaveBeenCalledOnce();
+    const second = await opened(), gap = stream();
+    get.mockResolvedValueOnce(piece(start, middle, gap.body)).mockResolvedValueOnce(reply(data));
+    expect(await second.run(fresh(), undefined, options)).toMatchObject({
+      receivedBytes: 0, failed: 1, items: [{ singleOnly: true, dual: "rejected" }],
+    });
+    expect(gap.cancel).toHaveBeenCalledOnce();
+    await expect(second.zip(fresh())).rejects.toThrow(DownloadError);
+    expect(ranges()).toEqual([range(start, middle), range(start, middle), "bytes=" + offset + "-"]);
+  });
+
+  it("rechecks the connection cap before admitting the second missing range", async () => {
+    const b = await opened(), gap = stream();
+    let respond!: (r: Response) => void;
+    get.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; })).mockResolvedValueOnce(piece(offset, total));
+    const run = b.run(fresh(), undefined, options);
+    expect(b.setConnections(1)).toBe(true);
+    respond(piece(start, middle, gap.body));
+    await vi.waitFor(() => expect(b.snapshot().items[0]?.dual).toBe("serial"));
+    expect(get).toHaveBeenCalledOnce();
+    gap.controller.enqueue(data.slice(start, middle));
+    gap.controller.close();
+    expect(await run).toMatchObject({ verified: 1, items: [{ dual: "serial" }] });
+    expect(ranges()).toEqual([range(start, middle), "bytes=" + offset + "-"]);
+  });
+
+  it("does not retry when only pre-existing bytes survived an interrupted dual continuation", async () => {
+    const b = await opened(), a = stream(), z = stream();
+    get.mockResolvedValueOnce(piece(start, middle, a.body)).mockResolvedValueOnce(piece(offset, total, z.body));
+    const run = b.run(fresh(), undefined, { ...options, retryInterrupted: true });
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    a.controller.error(new Error("offline"));
+    const result = await run;
+    expect(result).toMatchObject({ failed: 1, receivedBytes: start + count, transferredBytes: 0 });
+    expect(result.items[0]?.autoRetry).toBeUndefined();
+    expect((await b.savePieces(fresh()))[0]).toMatchObject({ tailBytes: count, tagHash });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains the checkpoint when the second lane is rate limited and never grants itself a retry", async () => {
+    const b = await opened(), gap = stream();
+    get.mockResolvedValueOnce(piece(start, middle, gap.body)).mockResolvedValueOnce(reply("", 429));
+    expect(await b.run(fresh(), undefined, { ...options, retryInterrupted: true })).toMatchObject({
+      failed: 1, sourceBusy: 429, receivedBytes: start + count, items: [{ tailBytes: count }],
+    });
+    expect(gap.cancel).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect((await b.savePieces(fresh()))[0]).toMatchObject({ tailBytes: count, tagHash });
+  });
+
+  it("requests only the hole if the suffix already completed, and checks the whole-file digest", async () => {
+    const done = await opened(start, total - middle);
+    get.mockResolvedValueOnce(piece(start, middle));
+    expect(await done.run(fresh(), undefined, options)).toMatchObject({ verified: 1, transferredBytes: middle - start });
+    expect(ranges()).toEqual([range(start, middle)]);
+    const fake = data.slice();
+    fake[middle] = 17;
+    const bad = await opened(start, count, fake);
+    get.mockResolvedValueOnce(piece(start, middle)).mockResolvedValueOnce(piece(offset, total));
+    expect(await bad.run(fresh(), undefined, options)).toMatchObject({
+      verified: 0, failed: 1, receivedBytes: 0, items: [{ error: expect.stringContaining("SHA-512") }],
+    });
+    await expect(bad.zip(fresh())).rejects.toThrow(DownloadError);
+  });
 
   it("supports a saved tail with no leading data, requests exactly the hole, and returns to v1", async () => {
     const b = await opened(0, total - middle);
