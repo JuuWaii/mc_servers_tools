@@ -30,10 +30,10 @@
 
 | 这台 Mac 的芯片 | 安装包 |
 | --- | --- |
-| Apple 芯片（M 系列） | [方屿 0.77.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.77.0/BlockIsle-0.77.0-macos-arm64.dmg) |
-| Intel 处理器 | [方屿 0.77.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.77.0/BlockIsle-0.77.0-macos-x86_64.dmg) |
+| Apple 芯片（M 系列） | [方屿 0.78.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.78.0/BlockIsle-0.78.0-macos-arm64.dmg) |
+| Intel 处理器 | [方屿 0.78.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.78.0/BlockIsle-0.78.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容启动器即可，无需安装管理器。已有游戏实例时，保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.77.0/BlockIsle-Mods.html) 并用浏览器打开。你可以[用本地 JAR 离线核对并打包](docs/CLIENT_PACK.md#用本地-jar-补齐)，只联网下载缺少的模组。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容启动器即可，无需安装管理器。已有游戏实例时，保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.78.0/BlockIsle-Mods.html) 并用浏览器打开。你可以[用本地 JAR 离线核对并打包](docs/CLIENT_PACK.md#用本地-jar-补齐)，只联网下载缺少的模组。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
 可选择[同时下载几个模组](docs/CLIENT_PACK.md#调整同时下载的文件数)，也能让[大文件先下载](docs/CLIENT_PACK.md#先下载较大的模组)。需要中途离开时，可[保存进度，关掉浏览器后再继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。遇到限流可[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。响应超时可[多等一会再续传](docs/CLIENT_PACK.md#下载超时时多等一会)。如果总在续传时断开，可[只重下未完成的文件](docs/CLIENT_PACK.md#续传一直失败时)。
 
@@ -44,7 +44,7 @@
 > [!IMPORTANT]
 > 从 MC-001 升级会沿用旧数据。请在旧版先正常停服，选择「停止服务并退出」，并离线备份整个 `~/Library/Application Support/MC001`。只关窗口或按 ⌘Q 会保留后台。[升级与退回步骤](docs/USER_GUIDE.md#从旧版升级或退回)
 
-当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.77.0/SHA256SUMS) 中同名文件的校验值。
+当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.78.0/SHA256SUMS) 中同名文件的校验值。
 
 ## 第一次开服
 
