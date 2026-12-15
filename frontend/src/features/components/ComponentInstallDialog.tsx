@@ -1,12 +1,14 @@
 // 组件安装/升级：来源搜索或本地 JAR → plan（展示 license/blockers/依赖，不自动装依赖）→ 202 Operation + 轮询。
 // 升级 UI 固定同项目/本地路径与 plan versionId/path；后端会重新解析 versionId 或重读文件并下载/hash 校验，
 // UI 不宣称文件字节不可变。本地 JAR 必须用户勾选“信任来源”；组件变更要求实例 stopped（不假装热更新）。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
+import { isUnauthorized } from "../../api/errors";
 import type { ComponentPlan, ComponentRecord, InstanceDetail, Meta, OperationRecord } from "../../api/types";
 import { checkSelection, releaseRequest, selectRelease, type Selection } from "../marketplace/releaseSelection";
 import { ReleasePicker, UnlistedWarning } from "../marketplace/ReleasePicker";
-import type { MarketplaceHit, MarketplaceSearchResponse } from "../marketplace/types";
+import type { MarketplaceHit } from "../marketplace/types";
+import { SearchFeedback, useMarketplaceSearch } from "../marketplace/useMarketplaceSearch";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
@@ -42,13 +44,11 @@ type InstallDialogProps = {
 
 export const PLUGIN_CORES = new Set(["paper", "purpur", "folia"]);
 const MOD_CORES = new Set(["fabric", "forge", "neoforge", "quilt"]);
-type SearchState = { status: "idle" | "loading" } |
-  { status: "error"; error: unknown } | { status: "success"; data: MarketplaceSearchResponse };
 
 export function ComponentInstallDialog(props: InstallDialogProps) {
   if (!props.open) return null;
   const { id, mcVersion, core } = props.instance;
-  const target = JSON.stringify([id, mcVersion, core.type, core.loader, core.loaderVersion, props.mode, props.component?.id,
+  const target = JSON.stringify([id, mcVersion, core.type, core.version, core.loader, core.loaderVersion, props.meta?.marketplaceRecoveryScope, props.mode, props.component?.id,
     props.checkedUpgrade?.update.currentSha256, props.checkedUpgrade?.update.candidate.versionId]);
   return <OpenComponentInstallDialog key={target} {...props} />;
 }
@@ -61,7 +61,10 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const [tab, setTab] = useState<"search" | "local">("search");
   const [q, setQ] = useState(upgrading ? "" : initialDependency ?? "");
   const [release, setRelease] = useState<Selection | null>(null);
-  const [lookup, setLookup] = useState<SearchState>({ status: "idle" });
+  const canSearch = meta?.capabilities.components?.install === true;
+  const stopped = instance.state === "stopped";
+  const lookup = useMarketplaceSearch(api, instance, tab, true);
+  const searchData = lookup.page?.data;
   const [plan, setPlan] = useState<ComponentPlan | null>(checkedUpgrade?.plan ?? null);
   const [prerequisite, setPrerequisite] = useState<RequiredProject | null>(null);
   const additions = useRef(0);
@@ -79,8 +82,15 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const [trustLocal, setTrustLocal] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const epoch = useRef(0);
-  const readEpoch = useRef(0);
-  useEffect(() => () => { ++epoch.current; ++readEpoch.current; }, []);
+  useLayoutEffect(() => () => { ++epoch.current; }, []);
+  useLayoutEffect(() => {
+    if (!upgrading) clearSearch();
+  }, [api, canSearch, meta?.canOperateInstances, upgrading]);
+  useLayoutEffect(() => {
+    // A prerequisite in progress owns its own disabled/accepted state. Keep
+    // it visible while the server is up, but never reuse its parent plan.
+    if (!upgrading && (stopped || !prerequisite)) clearSearch();
+  }, [stopped]);
 
   useEffect(() => {
     if (plan && !prerequisite && additions.current) reviewRef.current?.scrollIntoView?.({ block: "nearest" });
@@ -96,43 +106,31 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     setNotice(null);
   }
   function clearSearch() {
-    ++readEpoch.current;
-    setLookup({ status: "idle" });
+    lookup.clear();
+    setTrustLocal(false);
+    setPrerequisite(null);
     clearReview();
   }
   const close = () => {
-    ++epoch.current;
-    ++readEpoch.current;
+    clearSearch();
     if (additions.current) onInstalled("已安装 " + additions.current + " 项前置，下次开服时生效。");
     onClose();
   };
-  const stopped = instance.state === "stopped";
-  const searching = lookup.status === "loading";
-  const searchData = lookup.status === "success" ? lookup.data : null;
 
-  async function search(offset = 0) {
+  function search() {
     const query = q.trim();
-    if (!query || !projectType || searching) return;
-    const current = ++readEpoch.current;
-    const prior = offset === 0 ? [] : searchData?.results ?? [];
+    if (!query || !projectType || lookup.busy) return;
     clearReview();
-    setLookup({ status: "loading" });
-    try {
-      const data = await api.searchMarketplace({ q: query, kind: projectType, instanceId: instance.id, offset, verifyRelease: true });
-      if (current !== readEpoch.current) return;
-      const target = data.target;
-      if (target?.id !== instance.id || target.gameVersion !== instance.mcVersion || target.core !== core || target.loader !== loader || data.kind !== projectType) {
-        throw new Error("实例的版本或加载器已变化，请重新打开安装窗口。");
-      }
-      const results = [...new Map([...prior, ...data.results].map(item => [item.id, item])).values()];
-      setLookup({ status: "success", data: { ...data, results } });
-    } catch (error) {
-      if (current === readEpoch.current) setLookup({ status: "error", error });
-    }
+    void lookup.search({ q: query, kind: projectType, instanceId: instance.id, offset: 0, verifyRelease: true });
+  }
+
+  function mayPlan(item: MarketplaceHit) {
+    return canSearch && meta?.canOperateInstances !== false && stopped && !lookup.locked &&
+      lookup.pages.some(({ data, verified }) => data.canInstall === true && verified.has(item));
   }
 
   function selectComponent(item: MarketplaceHit, requested?: string) {
-    if (!projectType || !searchData?.canInstall) return;
+    if (!projectType || !mayPlan(item)) return;
     clearReview();
     try {
       const choice = selectRelease(item, projectType, requested);
@@ -185,7 +183,12 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
         trust,
       });
     } catch (error) {
-      if (epochAtStart === epoch.current) setPlanError(error);
+      if (epochAtStart !== epoch.current) return;
+      if (!upgrading && isUnauthorized(error)) {
+        clearSearch();
+        if (tab === "search") return lookup.denied();
+      }
+      setPlanError(error);
     } finally {
       if (epochAtStart === epoch.current) setPlanning(false);
     }
@@ -208,6 +211,8 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     if (reviewed.source === "local") {
       return reviewed.path === localPath.trim() && reviewed.trust && trustLocal;
     }
+    if (!upgrading && (!release || !mayPlan(release.item) || release.versionId !== reviewed.versionId ||
+      release.item.id !== reviewed.projectId)) return false;
     if (component?.kind && reviewed.kind && reviewed.kind !== component.kind) return false;
     return Boolean(reviewed.versionId && (upgrading || (reviewed.kind === projectType && reviewed.projectId && /^[a-f0-9]{128}$/i.test(reviewed.sha512 ?? ""))));
   }
@@ -242,7 +247,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       };
     }
     ++epoch.current;
-    ++readEpoch.current;
+    lookup.clear();
     task.submit(async () => {
       onSubmitting?.();
       const created = upgrading && component
@@ -286,10 +291,9 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     </Dialog>;
   }
 
-  const canSearch = meta?.capabilities.components?.install === true;
   const canUpgrade = meta?.capabilities.components?.upgrade === true;
   const original = plan && reviewedPlan?.source === "modrinth" ? pinFile(plan) : null;
-  const reviewingSearch = !upgrading && tab === "search" && searchData && (!!plan || !!release?.selected);
+  const reviewingSearch = !upgrading && tab === "search" && searchData && !!release;
   const prerequisites = original && original.kind === projectType && canSearch && stopped && meta?.canOperateInstances === true
     ? original : null;
   const explainMissing = !!prerequisites && !!plan && !!missingProjects(plan).length &&
@@ -301,6 +305,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       onSubmitting={onSubmitting} onClose={close} onChanged={() => { additions.current++; }}
       onBack={installed => {
         setPrerequisite(null);
+        if (!upgrading && !searchData) { clearReview(); return; }
         if (installed) void makePlan(planRequest(original), original, release ?? undefined);
       }} />;
   }
@@ -391,40 +396,48 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                 <input className="field__input" value={q} data-initial-focus={!!initialDependency}
                   aria-describedby={initialDependency ? "dependency-search-hint" : undefined}
                   autoComplete="off" autoCorrect="off" spellCheck={false} maxLength={120} onChange={(e) => { setQ(e.target.value); clearSearch(); }} placeholder="搜索项目（如 spark）" aria-label="搜索项目" onKeyDown={(e) => { if (e.key === "Enter" && !e.repeat && !e.nativeEvent.isComposing) void search(); }} />
-                <Button variant="secondary" onClick={() => void search()} disabled={searching || !q.trim()}>
-                  {searching ? "搜索中…" : "搜索"}
+                <Button variant="secondary" onClick={() => void search()} disabled={lookup.busy || !q.trim()}>
+                  {lookup.pending?.action === "search" ? "搜索中…" : "搜索"}
                 </Button>
               </div>
               <p className="field-hint">{projectType === "plugin" ? "服务器插件" : "服务端模组"} · Minecraft {instance.mcVersion} · {projectType === "mod" ? `${loader}${instance.core.loaderVersion ? ` ${instance.core.loaderVersion}` : ""}` : core}{core === "folia" ? " · 要求明确发布 Folia 发行文件" : ""}</p>
               {meta?.capabilities.marketplace ? <div><a onClick={close} href={routeToHash({ kind: "marketplace", custom: { kind: projectType, instanceId: instance.id } })}>
                 {projectType === "plugin" ? "从自定义来源查找插件" : "从自定义来源查找模组"}
               </a></div> : null}
-              {lookup.status === "error" ? <ErrorState error={lookup.error} onRetry={() => void search()} compact /> : null}
-              {searching ? <Spinner label="正在搜索来源" /> : null}
               {searchData?.incompatibility ? <Banner tone="warning">{searchData.incompatibility}</Banner> : null}
-              {searchData?.incomplete ? <Banner tone="warning">部分项目的发行文件暂时无法核对。重新搜索可重试。</Banner> : null}
-              {searchData && !searchData.incompatibility && !searchData.incomplete && searchData.results.length === 0 ? <p className="section-hint" role="status">{searchData.nextOffset ? "当前页没有匹配的发行文件，可以继续查看。" : "没有匹配的服务端发行文件。"}</p> : null}
-              {searchData && searchData.results.length > 0 ? (
-                <div className="search-results" role="list">
-                  {searchData.results.map((item) => (
-                    <div key={item.id} className="search-result" role="listitem">
-                      <div>
-                        <p className="cell-strong">{item.title} <span className="mono cell-sub">{item.slug}</span></p>
-                        <p className="cell-sub">下载 {item.downloads ?? "—"} · 许可证 {item.license ?? "未提供"}</p>
-                      </div>
-                      <Button
-                        variant="secondary"
-                        onClick={() => selectComponent(item)}
-                        disabled={planning || !searchData.canInstall}
-                        disabledReason={!searchData.canInstall ? "需要操作权限和已停止的实例" : undefined}
-                      >
-                        生成安装计划
-                      </Button>
+              {searchData && !searchData.incompatibility && !lookup.busy && !lookup.failure &&
+                !lookup.pages.some(page => page.data.incomplete) && searchData.results.length === 0 ?
+                <p className="section-hint" role="status">{lookup.next ? "当前页没有匹配的发行文件，可以继续查看。"
+                  : lookup.pages.length > 1 ? "没有更多匹配的服务端发行文件。" : "没有匹配的服务端发行文件。"}</p> : null}
+              {lookup.failure?.read?.action !== "check" && lookup.pages.map(({ request, data }, index) =>
+                data.incomplete && <Banner key={data.offset} tone="warning">
+                  <span>{lookup.pages.length > 1 ? "第 " + (index + 1) + " 页" : ""}部分项目的发行文件暂时无法核对。</span>
+                  <Button disabled={lookup.busy} onClick={() => void lookup.check(request)}>重试本页</Button>
+                </Banner>)}
+              {lookup.pages.some(page => page.data.results.length > 0) && <div className="search-results" role="list">
+                {lookup.pages.flatMap(({ data, verified }) => data.results.map(item => {
+                  const checked = verified.has(item);
+                  const canInstall = data.canInstall && stopped && meta?.canOperateInstances !== false;
+                  return <div key={item.id} className="search-result" role="listitem">
+                    <div>
+                      <p className="cell-strong">{item.title} <span className="mono cell-sub">{item.slug}</span></p>
+                      <p className="cell-sub">下载 {item.downloads ?? "—"} · 许可证 {item.license ?? "未提供"}</p>
+                      {!checked && <span className="cell-sub">尚未核对兼容版本</span>}
                     </div>
-                  ))}
-                </div>
-              ) : null}
-              {searchData?.nextOffset ? <div><Button onClick={() => void search(searchData.nextOffset ?? 0)}>查看更多搜索结果</Button></div> : null}
+                    <Button
+                      variant="secondary"
+                      onClick={() => selectComponent(item)}
+                      disabled={lookup.locked || !checked || !canInstall}
+                      disabledReason={!checked ? "请重试本页" : !canInstall ? "需要操作权限和已停止的实例" : undefined}
+                    >
+                      生成安装计划
+                    </Button>
+                  </div>;
+                }))}
+              </div>}
+              <SearchFeedback search={lookup} label="正在搜索来源" />
+              {lookup.next && <div><Button disabled={lookup.locked || planning || lookup.failure?.read?.action === "next"}
+                onClick={() => { clearReview(); void lookup.next?.(); }}>查看更多搜索结果</Button></div>}
             </div>
           ) : (
             <div className="form">
@@ -438,7 +451,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
               </label>
               <Button
                 variant="secondary"
-                disabled={!trustLocal || !localPath.trim() || planning || !stopped}
+                disabled={!trustLocal || !localPath.trim() || planning || !stopped || meta?.canOperateInstances === false}
                 disabledReason={!trustLocal ? "必须先勾选信任来源" : undefined}
                 onClick={() => void makePlan({ source: "local", path: localPath.trim(), kind: projectType, trustConfirmed: true })}
               >
