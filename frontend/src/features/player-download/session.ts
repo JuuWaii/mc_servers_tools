@@ -9,6 +9,7 @@ export type SessionView = DownloadProgress & {
   phase: "active" | "ready" | "stopped" | "finished" | "saving" | "exporting" | "matching";
   issue: string;
   fullRun: boolean;
+  extendedRun: boolean;
   localResult?: Awaited<ReturnType<DownloadBatch["addLocal"]>>;
 };
 
@@ -40,9 +41,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
   const restored = start === "restored" ? first.receivedBytes : 0;
   let localResult: SessionView["localResult"];
   let fromStart = false;
+  let extended = false;
   let view: SessionView = { ...first,
     phase: start === "network" ? "active" : start === "local" ? "ready" : first.verified === first.items.length ? "finished" : "stopped",
-    issue: "", reading: pending, fullRun: false };
+    issue: "", reading: pending, fullRun: false, extendedRun: false };
   let tick: ReturnType<typeof setInterval> | undefined;
   let measure: ReturnType<typeof createMeter> | undefined;
   function stopMeter() {
@@ -61,7 +63,8 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
     const reading = measure?.(progress.transferredBytes, remaining) ?? pending;
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
-    view = { ...progress, phase, issue, reading, localResult, fullRun: fromStart && phase === "active" };
+    view = { ...progress, phase, issue, reading, localResult,
+      fullRun: fromStart && phase === "active", extendedRun: extended && phase === "active" };
     for (const fn of listeners) fn();
   }
   async function run(options?: DownloadOptions, mode: "resume" | "full" = "resume") {
@@ -69,6 +72,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
     const controller = current = new AbortController();
     localResult = undefined;
     fromStart = mode === "full";
+    extended = options?.extendedWait === true;
     measure = createMeter(view.transferredBytes);
     // A quiet stream has no callbacks. Let the speed reach zero even then.
     tick = setInterval(() => {

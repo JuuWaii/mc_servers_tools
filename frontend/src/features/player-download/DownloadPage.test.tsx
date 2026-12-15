@@ -97,6 +97,7 @@ it("keeps mismatched data out of partial ZIPs and retries only failed items", as
   get.mockResolvedValueOnce(response(1)).mockResolvedValueOnce(response(2, "x")).mockResolvedValueOnce(response(2));
   press("下载并校验");
   await screen.findByText("部分文件未通过");
+  expect(screen.queryByText("延长等待并重试")).toBeNull();
   press("只看失败");
   expect(screen.getByRole("list", { name: "下载文件" })).not.toHaveTextContent("public-1.jar");
   press("保存 1 个模组 ZIP");
@@ -345,6 +346,61 @@ async function pausedPair() {
   expect(screen.getByText(/已保留 2 B 未完成/)).toBeVisible();
 }
 
+const longer = "延长等待并重试";
+it("lets a slow response arrive past 30 seconds only on request, retaining the verified item", async () => {
+  await pausedPair();
+  get.mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(response(1234)), 35_000)));
+  vi.useFakeTimers();
+  try {
+    press("继续下载");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(button(longer)).toHaveAccessibleDescription(/剩余 1 个文件.*90 秒.*120 秒/);
+    expect(screen.getByText("1 个文件下载超时")).toBeVisible();
+    expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+    expect(get).toHaveBeenCalledTimes(3);
+    press(longer);
+    await act(() => vi.advanceTimersByTimeAsync(34_999));
+    expect(screen.getByText(/本次已延长等待/)).toBeVisible();
+    expect(screen.queryByText(longer)).toBeNull();
+    expect(get.mock.calls[3]?.[1].headers).toEqual({ Range: "bytes=2-" });
+    expect(get.mock.calls[3]?.[1].signal?.aborted).toBe(false);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+  } finally { vi.useRealTimers(); }
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText(/延长等待/)).toBeNull();
+  expect(get.mock.calls.map(([u]) => u)).toEqual([1234, 2, 1234, 1234].map(source));
+});
+
+it("preserves bytes across an idle body and resets the longer wait on pause", async () => {
+  await load(pack([row(1234)]));
+  const body = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(49, 50)); } });
+  get.mockResolvedValueOnce(Object.defineProperties(new Response(body), {
+    url: { value: source(1234) }, type: { value: "cors" },
+  })).mockImplementation(() => new Promise(() => {}));
+  vi.useFakeTimers();
+  try {
+    press("下载并校验");
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText(/60 秒内没有新数据/)).toBeVisible();
+    press(longer);
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(get.mock.calls[1]?.[1].headers).toEqual({ Range: "bytes=2-" });
+    press("暂停下载");
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByText(/延长等待/)).toBeNull();
+    press("继续下载");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(screen.getByText(/等待续传响应超时.*30 秒/)).toBeVisible();
+    expect(get.mock.calls[2]?.[1].headers).toEqual({ Range: "bytes=2-" });
+    expect(button(longer)).toBeEnabled();
+  } finally { vi.useRealTimers(); }
+  input(moreJars, fromDisk("1234"));
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText(/延长等待/)).toBeNull();
+  expect(get).toHaveBeenCalledTimes(3);
+});
+
 it("explains the replacement cost before a full GET and does not redownload verified files", async () => {
   await pausedPair();
   fireEvent.click(screen.getByText("续传一直失败？"));
@@ -441,6 +497,7 @@ it.each([false, true])("honors a visible Retry-After across back navigation (%s)
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(button("继续下载 2 个文件")).toBeDisabled();
     expect(screen.getByText("4 秒")).toBeVisible();
+    expect(screen.queryByText("延长等待并重试")).toBeNull();
     const name = goBack ? "下载并校验" : "继续下载 2 个文件";
     if (goBack) press("返回选择");
     await act(() => vi.advanceTimersByTimeAsync(3000));

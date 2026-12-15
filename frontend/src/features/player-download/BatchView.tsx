@@ -4,7 +4,7 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { LocalJars } from "./LocalJars";
-import type { DownloadItem } from "./engine";
+import { extendedSeconds, type DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
@@ -47,7 +47,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
   const complete = verified === items.length;
-  const { sourceBusy, fullRun } = view;
+  const { sourceBusy, fullRun, extendedRun } = view;
   const { cooldown: { defer, waiting: cooling, time }, options } = network;
   useLayoutEffect(() => {
     if (sourceBusy && retryAtMs) defer(retryAtMs);
@@ -75,6 +75,8 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
   const receivingCount = active ? items.filter(row => row.status === "downloading").length : 0;
   const occupied = receivingCount + (active ? items.filter(row => row.status === "verifying").length : 0);
   const draining = !sourceBusy && occupied > options.connections;
+  const timedOut = !active && !sourceBusy && !cooling && !complete
+    ? items.filter(row => row.status === "failed" && row.timeout).length : 0;
   const deferred = sourceBusy ? items.filter(row => row.status === "queued").length : 0;
   const transferring = receivingCount > 0;
   const waiting = active && items.some(row => row.autoRetry === "waiting");
@@ -138,13 +140,15 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
     }
   }
 
-  function downloadMissing(mode: "resume" | "full") {
+  function downloadMissing(mode: "resume" | "full" | "extended") {
+    if (mode === "extended" && !timedOut) return;
     if (active || saving || cooling || complete || (mode === "full" && !kept)) return;
     setIntent(null);
     setProblem("");
     showPage(0);
     setSavedProgress(0);
-    void batch.resume(network.options, mode);
+    if (mode === "extended") void batch.resume({ ...network.options, extendedWait: true });
+    else void batch.resume(network.options, mode);
   }
 
   function leave(action: "next" | "back") {
@@ -171,6 +175,15 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
         {waiting && transferring && <span>有文件等待自动续传</span>}
         {transferring && bytesPerSecond === 0 && <span>近 5 秒没有收到新数据</span>}
         {transferring && secondsLeft !== null && <span>本批还需约 {duration(secondsLeft)}</span>}
+      </div>}
+      {extendedRun && !sourceBusy && <p className="pd-kept" role="status">本次已延长等待。最多等 {extendedSeconds.response} 秒响应，连续 {extendedSeconds.body} 秒没收到数据才中断。</p>}
+      {timedOut > 0 && <div className="pd-warning pd-split pd-timeout">
+        <div>
+          <strong>{timedOut} 个文件下载超时</strong>
+          <p id="pd-wait-help">只重试剩余 {missing} 个文件。本次可等 {extendedSeconds.response} 秒响应，连续 {extendedSeconds.body} 秒没收到数据才中断。</p>
+        </div>
+        <button type="button" disabled={saving} aria-describedby="pd-wait-help"
+          onClick={() => downloadMissing("extended")}>延长等待并重试</button>
       </div>}
       {fullRun && <p className="pd-kept" role="status">本次从头下载未完成项，不自动续传。收到新数据后，原有的进度可能下降。</p>}
       {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live
@@ -226,7 +239,8 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
       </p>}
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
-      {phase === "finished" && !sourceBusy && !complete && <p className="pd-warning">还有 {missing} 个模组未通过校验，ZIP 中只包含已验证的文件。可以重试，或到对应版本页手动下载。</p>}
+      {phase === "finished" && !sourceBusy && !complete && timedOut === 0 && <p className="pd-warning">还有 {missing} 个模组未通过校验。{verified > 0 && "ZIP 中只包含已验证的文件。"}可以重试，或到对应版本页手动下载。</p>}
+      {timedOut > 0 && verified > 0 && <p>当前 ZIP 只包含已验证的 {verified} 个文件。</p>}
       {!active && !complete && receivedBytes > 0 && (savedProgress > 0 ?
         <p className="pd-saved" role="status">已请求保存 {size(savedProgress)} 进度，请在浏览器中确认。下次先选择原客户端包，再点「打开下载进度」。</p>
         : <details className="pd-progress-help">

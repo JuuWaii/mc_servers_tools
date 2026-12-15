@@ -12,6 +12,7 @@ class AttemptError extends DownloadError {
   }
 }
 
+export const extendedSeconds = { response: 90, body: 120 } as const;
 export type DownloadOptions = { connections: 1 | 2 | 4; retryInterrupted: boolean; extendedWait?: boolean };
 
 export interface DownloadItem {
@@ -178,8 +179,8 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
   const offset = row.bytes;
   const ranged = !full && offset > 0;
   let replacing = full && offset > 0;
-  const responseSeconds = extendedWait ? 90 : 30;
-  const bodySeconds = extendedWait ? 120 : 60;
+  const responseSeconds = extendedWait ? extendedSeconds.response : 30;
+  const bodySeconds = extendedWait ? extendedSeconds.body : 60;
   const local = new AbortController();
   const stop = () => local.abort();
   const { signal } = local;
