@@ -18,6 +18,7 @@ const MIME = 'application/gzip';
 const MAX_WIRE = 2 * 1024 ** 3;
 const RESUME_HEADER = 'x-blockisle-backup-resume';
 const BLOCK_BYTES = 1024 ** 2;
+const SMALL_FILE_BYTES = 64 * 1024;
 const MAX_DATA = 8 * 1024 ** 3;
 const MAX_ENTRIES = 50_000;
 const MAX_METADATA = 64 * 1024;
@@ -114,6 +115,22 @@ async function sendSuffix(chunks, res, resume, start, signal) {
   if (consumed !== resume.offset) throw mismatch();
 }
 
+// Small player and chunk metadata files fit in one normal read. Keep the
+// same EOF check even on short reads; never read an unbounded, growing file.
+async function smallEntry(handle, size, signal) {
+  const bytes = Buffer.allocUnsafe(size + 1);
+  let offset = 0;
+  while (offset <= size) {
+    signal.throwIfAborted();
+    const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  signal.throwIfAborted();
+  if (offset !== size) throw invalidArchive();
+  return bytes.subarray(0, size);
+}
+
 /** The caller holds the instance's storage-write lock through the download. */
 export async function downloadBackupArchive(snapshots, instanceId, id, res, { resume, signal, authorize }) {
   const { row } = snapshots.get(instanceId, id);
@@ -150,6 +167,12 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res, { re
   const output = pipeline(pack, createGzip(), limitBytes(MAX_WIRE, () => ERRORS.PAYLOAD_TOO_LARGE()), destination, { signal });
   output.catch(() => {});
   let recheckAt = performance.now() + 1000;
+  const recheck = () => {
+    if (performance.now() >= recheckAt) {
+      authorize();
+      recheckAt = performance.now() + 1000;
+    }
+  };
   try {
     pack.entry({ mtime, name: 'backup.json', type: 'file', mode: 0o600 }, JSON.stringify(descriptor));
     for (const row of manifest.entries) {
@@ -167,16 +190,24 @@ export async function downloadBackupArchive(snapshots, instanceId, id, res, { re
         if (!before.isFile() || before.nlink !== 1 || before.size !== row.size) throw invalidArchive();
         signal.throwIfAborted();
         const hash = createHash('sha256');
-        const verify = new Transform({ transform(chunk, _encoding, done) {
-          if (performance.now() >= recheckAt) {
-            try { authorize(); } catch (error) { return done(error); }
-            recheckAt = performance.now() + 1000;
-          }
-          hash.update(chunk);
-          done(null, chunk);
-        } });
-        const entry = pack.entry({ mtime, name, size: row.size, type: 'file', mode: 0o600 });
-        await pipeline(handle.createReadStream({ autoClose: false }), verify, entry, { signal });
+        const header = { mtime, name, size: row.size, type: 'file', mode: 0o600 };
+        if (before.size <= SMALL_FILE_BYTES) {
+          const bytes = await smallEntry(handle, before.size, signal);
+          recheck();
+          hash.update(bytes);
+          // The pack callback follows drain or destruction. Do not queue
+          // the next file behind a slow or disconnected client.
+          await new Promise((resolve, reject) => {
+            pack.entry(header, bytes, error => error ? reject(error) : resolve()).once('error', reject);
+          });
+        } else {
+          const verify = new Transform({ transform(chunk, _encoding, done) {
+            try { recheck(); } catch (error) { return done(error); }
+            hash.update(chunk);
+            done(null, chunk);
+          } });
+          await pipeline(handle.createReadStream({ autoClose: false }), verify, pack.entry(header), { signal });
+        }
         if (hash.digest('hex') !== row.sha256 || !sameFile(before, await handle.stat())) throw invalidArchive();
       } finally {
         await handle.close();

@@ -4,13 +4,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { get } from 'node:http';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { createGzip, gunzipSync } from 'node:zlib';
 import { bootTestBackend, startApp, closeApp, httpJson, pollOperation } from './http-boot.mjs';
 import { buildLevelDat } from '../lib/nbt.mjs';
 import { buildManifest } from '../../../backend/storage/manifest.js';
+import { downloadBackupArchive } from '../../../backend/storage/archive.js';
 import { getStorageService } from '../../../backend/storage/bootstrap.js';
 import { SchedulerService } from '../../../backend/runtime/scheduler.js';
 import { SessionStore } from '../../../backend/auth/sessions.js';
@@ -73,12 +74,15 @@ function prefixHeader(prefix) {
   return 'v1 ' + prefix.length + ' ' + sha(Buffer.concat(hashes)).toString('hex');
 }
 
-async function resumeFixture(t, bytes = 1024) {
+async function resumeFixture(t, bytes = 1024, extras = []) {
   const env = bootTestBackend('resume-world');
   t.after(() => closeApp(env));
   const { instance, world } = await fixture(env, 'Resume');
   const region = 'r.0.0.mca';
   await fs.writeFile(path.join(world, 'region', region), randomBytes(bytes));
+  for (const [index, size] of extras.entries()) {
+    await fs.writeFile(path.join(world, index + '.dat'), randomBytes(size));
+  }
   const storage = getStorageService(env);
   const worldId = storage.listWorlds(instance.id).items[0].id;
   const snapshot = await storage.createSnapshot(instance.id, { worldId, mode: 'stopped', clone: false });
@@ -165,17 +169,149 @@ test('backup resume checks scope before syntax, rejects ambiguous requests befor
 
 // Keep real descriptors, locks, verification and zlib. Inject only into a
 // single snapshot entry so we can stop deterministically before headers.
-function interceptRegion(t, file, intercept) {
+function interceptHandle(t, file, intercept) {
   const open = fs.open;
   return t.mock.method(fs, 'open', async (...args) => {
     const handle = await open(...args);
-    if (args[0] === file) {
-      const read = handle.createReadStream.bind(handle);
-      handle.createReadStream = options => intercept(handle, () => read(options));
-    }
+    if (args[0] === file) intercept(handle);
     return handle;
   });
 }
+
+function interceptRegion(t, file, intercept) {
+  return interceptHandle(t, file, handle => {
+    const read = handle.createReadStream.bind(handle);
+    handle.createReadStream = options => intercept(handle, () => read(options));
+  });
+}
+
+test('small entries keep exact gzip bytes across short reads, empty files and both sides of 64 KiB', async t => {
+  const size = 64 * 1024;
+  const { download, file, dir } = await resumeFixture(t, size, [0, 1, size - 1, size + 1, ...Array(16).fill(size)]);
+  const expected = Buffer.from(await (await download()).arrayBuffer());
+  assert.ok(expected.length > MiB + 123);
+  const handles = [];
+  let reads = 0, streams = 0;
+  interceptHandle(t, file, handle => {
+    handles.push(handle);
+    handle.createReadStream = () => assert.fail('small file opened a second stream');
+    const read = handle.read.bind(handle);
+    handle.read = (buffer, offset, length) => {
+      reads++;
+      assert.ok(buffer.length <= size + 1);
+      return read(buffer, offset, Math.min(length, 1979));
+    };
+  });
+  interceptRegion(t, path.join(dir, 'data', '3.dat'), (_handle, read) => { streams++; return read(); });
+  for (const offset of [0, MiB + 123, expected.length]) {
+    const response = await download(offset ? prefixHeader(expected.subarray(0, offset)) : undefined);
+    assert.equal(response.status, 200);
+    assert.ok(Buffer.from(await response.arrayBuffer()).equals(expected.subarray(offset)));
+  }
+  assert.equal(streams, 3);
+  assert.equal(handles.length, 3);
+  assert.ok(reads > 90 && handles.every(handle => handle.fd === -1));
+});
+
+test('growth, truncation, wrong bytes and a changed stat during small-file replay cannot produce clean EOF', async t => {
+  const { download, env, instance, file, logs } = await resumeFixture(t);
+  const header = prefixHeader(Buffer.from(await (await download()).arrayBuffer()));
+  for (const fault of ['grow', 'truncate', 'corrupt', 'changed']) {
+    let descriptor;
+    const hook = interceptHandle(t, file, handle => {
+      descriptor = handle;
+      const read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length) => {
+        const result = await read(buffer, offset, length);
+        if (offset === 0) {
+          if (fault === 'grow') await fs.appendFile(file, '!');
+          if (fault === 'truncate') return { bytesRead: 0, buffer };
+          if (fault === 'corrupt') buffer[0] ^= 1;
+          if (fault === 'changed') await fs.utimes(file, 1, 1);
+        }
+        return result;
+      };
+    });
+    const response = await download(header);
+    hook.mock.restore();
+    assert.equal(response.status, 400, fault);
+    assert.equal(response.headers.get(RESUME), null);
+    assert.equal((await response.json()).error.code, 'STORAGE_ARCHIVE_INVALID');
+    assert.equal(descriptor.fd, -1);
+    assert.equal(env.instanceLocks.inspect(instance.id), null);
+    if (fault === 'grow') await fs.truncate(file, 1024);
+  }
+  assert.deepEqual(logs, []);
+});
+
+test('a blocked destination stops small-file read-ahead and abort releases the pending entry', { timeout: 10_000 }, async t => {
+  const { env, instance, dir } = await resumeFixture(t, 1024, Array(32).fill(64 * 1024));
+  const handles = [];
+  const opened = Promise.withResolvers();
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    if (args[0].startsWith(path.join(dir, 'data') + path.sep)) {
+      handles.push(handle);
+      opened.resolve();
+    }
+    return handle;
+  });
+  const blocked = Promise.withResolvers();
+  const destination = new Writable({
+    highWaterMark: 1,
+    write(_chunk, _encoding, done) { blocked.resolve(done); },
+  });
+  destination.writeHead = status => assert.equal(status, 200);
+  const controller = new AbortController();
+  const result = downloadBackupArchive(getStorageService(env).snapshots, instance.id, path.basename(dir), destination,
+    { signal: controller.signal, authorize() {} });
+  const done = await blocked.promise;
+  await opened.promise;
+  // Hold the very first gzip write. Even with a fast disk, the producer must
+  // wait for drain well before it reaches the last file.
+  await delay(80);
+  controller.abort();
+  await assert.rejects(result);
+  done();
+  assert.ok(destination.destroyed);
+  assert.ok(handles.length > 0 && handles.length < 32);
+  assert.ok(handles.every(handle => handle.fd === -1));
+});
+
+test('revocation or disconnect during a small read releases the descriptor and lock before a new export', { timeout: 10_000 }, async t => {
+  const { download, env, instance, file, logs, grant, tokens } = await resumeFixture(t, 32768);
+  const expected = Buffer.from(await (await download()).arrayBuffer());
+  const header = prefixHeader(expected);
+  for (const revoke of [true, false]) {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const hook = interceptHandle(t, file, handle => {
+      const read = handle.read.bind(handle);
+      handle.read = async (...args) => {
+        started.resolve(handle);
+        await release.promise;
+        return read(...args);
+      };
+    });
+    const controller = new AbortController();
+    const live = grant();
+    const request = download(header, { token: live.token, signal: controller.signal });
+    const handle = await started.promise;
+    hook.mock.restore();
+    if (revoke) tokens.revoke(live.sessionId);
+    else controller.abort();
+    release.resolve();
+    if (revoke) {
+      const denied = await request;
+      assert.equal(denied.status, 401);
+      assert.equal(denied.headers.get(RESUME), null);
+    } else await assert.rejects(request, { name: 'AbortError' });
+    assert.ok(Buffer.from(await (await download()).arrayBuffer()).equals(expected));
+    assert.equal(handle.fd, -1);
+    assert.equal(env.instanceLocks.inspect(instance.id), null);
+  }
+  assert.deepEqual(logs, []);
+});
 
 test('disconnect during prefix replay aborts the active file, releases its lock and allows a queued export', { timeout: 10_000 }, async t => {
   const { env, download, instance, file, logs } = await resumeFixture(t, MiB);
