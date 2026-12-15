@@ -541,7 +541,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
     // Module routes: /api/v1/{storage|imports|sources|ai}/... (teammate modules).
     if (['storage', 'imports', 'sources', 'ai'].includes(parts[2])) {
+      let authorizeOffline;
+      if (parts[2] === 'sources' && parts[3] === 'core-library' && isLocalStaticAdmin(req, session, tokenStore)) {
+        // The worker can outlive the HTTP connection. Establish transport once
+        // here and recheck this same static credential at admission and commit.
+        const header = req.headers.authorization;
+        const sessionId = session.sessionId;
+        authorizeOffline = () => {
+          const live = tokenStore.staticStore?.verify(header) && tokenStore.verify(header);
+          if (!live || live.sessionId !== sessionId || live.clientName !== 'static-local' || live.expiresAtMs !== null ||
+              live.instanceIds !== null || !['read', 'operate', 'admin'].every(scope => tokenStore.hasScope(live, scope))) {
+            throw ERRORS.FORBIDDEN('仅本机完整管理员可从资源库离线安装核心。');
+          }
+        };
+      }
       const handled = await dispatchModule(parts[2], {
+        authorizeOffline,
         req,
         res,
         url,

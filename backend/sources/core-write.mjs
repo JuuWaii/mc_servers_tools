@@ -97,7 +97,7 @@ export async function writeCoreArtifact({
   verifyCurrent = null, officialMirror = null,
   writeMetaImpl = writeFile, fsyncDirImpl = fsyncDir,
   restoreCopyImpl = copyFile,
-  commitReceiptImpl = null,
+  commitReceiptImpl = null, publishNew = null,
 } = {}) {
   if (!root) throw Object.assign(new Error("instance root missing"), { code: "INSTANCE_ROOT_MISSING" });
   if (!services?.instanceLocks?.withLock) {
@@ -126,6 +126,24 @@ export async function writeCoreArtifact({
     const authoritativeRoot = current.isolation?.rootDir ?? current.rootDir;
     if (!authoritativeRoot || await realpath(authoritativeRoot) !== capturedRoot) {
       throw Object.assign(new Error("instance root changed"), { code: "INSTANCE_ROOT_CHANGED" });
+    }
+    const commit = () => receiptCommit({
+      instanceId, lockToken: lockCtx.ownerToken, source,
+      instanceCore: current.core?.type ?? current.core,
+      gameVersion: resolved.gameVersion,
+      artifactSha256: downloaded.sha256,
+      artifactSha1: downloaded.sha1 ?? null,
+      artifactSize: downloaded.size,
+      artifactPathRelative: "server/server.jar",
+      artifactSourceUrl: officialMirror ? artifact.url : downloaded.finalUrl,
+      operationId, launchFlags: [],
+    });
+    if (publishNew) {
+      // A fresh offline target must never enter the replace/backup path.
+      // Use the same authoritative lock, metadata and receipt mapping.
+      meta = coreMeta({ source, resolved, artifact, downloaded, officialMirror });
+      await publishNew({ root: capturedRoot, meta, beginCommit, commit });
+      return;
     }
     const serverDir = await assertSafeDir(capturedRoot, join(capturedRoot, "server"));
     const dest = join(serverDir, "server.jar");
@@ -195,22 +213,7 @@ export async function writeCoreArtifact({
       await rename(metaTmp, metaPath);
       metaReplaced = true;
 
-      await receiptCommit({
-        instanceId,
-        lockToken: lockCtx.ownerToken,
-        source,
-        // InstanceService.view() exposes core as {type,...}; receipts want the
-        // canonical string. Accept both so direct module callers stay safe.
-        instanceCore: current.core?.type ?? current.core,
-        gameVersion: resolved.gameVersion,
-        artifactSha256: downloaded.sha256,
-        artifactSha1: downloaded.sha1 ?? null,
-        artifactSize: downloaded.size,
-        artifactPathRelative: "server/server.jar",
-        artifactSourceUrl: officialMirror ? artifact.url : downloaded.finalUrl,
-        operationId,
-        launchFlags: [],
-      });
+      await commit();
       receiptCommitted = true;
 
       // Late durability only: receipt + new pair are committed, never roll back.

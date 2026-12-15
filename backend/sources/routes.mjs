@@ -12,6 +12,8 @@ import { readMetadata } from "./cache.mjs";
 import { instanceDownloadRecords } from "./download-records.mjs";
 import { isUuid } from "../core/ids.js";
 import { ApiError } from "../core/errors.js";
+import { readGuestJson } from "../auth/watch-routes.js";
+import { libraryProofs, offlineAvailable } from "./core-library-proof.mjs";
 import { CORE_LIBRARY_OPERATION } from "../runtime/operations.js";
 import { coreLibraryBuilds, coreLibraryPlan, downloadCoreArtifact, listCoreLibrary, startCoreLibrary, verifyCoreLibraryEntry } from "./core-library.mjs";
 import { runOperation, OperationQueueError } from "./operations.mjs";
@@ -436,12 +438,19 @@ async function handleCore({ req, res, session, services, config, instanceId, tai
   }), true;
 }
 
-async function handleCoreLibrary({ req, res, url, session, services, config, tail }) {
+async function handleCoreLibrary({ req, res, url, session, services, config, tail, authorizeOffline }) {
   requireScope(session, "admin");
   if (session.instanceIds !== null) throw new HttpError(403, "FORBIDDEN", "共享核心缓存需要不限实例范围的管理员权限");
   const cacheRoot = join(config.dataDir, "cache", "artifacts");
   if (req.method === "GET" && tail.length === 0) {
-    return send(res, 200, { items: await listCoreLibrary(cacheRoot), operationId: services.operations.activeLibraryOperation(CORE_LIBRARY_OPERATION) });
+    const items = await listCoreLibrary(cacheRoot);
+    const offline = authorizeOffline && offlineAvailable(services);
+    if (offline) {
+      authorizeOffline();
+      libraryProofs(services.instances.db, config.dataDir).annotate(items);
+    }
+    return send(res, 200, { items, operationId: services.operations.activeLibraryOperation(CORE_LIBRARY_OPERATION),
+      ...(offline && { canInstallOffline: true }) });
   }
   if (req.method === "GET" && tail.length === 1 && tail[0] === "builds") {
     const source = url.searchParams.get("source");
@@ -452,6 +461,26 @@ async function handleCoreLibrary({ req, res, url, session, services, config, tai
     return send(res, 200, await verifyCoreLibraryEntry(cacheRoot, tail[0], AbortSignal.timeout(30_000)));
   }
   requireScope(session, "operate");
+  if (req.method === "POST" && tail.length === 2 && tail[1] === "install-offline") {
+    if (!authorizeOffline) throw new HttpError(403, "FORBIDDEN", "仅本机完整管理员可从资源库离线安装核心。");
+    const key = tail[0];
+    if (!SHA256_RE.test(key) || req.url !== "/api/v1/sources/core-library/" + key + "/install-offline" || req.headers["content-encoding"]) {
+      throw new HttpError(400, "BAD_REQUEST", "请使用资源库中的核心记录，不能附加参数。");
+    }
+    // This flat confirmation has exactly three scalars and no literal colon
+    // in any field. Do not let JSON.parse silently collapse duplicate keys.
+    const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 512, 512),
+      text => text.split(":").length === 4 ? JSON.parse(text) : null);
+    if (Object.keys(body).length !== 3 || !isUuid(body.instanceId) || body.instanceId !== body.instanceId.toLowerCase() ||
+        typeof body.expectedSha256 !== "string" || !SHA256_RE.test(body.expectedSha256) ||
+        !Number.isSafeInteger(body.verifiedAtMs) || body.verifiedAtMs < 1) {
+      throw new HttpError(400, "BAD_REQUEST", "请核对目标实例、核心摘要和核验时间。");
+    }
+    const { installOffline } = await import("./offline-core.mjs");
+    if (res.destroyed) return;
+    const op = installOffline({ services, dataDir: config.dataDir, key, body, authorize: authorizeOffline });
+    return send(res, 202, { operation: services.operations.view(op) });
+  }
   if (req.method === "POST" && tail.length === 1 && tail[0] === "plan") {
     return send(res, 200, { plan: await coreLibraryPlan(await readJson(req), AbortSignal.timeout(30_000)) });
   }
@@ -466,7 +495,7 @@ async function handleCoreLibrary({ req, res, url, session, services, config, tai
 /**
  * @returns {Promise<boolean>} true when a response was written
  */
-export async function handle({ req, res, url, session, parts, services, config }) {
+export async function handle({ req, res, url, session, parts, services, config, authorizeOffline }) {
   try {
     // Core one-click install: /api/v1/instances/{id}/core (runtime delegates).
     if (parts[2] === "instances" && parts[4] === "core") {
@@ -479,7 +508,7 @@ export async function handle({ req, res, url, session, parts, services, config }
     if (parts[2] !== "sources") return false;
     const tail = parts.slice(3);
     if (tail[0] === "core-library") {
-      await handleCoreLibrary({ req, res, url, session, services, config, tail: tail.slice(1) });
+      await handleCoreLibrary({ req, res, url, session, services, config, tail: tail.slice(1), authorizeOffline });
       return true;
     }
 
@@ -553,6 +582,11 @@ export async function handle({ req, res, url, session, parts, services, config }
     }
     if (e instanceof OperationQueueError) {
       send(res, e.code === "OPERATION_QUEUE_FULL" ? 429 : 503, { error: { code: e.code, message: e.message } });
+      return true;
+    }
+    if (parts[2] === "sources" && parts[3] === "core-library" &&
+        ((req.method === "GET" && parts.length === 4) || parts[5] === "install-offline")) {
+      send(res, 503, { error: { code: "CORE_LIBRARY_UNAVAILABLE", message: "无法读取本机核心资源库，请检查数据目录和磁盘权限。" } });
       return true;
     }
     if (e.code === "VERSION_NOT_FOUND") {

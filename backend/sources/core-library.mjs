@@ -18,6 +18,9 @@ const GAME_VERSION = /^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/;
 const BUILD = /^\d{1,10}(?:\.\d{1,10}){0,3}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const HASH_LENGTH = { sha256: 64, sha512: 128, sha1: 40, md5: 32 };
+// Only objects returned by this process's official resolver can be certified.
+// A resume resolves again before admission. Never take this from an HTTP body.
+const officialPlans = new WeakMap();
 
 function error(code, message, status = 409) {
   return new ApiError(code, message, { status });
@@ -103,10 +106,12 @@ export async function coreLibraryPlan(input, signal) {
   if (!key || resolved.gameVersion !== target.gameVersion || artifact.source !== target.source) {
     throw error('CORE_LIBRARY_CHECKSUM_REQUIRED', '该构建缺少可核验的官方校验值。');
   }
-  return { ...target, key, artifact };
+  const plan = { ...target, key, artifact };
+  officialPlans.set(plan, resolved.javaMajor ?? null);
+  return plan;
 }
 
-function indexPath(cacheRoot, key) {
+export function indexPath(cacheRoot, key) {
   return join(dirname(cacheRoot), 'core-library', `${key}.json`);
 }
 
@@ -128,17 +133,21 @@ async function recordAt(file, key) {
   return { key, source, gameVersion, build, fileName, sha256, size, downloadedAtMs };
 }
 
-async function verifyBlob(cacheRoot, sha256, size, hashes = {}, signal) {
-  const path = artifactPath(cacheRoot, sha256);
+export async function verifyCoreFile(path, sha256, size, hashes, signal, copy = null) {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = await handle.stat();
     if (!st.isFile() || st.nlink !== 1 || st.size !== size || (st.mode & 0o222)) throw Error('unsafe cache blob');
     const digests = new Map(Object.entries({ ...hashes, sha256 }).map(([name, expected]) => [name, { hash: createHash(name), expected }]));
     signal?.throwIfAborted();
+    let length = 0;
     for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
+      length += chunk.length;
+      if (length > size) throw Error('cache size changed');
       for (const { hash } of digests.values()) hash.update(chunk);
+      if (copy) await copy.writeFile(chunk);
     }
+    if (length !== size) throw Error('cache size changed');
     for (const { hash, expected } of digests.values()) if (hash.digest('hex') !== expected) throw Error('cache digest mismatch');
   } finally { await handle.close(); }
   return path;
@@ -156,7 +165,7 @@ async function cached(options, key) {
     }
     if (artifact.size != null && record.size !== artifact.size) return null;
     if (hashes.sha256 && hashes.sha256 !== record.sha256) return null;
-    const cachePath = await verifyBlob(cacheRoot, record.sha256, record.size, hashes, signal);
+    const cachePath = await verifyCoreFile(artifactPath(cacheRoot, record.sha256), record.sha256, record.size, hashes, signal);
     return { ...artifact, verified: true, unverified: false, sha256: record.sha256, size: record.size, cachePath,
       hashes: { ...hashes, sha256: record.sha256 }, finalUrl: artifact.url, verifiedAt: new Date().toISOString(), cacheHit: true };
   } catch {
@@ -221,7 +230,7 @@ export async function verifyCoreLibraryEntry(cacheRoot, key, signal) {
   if (!SHA256.test(key ?? '')) throw error('CORE_LIBRARY_KEY_INVALID', '校验记录标识不合法。', 400);
   try {
     const record = await recordAt(indexPath(cacheRoot, key), key);
-    await verifyBlob(cacheRoot, record.sha256, record.size, {}, signal);
+    await verifyCoreFile(artifactPath(cacheRoot, record.sha256), record.sha256, record.size, {}, signal);
     return { key, sha256: record.sha256, verified: true };
   } catch { throw error('CORE_LIBRARY_VERIFY_FAILED', '缓存文件缺失或校验失败。'); }
 }
@@ -240,7 +249,7 @@ export function startCoreLibrary(body, { services, dataDir, actor, resume = null
     throw error('CORE_LIBRARY_CONFIRM_REQUIRED', '请核对具体构建及官方校验值。', 400);
   }
   assertCoreLibraryIdle(services.operations);
-  return runOperation({ services, kind: CORE_LIBRARY_OPERATION, run: async ({ signal, progress, beginCommit }) => {
+  return runOperation({ services, kind: CORE_LIBRARY_OPERATION, run: async ({ signal, progress, beginCommit, operationId }) => {
     try {
       progress({ phase: 'resolve', done: 0, total: 0 });
       const plan = resume?.plan ?? await coreLibraryPlan(body, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
@@ -260,6 +269,10 @@ export function startCoreLibrary(body, { services, dataDir, actor, resume = null
           }
         },
       });
+      if (services.instances?.db && officialPlans.has(plan) && ['mojang', 'paper', 'folia'].includes(plan.source)) {
+        const { certifyLibraryEntry } = await import('./core-library-proof.mjs');
+        await certifyLibraryEntry(services.instances.db, dataDir, operationId, plan, officialPlans.get(plan), record, signal);
+      }
       services.audit?.append({ actor, action: 'core.library.download', detail: record });
       return { sha256: record.sha256 };
     } catch (cause) {
