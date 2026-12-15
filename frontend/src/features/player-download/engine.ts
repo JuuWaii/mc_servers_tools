@@ -29,6 +29,10 @@ export interface DownloadProgress {
   totalBytes: number;
   verified: number;
   failed: number;
+  /** The CDN stopped admission for this run. In-flight files can still finish. */
+  sourceBusy?: 429 | 503;
+  /** Latest explicit Retry-After deadline (Unix milliseconds), never a timer. */
+  retryAtMs?: number;
 }
 
 export interface DownloadBatch {
@@ -38,6 +42,8 @@ export interface DownloadBatch {
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
   /** Explicit user action only. Overrides last for this run, which skips verified files. */
   run(signal: AbortSignal, onProgress?: (progress: DownloadProgress) => void, options?: DownloadOptions): Promise<DownloadProgress>;
+  /** Resize this run only. Never starts a run or changes its retry policy. */
+  setConnections(n: DownloadOptions["connections"]): boolean;
   zip(signal: AbortSignal): Promise<Blob>;
   dispose(): void;
 }
@@ -140,7 +146,19 @@ function discard(row: Row) {
   delete row.restarted;
 }
 
-async function receive(row: Row, parent: AbortSignal, report: (force: boolean) => void, throttled: () => void): Promise<StoredJar> {
+// CORS may hide Retry-After. Do not invent a deadline or let Date.parse
+// interpret malformed/combined fields such as "1, 30" as calendar dates.
+function retryDeadline(value: string | null) {
+  if (!value || value.length > 64) return;
+  const now = Date.now();
+  const digits = /^\d+$/.test(value);
+  const at = digits ? now + Number(value) * 1000 : Date.parse(value);
+  if (!digits && new Date(at).toUTCString() !== value) return;
+  if (Number.isSafeInteger(at) && at > now && at <= 8.64e15) return at;
+}
+
+async function receive(row: Row, parent: AbortSignal, report: (force: boolean) => void,
+  throttled: (status: 429 | 503, deadline?: number) => void): Promise<StoredJar> {
   const { url, mod } = row;
   const offset = row.bytes;
   const local = new AbortController();
@@ -170,7 +188,9 @@ async function receive(row: Row, parent: AbortSignal, report: (force: boolean) =
     transient = false;
     if (response.redirected || response.url !== url || response.type !== "cors") throw new DownloadError(network);
     if (response.status === 408 || response.status === 429 || response.status >= 500) {
-      if (response.status === 429 || response.status === 503) throttled();
+      if (response.status === 429 || response.status === 503) {
+        throttled(response.status, retryDeadline(response.headers.get("retry-after")));
+      }
       transient = true;
       throw new DownloadError(busySource);
     }
@@ -296,11 +316,15 @@ async function keepPieces(rows: Row[], signal: AbortSignal) {
   return pieces;
 }
 
+function validConnections(n: unknown): n is DownloadOptions["connections"] {
+  return n === 1 || n === 2 || n === 4;
+}
+
 function settings(options?: DownloadOptions): DownloadOptions {
   if (options && typeof options === "object" && !Array.isArray(options) && Object.keys(options).length === 2 &&
       Object.hasOwn(options, "connections") && Object.hasOwn(options, "retryInterrupted")) {
     const { connections, retryInterrupted } = options;
-    if ((connections === 1 || connections === 2 || connections === 4) && typeof retryInterrupted === "boolean") {
+    if (validConnections(connections) && typeof retryInterrupted === "boolean") {
       return { connections, retryInterrupted };
     }
   }
@@ -329,6 +353,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
   let busy = false;
   let disposed = false;
   let running: AbortController | undefined;
+  let resize: DownloadBatch["setConnections"] | undefined;
+  let sourceBusy: DownloadProgress["sourceBusy"];
+  let retryAtMs: number | undefined;
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
@@ -341,7 +368,8 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       return { mod, status, bytes, ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
         ...(autoRetry && { autoRetry }), ...(error && { error }) };
     });
-    return { items, receivedBytes, transferredBytes, totalBytes, verified, failed };
+    return { items, receivedBytes, transferredBytes, totalBytes, verified, failed,
+      ...(sourceBusy && { sourceBusy }), ...(retryAtMs && { retryAtMs }) };
   }
 
   function ready(signal: AbortSignal) {
@@ -352,6 +380,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
 
   return {
     snapshot,
+    setConnections(n) {
+      return validConnections(n) && !!resize && resize(n);
+    },
     async restore(pieces, signal) {
       ready(signal);
       if (!fresh) throw new DownloadError("请先返回选择，再打开保存的进度。");
@@ -384,11 +415,15 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       }
       fresh = false;
       busy = downloading = true;
+      sourceBusy = retryAtMs = undefined;
       const batch = running = new AbortController();
       const stop = () => batch.abort();
       signal.addEventListener("abort", stop, { once: true });
       let callbackFailed = false;
       let cursor = 0, last = -Infinity;
+      let limit = connections, workers = 0;
+      let filling = false, reporting = false;
+      const jobs: Promise<void>[] = [];
       let retriesLeft = retryInterrupted ? 4 : 0;
       const waiting: ReturnType<typeof delayedRetry>[] = [];
       function stopRetries() {
@@ -404,32 +439,59 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
         waiting.length = 0;
       }
       batch.signal.addEventListener("abort", stopRetries, { once: true });
+      function throttled(status: 429 | 503, deadline?: number) {
+        // All requests share one origin. Close admission before freeing any
+        // slot, including workers woken by cancelled backoffs.
+        if (!sourceBusy || status === 429) sourceBusy = status;
+        if (deadline && (!retryAtMs || deadline > retryAtMs)) retryAtMs = deadline;
+        stopRetries();
+      }
       function report(force: boolean) {
         if (!onProgress || batch.signal.aborted || (!force && performance.now() - last < 100)) return;
         last = performance.now();
+        reporting = true;
         try { onProgress(snapshot()); }
         catch { callbackFailed = true; stop(); }
+        reporting = false;
+      }
+      // Reserve each worker before it can synchronously report or fetch.
+      function fill() {
+        if (filling || running !== batch) return;
+        filling = true;
+        while (!batch.signal.aborted && !sourceBusy && workers < limit && (cursor < rows.length || waiting.length)) {
+          workers++;
+          jobs.push(worker());
+        }
+        filling = false;
       }
       async function worker() {
-        while (!batch.signal.aborted) {
+        // Retire excess workers only between files, after verification. The
+        // synchronous decrement lets exactly the new limit keep taking work.
+        while (!batch.signal.aborted && !sourceBusy && workers <= limit) {
           while (cursor < rows.length && rows[cursor]!.jar) cursor++;
           const next = waiting[0];
           if (!next?.ready && cursor >= rows.length) {
-            if (!next) return;
+            if (!next) break;
             await next.delay;
             continue;
           }
           // Every worker rechecks the shared queue after waking. Only the
           // worker removing this row may issue its single automatic Range.
           const retry = next?.ready ? waiting.shift() : undefined;
-          const row = retry ? retry.row : rows[cursor++]!;
+          const row = retry ? retry.row : rows[cursor]!;
           row.status = "downloading";
           delete row.resumedBytes;
           delete row.restarted;
           if (retry) row.autoRetry = "attempted";
-          else report(true);
+          else {
+            report(true);
+            // A listener can downshift at admission, before fetch. Leave
+            // this file next in line if its slot is no longer available.
+            if (batch.signal.aborted || workers > limit) { row.status = "queued"; break; }
+            cursor++;
+          }
           try {
-            const pending = receive(row, batch.signal, report, stopRetries);
+            const pending = receive(row, batch.signal, report, throttled);
             if (retry) report(true);
             const jar = await pending;
             active(batch.signal);
@@ -438,7 +500,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
             row.status = "verified";
           } catch (error) {
             if (row.bytes === row.mod.size) discard(row);
-            if (batch.signal.aborted) { row.status = "queued"; return; }
+            if (batch.signal.aborted) { row.status = "queued"; break; }
             if (error instanceof InterruptedBody && !retry && retriesLeft > 0) {
               retriesLeft--;
               row.status = "queued";
@@ -451,19 +513,34 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           }
           report(true);
         }
+        workers--;
       }
       try {
         for (const row of rows) {
           delete row.autoRetry;
           if (!row.jar) { row.status = "queued"; delete row.error; }
         }
-        await Promise.all(Array.from({ length: Math.min(connections, rows.length) }, worker));
+        resize = n => {
+          if (batch.signal.aborted || sourceBusy || !workers) return false;
+          limit = n;
+          // A callback can resize before the current GET is issued. Let that
+          // worker go first and never re-enter the listener on the same stack.
+          if (!filling && workers < limit) {
+            if (reporting) queueMicrotask(fill);
+            else fill();
+          }
+          return true;
+        };
+        fill();
+        // An upshift can add workers while an earlier group is pending.
+        while (jobs.length) await Promise.all(jobs.splice(0));
         if (callbackFailed) throw new DownloadError("无法更新下载进度，请重试。");
         active(batch.signal);
         return snapshot();
       } finally {
         batch.signal.removeEventListener("abort", stopRetries);
         signal.removeEventListener("abort", stop);
+        resize = undefined;
         running = undefined;
         busy = downloading = false;
       }
@@ -483,6 +560,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     dispose() {
       disposed = true;
       running?.abort();
+      sourceBusy = retryAtMs = undefined;
       rows.length = 0;
     },
   };
