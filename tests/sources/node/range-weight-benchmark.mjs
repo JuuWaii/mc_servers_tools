@@ -1,15 +1,19 @@
 // Manual comparison, Node 22.23.4, from the repository root:
 // node tests/sources/node/range-weight-benchmark.mjs --baseline
 // node tests/sources/node/range-weight-benchmark.mjs
+// Compare the first measured loan with and without reversal recovery:
+// node tests/sources/node/range-weight-benchmark.mjs --opening-baseline crawl24 repeat24
+// node tests/sources/node/range-weight-benchmark.mjs crawl24 repeat24
 // Optionally append case names. Uses only synthetic files and loopback HTTP.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 
-const baseline = '561947461f8bdf5409b53819813072a922875cfb';
 const args = process.argv.slice(2);
-const before = args[0] === '--baseline';
+const opening = args[0] === '--opening-baseline';
+const baseline = opening ? '559a0dfbd6d74b976d79649c01bdb131aec1db3c' : '561947461f8bdf5409b53819813072a922875cfb';
+const before = opening || args[0] === '--baseline';
 if (before) {
   args.shift();
   // Compare just the planner and its caller on the same fixture and runtime.
@@ -40,12 +44,18 @@ const cases = {
   duo24: [24, 2, 16, 44, 14, 131],
   quad48: [48, 4, 16, 57, 14, 131],
   flip24: [24, 2, 16, 44, 14, 131],
+  crawl24: [24, 2, 16, 44, 14],
+  repeat24: [24, 2, 16, 44, 14],
 };
 for (const name of args.length ? args : Object.keys(cases)) {
   const [size, parallelism, block, firstDelay, fastDelay, suffix = 0] = cases[name];
   test(name, async t => {
     const f = await fixture(t, { size: size * MiB + suffix, policy: index => {
       if (!index) return { chunkBytes: block * 1024, delay: firstDelay };
+      // Lose the fast route on the first loan, either once or permanently.
+      if ((name === 'crawl24' && index === 2) || (name === 'repeat24' && index >= 2)) {
+        return { chunkBytes: 16 * 1024, delay: 120 };
+      }
       // After two good measurements, the next socket unexpectedly slows.
       if (name === 'flip24' && index === 3) return { chunkBytes: 16 * 1024, delay: 63 };
       if (name === 'reversal' && index === 3) return { chunkBytes: 32 * 1024, delay: 125 };
