@@ -33,6 +33,20 @@
 .component-updates > ul > li > div, .component-updates__review { min-width: 0; overflow-wrap: anywhere; }
 .component-updates__bar > button, .component-updates > ul button { flex: none; }
 #check-updates-scope { text-wrap: pretty; }
+.component-updates__retry, .component-updates__filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 10px;
+}
+.component-updates__retry {
+  padding: 8px 10px;
+  background: var(--color-surface-subtle);
+  border-radius: var(--radius-md);
+}
+.component-updates__retry p { flex: 1 1 15em; min-width: 0; margin: 0; }
+.component-updates__filter select { width: auto; max-width: 100%; min-height: 34px; }
 .component-updates__versions {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));

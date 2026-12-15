@@ -129,6 +129,112 @@ it("checks consecutive batches by ID despite reordered responses and separates u
   expect(api.planComponent).not.toHaveBeenCalled();
 });
 
+it("retries just failed lookups in groups of four and never re-queries an unverified file or a confirmed result", async () => {
+  const records = Array.from({ length: 12 }, (_, i) => record(i + 1));
+  const { api, user, check } = setup(records);
+  const reasons = ["timeout", "network", "rate-limit", undefined, "timeout", "network", "unpublished", "not-found"] as const;
+  api.checkComponentUpdates.mockResolvedValueOnce({ items: [
+    available,
+    ...records.slice(1, 9).map(({ id }, i): ComponentUpdate => ({ componentId: id, status: "unavailable", reason: reasons[i] })),
+    { componentId: records[9]!.id, status: "current" },
+    { componentId: records[10]!.id, status: "unverified" },
+    { componentId: records[11]!.id, status: "unsupported" },
+  ].reverse() as ComponentUpdate[] });
+  api.checkComponentUpdates.mockImplementation(async (_, ids) => ({
+    items: ids.map((componentId): ComponentUpdate => ({ componentId, status: "current" })).reverse(),
+  }));
+  await check();
+  const panel = within(screen.getByRole("region", { name: "组件更新" }));
+  expect(panel.getByRole("status")).toHaveTextContent("已检查 12 / 12 项 · 1 项有更新 · 10 项未能判断");
+  expect(api.checkComponentUpdates).toHaveBeenCalledOnce();
+  await user.selectOptions(panel.getByRole("combobox"), "review");
+  expect(panel.getAllByRole("listitem")).toHaveLength(4);
+  expect(panel.getByText(/未找到此项目/)).toBeVisible();
+  expect(panel.getByText(/暂未公开/)).toBeVisible();
+  await user.selectOptions(panel.getByRole("combobox"), "retry");
+  expect(panel.getAllByRole("listitem")).toHaveLength(6);
+  expect(panel.getByText(/来源限制/)).toBeVisible();
+  expect(panel.getAllByText(/查询超时/)).toHaveLength(2);
+  expect(api.checkComponentUpdates).toHaveBeenCalledOnce();
+  await user.click(button("补查 6 项"));
+  expect(api.checkComponentUpdates.mock.calls.slice(1).map(call => call[1])).toEqual([
+    records.slice(1, 5).map(c => c.id), records.slice(5, 7).map(c => c.id),
+  ]);
+  expect(panel.getByRole("status")).toHaveTextContent("已检查 12 / 12 项 · 1 项有更新 · 4 项未能判断");
+  expect(button("重新检查")).toHaveFocus();
+  expect(button("查看升级计划")).toBeVisible();
+  expect(panel.queryByRole("button", { name: /补查/ })).toBeNull();
+  await user.selectOptions(panel.getByRole("combobox"), "current");
+  expect(panel.getAllByRole("listitem")).toHaveLength(6);
+  await user.click(panel.getByText("查看更多结果（余 1 项）"));
+  expect(panel.getAllByRole("listitem")).toHaveLength(7);
+  expect(api.planComponent).not.toHaveBeenCalled();
+  expect(api.upgradeComponent).not.toHaveBeenCalled();
+});
+
+it("combines missing and failed checks after an interrupted page, preserves order and never loops", async () => {
+  const records = Array.from({ length: 21 }, (_, i) => record(i + 1));
+  const { api, user, check } = setup(records);
+  api.checkComponentUpdates.mockImplementationOnce(async (_, ids) => ({
+    items: ids.map((componentId, i): ComponentUpdate => i === 0 ? available : {
+      componentId, status: i === 3 ? "unavailable" : "current",
+    }),
+  })).mockRejectedValueOnce(new ApiError({ status: 503, code: "COMPONENT_UPDATE_TIMEOUT", message: "raw diagnostic" }))
+    .mockImplementation(async (_, ids) => ({
+      items: ids.map((componentId): ComponentUpdate => ({ componentId, status: componentId === records[3]!.id ? "unavailable" : "current" })),
+    }));
+  await check();
+  expect(screen.getByText(/这批查询超时/)).toBeVisible();
+  expect(screen.queryByText(/raw diagnostic/)).toBeNull();
+  expect(screen.getByText(/只补查这些项/)).toHaveTextContent("查询失败 1 项，尚无结果 5 项");
+  await user.click(button("补查 6 项"));
+  expect(api.checkComponentUpdates.mock.calls.slice(2).map(call => call[1])).toEqual([
+    [records[3]!.id, ...records.slice(16, 19).map(c => c.id)], records.slice(19).map(c => c.id),
+  ]);
+  expect(button("补查 1 项")).toBeVisible();
+  const panel = within(screen.getByRole("region", { name: "组件更新" }));
+  expect(panel.getByRole("status")).toHaveTextContent("已检查 21 / 21 项 · 1 项有更新 · 1 项未能判断");
+  await user.click(button("清除检查结果"));
+  expect(panel.queryByRole("button", { name: /补查/ })).toBeNull();
+  expect(api.planComponent).not.toHaveBeenCalled();
+});
+
+it("shrinks even the first batch after a timeout and stops without merging a cancelled reply", async () => {
+  const { api, user, check } = setup(Array.from({ length: 8 }, (_, i) => record(i + 1)));
+  let release!: (value: { items: ComponentUpdate[] }) => void;
+  api.checkComponentUpdates.mockRejectedValueOnce(new ApiError({ status: 503, code: "COMPONENT_UPDATE_TIMEOUT", message: "raw" }))
+    .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await check();
+  await user.click(button("补查 8 项"));
+  expect(screen.getByText("正在补查第 1 批，共 2 批…")).toBeVisible();
+  const [, ids, signal] = api.checkComponentUpdates.mock.calls[1]!;
+  expect(ids).toHaveLength(4);
+  await user.click(button("停止检查"));
+  expect(signal.aborted).toBe(true);
+  await act(async () => release({ items: ids.map(componentId => ({ componentId, status: "current" })) }));
+  expect(api.checkComponentUpdates).toHaveBeenCalledTimes(2);
+  expect(button("补查 8 项")).toBeVisible();
+  expect(screen.queryByText(/已检查 4/)).toBeNull();
+});
+
+it("keeps incomplete or out-of-scope replies out of partial results and clears on revoked access", async () => {
+  const { api, user, check } = setup([first, record(2)]);
+  api.checkComponentUpdates.mockResolvedValueOnce({ items: [available, {
+    componentId: record(2).id, status: "unavailable", reason: "private response" as "timeout",
+  }] }).mockResolvedValueOnce({ items: [available] })
+    .mockRejectedValueOnce(new ApiError({ status: 403, code: "FORBIDDEN", message: "raw" }));
+  await check();
+  expect(screen.queryByText(/private response/)).toBeNull();
+  await user.click(button("补查 1 项"));
+  expect(button("查看升级计划")).toBeVisible();
+  expect(screen.getByText(/未取得有效结果/)).toBeVisible();
+  await user.click(button("补查 1 项"));
+  expect(screen.queryByText("查看升级计划")).toBeNull();
+  expect(screen.queryByRole("button", { name: /补查/ })).toBeNull();
+  expect(screen.getByText(/核对操作权限/)).toBeVisible();
+  expect(api.planComponent).not.toHaveBeenCalled();
+});
+
 it("shows partial coverage if a later batch fails and drops stale results when retrying", async () => {
   const { api, check, user } = setup(Array.from({ length: 17 }, (_, i) => record(i + 1)));
   api.checkComponentUpdates.mockImplementationOnce(async (_, ids) => ({

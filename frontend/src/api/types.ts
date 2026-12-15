@@ -499,6 +499,7 @@ export type AvailableComponentUpdate = {
 export type ComponentUpdate = AvailableComponentUpdate | {
   componentId: string;
   status: "current" | "unverified" | "unavailable" | "unsupported";
+  reason?: "timeout" | "rate-limit" | "network" | "unpublished" | "not-found";
   currentSha256?: string;
 };
 
