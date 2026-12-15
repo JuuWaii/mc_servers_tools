@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { get } from 'node:http';
+import { LogBuffer } from '../runtime/log-buffer.js';
+import { createApp } from '../server/app.js';
+import { EventBus } from '../server/events.js';
+
+const events = '/api/v1/events?topics=instance';
+const logs = '/api/v1/instances/mine/logs/stream';
+const authorization = 'Bearer synthetic';
+
+async function fixture(t) {
+  const bus = new EventBus({ bufferSize: 4 });
+  const buffer = new LogBuffer({ capacity: 3 });
+  const { server } = createApp({
+    config: {
+      host: '127.0.0.1', port: 0, version: 'test',
+      limits: {
+        heartbeatMs: 60000, sseMaxGlobal: 4, sseMaxPerSession: 2, sseMaxPending: 10,
+        authFailuresPerMinute: 5, requestTimeoutMs: 10000, headersTimeoutMs: 5000, keepAliveTimeoutMs: 1000,
+      },
+    },
+    bus,
+    services: { instances: { get: id => ({ id }) }, processManager: { logBuffer: () => buffer } },
+    tokenStore: {
+      verify: header => header === authorization ? { sessionId: 'reader', scopes: ['read'], instanceIds: ['mine'] } : null,
+      hasScope: (session, scope) => session.scopes.includes(scope),
+    },
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+
+  // Delimit replay + live frames with a comment, so absence of an event can
+  // be checked without waiting for a timeout or a heartbeat.
+  async function read(path, id, live) {
+    let outgoing, closed;
+    server.prependOnceListener('request', (_req, res) => {
+      outgoing = res;
+      closed = once(res, 'close');
+    });
+    const headers = { authorization };
+    if (id !== undefined) headers['Last-Event-ID'] = String(id);
+    const request = get(base + path, { headers, signal: AbortSignal.timeout(3000) });
+    const [response] = await once(request, 'response');
+    let text = '';
+    try {
+      assert.equal(response.statusCode, 200);
+      live?.(outgoing);
+      outgoing.write(': done\n\n');
+      response.setEncoding('utf8');
+      for await (const chunk of response) {
+        text += chunk;
+        if (text.includes(': done\n\n')) break;
+      }
+      assert.match(text, /: done\n\n$/);
+    } finally {
+      request.destroy();
+      await closed;
+    }
+    assert.equal(bus.listeners.size, 0);
+    return text.split('\n\n').filter(frame => frame && !frame.startsWith(':')).map(frame => {
+      const payload = JSON.parse(frame.match(/^data: (.+)$/m)[1]);
+      const event = frame.match(/^event: (.+)$/m)[1];
+      if (event === 'stream.dropped') return { dropped: payload.dropped };
+      assert.equal(payload.topic, event);
+      assert.equal(frame.match(/^id: (.+)$/m)[1], String(payload.seq));
+      if (event === 'stream.reset') {
+        assert.equal(payload.instanceId, path.startsWith(logs) ? 'mine' : null);
+        assert.deepEqual(payload.data, { firstSeq: payload.firstSeq });
+        assert.equal(payload.firstSeq, payload.seq + 1);
+        return { reset: payload.seq };
+      }
+      assert.equal(payload.instanceId, 'mine');
+      if (event === 'log.line') assert.equal(payload.seq, payload.data.seq);
+      return payload.seq;
+    });
+  }
+  const publish = (topic = 'instance.state', instanceId = 'mine') => bus.publish(topic, {}, { instanceId });
+  const line = () => bus.publish('log.line', buffer.append('stdout', 'synthetic'), { instanceId: 'mine' });
+  return { server, base, read, publish, line };
+}
+
+for (const [name, path, action] of [
+  ['global', events + '&lastEventId=900', 'publish'],
+  ['log', logs + '?fromSeq=900', 'line'],
+]) {
+  test(name + ' SSE resets an empty ring and a disconnect after the reset still replays sequence 1', async t => {
+    const ctx = await fixture(t);
+    const emit = ctx[action];
+    const frames = await ctx.read(path);
+    assert.deepEqual(frames, [{ reset: 0 }]);
+    emit();
+    // Last-Event-ID: 0 must take precedence over the old URL cursor.
+    assert.deepEqual(await ctx.read(path, frames[0].reset, () => emit()), [1, 2]);
+    assert.deepEqual(await ctx.read(path, 2, () => emit()), [3]);
+  });
+
+  test(name + ' SSE accepts the first live event immediately after an empty reset', async t => {
+    const ctx = await fixture(t);
+    assert.deepEqual(await ctx.read(path, 900, () => ctx[action]()), [{ reset: 0 }, 1]);
+  });
+}
+
+test('global SSE filters replay and live events after future and expired cursors', async t => {
+  const { read, publish } = await fixture(t);
+  publish();
+  publish();
+  publish();
+  publish('instance.state', 'other');
+  publish('log.line');
+  publish('instance.javaBinding.changed');
+  for (const id of [undefined, 0, 2]) assert.deepEqual(await read(events, id), [3, 6]);
+  for (const id of [1, 900]) {
+    const replay = await read(events, id);
+    assert.deepEqual(replay, [{ reset: 2 }, 3, 6]);
+    assert.deepEqual(await read(events, replay[0].reset), [3, 6]);
+  }
+  assert.deepEqual(await read(events, 900, () => {
+    publish('instance.state', 'other');
+    publish('instance.state', null);
+    publish('operation.updated');
+    publish();
+  }), [{ reset: 2 }, 3, 6, 10]);
+});
+
+test('log SSE uses the instance high-water mark and keeps exact gap semantics for older cursors', async t => {
+  const { read, publish, line, base } = await fixture(t);
+  for (let i = 0; i < 10; i++) publish();
+  for (let i = 0; i < 5; i++) line();
+  assert.deepEqual(await read(logs), [{ dropped: 2 }, 3, 4, 5]);
+  assert.deepEqual(await read(logs, 1), [{ dropped: 1 }, 3, 4, 5]);
+  assert.deepEqual(await read(logs, 8), [{ reset: 2 }, 3, 4, 5]);
+  assert.deepEqual(await read(logs, 2, () => line()), [3, 4, 5, 6]);
+  const denied = await fetch(base + logs.replace('mine', 'other') + '?fromSeq=900', { headers: { authorization } });
+  assert.equal(denied.status, 403);
+  await denied.body.cancel();
+});
+
+test('log SSE resumes after backpressure on reset without repeating it or losing the gap', async t => {
+  const { server, read, line } = await fixture(t);
+  server.prependListener('request', (_req, res) => {
+    const write = res.write.bind(res);
+    res.write = (chunk, ...args) => write(chunk, ...args) && !chunk.includes('event: stream.reset\n');
+  });
+  assert.deepEqual(await read(logs, 900, res => {
+    for (let i = 0; i < 5; i++) line();
+    res.emit('drain');
+  }), [{ reset: 0 }, { dropped: 2 }, 3, 4, 5]);
+});
