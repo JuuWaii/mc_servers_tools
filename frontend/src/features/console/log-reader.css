@@ -1,0 +1,180 @@
+.console {
+  min-width: 0;
+  container: console / inline-size;
+}
+
+.log-heading,
+.log-heading__jump,
+.log-reader__controls,
+.log-reader__actions,
+.log-reader__footer,
+.log-follow,
+.log-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.log-heading .section-title {
+  margin: 0;
+  color: var(--color-text-primary);
+}
+
+.log-heading__jump {
+  margin-inline-start: auto;
+}
+
+.log-heading__jump .instance-log-sequence {
+  width: 6.6rem;
+  min-height: 30px;
+  padding-block: 3px;
+}
+
+.log-heading .console__error { overflow-wrap: anywhere; }
+
+.log-reader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.log-reader .console__filter select {
+  height: 32px;
+  border-radius: var(--radius-sm);
+}
+
+.log-find {
+  display: flex;
+  flex: 1 1 16rem;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 34px;
+  padding-inline: 10px 3px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.log-find:focus-within {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-accent-subtle);
+}
+
+.log-find input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  color: var(--color-text-primary);
+  font: inherit;
+  padding-inline: 2px;
+  background: transparent;
+  border: none;
+}
+
+.log-find input:focus-visible { outline: none; }
+
+.log-find svg,
+.log-find button,
+.log-find span { flex: none; }
+
+.log-find span,
+.log-pages { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.log-find button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.log-find button:first-of-type svg { transform: rotate(-90deg); }
+.log-find button:nth-of-type(2) svg { transform: rotate(90deg); }
+.log-find button:hover:enabled { background: var(--color-accent-subtle); color: var(--color-accent); }
+.log-find button:disabled { opacity: .45; cursor: default; }
+
+.log-reader__actions,
+.log-pages { gap: 4px; }
+.log-reader .btn { padding-inline: 9px; font-size: inherit; }
+.log-reader__footer { justify-content: space-between; gap: 2px var(--space-2); }
+.log-follow { margin-inline-start: auto; }
+
+.console .console__log {
+  min-width: 0;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+  font-variant-numeric: tabular-nums;
+}
+
+.console .logline {
+  grid-template-columns: 7ch 9ch 6ch minmax(0, 1fr);
+  padding: 2px 5px;
+  border-radius: 3px;
+}
+
+.console .logline__seq,
+.console .logline__ts,
+.console .logline__level {
+  color: color-mix(in srgb, var(--color-terminal-text) 75%, var(--color-terminal-bg));
+}
+
+.console .logline__seq { text-align: end; }
+.console .logline__level { text-transform: uppercase; }
+.console .logline--warn .logline__level { color: #ffce71; }
+.console .logline--error .logline__level { color: #ff938b; }
+.console .logline[aria-current="location"] {
+  outline: 1px solid #80adff;
+  outline-offset: -1px;
+  background: rgb(92 157 255 / 19%);
+}
+
+.logline mark {
+  background: #fce3a6;
+  color: #342305;
+  border-radius: 2px;
+}
+
+.logline[aria-current] mark { background: #ffbb43; }
+
+.logline__clipped {
+  display: inline-block;
+  margin-inline-start: 5px;
+  padding-inline: 4px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+}
+
+@container console (max-width: 618px) {
+  .log-find { flex-basis: 100%; }
+  .log-reader__actions { margin-inline-start: auto; }
+  .log-heading__jump { margin-inline-start: 0; }
+  .log-heading__jump .instance-log-sequence { width: 5.4rem; }
+  .console .logline {
+    grid-template-columns: minmax(4ch, max-content) max-content minmax(0, 1fr);
+    gap: 2px var(--space-2);
+    padding-block: 5px;
+  }
+  .console .logline__text { grid-column: 1 / -1; }
+  .console .logline__seq { text-align: start; }
+}
+
+@container console (max-width: 370px) {
+  .log-reader .btn, .log-heading__jump .btn { padding-inline: 6px; }
+  .log-find { padding-inline: 6px 2px; gap: 1px; }
+  .log-reader__actions { gap: 0; }
+  .log-reader__controls, .log-heading, .log-heading__jump { gap: 5px; }
+  .log-follow { margin-inline-start: 0; }
+  .log-follow, .log-pages { justify-content: space-between; flex: auto; }
+}
