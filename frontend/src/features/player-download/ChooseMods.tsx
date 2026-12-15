@@ -7,7 +7,7 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { LocalJars } from "./LocalJars";
 import { MAX_BATCH_BYTES, MIN_DUAL_BYTES } from "./engine";
-import { choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
+import { BATCH_TARGETS, type BatchTarget, choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
   manifest: PlayerManifest;
@@ -39,7 +39,10 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
   const files = useRef<HTMLInputElement>(null);
   const supportsFolder = "webkitdirectory" in document.createElement("input");
   const disabled = busy || !!checking;
-  const plan = useMemo(() => planBatches(mods, selected), [mods, selected]);
+  const [target, setTarget] = useState<BatchTarget>(128);
+  const plan = useMemo(() => planBatches(mods, selected, target), [mods, selected, target]);
+  const showTarget = plan.total > 8 * 1024 ** 2 && selected.size > 1;
+  const singles = target === 128 ? 0 : plan.groups.filter(group => group[0]!.size > target * 1024 ** 2).length;
   const required = mods.filter(m => m.client === "required").length;
   const oversized = mods.filter(m => m.size > MAX_BATCH_BYTES && !matched.has(m.project)).length;
   const key = search.trim().toLowerCase();
@@ -223,7 +226,34 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
           ? <>可复用 {reused.length} 个 · 待补齐 {selected.size - reused.length} 个（{size(remaining)}）</>
           : <>所选 {reused.length} 个都已匹配，可离线组包。</>}</p>}
         {hiddenSelections > 0 && <p>含 {hiddenSelections} 个已隐藏的匹配项。</p>}
-        {plan.groups.length > 1 && <p>分 {plan.groups.length} 批，每批最多 128 MiB。每批单独保存，可跳过失败项。</p>}
+        {showTarget && <label className="pd-batch-target">
+          每批目标
+          <select value={target} disabled={disabled} aria-describedby="pd-size-plan"
+            onChange={event => {
+              const value = Number(event.currentTarget.value);
+              const choice = BATCH_TARGETS.find(item => item === value);
+              if (choice) setTarget(choice);
+            }}>
+            {BATCH_TARGETS.map(item => <option key={item} value={item}>{item} MiB{item === 128 ? "（默认）" : ""}</option>)}
+          </select>
+        </label>}
+        {showTarget && <p id="pd-size-plan" aria-live="polite">
+          {plan.groups.length > 1 ? <>分 {plan.groups.length} 批，每批单独保存。</> : "保存为一份 ZIP。"}
+          {singles ? <>{singles} 个文件超过目标，将各自单独打包。</> : target > 8 ? "内存紧张时可选更小的批次。" : ""}
+        </p>}
+        {plan.groups.length > 1 && <details className="pd-plan">
+          <summary>查看每批大小</summary>
+          <ol aria-label="分批预览">
+            {plan.groups.map((group, i) => {
+              const bytes = group.reduce((total, file) => total + file.size, 0);
+              return <li key={group[0]!.project}>
+                <span>第 {i + 1} 批 · {group.length} 个</span>
+                <b>{size(bytes)}</b>
+                {bytes > target * 1024 ** 2 && <small>单独打包</small>}
+              </li>;
+            })}
+          </ol>
+        </details>}
         {!assemble && network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
         {(!assemble || remaining > 0) && <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>}
         <p id="pd-offline">{!assemble

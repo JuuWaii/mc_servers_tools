@@ -2,7 +2,7 @@ import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compa
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 import { MAX_BATCH_BYTES } from "./engine";
 import { validTail } from "./dual";
-import { planBatches } from "./selection";
+import { BATCH_TARGETS, type BatchTarget, planBatches } from "./selection";
 
 export type SavedPiece = { project: string; blob: Blob; tagHash: string | null; tailBytes?: number };
 export type RestoredPiece = { project: string; bytes: Uint8Array<ArrayBuffer>; tagHash: string | null; tailBytes?: number };
@@ -24,9 +24,11 @@ export class CheckpointError extends Error {
   }
 }
 
-// .biresume v1 and v2, little-endian. No strings other than the magic and the
+// .biresume v1–v3, little-endian. No strings other than the magic and the
 // selected public project IDs. All digests are binary.
 //   52-byte header: magic[8], version/count/batch/pieces (u16), total (u32), manifest[32].
+//   v3: high two bits of batch select a smaller target (1=64, 2=32, 3=8 MiB).
+//   Low 14 bits contain the zero-based batch index. Row flags follow v2.
 //   112 bytes per selection: project[8], length/flags (u32), tag SHA-256[32], data SHA-512[64].
 //   SHA-256[32] over header + table, then nonempty bodies in selection order.
 // Bit 0 marks a tag. In v2 the upper bits count bytes starting at floor(size/2)
@@ -78,10 +80,19 @@ async function readBytes(source: Blob, offset: number, length: number, signal: A
 
 // Rebuild all groups, including completed and future ones, using the original
 // planner. Its normal omission of unknown or oversized items must fail here.
-function selection(mods: ExpectedMod[], projects: string[], index: number) {
+function canonicalTarget(mods: ExpectedMod[], selected: ReadonlySet<string>, groups: ExpectedMod[][]) {
+  // Encode the largest target yielding the same groups. Keep v1/v2 whenever
+  // possible. A file cannot define arbitrary groups or a new byte limit.
+  return BATCH_TARGETS.find(target => {
+    const plan = planBatches(mods, selected, target);
+    return groups.length === plan.groups.length && groups.every((group, i) => group.length === plan.groups[i]!.length);
+  });
+}
+
+function selection(mods: ExpectedMod[], projects: string[], index: number, target: BatchTarget) {
   const selected = new Set(projects);
   check(selected.size === projects.length && projects.every(id => typeof id === "string" && /^[A-Za-z0-9]{8}$/.test(id)));
-  const { groups } = planBatches(mods, selected);
+  const { groups } = planBatches(mods, selected, target);
   const ordered = groups.flat();
   check(ordered.length === projects.length && Number.isInteger(index) && index >= 0 && index < groups.length);
   const positions = new Map<string, number>();
@@ -110,17 +121,19 @@ export async function writeCheckpoint(
       mods.push(...group);
     }
     const projects = mods.map(mod => mod.project);
-    const planned = selection(mods, projects, index);
-    check(groups.length === planned.groups.length && groups.every((group, i) => group.length === planned.groups[i]!.length));
+    const target = canonicalTarget(mods, new Set(projects), groups);
+    check(target !== undefined);
+    const planned = selection(mods, projects, index, target);
+    const targetCode = BATCH_TARGETS.indexOf(target);
     check(Array.isArray(pieces) && pieces.length <= planned.current.size);
     check(pieces.length > 0, "EMPTY");
     const table = new Uint8Array(HEADER + ROW * projects.length);
     const view = new DataView(table.buffer);
     const encoder = new TextEncoder();
     table.set(encoder.encode(MAGIC));
-    view.setUint16(8, 1, true);
+    view.setUint16(8, targetCode ? 3 : 1, true);
     view.setUint16(10, projects.length, true);
-    view.setUint16(12, index, true);
+    view.setUint16(12, index | (targetCode << 14), true);
     view.setUint16(14, pieces.length, true);
     table.set(unpack(versionId), 20);
     projects.forEach((id, i) => table.set(encoder.encode(id), HEADER + i * ROW));
@@ -133,7 +146,7 @@ export async function writeCheckpoint(
       previous = pos;
       const mod = mods[pos]!;
       checkPiece(mod, blob.size, tagHash, tailBytes);
-      if (tailBytes) view.setUint16(8, 2, true);
+      if (tailBytes && !targetCode) view.setUint16(8, 2, true);
       received += blob.size;
       check(received <= MAX_BATCH_BYTES);
       const at = HEADER + pos * ROW;
@@ -172,8 +185,13 @@ export async function readCheckpoint(
     const view = new DataView(header.buffer);
     check(String.fromCharCode(...header.subarray(0, 8)) === MAGIC);
     const format = view.getUint16(8, true);
-    check(format === 1 || format === 2, "VERSION");
-    const count = view.getUint16(10, true), index = view.getUint16(12, true), numPieces = view.getUint16(14, true);
+    check(format === 1 || format === 2 || format === 3, "VERSION");
+    const count = view.getUint16(10, true), field = view.getUint16(12, true), numPieces = view.getUint16(14, true);
+    const targetCode = field >>> 14;
+    check((format === 3) === (targetCode !== 0));
+    const index = field & 0x3fff;
+    const target = BATCH_TARGETS[targetCode];
+    check(target !== undefined);
     check(count > 0 && count <= MAX_MODS && index < count && numPieces > 0 && numPieces <= count);
     const start = HEADER + ROW * count + SEAL;
     check(view.getUint32(16, true) === size && size > start && size - start <= MAX_BATCH_BYTES);
@@ -188,7 +206,8 @@ export async function readCheckpoint(
       const at = HEADER + i * ROW;
       return String.fromCharCode(...table.subarray(at, at + 8));
     });
-    const { groups, ordered, current } = selection(snapshot, projects, index);
+    const { groups, ordered, current } = selection(snapshot, projects, index, target);
+    if (format === 3) check(canonicalTarget(snapshot, new Set(projects), groups) === target);
     const entries = [];
     let offset = start;
     for (const [i, mod] of ordered.entries()) {
@@ -202,7 +221,7 @@ export async function readCheckpoint(
       const tag = table.subarray(at + 16, at + 48);
       const tailBytes = flag >>> 1;
       check(current.has(mod.project) && length <= size - offset);
-      check((format === 2 || !tailBytes) && ((flag & 1) || (flag === 0 && !tag.some(Boolean))));
+      check((format !== 1 || !tailBytes) && ((flag & 1) || (flag === 0 && !tag.some(Boolean))));
       const tagHash = flag ? hex(tag) : null;
       checkPiece(mod, length, tagHash, tailBytes);
       const digest = hex(table.subarray(at + 48, at + ROW));

@@ -195,6 +195,30 @@
   .pd-segments input:checked + span { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 .pd-order { border-top: 1px solid var(--color-divider); padding-top: 18px; }
+.pd-batch-target { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-block: 10px 4px; font-size: 14px; }
+.pd-batch-target select {
+  background: var(--color-surface);
+  color: inherit;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  padding: 6px 8px;
+  max-width: 100%;
+}
+.pd-batch-target select:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.pd-plan { margin-block: 4px; font-size: 14px; }
+.pd-plan summary { color: var(--color-accent); cursor: pointer; padding-block: 5px; }
+.pd-plan ol {
+  max-height: 14rem;
+  overflow: auto;
+  padding: 4px 10px;
+  margin: 0 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-subtle);
+}
+.pd-plan li { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; padding-block: 6px; font-variant-numeric: tabular-nums; }
+.pd-plan li + li { border-top: 1px solid var(--color-divider); }
+.pd-plan b { margin-left: auto; }
 .pd-order h2, .pd-batch h2 { color: var(--color-accent); }
 .pd-pages { color: var(--color-text-secondary); font-size: 14px; font-variant-numeric: tabular-nums; }
 .pd-batch progress { display: block; width: 100%; }

@@ -2,6 +2,8 @@ import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
 import { MAX_BATCH_BYTES } from "./engine";
 
 export const FILES_PER_PAGE = 10;
+export const BATCH_TARGETS = Object.freeze([128, 64, 32, 8] as const);
+export type BatchTarget = typeof BATCH_TARGETS[number];
 
 export function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
@@ -18,12 +20,15 @@ export function describe(plan: PlayerManifest) {
 
 // Keep manifest order and finish one archive before holding data for the
 // next one. A selection never silently expands to optional or oversized files.
-export function planBatches(mods: ExpectedMod[], selected: ReadonlySet<string>) {
+export function planBatches(mods: ExpectedMod[], selected: ReadonlySet<string>, target: BatchTarget = 128) {
+  const limit = BATCH_TARGETS.includes(target) ? target * 1024 ** 2 : MAX_BATCH_BYTES;
   const groups: ExpectedMod[][] = [];
   let group: ExpectedMod[] = [], bytes = 0, total = 0;
   for (const mod of mods) {
     if (!selected.has(mod.project) || mod.size > MAX_BATCH_BYTES) continue;
-    if (mod.size > MAX_BATCH_BYTES - bytes) {
+    // A JAR is indivisible. Allow it to exceed the user's soft target in
+    // its own ZIP, but never exceed the hard limit or emit an empty batch.
+    if (group.length && mod.size > limit - bytes) {
       groups.push(group);
       group = [];
       bytes = 0;

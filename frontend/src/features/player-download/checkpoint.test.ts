@@ -108,6 +108,42 @@ describe("portable local progress", () => {
     await expect(read(reseal(oversized), mods)).rejects.toMatchObject({ code: "FORMAT" });
   });
 
+  it.each([64, 32, 8] as const)("keeps %i MiB group boundaries and disjoint progress without reading an oversized payload", async target => {
+    const size = target * 1024 ** 2;
+    const mods = [mod(1), mod(2, size), mod(3), mod(4)];
+    const { groups } = planBatches(mods, new Set(mods.map(m => m.project)), target);
+    expect(groups.map(g => g.length)).toEqual([1, 1, 2]);
+    const block = { ...piece(2, "abcd", tag), tailBytes: 2 };
+    const bytes = await raw(await write(groups, 1, [block]));
+    expect(bytes.readUInt16LE(8)).toBe(3);
+    expect(bytes.readUInt16LE(12)).toBe(([64, 32, 8].indexOf(target) + 1) * 16384 + 1);
+    const restored = await read(bytes, [mod(5), ...mods]);
+    expect(restored.groups).toEqual(groups);
+    expect(restored.index).toBe(1);
+    expect(restored.pieces[0]).toMatchObject({ project: id(2), tailBytes: 2, tagHash: tag });
+    expect(Buffer.from(restored.pieces[0]!.bytes).toString()).toBe("abcd");
+    const last = await raw(await write(groups, 2, [piece(3)]));
+    expect((await read(last, mods)).groups).toEqual(groups);
+    // Even with a fresh outer digest, forged boundaries or a redundant
+    // smaller target must not widen the set of eligible rows.
+    for (const [offset, value] of [[8, 1], [8, 2], [12, 1], [12, 16383 + 16384],
+      [12, bytes.readUInt16LE(12) - 1]] as const) {
+      const bad = Buffer.from(bytes);
+      bad.writeUInt16LE(value, offset);
+      await expect(read(reseal(bad), mods)).rejects.toMatchObject({ code: "FORMAT" });
+    }
+  });
+
+  it("writes old formats for equivalent groups and rejects noncanonical small-batch labels", async () => {
+    const mods = [mod(1), mod(2)];
+    const { groups } = planBatches(mods, new Set(mods.map(m => m.project)), 8);
+    const compatible = await raw(await write(groups, 0, [piece(2)]));
+    expect(compatible.readUInt16LE(8)).toBe(1);
+    compatible.writeUInt16LE(3, 8);
+    compatible.writeUInt16LE(3 << 14, 12);
+    await expect(read(reseal(compatible), mods)).rejects.toMatchObject({ code: "FORMAT" });
+  });
+
   it("accepts the 512th selection, rejects noncanonical batches, unordered rows, raw validators and bad complete contents", async () => {
     const all = Array.from({ length: 512 }, (_, i) => mod(i));
     const restored = await read(await write([all], 0, [piece(511)]), all);

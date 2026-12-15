@@ -630,6 +630,33 @@ it("retains the previous batch across cancellation and local file errors without
   expect(get).not.toHaveBeenCalled();
 });
 
+it("keeps manifest order, oversized singletons and an absolute cap with a smaller target", () => {
+  const mib = 1024 ** 2;
+  const files = [11, 2, 6, 1, 128, 129, 3].map((n, i) => ({
+    project: id(i), version: "v", title: "mod", size: n * mib, sha512: "x", client: "required" as const,
+  }));
+  const { groups, total } = planBatches(files, new Set(files.map(f => f.project)), 8);
+  expect(groups.map(g => g.map(f => f.size / mib))).toEqual([[11], [2, 6], [1], [128], [3]]);
+  expect(total).toBe(151 * mib);
+});
+
+it("offers smaller ZIPs without changing the selected files or starting a transfer", async () => {
+  await load(pack([row(1), row(2, "required", 10 * 1024 ** 2), row(3)]));
+  const setup = screen.getByRole("combobox", { name: "每批目标" });
+  expect(setup).toHaveValue("128");
+  expect(button("下载并校验")).toBeEnabled();
+  fireEvent.change(setup, { target: { value: "8" } });
+  expect(setup).toHaveAccessibleDescription(/分 3 批.*1 个文件超过目标/);
+  fireEvent.click(screen.getByText("查看每批大小"));
+  expect(screen.getByRole("list", { name: "分批预览" })).toHaveTextContent(/第 2 批 · 1 个.*10.0 MiB.*单独打包/);
+  expect(button("下载第 1 批")).toBeEnabled();
+  expect(screen.getByText(/已选 3 个/)).toBeVisible();
+  expect(get).not.toHaveBeenCalled();
+  fireEvent.change(setup, { target: { value: "32" } });
+  expect(button("下载并校验")).toBeEnabled();
+  expect(get).not.toHaveBeenCalled();
+});
+
 it("offers dual mode only for selected large files and makes its single connection limit clear", async () => {
   await load(pack([row(1), row(2, "optional", MIN_DUAL_BYTES)]));
   const toggle = () => screen.queryByRole("checkbox", { name: "大文件双路" });
