@@ -59,6 +59,7 @@ async function interrupt(t, { lanes = 2, tag, retry, poison = false, coalesce, r
     assert.ok(pulled > written);
     assert.equal(job.view().resumedBytes, written);
     await check({ f, job, pulled, written, done, grants });
+    assert.ok(!Object.hasOwn(job.view(), 'handoffOverlapBytes'), 'a reset or quota replay is not a loan');
     assert.ok(f.peak() <= lanes);
     assert.deepEqual(await f.leftovers(), []);
   } finally {

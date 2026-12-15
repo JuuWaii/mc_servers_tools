@@ -70,17 +70,31 @@ async function writePart(file, part, chunk, offset, length) {
   }
 }
 
-async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived }, earlyResume) {
+// Between writes, next + buffered is the exclusive end of the validated
+// body chunk already pulled by fileBody. A loan may precede that pull or
+// happen during a quota wait. Smaller grants of the same chunk don't move
+// its end; only a further cut can increase this response's overlap.
+function accountHandoff(lease, onHandoffOverlap) {
+  const overlap = lease.part.next + lease.buffered - lease.part.end;
+  const previous = lease.overlap ?? 0;
+  if (overlap > previous) {
+    lease.overlap = overlap;
+    onHandoffOverlap?.(overlap - previous);
+  }
+}
+
+async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived, onHandoffOverlap }, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
   const beforeWrite = (bytes, active) => {
+    lease.buffered = bytes;
     // A helper already owns everything beyond the new cut. Once the
     // donor's last required chunk is in hand, stop the peer before any
     // quota or disk wait. The entire pulled chunk still counts as traffic.
-    if (part.end < wireEnd && bytes >= part.end - part.next && !stream.destroyed) interrupt();
-    // One pulled chunk may be delivered in several bandwidth grants.
-    // Until all of it has been written, the wait is local to this worker.
-    lease.buffered = bytes;
+    if (part.end < wireEnd && bytes >= part.end - part.next) {
+      accountHandoff(lease, onHandoffOverlap);
+      if (!stream.destroyed) interrupt();
+    }
     if (lease.observing) lease.busySince = performance.now();
     return take ? take(bytes, active) : bytes;
   };
@@ -480,6 +494,7 @@ export async function downloadRanges(url, options, task) {
         handoffs -= helpers.length;
         pending.push(...helpers);
         options.onReassign?.(helpers.length);
+        if (owner.buffered) accountHandoff(owner, options.onHandoffOverlap);
         launchOthers();
       }
     };

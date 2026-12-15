@@ -52,7 +52,9 @@ async function handoff(t, run, size = paper) {
     assert.ok(helpers.every((r, i) => r.guard === '"release1"' && (!i || helpers[i - 1].end === r.start)));
     assert.equal(job.view().receivedBytes, size - cut + cursor);
     assert.equal(job.view().bytes, size - cut + cursor);
-    await run({ size, cut, cursor, advance, stream, f, job, pending, grants });
+    assert.ok(job.view().reassignedSegments > 0);
+    assert.ok(!Object.hasOwn(job.view(), 'handoffOverlapBytes'));
+    await run({ size, end, cut, cursor, advance, stream, f, job, pending, grants });
     const result = await pending;
     assert.equal(result.attempts, 1);
     assert.equal(job.view().fallback, null);
@@ -70,7 +72,8 @@ async function handoff(t, run, size = paper) {
 // These nonzero lengths are constructed boundary cases, not captured
 // production traffic. Poison the excess: it costs bandwidth but the helper
 // already owns that interval and its valid file contents must survive.
-for (const [size, overlap] of [[paper, 0], [paper, 15_029], [paper, 30_308], [mojang, 650], [mojang, 15_195]]) {
+for (const [size, overlap] of [[paper, 0], [paper, 15_029], [paper, 30_308], [mojang, 650], [mojang, 15_195],
+  [mojang, 15_637], [mojang, 24_833]]) {
   test('a shortened 206 records exactly ' + overlap + ' excess body bytes with one attempt', async t => {
     await handoff(t, async ({ stream, cut, advance, cursor, f, job, pending, grants }) => {
       const start = cut + overlap - block;
@@ -82,6 +85,8 @@ for (const [size, overlap] of [[paper, 0], [paper, 15_029], [paper, 30_308], [mo
       assert.ok(stream.destroyed);
       assert.equal(f.sent() + start + chunk.length, size + overlap);
       assert.equal(job.view().receivedBytes, size + overlap);
+      assert.equal(Object.hasOwn(job.view(), 'handoffOverlapBytes'), overlap > 0);
+      assert.equal(job.view().handoffOverlapBytes ?? 0, overlap);
       assert.equal(job.view().resumedBytes, 0);
       assert.deepEqual(grants.counts(), [size + overlap]);
     }, size);
@@ -100,11 +105,52 @@ for (const shift of [0, 4031]) {
       stream.write(data.subarray(end - block, end));
       await pending;
       assert.equal(job.view().receivedBytes, size + end - cut);
+      assert.equal(job.view().handoffOverlapBytes ?? 0, end - cut);
       const rounded = cursor + Math.ceil((cut - cursor) / block) * block;
       t.diagnostic(JSON.stringify({ shift, cursor, cut, extra: end - cut, rounded, projectedExtra: endOfRead(rounded) - rounded }));
     });
   });
 }
+
+test('a chunk past the original 206 end is charged as traffic, never as a valid loan overlap', async t => {
+  let view, pulled;
+  await assert.rejects(handoff(t, async ({ job, stream, end, cursor }) => {
+    view = job.view;
+    const invalid = data.subarray(cursor, end + 1);
+    pulled = view().receivedBytes + invalid.length;
+    stream.write(invalid);
+  }), { code: 'SIZE_MISMATCH' });
+  assert.equal(view().receivedBytes, pulled);
+  assert.ok(!Object.hasOwn(view(), 'handoffOverlapBytes'));
+});
+
+test('a donor block split across quota grants and short writes counts its excess just once', async t => {
+  await handoff(t, async ({ size, stream, cut, advance, cursor, f, job, pending }) => {
+    const gap = 8195;
+    await advance(cut - gap - cursor);
+    const handle = await open(f.root, 'r');
+    const proto = Object.getPrototypeOf(handle);
+    await handle.close();
+    const write = proto.write;
+    let writes = 0;
+    t.mock.method(proto, 'write', function (buffer, offset, length, position) {
+      writes++;
+      return write.call(this, buffer, offset, Math.min(length, 511), position);
+    });
+    const take = f.center.bandwidth.take.bind(f.center.bandwidth);
+    const observations = [];
+    t.mock.method(f.center.bandwidth, 'take', (task, bytes, signal) => {
+      observations.push(job.view().handoffOverlapBytes);
+      return take(task, Math.min(bytes, 1024), signal);
+    });
+    stream.write(data.subarray(cut - gap, cut - gap + block));
+    await pending;
+    assert.deepEqual(observations, Array(Math.ceil(gap / 1024)).fill(block - gap));
+    assert.ok(writes > observations.length);
+    assert.equal(job.view().receivedBytes, size + block - gap);
+    assert.equal(job.view().handoffOverlapBytes, block - gap);
+  });
+});
 
 test('after a loan, pausing while the last block waits for quota counts it once and resumes only the unwritten gap', async t => {
   await handoff(t, async ({ size, stream, cut, advance, cursor, f, job, pending, grants }) => {
@@ -117,9 +163,11 @@ test('after a loan, pausing while the last block waits for quota counts it once 
     await waitFor(() => job.view().receivedBytes === size - gap + block);
     assert.ok(stream.destroyed, 'donor must close before the last quota grant');
     assert.equal(job.view().bytes, size - gap);
+    assert.equal(job.view().handoffOverlapBytes, block - gap);
     job.control('pause');
     await waitFor(() => job.view().pauseCheckpoint?.state === 'saved');
     assert.equal(job.view().pauseCheckpoint.bytes, size - gap);
+    assert.equal(job.view().handoffOverlapBytes, block - gap);
     assert.deepEqual(grants.counts(), [size - gap]);
     const before = f.requests.length;
     await f.center.configure({ parallelism: 1, limitKiBps: 0 });
@@ -130,8 +178,89 @@ test('after a loan, pausing while the last block waits for quota counts it once 
     const last = f.requests.at(-1);
     assert.deepEqual([last.start, last.end, last.guard], [cut - gap, cut, '"release1"']);
     assert.equal(job.view().receivedBytes, size + block);
+    assert.equal(job.view().handoffOverlapBytes, block - gap, 're-fetching the unwritten gap is separate');
+    assert.equal(job.view().retryWrittenBytes, undefined);
     assert.deepEqual(grants.counts(), [size]);
   });
+});
+
+test('loans during a quota wait count only new overlap across cuts and files, never in compact or saved data', async t => {
+  const f = await fixture(t, { size: 16 * MiB + 13 });
+  let now = 0, hold;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.method(performance, 'now', () => now);
+  const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+  const job = f.task(f.center, 'import.commit', null);
+  const task = transferFor(job.op.controller.signal);
+  task.beginPack([{ size: f.size }, { size: f.size }]);
+  const take = f.center.bandwidth.take.bind(f.center.bandwidth);
+  t.mock.method(f.center.bandwidth, 'take', (owner, bytes, signal) => {
+    const gate = hold;
+    hold = null;
+    return gate ? gate.promise.then(() => take(owner, block, signal)) : take(owner, bytes, signal);
+  });
+  let overlap = 0;
+  for (const twice of [false, true]) {
+    const stream = new PassThrough();
+    const gate = Promise.withResolvers();
+    const base = f.requests.length;
+    const dest = job.dest + '.' + base;
+    const pending = job.start({ dest, requestImpl: async (address, options) => {
+      if (!options.headers.range.startsWith('bytes=0-')) return f.requestImpl(address, options);
+      const end = Math.floor(f.size / 2);
+      return { status: 206, stream, headers: { etag: '"release1"', 'content-length': String(end),
+        'content-range': 'bytes 0-' + (end - 1) + '/' + f.size } };
+    } });
+    const drained = Promise.allSettled([pending]);
+    try {
+      await waitFor(() => f.requests.length === base + 1 && job.view().connections === 1);
+      tick(250);
+      stream.write(data.subarray(0, block));
+      await waitFor(() => job.view().bytes === Math.ceil(f.size / 2) + block);
+      // A coalesced read is already counted as traffic. Change the boundary
+      // under it before the first grant, then either write or retire the donor.
+      const pulledEnd = 6 * MiB;
+      hold = gate;
+      stream.write(data.subarray(block, pulledEnd));
+      await waitFor(() => !hold);
+      assert.equal(job.view().handoffOverlapBytes ?? 0, overlap);
+      tick(1250);
+      await waitFor(() => f.requests.length === base + 2 && job.view().connections === 1);
+      const cut = f.requests.at(-1).start;
+      assert.ok(block < cut && cut < pulledEnd);
+      assert.equal(job.view().handoffOverlapBytes, overlap + pulledEnd - cut);
+      assert.ok(!Object.hasOwn(task.view(true), 'handoffOverlapBytes'));
+      if (twice) {
+        tick(250);
+        tick(2500);
+        await waitFor(() => f.requests.length === base + 3);
+        assert.equal(f.requests.at(-1).start, block);
+        assert.equal(f.requests.at(-1).end, cut);
+      }
+      overlap += pulledEnd - (twice ? block : cut);
+      assert.equal(job.view().handoffOverlapBytes, overlap);
+      gate.resolve();
+      const result = await pending;
+      assert.equal(result.hashes.sha256, f.sha256);
+      task.verifyPackFile(f.size);
+      assert.equal(job.view().handoffOverlapBytes, overlap);
+      assert.equal(job.view().receivedBytes, job.view().pack.verifiedBytes + overlap);
+    } finally {
+      gate.resolve();
+      if (job.view().connections) job.op.controller.abort();
+      await drained;
+    }
+  }
+  assert.equal(job.view().pack.receivedBytes, 2 * f.size);
+  assert.equal(job.view().reassignedSegments, 3);
+  job.op.state = 'succeeded';
+  const receipt = f.center.takeHistoryReceipt(job.op);
+  assert.equal(receipt.receivedBytes, 2 * f.size + overlap);
+  assert.ok(!Object.hasOwn(receipt, 'handoffOverlapBytes'));
+  f.center.finish(job.op);
+  task.recordHandoffOverlap(1);
+  assert.equal(job.view().handoffOverlapBytes, overlap);
+  assert.deepEqual(await f.leftovers(), []);
 });
 
 test('real HTTP: a donor closes before its last slow disk write without hiding boundary traffic', async t => {
@@ -182,6 +311,7 @@ test('real HTTP: a donor closes before its last slow disk write without hiding b
   assert.equal(result.attempts, 1);
   assert.ok(f.peak() <= 2);
   assert.ok(f.sent() >= received && received >= f.size);
+  assert.equal(job.view().handoffOverlapBytes ?? 0, received - f.size);
   assert.deepEqual(grants.counts(), [received]);
   assert.equal(digest(await readFile(job.dest)), f.sha256);
   assert.deepEqual(await f.leftovers(), []);

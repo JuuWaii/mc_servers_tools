@@ -65,6 +65,7 @@ class Task {
   #receivedBytes;
   #retryWrittenBytes = 0;
   #reassignedSegments = 0;
+  #handoffOverlapBytes = 0;
   #library;
   #freeze = () => { this.#finishedAt ??= performance.now(); };
   #held = false;
@@ -110,6 +111,12 @@ class Task {
   // transfers. Like retry statistics this belongs only to the live operation.
   recordReassignment(count) {
     if (this.#finishedAt === undefined && count > 0) this.#reassignedSegments += count;
+  }
+
+  // Already included in receivedBytes. Never infer this from a file's size
+  // or from the bytes replayed on a retry.
+  recordHandoffOverlap(bytes) {
+    if (this.#finishedAt === undefined && bytes > 0) this.#handoffOverlapBytes += bytes;
   }
 
   // A subset of receivedBytes that survived an interrupted bandwidth wait
@@ -363,6 +370,7 @@ class Task {
       ...(offer && { reconnectRevision: offer.revision }),
       ...(this.manualRestarts && { manualRestarts: this.manualRestarts }),
       ...(this.#reassignedSegments > 0 && { reassignedSegments: this.#reassignedSegments }),
+      ...(this.#handoffOverlapBytes > 0 && { handoffOverlapBytes: this.#handoffOverlapBytes }),
       ...(this.#retryWrittenBytes > 0 && { retryWrittenBytes: this.#retryWrittenBytes }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
