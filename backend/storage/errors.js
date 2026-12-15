@@ -19,6 +19,7 @@ export const STORAGE_ERRORS = {
   SNAPSHOT_FAILED: (msg, details) => new ApiError('STORAGE_SNAPSHOT_FAILED', msg || '快照创建失败', { status: 500, details }),
   SNAPSHOT_VERIFY_FAILED: (details) => new ApiError('STORAGE_SNAPSHOT_VERIFY_FAILED', '快照校验失败（hash/文件不一致）', { status: 409, details }),
   SNAPSHOT_PROTECTED: (details) => new ApiError('STORAGE_SNAPSHOT_PROTECTED', '该快照受保护，不能删除', { status: 409, details }),
+  RETENTION_STALE: () => new ApiError('STORAGE_RETENTION_STALE', '定时备份清单已失效，请重新预览后再清理。', { status: 409 }),
   SNAPSHOT_DELETE_FAILED_RESTORED: (details) =>
     new ApiError('STORAGE_SNAPSHOT_DELETE_FAILED_RESTORED', '快照删除失败；实际快照仍完整，已恢复为可用状态', { status: 500, details }),
   SNAPSHOT_DELETE_RECOVERY_REQUIRED: (details) =>

@@ -8,6 +8,7 @@
 import { ERRORS } from '../core/errors.js';
 import { getStorageService, publicHotBackupsEnabled, storageCapabilities, resetStorageServiceForTests } from './bootstrap.js';
 import { STORAGE_ERRORS } from './errors.js';
+import { applyScheduled, previewScheduled, readScheduledCleanup } from './scheduled-cleanup.js';
 
 async function loadArchive() {
   try { return await import('./archive.js'); }
@@ -310,6 +311,37 @@ export async function handle(ctx) {
       return send(res, 200, { restore: service.getRestoreJob(instanceId, resourceId) });
     }
     throw ERRORS.METHOD_NOT_ALLOWED();
+  }
+  if (resource === 'retention' && (resourceId === 'scheduled-preview' || resourceId === 'scheduled-apply')) {
+    requireScope(session, 'read');
+    if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+    if (req.url !== '/api/v1/instances/' + instanceId + '/retention/' + resourceId ||
+        req.headers['content-encoding'] !== undefined || req.headersDistinct?.authorization?.length !== 1 ||
+        req.headersDistinct?.['content-type']?.length !== 1) throw ERRORS.BAD_REQUEST();
+    const authorize = ctx.authorizeScheduledCleanup;
+    if (!authorize || !session.sessionId) throw ERRORS.FORBIDDEN();
+    const apply = resourceId === 'scheduled-apply';
+    const input = await readScheduledCleanup(req, config?.limits?.maxBodyBytes, apply);
+    authorize();
+    if (!apply) {
+      const review = previewScheduled(service, instanceId, session.sessionId, input);
+      authorize();
+      return send(res, 200, { review });
+    }
+    if (typeof services.instanceLocks?.withLock !== 'function') throw ERRORS.LOCK_UNAVAILABLE();
+    try {
+      const cleanup = await withMaintenanceLock(services, instanceId, () =>
+        services.instanceLocks.withLock(instanceId, { purpose: 'storage-write', waitMs: 2000 }, () => {
+          authorize();
+          return applyScheduled(service, instanceId, session.sessionId, input, authorize);
+        }));
+      authorize();
+      return send(res, 200, { cleanup });
+    } catch (error) {
+      // Do not return the filesystem lock path or the other writer's identity.
+      if (['STORAGE_LOCK_HELD', 'INSTANCE_BUSY', 'LOCK_TIMEOUT'].includes(error?.code)) throw STORAGE_ERRORS.LOCK_HELD();
+      throw error;
+    }
   }
   if (resource === 'retention' && (resourceId === null || resourceId === 'preview' || resourceId === 'apply')) {
     if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();

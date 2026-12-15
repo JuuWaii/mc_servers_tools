@@ -443,6 +443,17 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       storageUrl.pathname = `/api/v1/storage${url.pathname.slice('/api/v1'.length)}`;
       const storageParts = ['api', 'v1', 'storage', ...parts.slice(2)];
       const handled = await dispatchModule('storage', {
+        authorizeScheduledCleanup() {
+          const current = authenticate(req);
+          if (current.sessionId !== session.sessionId || services.isClosing?.() || res.destroyed || req.aborted) {
+            throw ERRORS.FORBIDDEN();
+          }
+          requireScope(current, 'read');
+          requireScope(current, 'operate');
+          requireInstanceAccess(current, parts[3]);
+          const target = services.instances.get(parts[3]);
+          if (!target || target.deletedAtMs != null) throw ERRORS.INSTANCE_NOT_FOUND();
+        },
         req,
         res,
         url: storageUrl,
@@ -1856,6 +1867,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
       serverProperties: Boolean(services.configService?.readServerProperties),
       files: true,
       backups: config.backupsEnabled,
+      ...(config.backupsEnabled && { scheduledCleanup: true }),
       fabricAudit: true,
       forgeAudit: true,
       pluginAudit: true,

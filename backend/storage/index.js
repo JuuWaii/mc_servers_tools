@@ -24,6 +24,11 @@ export class StorageService {
 
   _begin(instanceId, kind, operationId) {
     let map = this.active.get(instanceId);
+    // Sandbox restores and reindexing also change the set or its protection
+    // without acquiring the runtime's storage-write lock.
+    if (map?.size && (kind === 'scheduled-cleanup' || [...map.values()].some(job => job.kind === 'scheduled-cleanup'))) {
+      throw STORAGE_ERRORS.LOCK_HELD();
+    }
     if (!map) {
       map = new Map();
       this.active.set(instanceId, map);
@@ -42,7 +47,9 @@ export class StorageService {
   /** 是否有 storage 侧作业（snapshot/restore/retention）在跑；runtime 调度器用于避免 save-all 与 quiesce/copy 重叠。 */
   isBusy(instanceId) {
     const map = this.active.get(instanceId);
-    const entries = map ? [...map.entries()] : [];
+    // Reindexing participates in cleanup exclusion only. It never paused the
+    // existing save/backup scheduler, whose busy signal stays unchanged.
+    const entries = map ? [...map.entries()].filter(([, job]) => job.kind !== 'reindex') : [];
     return {
       busy: entries.length > 0,
       kinds: [...new Set(entries.map(([, v]) => v.kind))],
@@ -171,7 +178,7 @@ export class StorageService {
   }
 
   /** 保留策略预览（不删除）。 */
-  previewRetention(instanceId, policy = {}, { now = Date.now(), kind = null, worldId = null } = {}) {
+  previewRetention(instanceId, policy = {}, { now = Date.now(), kind = null, worldId = null, onPage } = {}) {
     this.snapshots.instance(instanceId);
     const all = [];
     const normalized = normalizeRetention(policy);
@@ -180,7 +187,9 @@ export class StorageService {
     for (;;) {
       const page = this.repo.listSnapshots(instanceId, { cursor, limit: 200, kind, worldId, readyOnly: true });
       all.push(...page.items);
-      for (const id of this.snapshots.deletionProtections(instanceId, page.items).keys()) protectIds.add(id);
+      const protections = this.snapshots.deletionProtections(instanceId, page.items);
+      onPage?.(page.items, protections);
+      for (const id of protections.keys()) protectIds.add(id);
       if (!page.nextCursor) break;
       cursor = page.nextCursor;
     }
@@ -220,8 +229,22 @@ export class StorageService {
     }
   }
 
-  reindex(instanceId) {
-    return this.snapshots.reindex(instanceId);
+  async cleanScheduled(instanceId, select, authorize) {
+    const token = this._begin(instanceId, 'scheduled-cleanup', this.uuid());
+    try {
+      return await this.snapshots.removeScheduled(instanceId, select, authorize);
+    } finally {
+      this._end(token);
+    }
+  }
+
+  async reindex(instanceId) {
+    const token = this._begin(instanceId, 'reindex', this.uuid());
+    try {
+      return await this.snapshots.reindex(instanceId);
+    } finally {
+      this._end(token);
+    }
   }
 
   capabilities() {

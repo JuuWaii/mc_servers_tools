@@ -27,6 +27,10 @@ import { uuidv7 } from '../core/ids.js';
 export const SNAPSHOT_KINDS = Object.freeze(['manual', 'scheduled', 'pre_restore', 'pre_upgrade', 'post_stop']);
 const HISTORY_CATEGORIES = new Set([...SNAPSHOT_KINDS, 'imported', 'unknown']);
 const MANUAL_HISTORY = new Set(['manual', 'imported', 'unknown']);
+const CLEANUP_SKIP_CODES = new Set([
+  'STORAGE_INVALID_SNAPSHOT', 'STORAGE_SNAPSHOT_PROTECTED', 'STORAGE_SNAPSHOT_DELETE_FAILED_RESTORED',
+  'STORAGE_SNAPSHOT_DELETE_RECOVERY_REQUIRED', 'STORAGE_SNAPSHOT_DELETE_CAS_FAILED', 'STORAGE_RETENTION_STALE',
+]);
 
 function historyCategory(row, history) {
   if (row.kind !== 'manual') return row.kind;
@@ -775,12 +779,42 @@ export class SnapshotService {
 
   async remove(instanceId, snapshotId, { force = false } = {}) {
     assertSnapshotId(snapshotId);
+    return this.#withRemovalLock(instanceId, remove => remove(snapshotId, force));
+  }
+
+  async removeScheduled(instanceId, select, authorize) {
+    return this.#withRemovalLock(instanceId, async remove => {
+      authorize();
+      // Resolve the entire reviewed list under the same lock as every CAS.
+      // Never recompute a new set of candidates after a partial failure.
+      const { worldId, targets } = select();
+      const deletedIds = [], skipped = [];
+      for (const expected of targets) {
+        authorize();
+        const snapshotId = expected.id;
+        try {
+          await remove(snapshotId, false, expected);
+          deletedIds.push(snapshotId);
+        } catch (error) {
+          const code = CLEANUP_SKIP_CODES.has(error?.code) ? error.code : 'STORAGE_SNAPSHOT_DELETE_FAILED';
+          skipped.push({ snapshotId, code });
+        }
+      }
+      return { worldId, deletedIds, skipped };
+    });
+  }
+
+  async #withRemovalLock(instanceId, work) {
     const { layout } = this.layoutFor(instanceId);
     // Serialize the deletion transition/recovery with snapshot creation; CAS is
     // still used for every state transition so we never overwrite a concurrent change.
     const lock = acquireLock(path.join(layout.locks, 'snapshot.lock'), { purpose: 'snapshot-delete', now: this.now() });
-    try {
+    const remove = async (snapshotId, force, expected) => {
       let row = this.repo.getSnapshot(instanceId, snapshotId);
+      if (expected && (row.kind !== 'scheduled' || row.state !== 'ready' || row.instanceId !== instanceId ||
+          Object.keys(expected).some(key => row[key] !== expected[key]))) {
+        throw STORAGE_ERRORS.RETENTION_STALE();
+      }
       if (row.state === 'deleted') throw STORAGE_ERRORS.INVALID_SNAPSHOT('快照已删除', { snapshotId });
       const dir = snapshotDir(layout, snapshotId);
 
@@ -855,6 +889,9 @@ export class SnapshotService {
       if (!casDeleted) throw STORAGE_ERRORS.SNAPSHOT_DELETE_CAS_FAILED({ snapshotId, expectedState: 'deleting', reason: 'mark-deleted' });
       this.emit('storage.snapshot.deleted', { snapshotId, worldId: row.worldId }, instanceId);
       return { deleted: true, snapshotId };
+    };
+    try {
+      return await work(remove);
     } finally {
       lock.release();
     }
