@@ -1,4 +1,4 @@
-// Match only the two fixed layouts emitted by client-pack/archive.js and
+// Match only the fixed layouts emitted by client-pack/archive.js and
 // kit.js. No ZIP extraction, decompression, file URLs or document parsing.
 export const MAX_MRPACK = 4 * 1024 ** 2;
 export const MAX_KIT = 8 * 1024 ** 2;
@@ -15,6 +15,7 @@ const GUIDE = "README.txt";
 const PACK = "BlockIsle-client-000000000000.mrpack";
 const CHECKER = "BlockIsle-Check.html";
 const KIT = [GUIDE, PACK, CHECKER, "SHA256SUMS"];
+const MOD_KIT = [GUIDE, PACK, CHECKER, "BlockIsle-Mods.html", "SHA256SUMS"];
 const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
   let value = byte;
   for (let i = 0; i < 8; i++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
@@ -84,17 +85,22 @@ export async function readIndex(buffer: ArrayBuffer, sha256: (bytes: Bytes) => P
   }
 
   check(bytes.length <= MAX_KIT);
-  const entries = stored(bytes, KIT);
-  const guide = entries[0]!, pack = entries[1]!, checker = entries[2]!, sums = entries[3]!;
-  // No document parsing. A kit guide names exactly one pack, and neither
-  // text file may be a nested binary ZIP. Never expose their contents.
-  check(guide.data.length <= 16 * 1024 && !guide.data.includes(0) && !checker.data.includes(0));
+  // startsKit guarantees at least 40 bytes. Use the entry count only to
+  // select a layout. The complete directory and both counts must match it.
+  const withMods = new DataView(buffer).getUint16(bytes.length - 12, true) === MOD_KIT.length;
+  const entries = stored(bytes, withMods ? MOD_KIT : KIT);
+  const guide = entries[0]!, pack = entries[1]!, sums = entries.at(-1)!;
+  // Never open or parse either document. Only the manifest can be a ZIP.
+  check(guide.data.length <= 16 * 1024 && !guide.data.includes(0));
+  for (const page of entries.slice(2, -1)) {
+    check(!page.data.includes(0) && (!withMods || page.data.length <= 1024 ** 2));
+  }
   const text = new TextDecoder("utf-8", { fatal: true }).decode(guide.data);
   const references = text.match(/BlockIsle-client-[a-f0-9]{12}\.mrpack/g);
   check(references?.length === 1 && references[0] === pack.name && !/[<>]/.test(text), INTEGRITY);
   // Compare the complete ASCII checksums file, including order and line endings.
   let expected = "";
-  for (const entry of [guide, pack, checker]) {
+  for (const entry of entries.slice(0, -1)) {
     expected += await sha256(entry.data) + "  " + entry.name + "\n";
   }
   check(sums.data.length === expected.length &&

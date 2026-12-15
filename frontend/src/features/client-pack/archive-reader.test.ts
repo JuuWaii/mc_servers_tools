@@ -42,6 +42,7 @@ function entries(): Entry[] {
   });
 }
 const [guide, pack, page, sums] = entries() as [Entry, Entry, Entry, Entry];
+const download: Entry = ["BlockIsle-Mods.html", Buffer.from('<html><script>throw Error("PRIVATE downloads")</script></html>')];
 function reseal(parts: Entry[]): Buffer {
   const checks = parts.map(([name, data]) => hash(data) + "  " + name + "\n").join("");
   return storedArchive([...parts, ["SHA256SUMS", Buffer.from(checks)]]);
@@ -64,9 +65,12 @@ afterEach(() => {
 });
 
 describe("BlockIsle player kit", () => {
-  it("passes only the original manifest to both tools without consulting the kit name or opening documents", async () => {
+  it.each([
+    ["classic", kit],
+    ["with download page", reseal([guide, pack, page, download])],
+  ] as const)("uses only the manifest from the %s kit without reading its file name or opening documents", async (_, source) => {
     const expected = await readPlayerManifest(local(archive, "server.mrpack"), new AbortController().signal);
-    const input = local(kit, "renamed");
+    const input = local(source, "renamed");
     const name = vi.fn(() => { throw Error("PRIVATE name"); });
     Object.defineProperty(input, "name", { get: name });
     const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
@@ -81,6 +85,24 @@ describe("BlockIsle player kit", () => {
     for (const spy of [parse, open, store, name]) expect(spy).not.toHaveBeenCalled();
     const check = await checkPlayerMods(result, [local(mod, "renamed.jar")], new AbortController().signal, vi.fn());
     expect(check.matches[0]?.files).toEqual(["renamed.jar"]);
+  });
+
+  it("only accepts the two tools in the specified order, with the extra page independently bounded and hashed", async () => {
+    const standard = [guide, pack, page, download];
+    for (const parts of [
+      [guide, pack, download, page], [...standard, download], [guide, pack, download],
+      [guide, pack, page, ["BlockIsle-Mods.htmL", html]], [guide, pack, page, [download[0], kit]],
+      [guide, pack, page, [download[0], Buffer.alloc(MiB + 1, 32)]],
+      [guide, pack, [page[0], Buffer.alloc(MiB + 1, 32)], download],
+    ]) await reject(reseal(parts as Entry[]));
+    await reject(storedArchive([...standard, sums]));
+    const modified = Buffer.from(download[1]);
+    modified[0] = 33;
+    const checks = standard.map(([name, data]) => hash(data) + "  " + name + "\n").join("");
+    await reject(storedArchive([guide, pack, page, [download[0], modified], ["SHA256SUMS", Buffer.from(checks)]]));
+    const corruptCount = reseal(standard);
+    corruptCount.writeUInt16LE(4, corruptCount.length - 12);
+    await reject(corruptCount);
   });
 
   it("accepts an 8 MiB server-generated kit, bounds full reads and enforces 4 MiB inside", async () => {

@@ -77,7 +77,7 @@ export async function readPlayerManifest(file: File, signal: AbortSignal): Promi
     requireCrypto();
     const archive = await readCheckedArchive(file, signal);
     active(signal);
-    // Kits are identified by their exact four entries, even after a rename.
+    // Kits are identified by their exact layout, even after a rename.
     // A standalone launcher manifest keeps its existing extension check.
     if (!archive.isKit && !/\.mrpack$/i.test(file.name)) {
       throw new CheckError("单独的客户端包应使用 .mrpack 扩展名。也可以直接选择方屿导出的 .zip 玩家套件。");
