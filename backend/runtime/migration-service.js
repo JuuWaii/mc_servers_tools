@@ -12,9 +12,7 @@ import { ERRORS } from '../core/errors.js';
 import { requiredJavaMajor } from './java-service.js';
 import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { isPortAvailable } from './isolation.js';
-import { reserveTrialPort } from './migration-trial-port.js';
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
-import { summarizeManagedGenerationTree } from './generation-managed-baseline-envelope.js';
 
 const COPY_DIRS = ['world', 'config', 'plugins', 'mods', 'libraries'];
 const SWAP_DIRS = ['server', 'world', 'config', 'plugins', 'mods', 'libraries'];
@@ -184,6 +182,7 @@ export class MigrationService {
   }
 
   async #runTrial(instanceId, mid, input = {}, { actor = 'local-shell', requestId = null } = {}, capture = null) {
+    const { reserveTrialPort } = await import('./migration-trial-port.js');
     const migration = this.requirePrepared(instanceId, mid);
     const instance = this.instances.get(instanceId);
     if (!['stopped', 'crashed'].includes(instance.state)) throw ERRORS.CONFLICT('实例必须停止后才能试运行候选');
@@ -424,6 +423,7 @@ export class MigrationService {
   }
 
   async #captureTrialEvidence({ instanceId, migration, pid, startText, startedAt, port, readyAt, readyKind, generationNonce }) {
+    const { summarizeManagedGenerationTree } = await import('./generation-managed-baseline-envelope.js');
     const txn = this.db.prepare('SELECT * FROM instance_migration_txn WHERE migration_id=?').get(migration.id);
     if (!txn || txn.phase !== 'candidate_ready' || !txn.operation_id || !txn.java_runtime_id || !txn.java_snapshot_json) return null;
     const instance = this.instances.get(instanceId);

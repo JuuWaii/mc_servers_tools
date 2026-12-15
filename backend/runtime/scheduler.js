@@ -63,18 +63,13 @@ function parseRrule(text) {
   return { freq, interval, byHour, byMinute, byDay, hasByMinute: map.has('BYMINUTE'), raw: text };
 }
 
-function assertTimezone(timezone) {
-  if (typeof timezone !== 'string' || timezone.length === 0) throw ERRORS.BAD_REQUEST('timezone 必须是 IANA 名称（如 Asia/Shanghai）');
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(new Date());
-    return timezone;
-  } catch {
-    throw ERRORS.BAD_REQUEST(`无效的 IANA timezone：${timezone}`);
-  }
-}
-
-function partsInTz(ms, timeZone) {
-  const formatter = new Intl.DateTimeFormat('en-US', {
+// Reuse the same immutable, explicitly zoned formatter for validation and
+// conversion. Bound the set of calendars even for many distinct schedules.
+const calendars = new Map();
+function calendar(timeZone) {
+  let formatter = calendars.get(timeZone);
+  if (formatter) return formatter;
+  formatter = new Intl.DateTimeFormat('en-US', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
@@ -84,6 +79,27 @@ function partsInTz(ms, timeZone) {
     second: '2-digit',
     hour12: false,
   });
+  if (timeZone.length <= 128) {
+    if (calendars.size >= 8) calendars.delete(calendars.keys().next().value);
+    calendars.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+function assertTimezone(timezone) {
+  if (typeof timezone !== 'string' || timezone.length === 0) throw ERRORS.BAD_REQUEST('timezone 必须是 IANA 名称（如 Asia/Shanghai）');
+  // Fixed-rate schedules use absolute time; UTC never needs a locale lookup.
+  if (timezone === 'UTC') return timezone;
+  try {
+    calendar(timezone);
+    return timezone;
+  } catch {
+    throw ERRORS.BAD_REQUEST(`无效的 IANA timezone：${timezone}`);
+  }
+}
+
+function partsInTz(ms, timeZone) {
+  const formatter = calendar(timeZone);
   const parts = Object.fromEntries(formatter.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
   return {
     year: Number(parts.year),
@@ -180,6 +196,8 @@ export function nextOccurrence(rruleText, fromMs = Date.now(), timeZone = 'UTC')
 }
 
 export class SchedulerService {
+  #dueQuery;
+
   constructor({ db, instances, processManager, audit, bus, storageProvider, snapshotsEnabled = true, maintenance = null, locks = null, lockWaitMs = 5000, tickMs = 30_000, maxConcurrent = 2, maxDuePerTick = 20 }) {
     this.db = db;
     this.instances = instances;
@@ -296,17 +314,16 @@ export class SchedulerService {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      const due = this.db
-        .prepare('SELECT * FROM instance_schedule WHERE enabled = 1 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ? ORDER BY next_run_at_ms, created_at_ms, id LIMIT ?')
-        .all(now, this.maxDuePerTick);
+      this.#dueQuery ??= this.db.prepare('SELECT * FROM instance_schedule WHERE enabled = 1 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ? ORDER BY next_run_at_ms, created_at_ms, id LIMIT ?');
+      const due = this.#dueQuery.all(now, this.maxDuePerTick);
+      if (!due.length) return;
       // DB claim: advance next_run_at to a lease before running so a reentrant
       // tick / second process cannot run the same due row twice.
       const lease = now + Math.max(this.tickMs * 2, 120_000);
       const claimed = new Map();
+      const claim = this.db.prepare('UPDATE instance_schedule SET next_run_at_ms = ? WHERE id = ? AND enabled = 1 AND next_run_at_ms = ? AND updated_at_ms = ?');
       for (const row of due) {
-        const res = this.db
-          .prepare('UPDATE instance_schedule SET next_run_at_ms = ? WHERE id = ? AND enabled = 1 AND next_run_at_ms = ? AND updated_at_ms = ?')
-          .run(lease, row.id, row.next_run_at_ms, row.updated_at_ms);
+        const res = claim.run(lease, row.id, row.next_run_at_ms, row.updated_at_ms);
         if (res.changes === 1) {
           if (!claimed.has(row.instance_id)) claimed.set(row.instance_id, []);
           claimed.get(row.instance_id).push({ ...row, next_run_at_ms: lease });

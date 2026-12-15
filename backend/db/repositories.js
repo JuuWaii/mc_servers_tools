@@ -59,16 +59,20 @@ export class InstanceRepository {
     return mapInstance(this.db.prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance WHERE id = ?`).get(id));
   }
 
+  #glanceQuery;
+  #firstPageQuery;
+
   // One SQLite snapshot for the total and the bounded desktop selection.
   // Never load paths, logs, JVM bindings or the rest of the instance list.
   desktopGlance() {
-    const rows = this.db.prepare(`
+    this.#glanceQuery ??= this.db.prepare(`
       SELECT id, name, core, mc_version AS mcVersion, state, server_port AS port,
              (SELECT count(*) FROM instance WHERE deleted_at_ms IS NULL) AS total
       FROM instance WHERE deleted_at_ms IS NULL
       ORDER BY CASE WHEN state IN ('running', 'starting', 'stopping') THEN 0 ELSE 1 END,
                updated_at_ms DESC, id DESC
-      LIMIT 8`).all();
+      LIMIT 8`);
+    const rows = this.#glanceQuery.all();
     return { total: rows[0]?.total ?? 0, rows };
   }
 
@@ -111,11 +115,14 @@ export class InstanceRepository {
       where += ' (created_at_ms < ? OR (created_at_ms = ? AND id < ?))';
       params.push(query.cursor.createdAtMs, query.cursor.createdAtMs, query.cursor.id);
     }
+    // Reuse only the fixed, unrestricted first-page statement. A scoped,
+    // filtered or paginated request always prepares its own exact predicates.
+    const firstPage = !where;
     where += where ? ' AND' : ' WHERE';
     where += ' deleted_at_ms IS NULL';
-    const rows = this.db
-      .prepare(`SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance${where} ORDER BY created_at_ms DESC, id DESC LIMIT ?`)
-      .all(...params, limit + 1);
+    const sql = `SELECT ${INSTANCE_COLUMNS}, name_revision FROM instance${where} ORDER BY created_at_ms DESC, id DESC LIMIT ?`;
+    const queryPlan = firstPage ? (this.#firstPageQuery ??= this.db.prepare(sql)) : this.db.prepare(sql);
+    const rows = queryPlan.all(...params, limit + 1);
     const hasMore = rows.length > limit;
     const items = rows.slice(0, limit).map(mapInstance);
     const last = items.at(-1);

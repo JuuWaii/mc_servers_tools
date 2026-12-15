@@ -446,6 +446,33 @@ test('glance never sums incomplete or invalid speeds and isolates unavailable tr
   }
 });
 
+test('light reads reuse statements but not instance rows, permissions, filters or cursors', async t => {
+  const db = openDatabase(':memory:', migrations);
+  t.after(() => db.close());
+  const instances = new InstanceRepository(db);
+  const prepare = t.mock.method(db, 'prepare');
+  assert.equal(instances.desktopGlance().total, 0);
+  assert.deepEqual(instances.list().items, []);
+  const [first, second] = [1, 2].map(i => instances.insert({
+    id: randomUUID(), name: 'Server ' + i, core: 'paper', mcVersion: '1.21.4',
+    state: 'stopped', rootDir: '/synthetic/' + i, createdAtMs: i, updatedAtMs: i,
+  }));
+  instances.setState(first.id, 'running', null, 3);
+  prepare.mock.resetCalls();
+  assert.equal(instances.desktopGlance().rows[0].id, first.id);
+  const page = instances.list({ limit: 1 });
+  assert.deepEqual(page.items.map(row => row.id), [second.id]);
+  assert.equal(prepare.mock.callCount(), 0);
+  for (const query of [{ cursor: page.nextCursor }, { allowedIds: [first.id] }, { state: 'running' }]) {
+    assert.deepEqual(instances.list(query).items.map(row => row.id), [first.id]);
+    assert.deepEqual(instances.list({ allowedIds: [] }).items, []);
+    assert.equal(instances.list().items.length, 2);
+  }
+  db.prepare('UPDATE instance SET deleted_at_ms = 4 WHERE id = ?').run(first.id);
+  assert.equal(instances.desktopGlance().total, 1);
+  assert.deepEqual(instances.list().items.map(row => row.id), [second.id]);
+});
+
 test('a read-only snapshot counts the entire catalog and projects only eight stable, active-first rows', darwin, async t => {
   const { db, instances, processManager, read } = await fixture(t);
   const empty = await read();

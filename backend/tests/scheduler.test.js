@@ -70,6 +70,40 @@ after(() => {
   fs.rmSync(ctx.dir, { recursive: true, force: true });
 });
 
+test('wall-clock schedules share a bounded set of calendars without sharing conversions', t => {
+  const formatter = t.mock.method(Intl, 'DateTimeFormat');
+  const from = Date.parse('2026-03-07T00:00:00Z');
+  const daily = 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0';
+  assert.equal(nextOccurrence('FREQ=MINUTELY', from), from + 60_000);
+  assert.equal(formatter.mock.callCount(), 0);
+  assert.equal(nextOccurrence(daily, from, 'America/Chicago'), Date.parse('2026-03-07T15:00:00Z'));
+  assert.equal(nextOccurrence(daily, from + 86_400_000, 'America/Chicago'), Date.parse('2026-03-08T14:00:00Z'));
+  assert.equal(formatter.mock.callCount(), 1);
+  for (let i = 1; i <= 8; i++) nextOccurrence(daily, from, 'Etc/GMT+' + i);
+  assert.equal(nextOccurrence(daily, from, 'America/Chicago'), Date.parse('2026-03-07T15:00:00Z'));
+  assert.equal(formatter.mock.callCount(), 10, 'oldest calendar evicted');
+  for (let i = 0; i < 2; i++) assert.throws(() => nextOccurrence(daily, from, 'Invalid/Zone'), { code: 'BAD_REQUEST' });
+});
+
+test('idle ticks reuse a read statement and still claim each newly due plan once', async t => {
+  const { db, instances, instance } = ctx;
+  const scheduler = new SchedulerService({ db, instances, audit: new AuditRepository(db) });
+  const prepare = t.mock.method(db, 'prepare');
+  const calls = [];
+  scheduler.runOne = async row => calls.push(row.id);
+  await scheduler.tick();
+  await scheduler.tick();
+  assert.equal(prepare.mock.callCount(), 1);
+  const plans = [1, 2].map(() => scheduler.create(instance.id, { kind: 'save', rrule: 'FREQ=MINUTELY' }));
+  t.after(() => { for (const plan of plans) scheduler.remove(instance.id, plan.id); });
+  const now = Math.max(...plans.map(plan => plan.nextRunAtMs));
+  prepare.mock.resetCalls();
+  await scheduler.tick(now);
+  await scheduler.tick(now);
+  assert.deepEqual(calls, plans.map(plan => plan.id));
+  assert.equal(prepare.mock.callCount(), 1, 'one claim statement for both plans, no new idle statements');
+});
+
 test('rrule: timezone, INTERVAL and WEEKLY BYDAY are deterministic', () => {
   // Monday 2026-01-05 10:30 UTC; weekly MO,WE at 10:00 -> Wednesday same week.
   const from = Date.parse('2026-01-05T10:30:00Z');

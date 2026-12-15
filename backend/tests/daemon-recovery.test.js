@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { openDatabase } from '../db/database.js';
+import { applyMigrations, openDatabase } from '../db/database.js';
 import { InstanceRepository } from '../db/repositories.js';
 import { ProcessManager } from '../runtime/process-manager.js';
 import { acquireDaemonLease } from '../server/daemon-lease.js';
@@ -16,6 +16,32 @@ function tempDir(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('migration bookkeeping survives schema changes, a failed update and reopening the same root', t => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'test.sqlite');
+  const put = (version, sql) => fs.writeFileSync(path.join(dir, version + '.sql'), sql);
+  put(1, 'CREATE TABLE demo(id INTEGER PRIMARY KEY)');
+  const db = openDatabase(file, dir);
+  try {
+    put(2, 'ALTER TABLE demo ADD COLUMN label TEXT');
+    put(3, 'CREATE INDEX demo_label ON demo(label)');
+    put(4, "INSERT INTO demo VALUES (1, 'rolled back'); INVALID");
+    assert.throws(() => applyMigrations(db, dir), /migration 4\.sql failed/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM demo').get().n, 0);
+    assert.deepEqual(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(x => x.version), [1, 2, 3]);
+  } finally {
+    db.close();
+  }
+  put(4, "INSERT INTO demo VALUES (1, 'applied')");
+  const reopened = openDatabase(file, dir);
+  try {
+    applyMigrations(reopened, dir);
+    assert.deepEqual(reopened.prepare('SELECT label FROM demo').all().map(x => x.label), ['applied']);
+  } finally {
+    reopened.close();
+  }
+});
 
 test('daemon lease excludes another OS process and recovers the marker after a crash', async (t) => {
   const dir = tempDir(t);

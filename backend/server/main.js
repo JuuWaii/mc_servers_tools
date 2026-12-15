@@ -40,9 +40,6 @@ import { generateToken, readTokenFile, writeTokenFile } from '../auth/token.js';
 import { WatchService } from '../auth/watch.js';
 import { WatchSampling } from '../runtime/watch-sampling.js';
 import { SessionStore } from '../auth/sessions.js';
-import { createPanelCredentialService } from '../auth/panel-credentials.js';
-import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
-import { createPanelListener } from '../auth/panel-listener.js';
 import { createDshBridgeTranslator } from '../ai/src/dsh-bridge.js';
 
 const migrationsDir = fileURLToPath(new URL('../db/migrations/', import.meta.url));
@@ -242,11 +239,6 @@ async function main() {
   const instanceMaintenance = new InstanceMaintenance();
   const scheduler = new SchedulerService({ db, instances, processManager, audit, bus, storageProvider, maintenance: instanceMaintenance, locks: instanceLocks, lockWaitMs: 5000, snapshotsEnabled: config.backupsEnabled });
   const tokenStore = new SessionStore({ db, staticToken: token });
-  const panelCredentials = createPanelCredentialService({
-    db,
-    isInstanceAllowed: (instanceId) => instanceService.authorize(instanceId),
-    audit,
-  });
 
   let app;
   let panelListener = null;
@@ -362,7 +354,7 @@ async function main() {
   }
 
   const downloadManagement = createDownloadManagement({ dataDir: config.dataDir, db, instances, runtimes, coreReceipts, audit, operations });
-  const services = { instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks, coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationService, managedMigrations, configService, translator, panelCredentials, scheduler, instanceMaintenance, downloadManagement, isClosing: () => closing };
+  const services = { instances, audit, runtimes, bindings, instanceService, javaService, javaProvisioner, processManager, instanceLocks, coreReceipts, operations, marketplaceAttempts, javaInstaller, migrationService, managedMigrations, configService, translator, scheduler, instanceMaintenance, downloadManagement, isClosing: () => closing };
   const sampling = new WatchSampling({ instances, processManager, closing: () => closing,
     demand: () => services.watch.samplingPlan() });
   services.watch = new WatchService({ instances, processManager, onIssue: () => sampling.wake() });
@@ -383,6 +375,12 @@ async function main() {
   let panelReady = false;
   if (panelTls !== null) {
     try {
+      const [{ createPanelCredentialService }, { createPanelCredentialRoutes }, { createPanelListener }] = await Promise.all([
+        import('../auth/panel-credentials.js'), import('../auth/panel-credential-routes.js'), import('../auth/panel-listener.js'),
+      ]);
+      services.panelCredentials = createPanelCredentialService({
+        db, isInstanceAllowed: (instanceId) => instanceService.authorize(instanceId), audit,
+      });
       const panelRoutes = createPanelCredentialRoutes({
         config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
       });

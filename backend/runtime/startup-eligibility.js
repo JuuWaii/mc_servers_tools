@@ -3,7 +3,6 @@
 // ports, spawn processes, or expose filesystem/Java paths.
 import { createHash } from 'node:crypto';
 import { classifyMigrationIntegrity } from './migration-integrity.js';
-import { assertComponentJournalClear } from '../components/crash-journal.mjs';
 import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
 import { MANAGED_LOADER_MANIFEST, installedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
 import fs from 'node:fs';
@@ -58,6 +57,7 @@ export async function buildStartupEligibility({ db, instances, bindings, coreRec
     componentReason = 'COMPONENT_JOURNAL_SOURCE_UNAVAILABLE';
   } else {
     try {
+      const { assertComponentJournalClear } = await import('../components/crash-journal.mjs');
       await assertComponentJournalClear({ dataDir, instanceId });
     } catch (error) {
     componentOk = false;
