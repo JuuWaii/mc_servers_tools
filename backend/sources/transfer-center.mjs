@@ -10,6 +10,8 @@ import { throwIfSourceAborted } from './http.mjs';
 
 const tasks = new WeakMap();
 const terminal = new Set(['failed', 'cancelled', 'succeeded']);
+const reconnectKinds = new Set(['core.install', 'core.library.download', 'core.fabric.prepare',
+  'core.installer.download', 'runtime.provision', 'runtime.library.install']);
 const preferences = 'preferences.json';
 export const transferFor = signal => tasks.get(signal);
 
@@ -277,6 +279,15 @@ class Task {
     return this.hasFile || (!this.op.kind.startsWith('components.') && this.op.kind !== 'import.commit');
   }
 
+  get reconnectOffer() {
+    if (!this.rangeOffer || !this.#held || this.#group || this.window || this.cacheIO ||
+        this.#finishedAt !== undefined || this.center.closing || this.signal.aborted || this.pause ||
+        !reconnectKinds.has(this.op.kind) || this.op.state !== 'running' || !this.op.cancellable ||
+        this.op.committing || this.manualRestarts || this.status !== 'downloading' || this.fallback ||
+        this.retryState?.window || this.retryState?.rangeRejected) return;
+    return this.rangeOffer();
+  }
+
   view(compact = false) {
     const { kind, progress } = this.op;
     const finished = terminal.has(this.op.state);
@@ -337,6 +348,7 @@ class Task {
       ? this.#cooling ?? (window ? window.retry : this.retryState?.window) : null;
     const retryInMs = retryRemaining(retry);
     const label = this.packLabel ?? window?.label ?? this.label ?? null;
+    const offer = this.reconnectOffer;
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label,
       ...(retryInMs > 0 && { retryInMs, retryReason: retry.reason }),
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
@@ -350,6 +362,8 @@ class Task {
       ...(running && state === 'paused' && !window && this.#pauseCheckpoint &&
         { pauseCheckpoint: pauseReceipt(this.#pauseCheckpoint) }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
+      ...(offer && { reconnectRevision: offer.revision }),
+      ...(this.manualRestarts && { manualRestarts: this.manualRestarts }),
       ...(this.#reassignedSegments > 0 && { reassignedSegments: this.#reassignedSegments }),
       ...(this.#retryWrittenBytes > 0 && { retryWrittenBytes: this.#retryWrittenBytes }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
@@ -723,6 +737,15 @@ export class TransferCenter {
     const task = this.#recent.get(id);
     if (!task) throw ERRORS.OPERATION_NOT_FOUND();
     task.control(action);
+    return task.view();
+  }
+
+  reconnect(id, revision) {
+    const task = this.#recent.get(id);
+    if (!task) throw ERRORS.OPERATION_NOT_FOUND();
+    const offer = task.reconnectOffer;
+    if (!offer || offer.revision !== revision) throw ERRORS.CONFLICT('下载连接已变化或正在处理数据，请刷新后查看。');
+    offer.restart();
     return task.view();
   }
 

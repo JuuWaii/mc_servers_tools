@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { constants as C } from 'node:fs';
 import { lstat, mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -11,6 +11,8 @@ import { followSegments, forgetSegments } from './range-progress.mjs';
 import { reserveRangeSpace } from './range-space.mjs';
 
 const MiB = 1024 ** 2;
+const MANUAL_MIN_AGE = 10_000;
+const MANUAL_MIN_REMAINING = 2 * MiB;
 const failure = (code, detail) => new SourcePolicyError(code, '下载未能完成。', detail);
 const diskFull = error => error?.code === 'ENOSPC' || error?.code === 'EDQUOT';
 const algorithms = ['sha512', 'sha256', 'sha1', 'md5'];
@@ -76,6 +78,9 @@ async function consume(stream, file, part, signal, idleMs, report, lease, { take
     // donor's last required chunk is in hand, stop the peer before any
     // quota or disk wait. The entire pulled chunk still counts as traffic.
     if (part.end < wireEnd && bytes >= part.end - part.next && !stream.destroyed) interrupt();
+    // One pulled chunk may be delivered in several bandwidth grants.
+    // Until all of it has been written, the wait is local to this worker.
+    lease.buffered = bytes;
     if (lease.observing) lease.busySince = performance.now();
     return take ? take(bytes, active) : bytes;
   };
@@ -90,6 +95,7 @@ async function consume(stream, file, part, signal, idleMs, report, lease, { take
       try {
         await writePart(file, part, chunk, 0, chunk.length);
       } finally { lease.writing = false; }
+      lease.buffered -= chunk.length;
       report();
       if (lease.busySince !== undefined) {
         lease.localMs += performance.now() - lease.busySince;
@@ -233,6 +239,8 @@ export async function downloadRanges(url, options, task) {
   async function fetchPart(part, group, first, onValidatedRange, owners) {
     const headers = { ...options.headers };
     const range = part.next > 0 || part.end !== size;
+    const pinned = task.retryState.manual;
+    if (pinned && (!range || pinned.validator !== tag)) throw failure('RANGE_INVALID');
     if (range) {
       headers.range = 'bytes=' + part.next + '-' + (part.end - 1);
       if (tag) headers['if-range'] = tag;
@@ -247,6 +255,12 @@ export async function downloadRanges(url, options, task) {
     const header = name => headerValue(response.headers, name);
     try {
       const current = strongTag(header('etag'));
+      // A user requested a new connection, never a new representation.
+      // Keep this constraint through retries, pauses and later intervals of
+      // this file. A fresh signed redirect may change its query, not origin.
+      if (pinned && (status === 200 || status === 206) &&
+          (status !== 206 || current !== pinned.validator || header('content-length') == null ||
+           new URL(response.finalUrl).origin !== pinned.origin)) throw failure('RANGE_INVALID');
       if (status === 200 && range) {
         if (!first) throw failure('RANGE_INVALID');
         // A full response to the first request is already the serial fallback.
@@ -275,6 +289,7 @@ export async function downloadRanges(url, options, task) {
       if (status === 206) {
         owners.add(lease);
         lease.opened = performance.now();
+        lease.validatedAt = lease.opened;
         lease.wireEnd = part.end;
         lease.validator = declared != null ? current : null;
         if (current && declared != null) lease.onUnspent = (chunk, offset) => {
@@ -310,6 +325,29 @@ export async function downloadRanges(url, options, task) {
     const workers = [];
     const owners = new Set();
     const assigned = new Set();
+    let reconnecting = false;
+    // Sample synchronously on list and again on click. There is no timer,
+    // queued user intent or callback that could interrupt the next response.
+    const rangeOffer = () => {
+      if (group.aborted || reconnecting || writing || checkpointError ||
+          task.connections !== 1 || owners.size !== 1) return;
+      const owner = owners.values().next().value;
+      const { stream, part, validator, origin } = owner;
+      if (!validator || validator !== tag || owner.retired || owner.writing || owner.buffered ||
+          typeof stream.destroy !== 'function' || stream.destroyed || stream.errored ||
+          stream.readableEnded || stream.readableLength || stream.complete ||
+          performance.now() - owner.validatedAt < MANUAL_MIN_AGE ||
+          part.end - part.next < MANUAL_MIN_REMAINING || !received(parts)) return;
+      return owner.offer ??= {
+        revision: randomInt(1, 2 ** 47),
+        restart() {
+          task.retryState.manual = { validator, origin };
+          task.manualRestarts = 1;
+          reconnecting = owner.retired = owner.manual = true;
+          stream.destroy();
+        },
+      };
+    };
     const { bandwidth } = task.center;
     let revision = bandwidth.revision;
     let recovery = lanes > 1 && !task.slowRestarts && !bandwidth.limitKiBps
@@ -319,13 +357,16 @@ export async function downloadRanges(url, options, task) {
     };
     let timer;
     const adjustParallelism = () => {
-      if (group.aborted || task.fallback || task.center.closing) return;
+      if (group.aborted || reconnecting || task.fallback || task.center.closing) return;
       if (lanes !== task.center.parallelism) {
         lanes = task.center.parallelism;
         // A different number of lanes invalidates the rate comparison, not
         // the file's handoff/restart allowance or any current writer's lease.
         recovery = null;
-        for (const owner of owners) owner.sample = null;
+        for (const owner of owners) {
+          owner.sample = null;
+          owner.offer = undefined;
+        }
       }
       if (lanes === 1) {
         clearInterval(timer);
@@ -342,6 +383,8 @@ export async function downloadRanges(url, options, task) {
     };
     const onValidatedRange = () => {
       if (group.aborted || task.fallback || task.center.closing) return;
+      reconnecting = false;
+      task.rangeOffer = rangeOffer;
       // Changes during the probe are applied here, never before checking
       // the exact 206, length, encoding and validator of this response.
       // Even a single resumed hole can later lend work to a helper.
@@ -350,6 +393,7 @@ export async function downloadRanges(url, options, task) {
     };
     task.connections = 0;
     const worker = async first => {
+      for (const owner of owners) owner.offer = undefined;
       task.connections++;
       try {
         // Retiring workers release their old socket normally. This test,
@@ -362,16 +406,16 @@ export async function downloadRanges(url, options, task) {
             lease = await fetchPart(part, group, first, onValidatedRange, owners);
           } finally { assigned.delete(part); }
           recovery?.completed(performance.now(), lease);
-          if (lease.restart && !group.aborted) {
-            // The old response has drained, no other worker owns a hole.
-            // Keep the same permit, cursor, If-Range and retry budget. Only
-            // now can a replacement safely use the first-response 200 path.
-            // One proactive restart per operation, including pauses and
-            // later files. Ordinary failures still use the download budget.
-            task.slowRestarts = 1;
-            recovery = null;
+          if ((lease.restart || lease.manual) && !group.aborted) {
+            // The old response has drained. Reuse its permit and cursor
+            // before taking any other pending interval. Only the automatic
+            // tail recovery consumes the operation's slow restart allowance.
+            if (lease.restart) {
+              task.slowRestarts = 1;
+              recovery = null;
+            }
             task.meter.reset();
-            pending.push(part);
+            pending.unshift(part);
             first = true;
             continue;
           }
@@ -388,7 +432,7 @@ export async function downloadRanges(url, options, task) {
     // Sample only after the normal queue drains. Keep donors running while
     // helpers start and never lend from a response whose headers are pending.
     const balance = () => {
-      if (group.aborted || lanes === 1 || (!handoffs && task.slowRestarts)) return;
+      if (group.aborted || reconnecting || lanes === 1 || (!handoffs && task.slowRestarts)) return;
       const now = performance.now();
       if (revision !== bandwidth.revision || task.center.parallelism === 1) {
         revision = bandwidth.revision;
@@ -447,11 +491,15 @@ export async function downloadRanges(url, options, task) {
       for (const work of workers) await work;
     } finally {
       task.adjustParallelism = undefined;
+      task.rangeOffer = undefined;
       forgetSegments(task);
       clearInterval(timer);
     }
     if (refusal && (cause.code === 'RANGE_INVALID' || isTransientDownload(cause))) {
-      if (cause.code === 'RANGE_INVALID') await resetToSerial();
+      if (cause.code === 'RANGE_INVALID') {
+        if (task.retryState.manual) throw cause;
+        await resetToSerial();
+      }
       throw refusal;
     }
     if (cause) throw cause;
@@ -463,7 +511,7 @@ export async function downloadRanges(url, options, task) {
     if (!safePart(original)) throw failure('PARTIAL_INVALID');
     const saved = await slot.load();
     durable = checkpointBytes(saved, original.size, size);
-    if (slot.checkResume && !durable) throw failure('PARTIAL_INVALID');
+    if ((slot.checkResume || task.retryState.manual) && !durable) throw failure('PARTIAL_INVALID');
     if (durable) {
       parts = spreadResume(saved.parts, lanes);
       tag = saved.tag;
@@ -490,10 +538,17 @@ export async function downloadRanges(url, options, task) {
         break;
       } catch (error) {
         await writing;
-        if (checkpointError && !diskFull(error) && error.code !== 'RANGE_INVALID') throw checkpointError;
+        if (checkpointError && !diskFull(error) && (task.retryState.manual || error.code !== 'RANGE_INVALID')) throw checkpointError;
         // A pause can race draining a sibling or a checkpoint. Preserve
         // the provider's response on the operation before restarting.
         if (error.code !== 'HTTP_ERROR') throwIfSourceAborted(signal);
+        // Keep the sparse checkpoint on a refused handover. A bad final
+        // digest, in contrast, must still clear all untrusted bytes.
+        if (task.retryState.manual && !isTransientDownload(error) &&
+            ['RANGE_INVALID', 'SIZE_MISMATCH', 'HTTP_ERROR', 'REDIRECT_BLOCKED', 'PRIVATE_ADDRESS'].includes(error.code)) {
+          preserve = true;
+          throw error;
+        }
         if (error.code === 'RANGE_INVALID') {
           await resetToSerial();
         } else if (!isTransientDownload(error)) throw error;
