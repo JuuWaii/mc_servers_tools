@@ -209,6 +209,44 @@ test('metadata and sidecar validation fail closed before downloading or binding'
   }
 });
 
+test('Java catalog feedback keeps release, checksum and optional Mojang lookup failures separate', async t => {
+  const transport = makeTransport();
+  const original = transport.requestImpl;
+  const requests = [];
+  let step = 'releases';
+  transport.requestImpl = async (url, options) => {
+    requests.push(url);
+    if (step === 'checksum' && url !== SHASUM) return original(url, options);
+    if (step === 'releases') throw new Error('private-ticket /private/path');
+    return { status: 503, headers: { 'retry-after': '42' }, stream: Readable.from(['private-ticket']) };
+  };
+  const f = await setup(t, transport, { platform: 'darwin', architecture });
+  const review = () => f.request('/runtimes/library/plan', { method: 'POST', body: { major: 25, architecture } });
+  const first = await review();
+  assert.equal(first.status, 502);
+  assert.equal(first.value.error.code, 'JAVA_DOWNLOAD_NETWORK');
+  assert.deepEqual(first.value.error.details, { source: 'adoptium', step, reason: 'network' });
+  assert.doesNotMatch(first.value.error.message, /HTTP|502|private-ticket|\/private\//);
+  step = 'checksum';
+  const second = await review();
+  assert.equal(second.status, 502);
+  assert.equal(second.value.error.code, 'JAVA_DOWNLOAD_NETWORK');
+  assert.deepEqual(second.value.error.details, { source: 'adoptium', step, reason: 'http', upstreamStatus: 503, retryAfterMs: 42000 });
+  assert.match(second.value.error.message, /Adoptium.*校验文件.*503.*42 秒/);
+  assert.doesNotMatch(JSON.stringify(second.value), /https:|private-ticket|github|temurin-fixture/);
+  const task = await f.settled((await f.start()).value.operation);
+  assert.deepEqual(task.error, { code: 'JAVA_DOWNLOAD_NETWORK', message: second.value.error.message });
+  assert.equal(requests.length, 5);
+  assert.ok(!requests.includes(ASSET_URL));
+  step = 'versions';
+  f.db.prepare('UPDATE instance SET mc_version=? WHERE id=?').run('27.1', f.b.id);
+  const game = await f.settled((await f.start(f.b.id)).value.operation);
+  assert.equal(game.error.code, 'JAVA_DOWNLOAD_NETWORK');
+  assert.match(game.error.message, /Mojang.*版本目录.*503/);
+  assert.equal(requests.length, 6);
+  assert.deepEqual(f.runtimes.list(), []);
+});
+
 test('cancellation and stale binding revision preserve the old instance and clean downloaded staging', { skip: platform !== 'darwin' }, async t => {
   let downloading;
   const entered = new Promise(resolve => { downloading = resolve; });

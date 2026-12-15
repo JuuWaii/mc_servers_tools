@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { ApiError, ERRORS } from '../core/errors.js';
 import { SOURCE_CATALOG, allowedHostsFor } from '../sources/catalog.mjs';
-import { fetchJson, fetchText } from '../sources/http.mjs';
+import { catalogFailure, catalogJson, catalogText } from '../sources/catalog-feedback.mjs';
 import { getJavaMajor } from '../sources/providers/mojang.mjs';
 import { JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATION } from './operations.js';
 import { nativeJavaArch, resolveJavaExecutable } from './java.js';
@@ -25,6 +25,10 @@ export { JavaDownloadBudget };
 
 // Never persist the transport error text or a signed redirect URL in a task.
 function publicFailure(error, signal, fallback = null) {
+  return catalogFailure(provisionFailure(error, signal, fallback), error);
+}
+
+function provisionFailure(error, signal, fallback) {
   if (signal?.aborted) {
     if (signal.reason?.name !== 'TimeoutError') return provisionError('CANCELLED', 'Java 下载已取消。');
     error = signal.reason;
@@ -86,22 +90,24 @@ async function discover(major, architecture, signal, transport) {
   const query = new URLSearchParams({ architecture: ARCHITECTURES[architecture], image_type: 'jdk', os: 'mac', vendor: 'eclipse' });
   let entries;
   try {
-    ({ json: entries } = await fetchJson(`${API}/assets/latest/${major}/hotspot?${query}`, {
+    ({ json: entries } = await catalogJson('adoptium', 'releases', `${API}/assets/latest/${major}/hotspot?${query}`, {
       ...transport, allowedHosts: METADATA_HOSTS, maxBytes: 256 * 1024, signal,
     }));
   } catch (error) {
-    if (error.detail?.status === 404) entries = [];
-    else throw error;
+    if (error.detail?.status !== 404) throw error;
+    throw catalogFailure(provisionError('JAVA_ADOPTIUM_UNAVAILABLE', 'Adoptium 暂无此 macOS 架构的 Java 发行包。'), error);
   }
   if (Array.isArray(entries) && entries.length === 0) {
     throw provisionError('JAVA_ADOPTIUM_UNAVAILABLE', 'Adoptium 暂无此 macOS 架构的 Java 发行包。');
   }
   const asset = Array.isArray(entries) && entries.length === 1 ? parseAsset(entries[0], major, ARCHITECTURES[architecture]) : null;
-  if (!asset) throw provisionError('JAVA_ADOPTIUM_METADATA_INVALID', '无法核验 Adoptium 发行包元数据。', 502);
-  const { text } = await fetchText(asset.checksumUrl, { ...transport, allowedHosts: ASSET_HOSTS, maxBytes: 2048, signal });
+  if (!asset) throw catalogFailure(provisionError('JAVA_ADOPTIUM_METADATA_INVALID', '无法核验 Adoptium 发行包元数据。', 502),
+    null, 'adoptium', 'releases');
+  const { text } = await catalogText('adoptium', 'checksum', asset.checksumUrl, { ...transport, allowedHosts: ASSET_HOSTS, maxBytes: 2048, signal });
   const match = /^([a-f0-9]{64})(?:[ \t]+\*?([a-z0-9._+-]+))?$/i.exec(text);
   if (match?.[1].toLowerCase() !== asset.sha256 || (match[2] && match[2] !== asset.fileName)) {
-    throw provisionError('JAVA_ADOPTIUM_CHECKSUM_MISMATCH', 'Adoptium 元数据与发行包校验文件不一致。', 502);
+    throw catalogFailure(provisionError('JAVA_ADOPTIUM_CHECKSUM_MISMATCH', 'Adoptium 元数据与发行包校验文件不一致。', 502),
+      null, 'adoptium', 'checksum');
   }
   return asset;
 }

@@ -1,15 +1,28 @@
 import { SOURCE_CATALOG, allowedHostsFor } from "../catalog.mjs";
-import { fetchJson } from "../http.mjs";
+import { catalogFailure, catalogJson, invalidCatalog } from "../catalog-feedback.mjs";
 
 const BASE = SOURCE_CATALOG.paper.endpoints.projects; // https://fill.papermc.io/v3/projects
 const HOSTS = [...allowedHostsFor(["paper"])];
 
-async function getJson(url, opts) {
-  return fetchJson(url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
+async function getJson(project, step, url, opts) {
+  return catalogJson(project, step, url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
 }
 
 export async function getProject(project = "paper", opts = {}) {
-  return getJson(`${BASE}/${project}`, opts);
+  return getJson(project, "versions", `${BASE}/${project}`, opts);
+}
+
+// Keep the old version picker fields without echoing arbitrary response text.
+export function unavailableVersion(project, requested, versions, reason) {
+  const folia = project === "folia";
+  const valid = value => typeof value === "string" && /^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?(?:-(?:pre|rc)\d{1,3})?$/.test(value);
+  const error = new Error((folia ? "Folia" : "Paper") + " 没有该版本的可用构建，请重新选择游戏版本。");
+  error.code = "VERSION_NOT_FOUND";
+  error.detail = {
+    project: folia ? "folia" : "paper", ...(valid(requested) && { requested }),
+    supportedVersions: versions.filter(valid), ...(reason && { reason }),
+  };
+  return error;
 }
 
 export async function resolveServer({
@@ -25,40 +38,24 @@ export async function resolveServer({
   const groups = proj.versions || {};
   const exactVersions = [...new Set(Object.values(groups).flat().filter((v) => typeof v === "string"))];
   if (exactVersions.length === 0) {
-    const err = new Error(`Paper project ${project} returned no exact versions`);
-    err.code = "VERSION_NOT_FOUND";
-    throw err;
+    throw invalidCatalog(project, "versions", "VERSION_NOT_FOUND");
   }
   const version = gameVersion === "latest" ? exactVersions[0] : gameVersion;
-  if (!exactVersions.includes(version)) {
-    const label = project === "folia" ? "Folia" : "Paper";
-    const err = new Error(`${label} version not found: ${project}/${version}; supported exact versions: ${exactVersions.join(", ")}`);
-    err.code = "VERSION_NOT_FOUND";
-    err.detail = { project, requested: version, supportedVersions: exactVersions };
-    throw err;
-  }
+  if (!exactVersions.includes(version)) throw unavailableVersion(project, version, exactVersions);
   let builds;
   try {
     ({ json: builds } = await getJson(
-      `${BASE}/${project}/versions/${encodeURIComponent(version)}/builds`,
+      project, "builds", `${BASE}/${project}/versions/${encodeURIComponent(version)}/builds`,
       opts
     ));
   } catch (e) {
     if (e.code === "HTTP_ERROR" && e.detail?.status === 404) {
-      const label = project === "folia" ? "Folia" : "Paper";
-      const err = new Error(`${label} has no builds for ${project}/${version}; supported exact versions: ${exactVersions.join(", ")}`);
-      err.code = "VERSION_NOT_FOUND";
-      err.detail = { project, requested: version, supportedVersions: exactVersions, reason: "no-builds" };
-      throw err;
+      throw catalogFailure(unavailableVersion(project, version, exactVersions, "no-builds"), e);
     }
     throw e;
   }
   if (!Array.isArray(builds) || builds.length === 0) {
-    const label = project === "folia" ? "Folia" : "Paper";
-    const err = new Error(`${label} builds not found: ${project}/${version}`);
-    err.code = "VERSION_NOT_FOUND";
-    err.detail = { project, requested: version, supportedVersions: exactVersions, reason: "no-builds" };
-    throw err;
+    throw unavailableVersion(project, version, exactVersions, "no-builds");
   }
   let chosen;
   if (build === "latest") {
@@ -70,15 +67,13 @@ export async function resolveServer({
     chosen = builds.find((b) => String(b.id) === String(build));
   }
   if (!chosen) {
-    const err = new Error(`Paper build not found: ${project}/${version}/${build}`);
+    const err = new Error("PaperMC 未列出所选构建，请重新选择。");
     err.code = "BUILD_NOT_FOUND";
     throw err;
   }
   const d = chosen.downloads?.["server:default"];
   if (!d?.url || !d?.checksums?.sha256) {
-    const err = new Error(`Paper build ${chosen.id} has no server download/checksum`);
-    err.code = "ARTIFACT_MISSING";
-    throw err;
+    throw invalidCatalog(project, "builds", "ARTIFACT_MISSING");
   }
   const src = SOURCE_CATALOG.paper;
   const warnings = [];

@@ -1,4 +1,5 @@
 import { ApiError, ERRORS } from '../core/errors.js';
+import { catalogFailure } from './catalog-feedback.mjs';
 import { SOURCE_CATALOG, allowedHostsFor } from './catalog.mjs';
 import { fetchJson, fetchText } from './http.mjs';
 import { getManifest } from './providers/mojang.mjs';
@@ -60,9 +61,10 @@ export function createCoreVersionCatalog() {
       entry.running = false;
       entry.expiresAt = Date.now() + CACHE_MS;
       return { source, versions };
-    }).catch(() => {
+    }).catch(cause => {
       queries.delete(source);
-      throw new ApiError('CORE_VERSION_CATALOG_UNAVAILABLE', '暂时无法读取上游版本目录，请稍后重试或打开官方页面。', { status: 502 });
+      throw catalogFailure(new ApiError('CORE_VERSION_CATALOG_UNAVAILABLE', '无法读取版本目录。', { status: 502 }),
+        cause, source, 'versions');
     });
     queries.set(source, entry);
     return entry.result;

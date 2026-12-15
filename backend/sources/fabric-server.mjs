@@ -14,6 +14,7 @@ import { FABRIC_PREPARE } from '../runtime/operations.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import { artifactPath } from './cache.mjs';
 import { SOURCE_CATALOG } from './catalog.mjs';
+import { catalogFailure } from './catalog-feedback.mjs';
 import { cacheKey, readCoreLibraryEntry } from './core-library.mjs';
 import { DEFAULT_MAX_BYTES, fetchJson, metadataGet, pinnedHttpsRequest } from './http.mjs';
 import { OperationQueueError, runOperation } from './operations.mjs';
@@ -59,6 +60,7 @@ function direct(url, authorize) {
 
 async function official(gameVersion, authorize, signal) {
   const manifest = SOURCE_CATALOG.mojang.endpoints.versionManifest;
+  let step = 'versions';
   const options = url => ({ signal, timeoutMs: 15_000, maxBytes: 4 * 1024 ** 2,
     allowedHosts: [new URL(url).hostname], requestImpl: direct(url, authorize) });
   try {
@@ -67,6 +69,7 @@ async function official(gameVersion, authorize, signal) {
     if (entry?.type !== 'release' || typeof entry.sha1 !== 'string' || !SHA1.test(entry.sha1) ||
         !['piston-meta.mojang.com', 'launchermeta.mojang.com'].some(host =>
           entry.url === 'https://' + host + '/v1/packages/' + entry.sha1 + '/' + gameVersion + '.json')) throw sourceError();
+    step = 'version';
     const { buf } = await metadataGet(entry.url, options(entry.url));
     if (createHash('sha1').update(buf).digest('hex') !== entry.sha1) throw sourceError();
     const version = JSON.parse(buf.toString('utf8'));
@@ -76,10 +79,10 @@ async function official(gameVersion, authorize, signal) {
         !Number.isSafeInteger(size) || size <= 0 || size > DEFAULT_MAX_BYTES ||
         url !== 'https://piston-data.mojang.com/v1/objects/' + sha1 + '/server.jar') throw sourceError();
     return { gameVersion, sha1, size };
-  } catch {
+  } catch (cause) {
     signal?.throwIfAborted();
     authorize();
-    throw sourceError();
+    throw catalogFailure(sourceError(), cause, 'mojang', step);
   }
 }
 

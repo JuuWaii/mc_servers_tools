@@ -1,11 +1,11 @@
 import { SOURCE_CATALOG, allowedHostsFor } from "../catalog.mjs";
-import { fetchJson } from "../http.mjs";
+import { catalogJson, invalidCatalog } from "../catalog-feedback.mjs";
 
 const MANIFEST = SOURCE_CATALOG.mojang.endpoints.versionManifest;
 const HOSTS = [...allowedHostsFor(["mojang"])];
 
 export async function getManifest(opts = {}) {
-  const { json, chain } = await fetchJson(MANIFEST, {
+  const { json, chain } = await catalogJson("mojang", "versions", MANIFEST, {
     allowedHosts: HOSTS,
     maxBytes: 4 * 1024 * 1024,
     ...opts,
@@ -20,7 +20,7 @@ export async function getVersionEntry(version, opts = {}) {
     : version;
   const entry = (manifest.versions || []).find((v) => v.id === id);
   if (!entry) {
-    const err = new Error(`Mojang version not found: ${id}`);
+    const err = new Error("Mojang 未列出所选游戏版本，请重新选择。");
     err.code = "VERSION_NOT_FOUND";
     throw err;
   }
@@ -29,7 +29,7 @@ export async function getVersionEntry(version, opts = {}) {
 
 export async function getVersionJson(version, opts = {}) {
   const { entry, chain } = await getVersionEntry(version, opts);
-  const { json, chain: chain2 } = await fetchJson(entry.url, {
+  const { json, chain: chain2 } = await catalogJson("mojang", "version", entry.url, {
     allowedHosts: HOSTS,
     maxBytes: 4 * 1024 * 1024,
     ...opts,
@@ -50,9 +50,7 @@ export async function resolveServer(version = "latest", opts = {}) {
   const { version: v, chain } = await getVersionJson(version, opts);
   const d = v.downloads?.server;
   if (!d?.url || !d?.sha1) {
-    const err = new Error(`Mojang ${v.id} has no server download metadata`);
-    err.code = "ARTIFACT_MISSING";
-    throw err;
+    throw invalidCatalog("mojang", "version", "ARTIFACT_MISSING");
   }
   const src = SOURCE_CATALOG.mojang;
   return {

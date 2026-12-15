@@ -1,5 +1,5 @@
 import { SOURCE_CATALOG, allowedHostsFor } from "../catalog.mjs";
-import { fetchText } from "../http.mjs";
+import { catalogText, invalidCatalog } from "../catalog-feedback.mjs";
 
 const HOSTS = [...allowedHostsFor(["neoforge"])];
 const MAVEN = SOURCE_CATALOG.neoforge.endpoints.maven;
@@ -22,27 +22,27 @@ function pickVersion(xml, mc) {
 
 /** Resolve the NeoForge installer for a Minecraft version (metadata only). */
 export async function resolveServer({ gameVersion = "latest", build = "latest", opts = {} } = {}) {
-  const { text: xml } = await fetchText(`${MAVEN}/maven-metadata.xml`, {
+  const { text: xml } = await catalogText("neoforge", "versions", `${MAVEN}/maven-metadata.xml`, {
     allowedHosts: HOSTS, maxBytes: 1024 * 1024, ...opts,
   });
   let mc = gameVersion;
   if (!mc || mc === "latest") {
     const latest = xml.match(/<release>([^<]+)<\/release>/)?.[1]
       || xml.match(/<latest>([^<]+)<\/latest>/)?.[1];
-    if (!latest) throw Object.assign(new Error("NeoForge metadata lacks release"), { code: "VERSION_NOT_FOUND" });
+    if (!latest) throw Object.assign(new Error("NeoForge 版本目录缺少最新发行信息。"), { code: "VERSION_NOT_FOUND" });
     mc = latest.split(".").slice(0, 2).join(".");
   }
   let version = build;
   if (!version || version === "latest") version = pickVersion(xml, mc);
   if (!version) {
-    const err = new Error(`NeoForge version not found for ${mc}`);
+    const err = new Error("NeoForge 未列出适配此游戏版本的构建，请重新选择。");
     err.code = "VERSION_NOT_FOUND";
     throw err;
   }
   const url = `${MAVEN}/${version}/neoforge-${version}-installer.jar`;
-  const { text: sha1 } = await fetchText(`${url}.sha1`, { allowedHosts: HOSTS, maxBytes: 1024, ...opts });
+  const { text: sha1 } = await catalogText("neoforge", "checksum", `${url}.sha1`, { allowedHosts: HOSTS, maxBytes: 1024, ...opts });
   if (!/^[0-9a-f]{40}$/i.test(sha1)) {
-    throw Object.assign(new Error(`invalid NeoForge installer sha1: ${sha1}`), { code: "HASH_MISSING" });
+    throw invalidCatalog("neoforge", "checksum", "HASH_MISSING");
   }
   const src = SOURCE_CATALOG.neoforge;
   const artifact = {

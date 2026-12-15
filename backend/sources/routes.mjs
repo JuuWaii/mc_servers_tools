@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { SOURCE_CATALOG, ENABLED_SOURCES } from "./catalog.mjs";
+import { catalogDetails } from "./catalog-feedback.mjs";
 import { PROVIDERS, resolveComponent } from "./index.mjs";
 import { readMetadata } from "./cache.mjs";
 import { instanceDownloadRecords } from "./download-records.mjs";
@@ -94,8 +95,8 @@ async function handleResolve(req, res, session) {
   requireScope(session, "read");
   const body = await readJson(req);
   const source = typeof body.source === "string" ? body.source : "";
-  if (!SOURCE_CATALOG[source]) {
-    throw new HttpError(400, "UNSUPPORTED_SOURCE", `不支持的来源: ${source}`);
+  if (!Object.hasOwn(SOURCE_CATALOG, source)) {
+    throw new HttpError(400, "UNSUPPORTED_SOURCE", "请选择支持的下载来源。");
   }
   if (source === "curseforge") {
     throw new HttpError(409, "SOURCE_DISABLED", "CurseForge 需要用户自备 API key，当前未启用");
@@ -241,19 +242,11 @@ async function handleCore({ req, res, session, services, config, instanceId, tai
     if (!/^\d+\.\d+(\.\d+)?$/.test(gameVersion)) {
       throw new HttpError(400, "MC_VERSION_INVALID", "gameVersion 需形如 1.21.4");
     }
-    let resolved;
-    try {
-      resolved = await resolveComponent({
-        source, gameVersion,
-        build: preferredLoaderBuild(source, gameVersion, typeof body.build === "string" ? body.build : "latest"),
-        ...coreFabricVersionSelection(body, instance, source, gameVersion),
-      });
-    } catch (e) {
-      if (e.code === "VERSION_NOT_FOUND") {
-        throw new HttpError(404, "VERSION_NOT_FOUND", e.message, e.detail ?? null);
-      }
-      throw e;
-    }
+    const resolved = await resolveComponent({
+      source, gameVersion,
+      build: preferredLoaderBuild(source, gameVersion, typeof body.build === "string" ? body.build : "latest"),
+      ...coreFabricVersionSelection(body, instance, source, gameVersion),
+    });
     const installer = isForgeFamily(source);
     const spec = managedLoaderSpec(source, resolved.gameVersion, resolved.loader?.version);
     const executableInstaller = process.platform === "darwin" && spec && installerMatchesRelease(resolved.artifact, spec);
@@ -340,7 +333,7 @@ async function handleCore({ req, res, session, services, config, instanceId, tai
   }
   if (!CORE_SOURCES.has(source)) {
     if (!isForgeFamily(source)) {
-      throw new HttpError(400, "CORE_SOURCE_UNSUPPORTED", `不支持的核心来源: ${source}`);
+      throw new HttpError(400, "CORE_SOURCE_UNSUPPORTED", "请选择支持的核心来源。");
     }
     if (body.installerTrusted !== true) {
       throw new HttpError(428, "INSTALLER_TRUST_REQUIRED", "需要明确信任官方安装器");
@@ -576,8 +569,11 @@ export async function handle({ req, res, url, session, parts, services, config, 
     }
     return false;
   } catch (e) {
+    // Retain the old singular detail for existing clients. Only a built-in
+    // catalog read can supply the additional structured API details.
+    const details = catalogDetails(e);
     if (e instanceof HttpError || e instanceof MarketplaceError || e instanceof MarketplaceAttemptError || e instanceof ApiError || e instanceof CustomSourceError) {
-      send(res, e.status, { error: { code: e.code, message: e.message, detail: e.detail } });
+      send(res, e.status, { error: { code: e.code, message: e.message, detail: e.detail, details } });
       return true;
     }
     if (e instanceof OperationQueueError) {
@@ -591,12 +587,12 @@ export async function handle({ req, res, url, session, parts, services, config, 
     }
     if (e.code === "VERSION_NOT_FOUND") {
       send(res, 404, {
-        error: { code: "VERSION_NOT_FOUND", message: e.message, detail: e.detail ?? null },
+        error: { code: "VERSION_NOT_FOUND", message: e.message, detail: e.detail ?? null, details },
       });
       return true;
     }
     send(res, 502, {
-      error: { code: e.code || "SOURCE_ERROR", message: e.message || "来源请求失败", detail: e.detail ?? null },
+      error: { code: e.code || "SOURCE_ERROR", message: e.message || "来源请求失败", detail: e.detail ?? null, details },
     });
     return true;
   }
