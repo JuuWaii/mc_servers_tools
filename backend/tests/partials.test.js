@@ -80,6 +80,115 @@ async function fixture(t) {
   return { admin, tokenStore, db, pair, call, calls, center, services };
 }
 
+const extend = remove + '/extend';
+const json = { 'content-type': 'application/json' };
+const seven = 7 * 86400000;
+
+test('only local administrators can extend and listings expose the deadline, never the private checkpoint', async t => {
+  const { call, admin, pair, center, calls } = await fixture(t);
+  const remote = pair().token;
+  const newExpiry = Date.now() + seven - 5000;
+  const submit = (token, headers = {}) => call(token, extend, 'POST', { ...json, ...headers }, '{"days":7}');
+  assert.equal((await submit(admin)).status, 404);
+  assert.equal((await call(admin, list)).body.canExtend, undefined);
+  center.extendPartial = (key, permit) => {
+    permit();
+    calls.push(['extend', key]);
+    return { extended: true, expiresAtMs: newExpiry, ...internal };
+  };
+  assert.equal((await call(admin, list)).body.canExtend, true);
+  for (const token of [remote, pair(['read']).token, pair(ALL_SCOPES, ['A']).token]) {
+    assert.equal((await submit(token)).status, 403);
+  }
+  for (const headers of [{ origin }, { 'x-forwarded-for': '127.0.0.1' }, { forwarded: 'host=localhost' }]) {
+    assert.equal((await submit(admin, headers)).status, 403);
+    assert.equal((await call(admin, list, 'GET', headers)).body.canExtend, undefined);
+  }
+  assert.deepEqual(await submit(admin), { status: 200, body: { extended: true, expiresAtMs: newExpiry } });
+  assert.deepEqual(calls.filter(row => row[0] === 'extend'), [['extend', id]]);
+  const kept = { ...item, extended: true, expiresAtMs: item.lastWriteMs + seven };
+  center.listPartials = async () => ({ items: [{ ...kept, ...internal }], sampledAtMs });
+  for (const token of [admin, remote]) {
+    const res = (await call(token, list)).body;
+    assert.deepEqual(res.items, [kept]);
+    assert.equal(res.canExtend, token === admin ? true : undefined);
+  }
+});
+
+test('an extension is a fixed duration, cannot carry extra data, and checks authority before commit', async t => {
+  const { admin, services, center, call } = await fixture(t);
+  let applied = 0;
+  center.extendPartial = (_key, permit) => { permit(); applied++; };
+  for (const suffix of [extend + '?days=7', extend + '/', extend + '/more', '/partials/bad/extend']) {
+    assert.equal((await call(admin, suffix, 'POST', json, '{"days":7}')).status, 400);
+  }
+  // Encoded route names never match a POST handler.
+  assert.equal((await call(admin, extend.replace('extend', '%65xtend'), 'POST', json, '{"days":7}')).status, 405);
+  for (const method of ['GET', 'DELETE', 'PUT']) assert.equal((await call(admin, extend, method)).status, 405);
+  for (const bad of ['{}', '[]', 'null', '{"days":8}', '{"days":"7"}', '{"days":7,"extra":1}',
+    '{"days":1,"days":7}', '{"days":7,"days":7}', '{"days":7,"__proto__":null}']) {
+    assert.equal((await call(admin, extend, 'POST', json, bad)).status, 400);
+  }
+  assert.equal((await call(admin, extend, 'POST', json, ' '.repeat(65))).status, 413);
+  for (const headers of [ { ...json, 'content-encoding': 'gzip' }, { 'content-type': 'text/plain' } ]) {
+    assert.equal((await call(admin, extend, 'POST', headers, '{"days":7}')).status, 400);
+  }
+  center.extendPartial = async (_key, permit) => {
+    await Promise.resolve();
+    services.operations.transfers = { ...center };
+    permit();
+    applied++;
+  };
+  assert.equal((await call(admin, extend, 'POST', json, '{"days":7}')).status, 409);
+  assert.equal(applied, 0);
+  services.operations.transfers = center;
+  center.extendPartial = () => { throw new Error('private path'); };
+  assert.equal((await call(admin, extend, 'POST', json, '{"days":7}')).status, 409);
+});
+
+test('a real partial keeps its original write time and can still be removed after a seven-day extension and restart', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'blockisle-kept-http-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { admin, call, services } = await fixture(t);
+  async function boot() {
+    const current = new TransferCenter(root);
+    await current.initialize();
+    services.operations.transfers = current;
+    return current;
+  }
+  const current = await boot();
+  const key = 'c7'.repeat(32);
+  const part = join(current.store.root, key + '.part');
+  const slot = await current.store.reserve(key);
+  await writeFile(part, Buffer.alloc(6144, 42), { mode: 0o600 });
+  const size = 16 * 1024 * 1024;
+  await slot.checkpoint({ tag: '"private"', size, parts: [{ start: 0, next: 6144, end: size }] });
+  slot.release();
+  const latest = async () => (await call(admin, list)).body.items[0];
+  const old = await latest();
+  const path = row => list + '/' + row.id;
+  const keep = row => call(admin, path(row) + '/extend', 'POST', json, '{"days":7}');
+  assert.equal(old.expiresAtMs, old.lastWriteMs + 86400000);
+  const held = await current.store.reserve(key);
+  assert.equal((await keep(old)).status, 409);
+  held.release();
+  const expected = old.lastWriteMs + seven;
+  assert.deepEqual(await keep(old), { status: 200, body: { extended: true, expiresAtMs: expected } });
+  assert.equal((await keep(old)).status, 409);
+  assert.equal((await call(admin, path(old), 'DELETE')).status, 409);
+  const kept = await latest();
+  assert.notEqual(kept.id, old.id);
+  assert.deepEqual(kept, { ...old, id: kept.id, extended: true, expiresAtMs: expected });
+  assert.equal((await keep(kept)).status, 409);
+  await boot();
+  const cold = await latest();
+  assert.notEqual(cold.id, kept.id);
+  assert.deepEqual(cold, { ...kept, id: cold.id });
+  assert.deepEqual(await readFile(part), Buffer.alloc(6144, 42));
+  assert.equal((await call(admin, path(cold), 'DELETE')).status, 200);
+  assert.equal(await latest(), undefined);
+});
+
 test('HTTP cleanup respects real transfer leases, a changed checkpoint and a fresh daemon identity', async t => {
   const root = await mkdtemp(join(tmpdir(), 'blockisle-checkpoint-http-'));
   t.after(() => rm(root, { recursive: true, force: true }));

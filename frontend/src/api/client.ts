@@ -938,6 +938,13 @@ export class ApiClient extends ConsoleClient {
     });
   }
 
+  async extendTransferPartial(id: string, signal?: AbortSignal): Promise<{ extended: true; expiresAtMs: number }> {
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
+    return this.request("/transfers/partials/" + id + "/extend", {
+      method: "POST", body: JSON.stringify({ days: 7 }), cache: "no-store", mode: "same-origin", redirect: "error", signal,
+    });
+  }
+
   async removeTransferPartial(id: string, signal?: AbortSignal): Promise<{ removed: true }> {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("断点已失效，请刷新。");
     return this.request("/transfers/partials/" + id, {

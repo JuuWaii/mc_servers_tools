@@ -138,9 +138,11 @@ export interface PartialItem {
   total: number;
   lastWriteMs: number;
   expiresAtMs: number;
+  extended?: true;
 }
 
 export interface PartialList {
+  canExtend?: true;
   /** Free on the download volume, less outstanding segmented transfers at sample time. */
   availableBytes?: number;
   items: PartialItem[];

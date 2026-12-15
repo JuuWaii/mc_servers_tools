@@ -46,7 +46,7 @@ jobs:
             tests/release/create-image.test.mjs tests/release/offline-player.test.mjs \
             tests/release/installer-download.test.mjs tests/release/installer-transfer.test.mjs \
             backend/tests/watch-http.test.js backend/tests/watch-sampling.test.js backend/tests/desktop-glance.test.js backend/tests/daemon-footprint.test.js \
-            backend/tests/migration-trial-port.test.js backend/tests/transfer-priority.test.js \
+            backend/tests/migration-trial-port.test.js backend/tests/transfer-priority.test.js backend/tests/transfer-bandwidth-priority.test.js \
             tests/sources/node/pack-progress.test.mjs tests/sources/node/deferred-pack.test.mjs tests/sources/node/partials.test.mjs \
             backend/tests/client-pack.test.js backend/tests/client-pack-discovery.test.js backend/tests/player-kit.test.js backend/tests/pack-shares.test.js \
             backend/tests/exit-diagnosis.test.js backend/tests/exit-triage.test.js \

@@ -56,6 +56,23 @@
 }
 .partial-times { margin-top: 4px; gap: 2px 12px; font-size: var(--text-xs); }
 .partial-times span { white-space: nowrap; }
+.partial-times .partial-extended { color: var(--color-text-primary); font-weight: var(--weight-semibold); }
+.partial-extend {
+  cursor: pointer;
+  min-height: 26px;
+  padding: 2px 0;
+  font-size: var(--text-sm);
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  background: transparent;
+  border: none;
+}
+.partial-extend:disabled { opacity: .7; cursor: default; }
+.partial-review .partial-deadline { margin-top: var(--space-2); color: var(--color-accent); }
+@media (max-width: 480px) {
+  .partial-times span { white-space: normal; overflow-wrap: anywhere; }
+}
 .partial-written { display: grid; gap: 6px; }
 .partial-written progress { min-width: 0; width: 100%; height: 6px; accent-color: var(--color-accent); }
 .partial-actions { justify-content: end; }

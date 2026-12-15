@@ -34,6 +34,118 @@ const advance = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(
 const active = { id: "task", kind: "core.install", state: "downloading", createdAtMs: 10, speed: 230, bytes: 100 } as Transfer;
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+const last = Date.now() - 89000;
+const original = part({ lastWriteMs: last, expiresAtMs: last + 86400000 });
+const kept = { ...original, id: second, extended: true as const, expiresAtMs: last + 7 * 86400000 };
+const inventory = (...items: PartialItem[]): PartialList => ({ ...list(...items), canExtend: true });
+
+function canKeep() {
+  const client = api();
+  client.getTransferPartials.mockResolvedValue(inventory(original));
+  return { ...client, extendTransferPartial: vi.fn(async (_id: string, _signal: AbortSignal) => ({
+    extended: true, expiresAtMs: kept.expiresAtMs,
+  })) };
+}
+
+it("延长从最后写入算起，取消不写，成功后使用新断点标识且仍可删除", async () => {
+  const client = canKeep();
+  const user = userEvent.setup();
+  render(page(client));
+  const panel = await open();
+  const trigger = await panel.findByRole("button", { name: "延长至 7 天…" });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "将这份断点保留至 7 天？" });
+  expect(dialog).toHaveTextContent("超过 1 GiB 或 32 份仍可能提前清理");
+  expect(dialog.querySelector(".partial-deadline time")).toHaveAttribute("datetime", new Date(kept.expiresAtMs).toISOString());
+  expect(dialog).toHaveTextContent("Paper 1.21.4");
+  await user.keyboard("{Escape}");
+  expect(client.extendTransferPartial).not.toHaveBeenCalled();
+  expect(trigger).toHaveFocus();
+  await user.click(trigger);
+  client.getTransferPartials.mockResolvedValue(inventory(kept));
+  await user.click(btn("确认延长"));
+  expect(await panel.findByText("已延长至 7 天")).toBeVisible();
+  expect(panel.queryByText("延长至 7 天…")).toBeNull();
+  expect(client.extendTransferPartial).toHaveBeenCalledExactlyOnceWith(id, expect.any(AbortSignal));
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+  fireEvent.click(btn("删除断点"));
+  fireEvent.click(btn("确认删除"));
+  await waitFor(() => expect(client.removeTransferPartial).toHaveBeenCalledExactlyOnceWith(second, expect.any(AbortSignal)));
+});
+
+it.each([list(original), inventory(kept), inventory({ ...original, bytes: 0 }),
+  inventory({ ...original, expiresAtMs: original.expiresAtMs + 1000 }),
+  inventory({ ...original, extended: true })])("隐藏未获支持、已延长或期限不一致的入口 %#", async data => {
+  const client = canKeep();
+  client.getTransferPartials.mockResolvedValue(data);
+  render(page(client));
+  const panel = await open();
+  await panel.findByRole("button", { name: "删除断点" });
+  expect(panel.queryByText("延长至 7 天…")).toBeNull();
+  expect(client.extendTransferPartial).not.toHaveBeenCalled();
+});
+
+it("提交中禁止重复点击，延长回执不符时重新读取且不重放", async () => {
+  const client = canKeep();
+  let finish!: (result: { extended: boolean; expiresAtMs: number }) => void;
+  client.extendTransferPartial.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(page(client));
+  const panel = await open();
+  fireEvent.click(await panel.findByText("延长至 7 天…"));
+  const submit = btn("确认延长");
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  expect(submit).toBeDisabled();
+  expect(btn("取消")).toBeDisabled();
+  client.getTransferPartials.mockResolvedValue(inventory(kept));
+  await act(async () => finish({ extended: true, expiresAtMs: kept.expiresAtMs + 100 }));
+  expect(await panel.findByRole("alert")).toHaveTextContent("未能确认延长结果");
+  expect(await panel.findByText("已延长至 7 天")).toBeVisible();
+  expect(client.extendTransferPartial).toHaveBeenCalledTimes(1);
+});
+
+it.each([403, 409, 500])("延长失败 %i 后不泄露错误细节或操作旧断点", async status => {
+  const client = canKeep();
+  client.extendTransferPartial.mockRejectedValueOnce(new ApiError({ status, code: "FAILED", message: "/private/details" }));
+  render(page(client));
+  const panel = await open();
+  fireEvent.click(await panel.findByText("延长至 7 天…"));
+  client.getTransferPartials.mockResolvedValue(inventory());
+  fireEvent.click(btn("确认延长"));
+  expect(await panel.findByRole("alert")).toHaveTextContent(status === 409 ? /已变化/ : status === 403 ? /无权延长/ : /未能确认/);
+  await panel.findByText("暂无可用断点");
+  expect(document.body.textContent).not.toMatch(/private/);
+  expect(client.extendTransferPartial).toHaveBeenCalledTimes(1);
+  expect(client.removeTransferPartial).not.toHaveBeenCalled();
+});
+
+it("切换连接时丢弃还未提交的延长确认", async () => {
+  const first = canKeep(), next = canKeep();
+  const view = render(page(first));
+  const panel = await open();
+  fireEvent.click(await panel.findByText("延长至 7 天…"));
+  expect(btn("确认延长")).toBeVisible();
+  view.rerender(page(next));
+  await waitFor(() => expect(screen.queryByText("确认延长")).toBeNull());
+  expect(first.extendTransferPartial).not.toHaveBeenCalled();
+  expect(next.extendTransferPartial).not.toHaveBeenCalled();
+});
+
+it("延长仅对合法断点发起一次固定的同源 POST", async () => {
+  const request = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => { throw new Error("offline"); });
+  const client = new ApiClient({ tokenProvider: () => "test", fetchImpl: request });
+  await expect(client.extendTransferPartial("../bad")).rejects.toBeTruthy();
+  expect(request).not.toHaveBeenCalled();
+  await expect(client.extendTransferPartial(id)).rejects.toBeTruthy();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(String(request.mock.calls[0]![0])).toContain("/transfers/partials/" + id + "/extend");
+  expect(request.mock.calls[0]![1]).toMatchObject({
+    method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", body: '{"days":7}',
+  });
+});
+
+
 it.each([{ canManagePartials: undefined }, { canManagePartials: false }, { canConfigure: false }, { resumable: false }])(
   "旧服务、非管理员或断点目录不可用时完全不请求或显示 %o", async capability => {
     const client = api(queue(capability));

@@ -682,8 +682,9 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | GET | `/api/v1/transfers/history` | 本机静态全局管理员。无正文，按需读取下载记录。 |
 | PUT | `/api/v1/transfers/history` | 同上。只接受 `{"enabled":true}` 或 `{"enabled":false}`。停用会同时清空保存的记录。 |
 | POST | `/api/v1/transfers/history/clear` | 同上。提交 `{}`，清空记录，保留开关状态。 |
-| GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs, availableBytes?}`，仅列出未被任务占用的保留断点。 |
-| POST | `/api/v1/transfers/partials/{id}/plan` | 同上。提交 `{}`，联网核对原发行包，成功返回 `200 {plan}`。 |
+| GET | `/api/v1/transfers/partials` | 全局 read + operate + admin。无正文和查询参数。返回 `{items, sampledAtMs, availableBytes?, canExtend?}`，仅列出未被任务占用的保留断点。 |
+| POST | `/api/v1/transfers/partials/{id}/extend` | 本机完整管理员。提交 `{"days":7}`，将一份断点的期限延至最后一次写入后 7 天。 |
+| POST | `/api/v1/transfers/partials/{id}/plan` | 全局 read + operate + admin。提交 `{}`，联网核对原发行包，成功返回 `200 {plan}`。 |
 | POST | `/api/v1/transfers/partials/{id}/resume` | 同上。仅提交 `{confirm:true,fingerprint}`，再次核对并创建全局库任务，返回 `202 {operation}`。 |
 | DELETE | `/api/v1/transfers/partials/{id}` | 同上。使用列表中当前版本的标识，无正文和查询参数。清除该断点成功返回 200 和 `{"removed":true}`。 |
 | GET | `/api/v1/transfers/pack-cache` | 不限实例的 read + operate + admin。无正文，按需读取整合包小文件缓存设置、用量和上限。 |
@@ -816,6 +817,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 
 列表的 `sampledAtMs` 为本次采样时间。可选的 `availableBytes` 是下载卷当前可用的字节数，已扣除同一后台中该卷上正在分段下载的剩余字节，最低为零。缺失时表示没有可靠估算。只有已通过全局管理员检查的断点列表会返回此值，读取结束时重新核验授权。它会随其他写入变化，不能作为下载或解压成功的保证。
 
+仅持本机静态令牌的完整管理员可收到 `canExtend: true`。配对或转发的请求无此权限。选择一份原始断点，向 `POST /api/v1/transfers/partials/{id}/extend` 提交 `{"days":7}`，正文最多 64 字节，不能附带其他参数。成功返回 `{"extended":true,"expiresAtMs":…}`，原 `id` 随即失效。遇到变化、占用、过期或重复延长时返回 409。成功或结果不明时重新读取列表，禁止自动重放。
+
 每项仅含以下字段，时间均为 Unix 毫秒。
 
 | 字段 | 含义 |
@@ -824,7 +827,8 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `kind`、`label` | 下载任务类型和公开版本提示，分别可为 `null`。核心提示只用结构符合要求、与本地断点匹配的来源枚举和数字版本生成。须经 `plan` 重新核对官方信息。两者皆空时显示“旧版下载”。 |
 | `resumeKind` | 可选。仅 `java`、`core` 可在下载中心直接核对。字段缺省时仍可从原入口重新选择相同文件。 |
 | `bytes`、`total` | 有记录的已写区间合计字节数及文件总字节数，`bytes` 不超过 `total`。进度不能证明内容已通过校验，也不能用来计算磁盘实际占用。 |
-| `lastWriteMs`、`expiresAtMs` | 最后写入时间及预计到期时间。保留期 24 小时，受 1 GiB 和 32 份配额限制，可能提前清理。 |
+| `lastWriteMs`、`expiresAtMs` | 最后写入时间及预计到期时间。默认保留 24 小时，受 1 GiB 和 32 份配额限制，可能提前清理。 |
+| `extended` | 仅已延长的条目返回 `true`，从原 `lastWriteMs` 起算 7 天。保留原进度和清理顺序，续传写入新进度后恢复默认期限。 |
 
 排队、下载、暂停和校验等任务占用的断点不可列出或删除。删除操作先丢弃未完成的数据，然后移除元数据。权限变化或 I/O 中断可能留下不能续传的孤立元数据，请刷新列表核对结果。标识格式错误返回 400。断点已变更、被占用、过期或已清理时返回 409，请刷新后重新核对。后台缺少管理能力时返回 404。读取结果返回前和实际删除前都会复核会话，未登录、已过期或已撤销返回 401，权限不足返回 403。
 

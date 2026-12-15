@@ -1271,6 +1271,32 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         authorize();
         if (!partialsAvailable() || services.isClosing?.()) throw ERRORS.CONFLICT('下载中心已变更，请刷新后重试');
       };
+      if (parts[5] === 'extend') {
+        if (!localAdmin) throw ERRORS.FORBIDDEN('仅本机管理员可以延长断点。');
+        if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
+        if (!/^[0-9a-f]{64}$/.test(id) || parts.length !== 6 || req.url !== base + '/' + id + '/extend' ||
+            req.headers['content-encoding'] !== undefined) throw ERRORS.BAD_REQUEST('请从当前断点列表选择。');
+        if (typeof center.extendPartial !== 'function') throw ERRORS.NOT_FOUND('当前后台不支持延长断点。');
+        const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 64, 64),
+          text => text.split(':').length === 2 ? JSON.parse(text) : null);
+        if (Object.keys(body).length !== 1 || body.days !== 7) throw ERRORS.BAD_REQUEST('只能从最后写入算起保留 7 天。');
+        const permit = () => {
+          const current = recheckSettings();
+          if (!isLocalStaticAdmin(req, current, tokenStore) || req.aborted || res.destroyed ||
+              !server.listening || !partialsAvailable()) throw ERRORS.FORBIDDEN();
+        };
+        permit();
+        try {
+          const result = await center.extendPartial(id, permit);
+          if (result?.extended !== true || !Number.isSafeInteger(result.expiresAtMs) || result.expiresAtMs <= Date.now()) {
+            throw ERRORS.CONFLICT('未能确认新的保留期限，请刷新列表。');
+          }
+          return sendJson(res, 200, { extended: true, expiresAtMs: result.expiresAtMs }, requestId);
+        } catch (error) {
+          if (error instanceof ApiError) throw error;
+          throw ERRORS.CONFLICT('未能延长断点，请刷新后重试。');
+        }
+      }
       const canReview = typeof center.store?.libraryEntry === 'function';
       if (req.method === 'POST' && ['plan', 'resume'].includes(parts[5])) {
         const submit = parts[5] === 'resume';
@@ -1313,8 +1339,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           const { items, sampledAtMs, availableBytes } = await center.listPartials();
           // The center validates public labels. Never spread storage records
           // into the response, even if more internal fields are added later.
-          const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs, resumeKind }) => {
+          const rows = items.map(({ id, kind = null, label = null, bytes, total, lastWriteMs, expiresAtMs, resumeKind, extended }) => {
             const row = { id, kind, label, bytes, total, lastWriteMs, expiresAtMs };
+            if (extended === true) row.extended = true;
             if (canReview && !center.closing && (
               (kind === CORE_LIBRARY_OPERATION && resumeKind === 'core') ||
               (kind === JAVA_LIBRARY_OPERATION && resumeKind === 'java' && services.javaProvisioner)
@@ -1323,6 +1350,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           });
           recheck();
           const result = { items: rows, sampledAtMs };
+          if (localAdmin && !center.closing && typeof center.extendPartial === 'function') result.canExtend = true;
           if (Number.isSafeInteger(availableBytes) && availableBytes >= 0) result.availableBytes = availableBytes;
           return sendJson(res, 200, result, requestId);
         }

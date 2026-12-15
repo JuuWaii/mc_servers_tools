@@ -469,7 +469,7 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
         <p id="transfer-parallelism-hint">{laneHint}单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。新版后台在空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
         {canAdjust && <p>点任务行里的连接数可以跳到全局下载设置。没有待分配的分段时，调高上限可能不会增开连接。来源限流或不支持分段时，方屿会继续使用单连接。</p>}
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
-        <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
+        <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点默认保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>
       {canArchive ? <SavedTransfers client={client} activeKinds={active.map(item => item.kind)} reload={reload}>{recent}</SavedTransfers> : recent}
     </>}

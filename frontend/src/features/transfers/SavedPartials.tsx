@@ -39,6 +39,14 @@ function nameOf(item: PartialItem) {
   return { target, title: title || target?.kind || "旧版下载", detail: title ? target?.kind : null };
 }
 
+const day = 86400000;
+
+function canExtend(snapshot: PartialList, item: PartialItem) {
+  return snapshot.canExtend === true && item.extended === undefined && item.bytes > 0 &&
+    Number.isSafeInteger(item.lastWriteMs) && item.lastWriteMs > 0 && item.lastWriteMs <= snapshot.sampledAtMs &&
+    item.expiresAtMs === item.lastWriteMs + day && validTime(item.lastWriteMs + 7 * day);
+}
+
 function validTime(value: number) {
   return Number.isFinite(value) && value >= 0 && value <= 8.64e15;
 }
@@ -57,7 +65,8 @@ async function readList(client: ApiClient, signal: AbortSignal) {
   });
   const free = snapshot.availableBytes;
   const availableBytes = typeof free === "number" && Number.isSafeInteger(free) && free >= 0 ? free : undefined;
-  return { sampledAtMs: snapshot.sampledAtMs, items, availableBytes };
+  return { sampledAtMs: snapshot.sampledAtMs, items, availableBytes,
+    ...(snapshot.canExtend === true && { canExtend: true as const }) };
 }
 
 function nextExpiry(snapshot: PartialList | null) {
@@ -66,15 +75,20 @@ function nextExpiry(snapshot: PartialList | null) {
   return Math.min(86400000, Math.max(1000, next - snapshot.sampledAtMs));
 }
 
-function Times({ item }: { item: PartialItem }) {
+function Times({ item, onExtend, busy }: { item: PartialItem; onExtend?: () => void; busy?: boolean }) {
   return <div className="partial-times">
     <span>上次写入 <time dateTime={new Date(item.lastWriteMs).toISOString()}>{date.format(item.lastWriteMs)}</time></span>
     <span>预计失效 <time dateTime={new Date(item.expiresAtMs).toISOString()}>{date.format(item.expiresAtMs)}</time></span>
+    {item.extended === true && item.expiresAtMs === item.lastWriteMs + 7 * day &&
+      <span className="partial-extended">已延长至 7 天</span>}
+    {onExtend && <button type="button" className="partial-extend" disabled={busy} aria-haspopup="dialog"
+      onClick={event => { event.currentTarget.focus(); onExtend(); }}>延长至 7 天…</button>}
   </div>;
 }
 
-function PartialRow({ item, availableBytes, onDelete, onResume, busy, retry }: {
+function PartialRow({ item, availableBytes, onDelete, onResume, onExtend, busy, retry }: {
   retry: boolean;
+  onExtend?: () => void;
   availableBytes?: number;
   item: PartialItem; onDelete: () => void; onResume: () => void; busy: boolean;
 }) {
@@ -85,7 +99,7 @@ function PartialRow({ item, availableBytes, onDelete, onResume, busy, retry }: {
   return <article className={resumable(item) ? "partial-row can-resume" : "partial-row"} aria-labelledby={heading}>
     <div className="partial-info">
       <h3 id={heading}>{title}{detail && <> <small>{detail}</small></>}</h3>
-      <Times item={item} />
+      <Times item={item} onExtend={onExtend} busy={busy} />
     </div>
     <div className="partial-written">
       <span>已写 <b>{formatBytes(item.bytes)}</b> / {formatBytes(item.total)}</span>
@@ -104,7 +118,7 @@ function PartialRow({ item, availableBytes, onDelete, onResume, busy, retry }: {
   </article>;
 }
 
-type Selection = { item: PartialItem; snapshot: PartialList; action: "delete" | "resume"; plan?: ResumePlan };
+type Selection = { item: PartialItem; snapshot: PartialList; action: "delete" | "resume" | "extend"; plan?: ResumePlan };
 type Feedback = { error: boolean; message: string; reviewId?: string; fallback?: { name: string; href: string } };
 function resumeFailure(item: PartialItem, error: unknown, submitted: boolean): Feedback {
   const status = error instanceof ApiError ? error.status : null;
@@ -131,8 +145,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   const [selection, setSelection] = useState<Selection>();
   const [batch, setBatch] = useState<BatchSelection>();
   const [feedback, setFeedback] = useState<Feedback>();
-  const [removing, setRemoving] = useState(false);
-  const deleting = useRef<AbortController | null>(null);
+  const [applying, setApplying] = useState(false);
+  const changing = useRef<AbortController | null>(null);
   const planning = useRef<AbortController | null>(null);
   const submitting = useRef<AbortController | null>(null);
   const [resuming, setResuming] = useState(false);
@@ -154,7 +168,8 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   // Do not keep showing expired progress while awaiting its replacement.
   const data = loading && expiresIn !== undefined && elapsed >= expiresIn ? null : state.data;
   const selected = selection && selection.snapshot === data && !loading && open ? selection.item : null;
-  const review = selected && selection?.action === "delete" && nameOf(selected);
+  const extending = selection?.action === "extend";
+  const review = selected && (selection?.action === "delete" || extending) && nameOf(selected);
   const resume = selected && selection?.action === "resume" ? selection : undefined;
   const denied = state.error instanceof ApiError && [401, 403].includes(state.error.status);
   const eligible = data?.items.filter(resumable).length ?? 0;
@@ -195,12 +210,13 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
     return () => document.removeEventListener("visibilitychange", hide);
   }, [selection]);
 
-  useLayoutEffect(() => { setBatch(undefined); }, [client]);
+  useLayoutEffect(() => { setBatch(undefined); setApplying(false); setFeedback(undefined); }, [client]);
 
   useLayoutEffect(() => () => {
     planning.current?.abort();
     submitting.current?.abort();
-    deleting.current?.abort();
+    changing.current?.abort();
+    changing.current = null;
   }, [client]);
 
   function closeReview() {
@@ -232,7 +248,7 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
 
   async function prepare(item: PartialItem) {
     if (!data || !resumable(item) || loading || selection || document.hidden ||
-        deleting.current || submitting.current || planning.current) return;
+        changing.current || submitting.current || planning.current) return;
     if (item.expiresAtMs <= serverNow()) return expire();
     const task = new AbortController();
     planning.current = task;
@@ -256,7 +272,7 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
   }
 
   async function submit() {
-    if (!resume?.plan || document.hidden || submitting.current || deleting.current || planning.current) return;
+    if (!resume?.plan || document.hidden || submitting.current || changing.current || planning.current) return;
     const { item, plan } = resume;
     if (plan.expiresAtMs <= serverNow()) return expire();
     const task = new AbortController();
@@ -280,24 +296,32 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
     }
   }
 
-  function selectForRemoval(item: PartialItem) {
-    if (!data || selection || planning.current || submitting.current || deleting.current || document.hidden) return;
+  function selectForChange(item: PartialItem, action: "delete" | "extend") {
+    if (!data || selection || planning.current || submitting.current || changing.current || document.hidden) return;
     setFeedback(undefined);
-    setSelection({ item, snapshot: data, action: "delete" });
+    setSelection({ item, snapshot: data, action });
   }
 
-  async function remove() {
-    if (deleting.current || submitting.current || !review || !selected || !data || document.hidden) return;
+  async function applyChange() {
+    if (changing.current || submitting.current || !review || !selected || !data || document.hidden) return;
+    if (extending && !canExtend(data, selected)) return;
     if (selected.expiresAtMs <= serverNow()) {
       setFeedback({ error: true, message: "这份断点已到期，请核对最新列表。" });
       invalidate();
       return;
     }
     const task = new AbortController();
-    deleting.current = task;
-    setRemoving(true);
+    changing.current = task;
+    setApplying(true);
     setFeedback(undefined);
     try {
+      if (extending) {
+        const result = await client.extendTransferPartial(selected.id, task.signal);
+        if (task.signal.aborted) return;
+        if (result.extended !== true || result.expiresAtMs !== selected.lastWriteMs + 7 * day) throw new Error();
+        setFeedback({ error: false, message: "已延长这份断点的保留时间，预计 " + date.format(result.expiresAtMs) + " 失效。" });
+        return;
+      }
       const result = await client.removeTransferPartial(selected.id, task.signal);
       if (task.signal.aborted) return;
       if (result.removed !== true) throw new Error();
@@ -305,15 +329,16 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
     } catch (error) {
       if (task.signal.aborted) return;
       const status = error instanceof ApiError ? error.status : null;
+      const action = extending ? "延长" : "删除";
       const message = status === 409 || status === 404 || status === 400
         ? "断点已变化、正在使用或已清理，请核对最新列表。"
-        : status === 401 || status === 403 ? "当前会话无权删除断点。请在重新登录后核对最新列表。"
-          : "未能确认删除结果，请先核对最新列表。";
+        : status === 401 || status === 403 ? "当前会话无权" + action + "断点。请在重新登录后核对最新列表。"
+          : "未能确认" + action + "结果，请先核对最新列表。";
       setFeedback({ error: true, message });
     } finally {
-      deleting.current = null;
+      if (changing.current === task) changing.current = null;
       if (!task.signal.aborted) {
-        setRemoving(false);
+        setApplying(false);
         invalidate();
       }
     }
@@ -331,14 +356,14 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
       </div>
       <div>
         {open && data && eligible > 1 && <button type="button" className="btn btn--secondary" aria-haspopup="dialog"
-          disabled={loading || removing || resuming || !!selection || !!batch}
+          disabled={loading || applying || resuming || !!selection || !!batch}
           onClick={event => {
             if (document.hidden || denied || batch) return;
             event.currentTarget.focus();
             setFeedback(undefined);
             setBatch({ client, snapshot: data, loadedAtMs: state.loadedAtMs ?? Date.now() });
           }}>批量续传…</button>}
-        {open && <button type="button" className="btn btn--ghost" disabled={loading || removing || resuming || !!batch}
+        {open && <button type="button" className="btn btn--ghost" disabled={loading || applying || resuming || !!batch}
           onClick={() => { setFeedback(undefined); refresh(); }}><IconRefresh size={14} />刷新断点</button>}
         <button ref={toggle} type="button" className="btn btn--secondary" aria-expanded={open} aria-controls={details}
           disabled={!!batch} onClick={() => setOpen(!open)}>{open ? "收起断点" : "查看断点"}</button>
@@ -361,9 +386,10 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
         {short && <p className="partial-shortfall">请先在服务器所在设备腾出空间，再点「刷新断点」。</p>}
         <p>{hasResume ? "「继续下载…」会先核对版本。没有该按钮时，请从原入口重选相同文件。" : "请从原入口重选相同文件，确认后续传。"}</p>
         {data.items.map(item => <PartialRow key={item.id} item={item} availableBytes={availableBytes}
-          retry={feedback?.reviewId === item.id} busy={loading || removing || resuming}
+          retry={feedback?.reviewId === item.id} busy={loading || applying || resuming}
           onResume={() => void prepare(item)}
-          onDelete={() => selectForRemoval(item)} />)}
+          onExtend={canExtend(data, item) ? () => selectForChange(item, "extend") : undefined}
+          onDelete={() => selectForChange(item, "delete")} />)}
       </>}
       {data && !data.items.length && <p>暂停的下载可在「暂停的任务」中继续。这里显示未被任务占用的断点。</p>}
       {data && (availableBytes !== undefined || data.items.length > 0) && <details className="partial-policy">
@@ -372,21 +398,30 @@ export const SavedPartials = memo(function SavedPartials({ client, activeJobs, r
           {date.format(data.sampledAtMs)} 采样，已扣除正在进行的分段下载所需空间。解压和安装还需额外空间。
         </p>}
         {!!data.items.length && <p>若全部匹配，最多可少传约 <b>{formatBytes(written)}</b>。已写量未经校验，不代表实际磁盘占用。</p>}
-        <p>最后写入后最多保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
+        <p>最后写入后默认保留 24 小时，超过 1 GiB 或 32 份时可能提前清理。</p>
+        {(data.canExtend || data.items.some(item => item.extended)) &&
+          <p>可以在本机将一份断点的期限延至最后写入后 7 天。续传写入新进度后恢复默认期限。</p>}
       </details>}
     </div>
     {resume && <ResumePartialDialog plan={resume.plan} onClose={closeReview} onConfirm={() => void submit()} />}
-    <Dialog open={!!review} destructive title="删除这份断点？" onClose={() => { if (!deleting.current) setSelection(undefined); }}
-      description="只删除这份未完成的下载进度。以后下载该文件需从头开始，不影响已下载的文件或缓存。"
+    <Dialog open={!!review} destructive={!extending} title={extending ? "将这份断点保留至 7 天？" : "删除这份断点？"} onClose={() => { if (!changing.current) setSelection(undefined); }}
+      description={extending
+        ? "从上次写入算起，延长一次。超过 1 GiB 或 32 份仍可能提前清理。续传写入新进度后恢复默认的 24 小时。"
+        : "只删除这份未完成的下载进度。以后下载该文件需从头开始，不影响已下载的文件或缓存。"}
       footer={<>
-        <Button data-cancel="true" disabled={removing} onClick={() => setSelection(undefined)}>取消</Button>
-        <Button variant="danger" disabled={removing} onClick={() => void remove()}>{removing ? "正在删除…" : "确认删除"}</Button>
+        <Button data-cancel="true" disabled={applying} onClick={() => setSelection(undefined)}>取消</Button>
+        <Button variant={extending ? "primary" : "danger"} disabled={applying} onClick={() => void applyChange()}>
+          {extending ? applying ? "正在延长…" : "确认延长" : applying ? "正在删除…" : "确认删除"}
+        </Button>
       </>}>
       {selected && review && <div className="partial-review">
         <strong>{review.title}</strong>{review.detail && " · " + review.detail}
         <p>已写 {formatBytes(selected.bytes)} / {formatBytes(selected.total)} · 尚未校验</p>
-        <p>{selected.bytes.toLocaleString("zh-CN")} 字节已写入，不代表实际可释放的空间。</p>
+        {!extending && <p>{selected.bytes.toLocaleString("zh-CN")} 字节已写入，不代表实际可释放的空间。</p>}
         <Times item={selected} />
+        {extending && <p className="partial-deadline">延长后预计失效时间 <strong>
+          <time dateTime={new Date(selected.lastWriteMs + 7 * day).toISOString()}>{date.format(selected.lastWriteMs + 7 * day)}</time>
+        </strong></p>}
       </div>}
     </Dialog>
   </section>;
