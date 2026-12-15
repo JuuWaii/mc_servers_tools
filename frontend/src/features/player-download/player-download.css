@@ -122,13 +122,14 @@
 .pd :where(.pd-match, .pd-good) svg { vertical-align: -2px; }
 .pd-list a { flex: none; font-size: 13px; padding-block: 7px; }
 .pd-options { display: grid; gap: 8px; font-size: 14px; }
-.pd-options-line, .pd-connections, .pd-retry, .pd-segments {
+.pd-options-line, .pd-connections, .pd-flags, .pd-retry, .pd-segments {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 .pd-options-line { flex-wrap: wrap; justify-content: space-between; gap: 6px 18px; }
 .pd-connections { flex-wrap: wrap; gap: 6px 12px; }
+.pd-flags { flex-wrap: wrap; gap: 2px 18px; }
 .pd-segments {
   padding: 3px;
   gap: 2px;

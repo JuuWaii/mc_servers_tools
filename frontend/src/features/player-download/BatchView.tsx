@@ -186,12 +186,13 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           onClick={() => downloadMissing("extended")}>延长等待并重试</button>
       </div>}
       {fullRun && <p className="pd-kept" role="status">本次从头下载未完成项，不自动续传。收到新数据后，原有的进度可能下降。</p>}
-      {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live
+      {active && items.length > 1 && !sourceBusy && <NetworkOptions {...network} live reordered={view.reordered}
         options={fullRun ? { ...options, retryInterrupted: false } : options} disabled={false} change={next => {
           if (batch.setConnections(next.connections)) network.change({ ...options, connections: next.connections });
         }} />}
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
-      {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving} />}
+      {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving}
+        batchSize={complete ? nextGroup?.length : missing} />}
       {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">
         <strong>{sourceBusy === 429 ? "下载源限制了请求频率" : "下载源暂时无法服务"}（HTTP {sourceBusy}）</strong>

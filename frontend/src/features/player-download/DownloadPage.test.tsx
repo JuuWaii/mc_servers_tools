@@ -176,6 +176,67 @@ it.each([206, 200])("keeps a paused prefix on the page, handles a %i reply and v
 
 const chooseLanes = (n: number) => fireEvent.click(screen.getByRole("radio", { name: n + " 个" }));
 
+it("opts into large files first without changing the checklist, ZIP, or a running queue on resize", async () => {
+  const ids = [1, 22, 333, 4444];
+  const pending: (() => void)[] = [];
+  get.mockImplementation(url => new Promise(resolve => {
+    const n = ids.find(v => source(v) === url)!;
+    pending.push(() => resolve(response(n)));
+  }));
+  await load(pack(ids.map(n => row(n))));
+  const control = screen.getByRole("checkbox", { name: "大文件优先" });
+  expect(control).not.toBeChecked();
+  fireEvent.click(control);
+  expect(control).toHaveAccessibleDescription(/剩余数据多的文件先开始/);
+  chooseLanes(1);
+  expect(control).toHaveAccessibleDescription(/单个下载按清单顺序/);
+  chooseLanes(4);
+  expect(control).toHaveAccessibleDescription(/无需排队/);
+  chooseLanes(2);
+  expect(get).not.toHaveBeenCalled();
+  press("下载并校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([4444, 333].map(source));
+  expect(screen.getByText("本次大文件优先")).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: "大文件优先" })).toBeNull();
+  chooseLanes(4);
+  expect(get.mock.calls.map(([url]) => url)).toEqual([...ids].reverse().map(source));
+  expect(screen.getByText("本次大文件优先")).toBeVisible();
+  pending.forEach(done => done());
+  await screen.findByText("全部通过校验");
+  expect(screen.queryByText("本次大文件优先")).toBeNull();
+  press("保存 4 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  expect(Buffer.from(await readLocalFile(save.mock.calls[0]![0], new AbortController().signal)))
+    .toEqual(storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))])));
+});
+
+it("keeps a local match out of the large-first queue and uses manifest order again after opting out", async () => {
+  const ids = [1, 22, 333, 4444, 55555];
+  get.mockImplementation(() => new Promise(() => {}));
+  await load(pack(ids.map(n => row(n))));
+  fireEvent.click(screen.getByRole("checkbox", { name: "大文件优先" }));
+  input(firstJars, fromDisk("55555"));
+  await screen.findByText("还差 4 个模组");
+  expect(get).not.toHaveBeenCalled();
+  press("下载剩余 4 个");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([4444, 333].map(source));
+  press("暂停下载");
+  await screen.findByText("已暂停");
+  const toggle = screen.getByRole("checkbox", { name: "大文件优先" });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  press("继续下载");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([4444, 333, 1, 22].map(source));
+  expect(screen.queryByText("本次大文件优先")).toBeNull();
+  press("暂停下载");
+  await screen.findByText("已暂停");
+});
+
+it("avoids showing a priority control when a batch has no more than two files", async () => {
+  await load(pack([row(1), row(22)]));
+  expect(screen.queryByRole("checkbox", { name: "大文件优先" })).toBeNull();
+});
+
 it("raises the running limit and drains without terminating files or admitting replacements too soon", async () => {
   const pending = new Map<number, () => void>();
   get.mockImplementation(address => new Promise(resolve => {

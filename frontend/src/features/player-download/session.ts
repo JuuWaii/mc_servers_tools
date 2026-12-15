@@ -1,5 +1,5 @@
 import { CheckpointError, readCheckpoint, writeCheckpoint } from "./checkpoint";
-import { createDownloadBatch, DownloadError, type DownloadBatch, type DownloadOptions, type DownloadProgress } from "./engine";
+import { createDownloadBatch, DownloadError, willReorderDownloads, type DownloadBatch, type DownloadOptions, type DownloadProgress } from "./engine";
 import { createMeter, pending, type Reading } from "./meter";
 import { active } from "../client-pack/compare";
 import type { ExpectedMod, PlayerManifest } from "../client-pack/verify";
@@ -10,13 +10,14 @@ export type SessionView = DownloadProgress & {
   issue: string;
   fullRun: boolean;
   extendedRun: boolean;
+  reordered: boolean;
   localResult?: Awaited<ReturnType<DownloadBatch["addLocal"]>>;
 };
 
 // One user gesture, one batch. Keep the request lifetime independent of
 // React effects and the verified buffers outside of rendered state.
 export function startBatch(files: ExpectedMod[], options: DownloadOptions, localFiles?: readonly File[]) {
-  const batch = session(createDownloadBatch(files, options), localFiles === undefined ? "network" : "local");
+  const batch = session(createDownloadBatch(files, options), localFiles === undefined ? "network" : "local", options);
   if (localFiles !== undefined) void batch.addLocal(localFiles);
   return batch;
 }
@@ -34,7 +35,7 @@ export async function openProgress(file: File, manifest: PlayerManifest, signal:
   }
 }
 
-function session(batch: DownloadBatch, start: "network" | "local" | "restored") {
+function session(batch: DownloadBatch, start: "network" | "local" | "restored", initialOptions?: DownloadOptions) {
   let closed = false;
   let current: AbortController | undefined;
   const first = batch.snapshot();
@@ -42,9 +43,10 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
   let localResult: SessionView["localResult"];
   let fromStart = false;
   let extended = false;
+  let reordered = false;
   let view: SessionView = { ...first,
     phase: start === "network" ? "active" : start === "local" ? "ready" : first.verified === first.items.length ? "finished" : "stopped",
-    issue: "", reading: pending, fullRun: false, extendedRun: false };
+    issue: "", reading: pending, fullRun: false, extendedRun: false, reordered: false };
   let tick: ReturnType<typeof setInterval> | undefined;
   let measure: ReturnType<typeof createMeter> | undefined;
   function stopMeter() {
@@ -64,7 +66,8 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
     if (progress === view && reading.bytesPerSecond === view.reading.bytesPerSecond &&
         reading.secondsLeft === view.reading.secondsLeft) return;
     view = { ...progress, phase, issue, reading, localResult,
-      fullRun: fromStart && phase === "active", extendedRun: extended && phase === "active" };
+      fullRun: fromStart && phase === "active", extendedRun: extended && phase === "active",
+      reordered: reordered && phase === "active" };
     for (const fn of listeners) fn();
   }
   async function run(options?: DownloadOptions, mode: "resume" | "full" = "resume") {
@@ -73,6 +76,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
     localResult = undefined;
     fromStart = mode === "full";
     extended = options?.extendedWait === true;
+    reordered = willReorderDownloads(view.items, options, mode);
     measure = createMeter(view.transferredBytes);
     // A quiet stream has no callbacks. Let the speed reach zero even then.
     tick = setInterval(() => {
@@ -122,7 +126,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored") 
         : error instanceof DownloadError ? error.message : "无法核对本机文件，请重新选择 JAR。");
     } finally { current = undefined; }
   }
-  if (start === "network") void run();
+  if (start === "network") void run(initialOptions);
   return {
     restored,
     get: () => view,

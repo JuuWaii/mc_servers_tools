@@ -35,7 +35,7 @@
 
 **只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容启动器即可，无需安装管理器。已有游戏实例时，保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.77.0/BlockIsle-Mods.html) 并用浏览器打开。你可以[用本地 JAR 离线核对并打包](docs/CLIENT_PACK.md#用本地-jar-补齐)，只联网下载缺少的模组。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
 
-下载时可[调整同时下载的文件数](docs/CLIENT_PACK.md#调整同时下载的文件数)，也能[保存进度，关掉浏览器后再继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。遇到限流可[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。响应超时可[多等一会再续传](docs/CLIENT_PACK.md#下载超时时多等一会)。如果总在续传时断开，可[只重下未完成的文件](docs/CLIENT_PACK.md#续传一直失败时)。
+可选择[同时下载几个模组](docs/CLIENT_PACK.md#调整同时下载的文件数)，也能让[大文件先下载](docs/CLIENT_PACK.md#先下载较大的模组)。需要中途离开时，可[保存进度，关掉浏览器后再继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。遇到限流可[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。响应超时可[多等一会再续传](docs/CLIENT_PACK.md#下载超时时多等一会)。如果总在续传时断开，可[只重下未完成的文件](docs/CLIENT_PACK.md#续传一直失败时)。
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 

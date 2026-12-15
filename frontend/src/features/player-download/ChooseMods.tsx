@@ -170,7 +170,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         <button disabled={(page + 1) * PAGE >= view.length} onClick={() => setPage(page + 1)}>下一页</button>
       </div>}
     </section>
-    {network && <NetworkOptions {...network} disabled={disabled} />}
+    {network && <NetworkOptions {...network} disabled={disabled}
+      batchSize={plan.groups.reduce((max, group) => Math.max(max, group.length), 0)} />}
     <section className="pd-order">
       <div>
         <h2 aria-live="polite">已选 {selected.size} 个 · {size(plan.total)}</h2>
