@@ -121,6 +121,17 @@ struct UpdateTests {
         precondition(intel.downloadURL.lastPathComponent == "BlockIsle-0.4.10-macos-x86_64.dmg")
         let first = try JSONSerialization.jsonObject(with: fixture()) as! Fields
         let assets = first["assets"] as! [Fields]
+        let second = try JSONSerialization.jsonObject(with: fixture("x86_64")) as! Fields
+        let utilities: [Fields] = ["BlockIsle-Check.html", "BlockIsle-Mods.html", "SHA256SUMS"].map { name in
+            ["name": name, "size": 3072, "digest": validHash, "state": "uploaded",
+             "browser_download_url": MacRelease.project + "/releases/download/v0.4.10/" + name]
+        }
+        let five = fixture(fields: ["assets": utilities + assets + (second["assets"] as! [Fields])])
+        let selectedARM = try MacRelease.parse(five, chip: .apple)
+        let selectedIntel = try MacRelease.parse(five, chip: .intel)
+        precondition(selectedARM.downloadURL == arm.downloadURL && selectedARM.sha256 == arm.sha256)
+        precondition(selectedIntel.downloadURL == intel.downloadURL && selectedIntel.sha256 == intel.sha256)
+        await mustFail(.invalid) { _ = try MacRelease.parse(fixture(fields: ["assets": utilities]), chip: .apple) }
         for data in [
             Data(), Data(repeating: 32, count: MacRelease.responseLimit + 1),
             fixture("x86_64"), fixture(fields: ["draft": true]), fixture(fields: ["prerelease": true]),

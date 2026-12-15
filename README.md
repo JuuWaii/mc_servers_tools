@@ -33,7 +33,14 @@
 | Apple 芯片（M 系列） | [方屿 0.91.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.91.0/BlockIsle-0.91.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.91.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.91.0/BlockIsle-0.91.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容的启动器即可。已有游戏实例时，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.91.0/BlockIsle-Mods.html) 并在浏览器中打开，选择服主发来的清单。工具能[一次复用最多 8 份旧模组 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip)，或[核对本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，只下载缺少的模组。
+**只想加入朋友的服务器？** 无需安装管理器。第一次玩，直接把服主发来的 `.mrpack` 导入兼容的启动器。已经装好游戏和加载器，可以按需要保存下面的网页，用浏览器打开。
+
+| 我想做什么 | 保存到电脑 | 需要联网吗 |
+| --- | --- | --- |
+| 进服报错，看看缺了什么，或[找出旧包留下的模组](docs/CLIENT_PACK.md#找出旧包留下的模组) | [离线核对工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.91.0/BlockIsle-Check.html) | 全程离线，只读你选择的文件 |
+| [复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，补齐缺少的模组 | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.91.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
+
+两个网页都接受方屿导出的 `.mrpack` 或玩家套件 ZIP。打开前可对照[该版发行说明](https://github.com/JuuWaii/mc_servers_tools/releases/tag/v0.91.0)核实各自的 SHA-256。
 
 <details>
 <summary>调整下载顺序、暂停和续传</summary>
