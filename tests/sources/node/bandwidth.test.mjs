@@ -463,9 +463,15 @@ test('pause, re-entry, cancel and file release revoke the choice immediately and
   await center.configure({ limitKiBps: 256, parallelism: 1 });
   const a = f.task(), b = f.task(center, 'runtime.provision', 'B'), c = f.task(center, 'core.fabric.prepare', 'C');
   assert.equal(offer(center, a), null);
-  const runs = [a, b, c].map(file => assert.rejects(file.start(), { code: 'CANCELED' }));
+  // Each file checks its own resume directory before asking for a slot.
+  // Filesystem callbacks need not run in start() order. Occupy both slots
+  // before starting C so this test always pauses an active transfer.
+  const canceled = file => assert.rejects(file.start(), { code: 'CANCELED' });
+  const runs = [a, b].map(canceled);
   try {
     await waitFor(() => a.view().bytes > 0 && b.view().bytes > 0);
+    runs.push(canceled(c));
+    await waitFor(() => c.view().state === 'queued');
     assert.equal(c.view().state, 'queued');
     assert.equal(offer(center, c), null);
     const first = change(center, a, true);
