@@ -34,6 +34,8 @@ export interface Transfer {
   updatedAtMs: number;
   /** Download body bytes in this operation. Independent of logical file progress. */
   receivedBytes?: number;
+  /** Received bytes written from an interrupted quota wait during a short retry. */
+  retryWrittenBytes?: number;
   /** Monotonic operation time, including queue time and pauses. */
   elapsedMs?: number;
   state: TransferState;

@@ -63,6 +63,7 @@ class Task {
   #registeredAt = performance.now();
   #finishedAt;
   #receivedBytes;
+  #retryWrittenBytes = 0;
   #library;
   #freeze = () => { this.#finishedAt ??= performance.now(); };
   #held = false;
@@ -102,6 +103,12 @@ class Task {
   // a completed size nor a progress callback proves how much was downloaded.
   recordReceived(bytes) {
     if (this.#finishedAt === undefined) this.#receivedBytes = (this.#receivedBytes ?? 0) + bytes;
+  }
+
+  // A subset of receivedBytes that survived an interrupted bandwidth wait
+  // and was written on a short in-process retry. Keep it out of saved history.
+  recordRetryWrite(bytes) {
+    if (this.#finishedAt === undefined && bytes > 0) this.#retryWrittenBytes += bytes;
   }
 
   finish() {
@@ -336,6 +343,7 @@ class Task {
       ...(running && state === 'paused' && !window && this.#pauseCheckpoint &&
         { pauseCheckpoint: pauseReceipt(this.#pauseCheckpoint) }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
+      ...(this.#retryWrittenBytes > 0 && { retryWrittenBytes: this.#retryWrittenBytes }),
       resumedBytes: this.resumedBytes, fallback: currentFile.fallback,
       cancellable, pausable, resumable: Boolean(this.reservation) && this.fallback !== 'range' };
   }

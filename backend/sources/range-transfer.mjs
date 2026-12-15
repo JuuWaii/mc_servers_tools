@@ -190,7 +190,9 @@ export async function downloadRanges(url, options, task) {
         try { count = await options.take(bytes.length - offset, signal); }
         catch (error) { throwIfSourceAborted(signal); throw error; }
         throwIfSourceAborted(signal);
-        await writePart(file, part, bytes, offset, count);
+        const before = part.next;
+        try { await writePart(file, part, bytes, offset, count); }
+        finally { options.onRetryWrite?.(part.next - before); }
         offset += count;
         report();
       }

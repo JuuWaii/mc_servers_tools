@@ -1226,6 +1226,46 @@ it("keeps the preview selectable if clipboard access fails and omits unsupported
   expect(document.body).not.toHaveTextContent("private text");
 });
 
+it.each([
+  [56895445, "本次多接收 15,195 B", "文件已通过校验"],
+  [56880250, "接收量与文件大小一致", ""],
+  [56879920, "本次少接收 330 B", "不能和接收量相加"],
+  [0, "本次少接收 56,880,250 B", "不含已有的本地数据"],
+] as const)("compares final size directly with measured traffic %i", async (receivedBytes, expected, explanation) => {
+  show(client([transfer({ kind: "core.library.download", state: "succeeded", bytes: 56880250, total: 56880250,
+    resumedBytes: 11004, receivedBytes, elapsedMs: 360 })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  const note = screen.getByRole("note", { name: "接收量说明" });
+  expect(note).toHaveTextContent(expected);
+  if (explanation) expect(note).toHaveTextContent(explanation);
+  const copied = screen.getByLabelText<HTMLTextAreaElement>("可复制的统计内容").value;
+  expect(copied).toContain("本次接收 " + receivedBytes + " B");
+  expect(copied).not.toContain("paper.jar");
+});
+
+it("explains only measured retry writes, as part of the original transfer", async () => {
+  show(client([transfer({ kind: "runtime.library.install", state: "succeeded", bytes: MiB, total: MiB,
+    receivedBytes: MiB, retryWrittenBytes: 32768, resumedBytes: 1400, label: "private-name" })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  expect(screen.getByRole("note", { name: "接收量说明" })).toHaveTextContent("短时重试从缓冲写入 32.0 KiB");
+  const copied = screen.getByLabelText<HTMLTextAreaElement>("可复制的统计内容").value;
+  expect(copied).toContain("本次接收 1048576 B");
+  expect(copied).toContain("重试时从缓冲写入 32768 B（已计入本次接收）");
+  expect(copied).not.toContain("private-name");
+});
+
+it.each<Partial<Transfer>>([
+  { kind: "import.commit" }, { kind: "core.installer.install" }, { files: { completed: 2, total: 2 } },
+  { bytes: 502 }, { state: "failed" }, { state: "cancelled" }, { receivedBytes: undefined },
+  { receivedBytes: 500.5 }, { total: null },
+])("omits unproven single-file comparisons and impossible replay values %j", async fields => {
+  show(client([transfer({ kind: "runtime.library.install", state: "succeeded", bytes: 530, total: 530, receivedBytes: 580,
+    elapsedMs: 820, retryWrittenBytes: 750, ...fields })]));
+  fireEvent.click(await screen.findByRole("button", { name: "查看统计" }));
+  expect(screen.queryByRole("note", { name: "接收量说明" })).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("可复制的统计内容").value).not.toContain("从缓冲写入");
+});
+
 it("keeps the latest resume position distinct from reads across attempts and from a multi-file job", async () => {
   const file = transfer({ kind: "core.library.download", state: "succeeded", bytes: 8 * MiB, total: 8 * MiB,
     resumedBytes: 2 * MiB, receivedBytes: 7 * MiB, elapsedMs: 60000 });

@@ -11,17 +11,47 @@ export const results = { succeeded: "已完成", failed: "未完成", cancelled:
 const fallbacks = { range: "分段不可用", network: "网络不稳定", limit: "来源限流或繁忙" } as const;
 const progressNote = "接收量只统计本次受管下载读到的文件数据，含重试时重复接收的部分。已有断点和本地复用的内容不计入。总耗时包括排队、暂停、校验和安装。";
 
+// A resume offset may include bytes from this operation. Compare the two
+// measured totals, never add an offset to traffic or extrapolate a saving.
+function retryBytes({ receivedBytes, retryWrittenBytes }: Transfer) {
+  return measured(receivedBytes) && measured(retryWrittenBytes) && retryWrittenBytes > 0 && retryWrittenBytes <= receivedBytes
+    ? retryWrittenBytes : undefined;
+}
+
+function TransferComparison({ item }: { item: Transfer }) {
+  const { kind, state, bytes, total, receivedBytes } = item;
+  const recovered = retryBytes(item);
+  const file = (kind === "core.library.download" || kind === "runtime.library.install") && state === "succeeded" &&
+    !item.files && !item.pack && !item.libraries && measured(total) && total > 0 && bytes === total && measured(receivedBytes);
+  if (!file && !recovered) return null;
+  const delta = file ? receivedBytes - total : 0;
+  const difference = Math.abs(delta).toLocaleString("zh-CN") + " B";
+  return <div className="transfer-comparison" role="note" aria-label="接收量说明">
+    {file && <>
+      <div>
+        <strong>文件 {size(total)}</strong>
+        <span>{delta === 0 ? "接收量与文件大小一致" : (delta > 0 ? "本次多接收 " : "本次少接收 ") + difference}</span>
+      </div>
+      {delta > 0 && <p>重试或分段交接可能读到重叠内容，文件已通过校验。</p>}
+      {delta < 0 && <p>本次接收不含已有的本地数据。续传位置可能包含这次已写的内容，不能和接收量相加。</p>}
+    </>}
+    {recovered && <p>短时重试从缓冲写入 {size(recovered)}，这部分已计入本次接收。</p>}
+  </div>;
+}
+
 // Deliberately enumerate shareable values. Never copy an operation, free-form
 // error, filename, instance, identifier or URL from a remote response.
 function summary(item: Transfer) {
   const result = Object.hasOwn(results, item.state) ? results[item.state as keyof typeof results] : "未知状态";
   const { receivedBytes, elapsedMs, slowRestarts, fallback } = item;
   const resumed = resumedAt(item);
+  const recovered = retryBytes(item);
   return [
     "方屿 · " + transferTitle(item) + " · " + result,
     measured(receivedBytes) && "本次接收 " + receivedBytes + " B",
     measured(elapsedMs) && "总耗时 " + elapsedMs + " ms",
     resumed && "最近一次续传时已有 " + resumed + " B",
+    recovered && "重试时从缓冲写入 " + recovered + " B（已计入本次接收）",
     measured(slowRestarts) && slowRestarts > 0 && "慢速分段重连 " + slowRestarts + " 次",
     fallback && Object.hasOwn(fallbacks, fallback) && "改用单连接 · " + fallbacks[fallback],
   ].filter(Boolean).join("\n");
@@ -48,6 +78,7 @@ function ReceiptDialog({ item, close }: { item: Transfer; close: () => void }) {
       <Button onClick={close}>关闭</Button>
       <Button variant="primary" disabled={state === "copying"} onClick={() => void copy()}>复制统计</Button>
     </>}>
+    <TransferComparison item={item} />
     <textarea ref={box} className="transfer-report mono" aria-label="可复制的统计内容" readOnly
       rows={Math.max(4, report.split("\n").length)} value={report} />
     <p className="transfer-report-note" role="status">

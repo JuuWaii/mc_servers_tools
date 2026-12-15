@@ -76,7 +76,9 @@ for (const lanes of [2, 4]) {
         const extra = job.view().receivedBytes - f.size;
         const retry = f.requests.slice(lanes);
         const replay = weak ? pulled - written : 0;
-        t.diagnostic(JSON.stringify({ lanes, weak, pulled, written, extra, sentExtra: f.sent() - f.size,
+        const recovered = job.view().retryWrittenBytes;
+        assert.equal(recovered, weak ? undefined : pulled - written);
+        t.diagnostic(JSON.stringify({ lanes, weak, pulled, written, extra, recovered: recovered ?? 0, sentExtra: f.sent() - f.size,
           grantExtra: grants.counts()[0] - f.size, attempts: result.attempts, peak: f.peak() }));
         assert.equal(extra, replay);
         // Some server writes may still be in socket buffers at cancellation.
@@ -110,6 +112,7 @@ for (const action of ['pause', 'cancel']) {
       await waitFor(() => job.view().pauseCheckpoint?.state === 'saved');
       const saved = job.view().pauseCheckpoint.bytes;
       assert.ok(saved > written && saved < pulled);
+      assert.equal(job.view().retryWrittenBytes, saved - written);
       assert.equal(f.requests.length, 2);
       await f.center.configure({ limitKiBps: 0, parallelism: 1 });
       job.control('resume');
@@ -129,6 +132,7 @@ test('at most 64 KiB from an oversized read can survive per lane', async t => {
     assert.equal((await done).hashes.sha256, f.sha256);
     assert.equal(pulled, 4 * block);
     assert.equal(job.view().receivedBytes, f.size + pulled - written - 65536);
+    assert.equal(job.view().retryWrittenBytes, 65536);
     assert.deepEqual(grants.counts(), [f.size]);
   });
 });
@@ -138,6 +142,7 @@ test('a parked retry keeps only disk-backed progress', async t => {
     await f.center.configure({ limitKiBps: 0 });
     assert.equal((await done).hashes.sha256, f.sha256);
     assert.equal(job.view().receivedBytes, f.size + pulled - written);
+    assert.equal(job.view().retryWrittenBytes, undefined);
   });
 });
 
