@@ -15,7 +15,7 @@ import { parseMinecraftRoster } from './minecraft-player-roster.js';
 import { captureGenerationCleanStop } from './generation-clean-stop.js';
 import { verifyActiveConsent } from './eula-consent.js';
 import { parseJavaPropertiesDetailed } from './config-service.js';
-import { classifyMigrationTrialStdout } from './migration-service.js';
+import { classifyMigrationTrialStdout } from './migration-access.js';
 import { classifyMigrationIntegrity } from './migration-integrity.js';
 import { evaluateGenerationStartupGate } from './generation-startup-gate.js';
 import { spawnHotBackupWatchdog } from './hot-backup-watchdog.js';

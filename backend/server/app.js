@@ -600,8 +600,6 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
   async function handleInstances(req, res, url, session, parts, requestId) {
     requireScope(session, 'read');
-    const instanceId = parts[3];
-
     if (parts.length === 3) {
       if (req.method === 'GET') {
         const page = services.instanceService.list({
@@ -622,6 +620,25 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       throw ERRORS.METHOD_NOT_ALLOWED();
     }
 
+    return handleInstance(req, res, url, session, parts, requestId);
+  }
+
+  async function migrationCommands(req, session, instanceId) {
+    if (!services.migrationAccess) return services;
+    const authorize = () => {
+      const current = authenticate(req);
+      if (current.sessionId !== session.sessionId || current.actor !== session.actor ||
+          req.aborted || req.socket.destroyed || services.isClosing?.()) throw ERRORS.FORBIDDEN();
+      requireScope(current, 'read');
+      requireScope(current, 'operate');
+      requireInstanceAccess(current, instanceId);
+    };
+    authorize();
+    return services.migrationAccess.commands(authorize);
+  }
+
+  async function handleInstance(req, res, url, session, parts, requestId) {
+    const instanceId = parts[3];
     if (parts.length === 4) {
       if (req.method === 'GET') {
         requireInstanceAccess(session, instanceId);
@@ -920,12 +937,14 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     if (parts.length === 5 && parts[4] === 'migrations') {
       requireInstanceAccess(session, instanceId);
       if (req.method === 'GET') {
-        return sendJson(res, 200, { items: services.migrationService.list(instanceId) }, requestId);
+        const history = services.migrationAccess ?? services.migrationService;
+        return sendJson(res, 200, { items: history.list(instanceId) }, requestId);
       }
       if (req.method === 'POST') {
         requireScope(session, 'operate');
         const body = await readJson(req, config.limits.maxBodyBytes);
-        return sendJson(res, 201, { migration: services.migrationService.begin(instanceId, body, { requestId, actor: session.actor }) }, requestId);
+        const { migrationService } = await migrationCommands(req, session, instanceId);
+        return sendJson(res, 201, { migration: migrationService.begin(instanceId, body, { requestId, actor: session.actor }) }, requestId);
       }
       throw ERRORS.METHOD_NOT_ALLOWED();
     }
@@ -934,9 +953,10 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
       requireScope(session, 'operate');
       requireInstanceAccess(session, instanceId);
-      if (!services.managedMigrations) throw ERRORS.NOT_FOUND('受管发布服务不可用');
+      if (!services.migrationAccess && !services.managedMigrations) throw ERRORS.NOT_FOUND('受管发布服务不可用');
       const body = await readJson(req, config.limits.maxBodyBytes);
-      const op = services.managedMigrations.publish(instanceId, body, { requestId, actor: session.actor });
+      const { managedMigrations } = await migrationCommands(req, session, instanceId);
+      const op = managedMigrations.publish(instanceId, body, { requestId, actor: session.actor });
       return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
     }
 
@@ -945,16 +965,18 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'operate');
       requireInstanceAccess(session, instanceId);
       const body = await readJson(req, config.limits.maxBodyBytes);
-      return sendJson(res, 200, { migration: await services.migrationService.trial(instanceId, parts[5], body, { requestId, actor: session.actor }) }, requestId);
+      const { migrationService } = await migrationCommands(req, session, instanceId);
+      return sendJson(res, 200, { migration: await migrationService.trial(instanceId, parts[5], body, { requestId, actor: session.actor }) }, requestId);
     }
 
     if (parts.length === 7 && parts[4] === 'migrations' && parts[6] === 'rollback-published') {
       if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
       requireScope(session, 'operate');
       requireInstanceAccess(session, instanceId);
-      if (!services.managedMigrations) throw ERRORS.NOT_FOUND('受管回滚服务不可用');
+      if (!services.migrationAccess && !services.managedMigrations) throw ERRORS.NOT_FOUND('受管回滚服务不可用');
       const body = await readJson(req, config.limits.maxBodyBytes);
-      const op = services.managedMigrations.rollbackPublished(instanceId, parts[5], body, { requestId, actor: session.actor });
+      const { managedMigrations } = await migrationCommands(req, session, instanceId);
+      const op = managedMigrations.rollbackPublished(instanceId, parts[5], body, { requestId, actor: session.actor });
       return sendJson(res, 202, { operation: services.operations.view(op) }, requestId);
     }
 
@@ -964,8 +986,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireInstanceAccess(session, instanceId);
       const fn = parts[6];
       const context = { requestId, actor: session.actor };
-      const managed = fn === 'rollback' ? await services.managedMigrations?.rollback(instanceId, parts[5], context) : null;
-      const migration = managed ?? services.migrationService[fn](instanceId, parts[5], context);
+      const { managedMigrations, migrationService } = await migrationCommands(req, session, instanceId);
+      const managed = fn === 'rollback' ? await managedMigrations?.rollback(instanceId, parts[5], context) : null;
+      const migration = managed ?? migrationService[fn](instanceId, parts[5], context);
       return sendJson(res, 200, { migration }, requestId);
     }
 
@@ -2044,7 +2067,7 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
         available: true,
         partial: true,
         managedPublish: {
-          available: services.managedMigrations?.isAvailable() === true,
+          available: (services.migrationAccess ?? services.managedMigrations)?.isAvailable() === true,
           targetCore: 'purpur',
           targetVersions: ['1.21.4', '1.21.5'],
           requiresExactBuild: true,

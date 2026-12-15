@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,7 +64,7 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
   }
   const seen = name => loaded.has(new URL('../runtime/' + name + '.js', import.meta.url).href);
   assert.ok(seen('generation-launch'));
-  for (const name of ['client-pack/discovery', 'generation-postpublish-rollback', 'first-launch-config-cold-observation',
+  for (const name of ['client-pack/discovery', 'migration-service', 'generation-postpublish-rollback', 'first-launch-config-cold-observation',
     'new-instance-generation-journal', 'generation-forward-terminal-db', 'start-attempt-ledger']) {
     assert.equal(seen(name), false, name);
   }
@@ -76,6 +76,63 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
     error => error.details?.code === 'GENERATION_LAUNCH_UNPROVEN' && error.details.reason === 'terminal');
   await Promise.all([reserve(), reserve()]);
   assert.ok(seen('start-attempt-ledger') && seen('generation-forward-terminal-db'));
+});
+
+test('migration writers share one instance, recheck every first caller and pin the startup root', async t => {
+  const { createMigrationAccess } = await import('../runtime/migration-access.js');
+  const root = await mkdtemp(join(tmpdir(), 'migration-access-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'link');
+  await mkdir(join(root, 'original'));
+  await mkdir(join(root, 'other'));
+  await symlink('original', dataDir);
+  const options = { dataDir, db: {}, bindings: {}, runtimes: {}, instances: {}, instanceLocks: { assertOwned() {} } };
+  const access = createMigrationAccess(options);
+  const unopened = createMigrationAccess(options);
+  const check = t.mock.fn();
+  const [left, , right] = await Promise.all([
+    access.commands(check),
+    assert.rejects(access.commands(() => { throw new Error('revoked'); }), /revoked/),
+    access.commands(check),
+  ]);
+  assert.equal(check.mock.callCount(), 2);
+  assert.equal(left, right);
+  assert.equal(left.migrationService.locks, options.instanceLocks);
+  assert.equal(left.migrationService.legacyDirectoryConfirm, false);
+  assert.equal(left.managedMigrations.isAvailable(), access.isAvailable());
+  await rm(dataDir);
+  await symlink('other', dataDir);
+  await assert.rejects(unopened.commands(check), error => error.details?.code === 'MANAGED_MIGRATION_CACHE_UNSAFE');
+});
+
+test('migration reads, out-of-scope callers and revocation during loading cannot initialize writers', async t => {
+  const { createApp } = await import('../server/app.js');
+  const reader = generateToken(), other = generateToken(), admin = generateToken();
+  const tokens = createTokenStore([{ token: reader, scopes: ['read'] }, { token: other, instanceIds: ['other'] }, { token: admin }]);
+  let revoked = false;
+  const commands = t.mock.fn(async authorize => {
+    revoked = true;
+    authorize();
+    assert.fail('revoked during import');
+  });
+  const { server } = createApp({
+    config: loadConfig({}),
+    tokenStore: { ...tokens, verify: header => revoked ? null : tokens.verify(header) },
+    services: { instances: { get: id => ({ id }) }, migrationAccess: { list: () => [], commands } },
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = (token, method) => fetch('http://127.0.0.1:' + server.address().port + '/api/v1/instances/one/migrations', {
+    method, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: method === 'POST' ? '{}' : undefined,
+  });
+  assert.equal((await request(reader, 'GET')).status, 200);
+  assert.equal((await request(reader, 'POST')).status, 403);
+  assert.equal((await request(other, 'POST')).status, 403);
+  assert.equal(commands.mock.callCount(), 0);
+  assert.equal((await request(admin, 'POST')).status, 401);
+  assert.equal(commands.mock.callCount(), 1);
 });
 
 test('empty recovery still reconciles orphan operations, and unresolved jobs require their recovery context', async t => {

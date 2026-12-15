@@ -99,16 +99,41 @@ test('production default disabled: no panel listener, TLS or archive stack on co
     assert.equal(fs.existsSync(path.join(dir, 'panel-tls')), false);
     const health = await fetch(`http://127.0.0.1:${identity.port}/health`).then((r) => r.json());
     assert.equal(health.ok, true);
-    for (const route of ['meta', 'instances', 'transfers', 'runtimes/library']) {
-      const response = await fetch(`http://127.0.0.1:${identity.port}/api/v1/${route}`, {
+    const base = 'http://127.0.0.1:' + identity.port;
+    const get = async route => {
+      const response = await fetch(base + '/api/v1/' + route, {
         headers: { authorization: 'Bearer ' + ADMIN },
       });
       assert.equal(response.status, 200, route);
-      await response.json();
+      return response.json();
+    };
+    for (const route of ['meta', 'instances', 'transfers', 'runtimes', 'runtimes/library']) {
+      const body = await get(route);
+      if (route === 'runtimes') assert.equal(body.canDownload, true);
     }
+    assert.equal(entry.logs().stdout.match(/daemon-owner-probe/g)?.length, 1);
+    assert.equal(identity.lstart, execFileSync('ps', ['-p', String(entry.child.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim());
+    const { status, json } = await post(base, '/api/v1/instances', { name: '试验', core: 'vanilla', mcVersion: '26.3' }, ADMIN);
+    assert.equal(status, 201);
+    const route = 'instances/' + json.instance.id + '/migrations';
+    const history = await Promise.all([get(route), get(route)]);
+    assert.deepEqual(history, [{ items: [] }, { items: [] }]);
+    const uri = '/api/v1/' + route;
+    assert.equal((await post(base, uri, {}, 'invalid')).status, 401);
+    assert.doesNotMatch(entry.logs().stdout, /daemon-command /);
+    // The legacy path must refuse direct mutation even on concurrent first use.
+    const commands = await Promise.all([post(base, uri, {}, ADMIN), post(base, uri, {}, ADMIN)]);
+    for (const reply of commands) {
+      assert.equal(reply.status, 409);
+      assert.equal(reply.json.error.details.code, 'MANAGED_GENERATION_PUBLICATION_REQUIRED');
+    }
+    assert.deepEqual(await get(route), { items: [] });
     const { stdout } = entry.logs();
     assert.match(stdout, /daemon-builtin node:sqlite\b/);
     assert.match(stdout, /daemon-builtin node:http\b/);
+    for (const name of ['migration-service', 'managed-migration-operations']) {
+      assert.equal(stdout.split('daemon-command ' + name + '.js').length - 1, 1, name);
+    }
     assert.doesNotMatch(stdout, /daemon-builtin node:(tls|https|zlib)\b/);
     assert.doesNotMatch(stdout, /daemon-optional /);
   } finally {

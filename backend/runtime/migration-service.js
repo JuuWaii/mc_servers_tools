@@ -13,6 +13,8 @@ import { requiredJavaMajor } from './java-service.js';
 import { assertNativeJavaBinding, buildJavaEnv } from './java.js';
 import { isPortAvailable } from './isolation.js';
 import { collectGenerationTreeBaseline } from './generation-tree-baseline.js';
+import { classifyMigrationTrialStdout, listMigrations, migrationRow } from './migration-access.js';
+export { classifyMigrationTrialStdout };
 
 const COPY_DIRS = ['world', 'config', 'plugins', 'mods', 'libraries'];
 const SWAP_DIRS = ['server', 'world', 'config', 'plugins', 'mods', 'libraries'];
@@ -33,11 +35,6 @@ function hashStableFile(file, maxBytes = 32 * 1024 * 1024) {
 // Generate a clean scratch configuration rather than inheriting Java .properties
 // escapes, continuation lines, or active management credentials. These settings
 // apply to a cooperating server; this is not a network sandbox for its code.
-export function classifyMigrationTrialStdout(window) {
-  if(/(?:^|\n)(?:\u001b\[[0-9;]*m)*\[(?:(?:\d{2}:\d{2}:\d{2}) INFO|Server thread\/INFO)\]: Done \([0-9.]+s\)! For help, type "help"(?:\u001b\[[0-9;]*m)*\r?\n/.test(window)) return 'mc-ready';
-  return /(?:^|\n)READY\r?\n/.test(window)?'process-ready':null;
-}
-
 export function buildMigrationTrialProperties(port) {
   if(!Number.isInteger(port)||port<40000||port>=40100)throw ERRORS.BAD_REQUEST('试运行端口不在隔离范围');
   return ['server-ip=127.0.0.1',`server-port=${port}`,'level-name=world','level-type=flat',
@@ -62,10 +59,7 @@ export class MigrationService {
   }
 
   list(instanceId) {
-    return this.db
-      .prepare('SELECT * FROM instance_migration WHERE instance_id = ? ORDER BY created_at_ms DESC')
-      .all(instanceId)
-      .map(mapRow);
+    return listMigrations(this.db, instanceId);
   }
 
   begin(instanceId, input, { actor = 'local-shell', requestId = null } = {}) {
@@ -163,7 +157,7 @@ export class MigrationService {
   get(mid) {
     const row = this.db.prepare('SELECT * FROM instance_migration WHERE id = ?').get(mid);
     if (!row) throw ERRORS.NOT_FOUND('迁移不存在');
-    return mapRow(row);
+    return migrationRow(row);
   }
 
   /**
@@ -583,32 +577,6 @@ function countFiles(dir) {
     n += entry.isDirectory() ? countFiles(full) : 1;
   }
   return n;
-}
-
-function mapRow(r) {
-  return {
-    id: r.id,
-    instanceId: r.instance_id,
-    fromMcVersion: r.from_mc_version,
-    fromCore: r.from_core,
-    fromCoreVersion: r.from_core_version,
-    toMcVersion: r.to_mc_version,
-    toCore: r.to_core,
-    toCoreVersion: r.to_core_version,
-    state: r.state,
-    candidateDir: r.candidate_dir,
-    backupDir: r.backup_dir,
-    compatibility: r.compatibility_json ? JSON.parse(r.compatibility_json) : null,
-    artifact: r.artifact_json ? JSON.parse(r.artifact_json) : null,
-    trialState: r.trial_state,
-    trialEvidence: r.trial_evidence,
-    trialAtMs: r.trial_at_ms,
-    trialPid: r.trial_pid,
-    trialPort: r.trial_port,
-    trialQuality: r.trial_quality,
-    createdAtMs: r.created_at_ms,
-    updatedAtMs: r.updated_at_ms,
-  };
 }
 
 function sha256Sync(file) {
