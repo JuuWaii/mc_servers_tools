@@ -106,11 +106,12 @@ describe("自动备份清理", () => {
     expect(api.applyScheduledCleanup).not.toHaveBeenCalled();
     click("返回核对");
     click("清理 1 份…");
+    const historyRequests = api.listBackups.mock.calls.length;
     click("确认删除 1 份");
     await screen.findByText("已删除 1 份自动备份。");
     expect(api.applyScheduledCleanup).toHaveBeenCalledWith("inst", input, "opaque");
     expect(api.updateSchedule).not.toHaveBeenCalled();
-    expect(api.listBackups.mock.calls.length).toBeGreaterThan(1);
+    await waitFor(() => expect(api.listBackups).toHaveBeenCalledTimes(historyRequests + 1));
   });
 
   it("编辑定时计划时只读试算，调整规则或世界会立即撤下旧清单", async () => {
@@ -188,12 +189,13 @@ describe("自动备份清理", () => {
     if (failure) api.applyScheduledCleanup.mockRejectedValue(failure);
     else api.applyScheduledCleanup.mockResolvedValue({ cleanup: { ...result, deletedIds: [] } });
     await confirm();
+    const historyRequests = api.listBackups.mock.calls.length;
     click("确认删除 1 份");
     await screen.findByText(pattern);
     expect(api.applyScheduledCleanup).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("确认删除 1 份")).toBeNull();
     expect(button("预览清单")).toBeEnabled();
-    expect(api.listBackups.mock.calls.length).toBeGreaterThan(1);
+    await waitFor(() => expect(api.listBackups).toHaveBeenCalledTimes(historyRequests + 1));
   });
 
   it("切换实例立即撤销挂起的预览，不让旧响应显示", async () => {
