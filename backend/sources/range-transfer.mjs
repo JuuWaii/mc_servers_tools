@@ -56,10 +56,26 @@ function joinUnread(parts) {
   return joined;
 }
 
+async function writePart(file, part, chunk, offset, length) {
+  // A handoff can shorten the ownership boundary after the headers arrive.
+  let remaining = Math.min(length, part.end - part.next);
+  while (remaining > 0) {
+    const { bytesWritten } = await file.write(chunk, offset, remaining, part.next);
+    if (!bytesWritten) throw failure('PARTIAL_INVALID');
+    part.next += bytesWritten;
+    offset += bytesWritten;
+    remaining -= bytesWritten;
+  }
+}
+
 async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived }, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
   const beforeWrite = (bytes, active) => {
+    // A helper already owns everything beyond the new cut. Once the
+    // donor's last required chunk is in hand, stop the peer before any
+    // quota or disk wait. The entire pulled chunk still counts as traffic.
+    if (part.end < wireEnd && bytes >= part.end - part.next && !stream.destroyed) interrupt();
     if (lease.observing) lease.busySince = performance.now();
     return take ? take(bytes, active) : bytes;
   };
@@ -67,20 +83,12 @@ async function consume(stream, file, part, signal, idleMs, report, lease, { take
   try {
     throwIfSourceAborted(signal);
     for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take: beforeWrite,
-      size: wireEnd, start: part.next, earlyResume, onReceived })) {
+      size: wireEnd, start: part.next, earlyResume, onReceived, onUnspent: lease.onUnspent })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
-      // Never write past an ownership boundary shortened after the response headers.
-      const length = Math.min(chunk.length, part.end - part.next);
       lease.writing = true;
       try {
-        let offset = 0;
-        while (offset < length) {
-          const { bytesWritten } = await file.write(chunk, offset, length - offset, part.next);
-          if (!bytesWritten) throw failure('PARTIAL_INVALID');
-          part.next += bytesWritten;
-          offset += bytesWritten;
-        }
+        await writePart(file, part, chunk, 0, chunk.length);
       } finally { lease.writing = false; }
       report();
       if (lease.busySince !== undefined) {
@@ -124,6 +132,7 @@ export async function downloadRanges(url, options, task) {
   let publishing = false;
   let failureCause;
   let preserve = false;
+  const unspent = [];
   const description = checkpointDescription(task.op.kind, url, options.displayName);
   const library = checkpointLibrary(slot.key, task.op, options.librarySelection);
   if (library) description.library = library;
@@ -153,6 +162,7 @@ export async function downloadRanges(url, options, task) {
   };
 
   async function resetToSerial() {
+    unspent.length = 0;
     // Drain any outstanding snapshot before invalidating its byte ranges.
     await writing;
     durable = 0;
@@ -166,6 +176,26 @@ export async function downloadRanges(url, options, task) {
     task.resumedBytes = 0;
     await file.truncate(0);
     if (checkpointError) throw checkpointError;
+  }
+
+  // Reuse only within the same open file and short retry. Drain before
+  // re-splitting or joining parts. The normal bandwidth grants and writes
+  // advance progress; the receipt already counted these bytes on arrival.
+  async function flushUnspent() {
+    for (const { part, next, bytes } of unspent) {
+      if (!parts.includes(part) || part.next !== next) continue;
+      let offset = 0;
+      while (offset < bytes.length) {
+        let count;
+        try { count = await options.take(bytes.length - offset, signal); }
+        catch (error) { throwIfSourceAborted(signal); throw error; }
+        throwIfSourceAborted(signal);
+        await writePart(file, part, bytes, offset, count);
+        offset += count;
+        report();
+      }
+    }
+    unspent.length = 0;
   }
 
   async function finish(error) {
@@ -240,7 +270,17 @@ export async function downloadRanges(url, options, task) {
       }
       const lease = { part, stream, localMs: 0, since, from: part.next,
         origin: status === 206 ? new URL(response.finalUrl).origin : null };
-      if (status === 206) owners.add(lease);
+      if (status === 206) {
+        owners.add(lease);
+        if (current && declared != null) lease.onUnspent = (chunk, offset) => {
+          // A sibling failed while this validated response waited for quota.
+          // Copy at most one block per lane, never its underlying socket slab
+          // or any bytes already owned by a helper. Pauses keep disk state only.
+          if (signal.aborted || lease.retired) return;
+          const length = Math.min(chunk.length - offset, part.end - part.next, 64 * 1024);
+          if (length > 0) unspent.push({ part, next: part.next, bytes: Buffer.from(chunk.subarray(offset, offset + length)) });
+        };
+      }
       try {
         const earlyResume = budget.attempt === 1 && status === 206
           ? () => !task.center.bandwidth.limitKiBps : undefined;
@@ -432,6 +472,7 @@ export async function downloadRanges(url, options, task) {
       throwIfSourceAborted(signal);
       task.status = 'downloading';
       report();
+      if (unspent.length) await flushUnspent();
       try {
         await round();
         break;
@@ -457,6 +498,7 @@ export async function downloadRanges(url, options, task) {
         task.resumedBytes = received(parts);
         task.attempt = budget.attempt;
         task.retryState.window = retryWindow(error, wait);
+        if (task.retryState.window.yieldSlot) unspent.length = 0;
         // A long cooldown parks without aborting on pause. Its cursor is
         // valid only while parked, never for a subsequent attempt.
         await checkpoint(task.retryState.window.yieldSlot);
