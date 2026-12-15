@@ -40,9 +40,38 @@
 .fabric-audit code { white-space: pre-wrap; color: var(--color-text-primary); user-select: all; }
 .fabric-audit textarea { display: block; width: 100%; height: auto; padding-block: 6px; margin-top: 4px; resize: vertical; }
 .fabric-audit__result > .fabric-audit__actions { justify-content: center; }
-.fabric-audit .mac-libraries select { max-width: 100%; width: auto; }
-.fabric-audit .mac-libraries li strong[data-kind="both"],
-.fabric-audit .mac-libraries li strong[data-kind="armOnly"] { color: var(--color-text-secondary); }
+.mac-libraries__java {
+  background: var(--color-surface-subtle);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  margin-block: 4px;
+}
+.mac-libraries__java > div, .mac-libraries__groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+.mac-libraries__java b { margin-inline-start: 4px; }
+.fabric-audit .mac-libraries__java p { margin-top: 4px; }
+.mac-libraries summary { width: fit-content; color: var(--color-accent); cursor: pointer; }
+.mac-libraries__groups { gap: 6px; margin: 4px 0; }
+.mac-libraries__groups button {
+  border: 1px solid var(--color-divider);
+  color: var(--color-text-secondary);
+  border-radius: var(--radius-md);
+  background: transparent;
+  font: inherit;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.mac-libraries__groups button b { font-variant-numeric: tabular-nums; margin-inline-start: 4px; }
+.mac-libraries__groups button:hover { background: var(--color-surface-hover); }
+.mac-libraries__groups button[aria-pressed=true] {
+  color: var(--color-accent);
+  border-color: currentColor;
+  background: var(--color-accent-subtle);
+}
+.fabric-audit .mac-libraries li strong[data-kind="neutral"] { color: var(--color-text-secondary); }
 @container (max-width: 540px) {
   .fabric-audit { padding: 10px; }
   .fabric-audit li { grid-template-columns: minmax(0, 1fr); }

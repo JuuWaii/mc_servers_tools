@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { macReport, MacResult } from "./MacResult";
+import { macReport, MacResult, type JavaContext } from "./MacResult";
 import type { MacComponentAudit } from "../../api/types";
 import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
@@ -35,7 +35,7 @@ type FindDependency = {
 
 const loaderName = { fabric: "Fabric", forge: "Forge", neoforge: "NeoForge" } as const;
 type Target = "plugin" | keyof typeof loaderName;
-type PanelProps = { api: ApiClient; instanceId: string; target: Target; mac?: boolean } & FindDependency;
+type PanelProps = { api: ApiClient; instanceId: string; target: Target; mac?: boolean; java?: JavaContext } & FindDependency;
 
 async function readAudit(api: ApiClient, id: string, target: Target, signal: AbortSignal) {
   if (target === "plugin") return pluginReport((await api.auditPlugins(id, signal)).audit);
@@ -43,7 +43,7 @@ async function readAudit(api: ApiClient, id: string, target: Target, signal: Abo
   return forgeReport((await api.auditForgeMods(id, signal)).audit);
 }
 
-export function ComponentAuditPanel({ api, instanceId, target, onFind, review, mac = false }: PanelProps) {
+export function ComponentAuditPanel({ api, instanceId, target, onFind, review, mac = false, java }: PanelProps) {
   const plugin = target === "plugin";
   const resource = plugin ? "插件" : loaderName[target] + " 模组";
   const [status, setStatus] = useState<Status>({ phase: "idle" });
@@ -106,7 +106,7 @@ export function ComponentAuditPanel({ api, instanceId, target, onFind, review, m
     </div>
     {busy && <p role="status">{native ? "正在读取 JAR 中的 Mac 原生库，不会运行组件…" : plugin ? "正在核对插件声明和必需的前置…" : "正在核对模组 ID、前置依赖和版本…"}</p>}
     {status.phase === "failed" && <p role="alert">{status.message}</p>}
-    {status.phase === "mac" && mac && <MacResult audit={status.audit} />}
+    {status.phase === "mac" && mac && <MacResult audit={status.audit} java={java} />}
     {status.phase === "done" && <Result plugin={plugin} audit={status.audit} onFind={onFind} review={review} />}
   </section>;
 }

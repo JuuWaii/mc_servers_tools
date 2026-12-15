@@ -4,7 +4,7 @@ import { ApiClient } from "../../api/client";
 import type { InstanceDetail, MacComponentAudit, MacJar, Meta } from "../../api/types";
 import { ComponentAuditPanel } from "./ComponentAuditPanel";
 import { ComponentsPanel } from "./ComponentsPanel";
-import { macReport } from "./MacResult";
+import { macReport, MacResult, type JavaContext } from "./MacResult";
 
 const only: MacJar = { name: "旅途-2.5", group: "intelOnly", intel: 2, arm: 0, universal: 0, unknown: 0, partial: false };
 const arm: MacJar = { ...only, name: "World", group: "armOnly", arm: 1, intel: 0 };
@@ -97,7 +97,7 @@ it("filters and pages a capped report without changing total counts", async () =
   await screen.findByText(/共 104 个文件/);
   fireEvent.click(button("下一页"));
   expect(screen.getByText("A7")).toBeVisible();
-  fireEvent.change(screen.getByLabelText("按原生库架构筛选"), { target: { value: "intelOnly" } });
+  fireEvent.click(button("仅 Intel 1"));
   expect(screen.queryByText("A7")).toBeNull();
   expect(screen.getByText("旅途-2.5")).toBeVisible();
 });
@@ -116,4 +116,38 @@ it("rejects malformed summaries and never renders paths, internal errors or untr
   expect(await screen.findByRole("alert")).not.toHaveTextContent("PRIVATE");
   fireEvent.click(button("重试 Mac 检查"));
   await screen.findByText("旅途-2.5");
+});
+
+it("compares the running snapshot separately from the next launch and links to this instance", () => {
+  const java = { id: "test", state: "running", javaBindingRunning: { arch: "amd64" },
+    javaBinding: { arch: "aarch64", absPath: "/PRIVATE" } } as JavaContext;
+  const { rerender } = render(<MacResult audit={report()} java={java} />);
+  expect(screen.getByText(/运行中 Java/)).toHaveTextContent("x86_64");
+  expect(screen.getByText(/下次启动/)).toHaveTextContent("arm64");
+  expect(screen.getByText(/使用 arm64 时/)).toHaveTextContent("仅含 Intel 库的 1 个文件");
+  expect(screen.getByText(/使用 x86_64 时/)).toHaveTextContent("仅含 Apple 芯片库的 1 个文件");
+  expect(screen.getByRole("link", { name: "查看 Java 绑定" }).getAttribute("href")).toContain("#/instance/test/overview");
+  expect(document.body.textContent).not.toContain("PRIVATE");
+  rerender(<MacResult audit={report()} java={{ ...java, javaBindingRunning: null }} />);
+  expect(screen.getByText(/运行中 Java/)).toHaveTextContent("架构未知");
+  expect(screen.queryByText(/使用 x86_64 时/)).toBeNull();
+  const list = within(screen.getByRole("list", { name: "Mac 原生库" }));
+  expect(list.getByText("仅 Intel")).toHaveAttribute("data-kind", "review");
+  expect(list.getByText("仅 Apple 芯片")).toHaveAttribute("data-kind", "neutral");
+  rerender(<MacResult audit={report()} java={{ ...java, state: "stopped",
+    javaBinding: { ...java.javaBinding!, needsRebind: true } }} />);
+  expect(screen.queryByText(/运行中 Java/)).toBeNull();
+  expect(screen.getByText(/下次启动/)).toHaveTextContent("需重新绑定");
+  expect(list.getByText("仅 Intel")).toHaveAttribute("data-kind", "neutral");
+  expect(screen.queryByText(/使用 arm64 时/)).toBeNull();
+  expect(screen.queryByText(/使用 x86_64 时/)).toBeNull();
+});
+
+it("never prints unrecognised values from a legacy Java snapshot", () => {
+  const java = { id: "test", state: "running", javaBindingRunning: { arch: "/PRIVATE" },
+    javaBinding: { arch: "universal" } } as JavaContext;
+  render(<MacResult audit={report()} java={java} />);
+  expect(screen.getAllByText("架构未知")).toHaveLength(2);
+  expect(document.body.textContent).not.toContain("PRIVATE");
+  expect(document.body.textContent).not.toContain("universal");
 });
