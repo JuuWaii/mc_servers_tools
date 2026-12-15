@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { ERRORS } from '../core/errors.js';
 import { createApp } from '../server/app.js';
 import { EventBus } from '../server/events.js';
@@ -186,6 +187,54 @@ test('only the visible full transfer exposes its pause receipt, without a source
   assert.equal(Object.hasOwn((await request('operator')).body.items[0], 'pauseCheckpoint'), false);
 });
 
+test('live lanes: only global admins configure, scoped views see just their verified range counts', async t => {
+  const { center, request, register } = await setup(t);
+  const op = register('private', 'A', 'components.install');
+  const size = 36 * 1024 ** 2;
+  const streams = [];
+  const download = downloadWithRetries('https://cdn.modrinth.com/private-file?token=never-expose', {
+    signal: op.controller.signal, dest: join(center.store.root, 'synthetic.jar'),
+    size, adaptive: true, hashes: { sha512: 'a'.repeat(128) },
+    allowedHosts: ['cdn.modrinth.com'], resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+    requestImpl: async (_, { headers }) => {
+      const stream = new PassThrough();
+      streams.push(stream);
+      return { status: 206, headers: { 'content-range': headers.range.replace('=', ' ') + '/' + size,
+        etag: '"private-tag"' }, stream };
+    },
+  });
+  const stopped = assert.rejects(download, { code: 'CANCELED' });
+  try {
+    for (let i = 0; i < 200 && streams.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const admin = (await request('owner')).body;
+    assert.equal(admin.canAdjustParallelism, true);
+    assert.deepEqual(admin.items, []);
+    const scoped = async () => (await request('operator')).body;
+    const original = await scoped();
+    assert.ok(!Object.hasOwn(original, 'canAdjustParallelism'));
+    assert.deepEqual(original.items[0].liveParallelism, { target: 2, pending: 2 });
+    assert.equal((await request('operator', '/preferences', { parallelism: 4 })).status, 403);
+    assert.equal(streams.length, 2);
+    assert.deepEqual((await request('owner', '/preferences', { parallelism: 4 })).body, { parallelism: 4, limitKiBps: 0 });
+    const expanded = (await scoped()).items[0];
+    assert.equal(expanded.connections, 4);
+    assert.deepEqual(expanded.liveParallelism, { target: 4, pending: 0 });
+    assert.equal(streams.length, 4);
+    assert.doesNotMatch(JSON.stringify(expanded), /private-file|private-tag|never-expose|https|modrinth|synthetic/);
+    assert.ok(!Object.hasOwn([...center.liveDownloads()][0], 'liveParallelism'));
+    assert.deepEqual((await request('limited')).body.items, []);
+    await request('owner', '/preferences', { parallelism: 1 });
+    assert.deepEqual((await scoped()).items[0].liveParallelism, { target: 1, pending: 0 });
+  } finally {
+    op.controller.abort();
+    await stopped;
+  }
+  assert.ok(streams.every(stream => stream.destroyed));
+  assert.ok(!Object.hasOwn(center.list()[0], 'liveParallelism'));
+  await request('owner', '/preferences', { parallelism: 4 });
+  assert.equal(streams.length, 4);
+});
+
 test('only a visible transfer can reveal its live cooldown, without the response or source', async t => {
   const { request, register, center } = await setup(t);
   const op = register('private', 'A', 'components.install');
@@ -267,7 +316,7 @@ test('transfer routes isolate private attempts, instances, global downloads and 
   assert.equal(initial.gameLimitKiBps, 0);
   assert.equal(initial.effectiveLimitKiBps, 777);
   assert.equal(initial.limitReason, 'disabled');
-  for (const key of ['gameActive', 'limitReason', 'effectiveLimitKiBps']) {
+  for (const key of ['gameActive', 'limitReason', 'effectiveLimitKiBps', 'canAdjustParallelism', 'liveParallelism']) {
     assert.equal((await request('owner', '/preferences', { [key]: 1 })).status, 400);
   }
   assert.equal((await request('owner', '/preferences', { gameLimitKiBps: '12' })).status, 400);

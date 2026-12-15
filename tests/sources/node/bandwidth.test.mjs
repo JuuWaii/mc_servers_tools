@@ -31,6 +31,37 @@ test('real HTTP: a four-lane file shares one live cap fairly with a single strea
   assert.deepEqual(await f.leftovers(), []);
 });
 
+test('live lanes: both active files resize under one game cap without granting a third file slot', async t => {
+  const f = await fixture(t, { size: 36 * MiB });
+  await f.center.configure({ gameLimitKiBps: 1024, limitKiBps: 4096 });
+  f.center.setGameActive(true);
+  const files = ['A', 'B'].map(id => f.task(f.center, 'core.install', id));
+  const queued = f.task(f.center, 'core.install', 'C');
+  const { sample } = observeRates(t, f.center, files);
+  const stopped = files.map(file => assert.rejects(file.start(), { code: 'CANCELED' }));
+  try {
+    await waitFor(() => files.every(file => file.view().bytes > 0 && file.view().liveParallelism?.pending === 2));
+    stopped.push(assert.rejects(queued.start(), { code: 'CANCELED' }));
+    await waitFor(() => queued.view().state === 'queued');
+    await f.center.configure({ parallelism: 4 });
+    await waitFor(() => f.requests.length === 8);
+    assert.deepEqual(files.map(file => file.view().connections), [4, 4]);
+    assert.equal(f.center.limitReason, 'game');
+    await sample(1024);
+    await f.center.configure({ parallelism: 1 });
+    assert.equal(queued.view().state, 'queued');
+    assert.equal(queued.view().liveParallelism, undefined);
+    assert.deepEqual(files.map(file => file.view().liveParallelism?.target), [1, 1]);
+    assert.deepEqual(files.map(file => file.view().connections), [4, 4]);
+    assert.equal(f.requests.length, 8);
+  } finally {
+    queued.op.controller.abort();
+    for (const file of files) file.op.controller.abort();
+    await Promise.all(stopped);
+  }
+  assert.deepEqual(await f.leftovers(), []);
+});
+
 test('low-speed waits do not count as network idle; cancel, pause, shutdown and explicit restart keep their boundaries', async t => {
   const f = await fixture(t);
   await f.center.configure({ limitKiBps: 1 });

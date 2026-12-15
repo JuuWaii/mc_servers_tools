@@ -198,7 +198,7 @@ export async function downloadRanges(url, options, task) {
     }
   }
 
-  async function fetchPart(part, group, first, launchOthers, owners) {
+  async function fetchPart(part, group, first, onValidatedRange, owners) {
     const headers = { ...options.headers };
     const range = part.next > 0 || part.end !== size;
     if (range) {
@@ -235,10 +235,10 @@ export async function downloadRanges(url, options, task) {
       if (header('content-encoding') && header('content-encoding') !== 'identity') throw failure('SIZE_MISMATCH');
       if (first) {
         receipt = { finalUrl: response.finalUrl, chain: response.chain };
-        if (lanes > 1) launchOthers();
+        if (status === 206) onValidatedRange();
       }
       const lease = { part, stream, localMs: 0 };
-      if (status === 206 && lanes > 1) owners.add(lease);
+      if (status === 206) owners.add(lease);
       try {
         const earlyResume = budget.attempt === 1 && status === 206
           ? () => !task.center.bandwidth.limitKiBps : undefined;
@@ -251,6 +251,9 @@ export async function downloadRanges(url, options, task) {
   }
 
   async function round() {
+    // A settings write may have completed while loading a checkpoint or
+    // waiting for a retry. A per-file downgrade always wins over preferences.
+    lanes = task.fallback ? 1 : task.center.parallelism;
     if (lanes === 1) parts = joinUnread(parts);
     const pending = parts.filter(part => part.next < part.end);
     const cancel = new AbortController();
@@ -267,16 +270,49 @@ export async function downloadRanges(url, options, task) {
     const launchOthers = () => {
       while (task.connections < lanes && pending.length && !group.aborted) workers.push(worker(false));
     };
+    let timer;
+    const adjustParallelism = () => {
+      if (group.aborted || task.fallback || task.center.closing) return;
+      if (lanes !== task.center.parallelism) {
+        lanes = task.center.parallelism;
+        // A different number of lanes invalidates the rate comparison, not
+        // the file's handoff/restart allowance or any current writer's lease.
+        recovery = null;
+        for (const owner of owners) owner.sample = null;
+      }
+      if (lanes === 1) {
+        clearInterval(timer);
+        timer = undefined;
+        return;
+      }
+      if (!timer && (handoffs || !task.slowRestarts)) {
+        timer = setInterval(() => {
+          try { balance(); }
+          catch (error) { cause ??= error; cancel.abort(); }
+        }, 250);
+      }
+      launchOthers();
+    };
+    const onValidatedRange = () => {
+      if (group.aborted || task.fallback || task.center.closing) return;
+      // Changes during the probe are applied here, never before checking
+      // the exact 206, length, encoding and validator of this response.
+      // Even a single resumed hole can later lend work to a helper.
+      task.adjustParallelism = adjustParallelism;
+      adjustParallelism();
+    };
     task.connections = 0;
     const worker = async first => {
       task.connections++;
       try {
-        while (pending.length && !group.aborted) {
+        // Retiring workers release their old socket normally. This test,
+        // shifting the next interval and dropping the permit are synchronous.
+        while (pending.length && task.connections <= lanes && !group.aborted) {
           const part = pending.shift();
           let restart;
           assigned.add(part);
           try {
-            restart = await fetchPart(part, group, first, launchOthers, owners);
+            restart = await fetchPart(part, group, first, onValidatedRange, owners);
           } finally { assigned.delete(part); }
           if (restart && !group.aborted) {
             // The old response has drained, no other worker owns a hole.
@@ -295,6 +331,7 @@ export async function downloadRanges(url, options, task) {
           first = false;
         }
       } catch (error) {
+        task.adjustParallelism = undefined;
         cause ??= error;
         if (error.code === 'HTTP_ERROR') refusal = combineRefusals(refusal, error);
         cancel.abort();
@@ -339,10 +376,6 @@ export async function downloadRanges(url, options, task) {
         launchOthers();
       }
     };
-    const timer = lanes > 1 && (handoffs || !task.slowRestarts) ? setInterval(() => {
-      try { balance(); }
-      catch (error) { cause ??= error; cancel.abort(); }
-    }, 250) : null;
     try {
       followSegments(task, parts, assigned);
       // The first response validates Range support before opening siblings.
@@ -350,6 +383,7 @@ export async function downloadRanges(url, options, task) {
       await worker(true);
       for (const work of workers) await work;
     } finally {
+      task.adjustParallelism = undefined;
       forgetSegments(task);
       clearInterval(timer);
     }

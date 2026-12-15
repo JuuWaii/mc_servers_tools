@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
+import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { checkpointParts, lendTail, MAX_HANDOFFS, spreadResume } from '../../../backend/sources/range-balance.mjs';
 import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
@@ -179,6 +180,49 @@ test('a resumed single large interval uses four guarded requests; short jobs and
     assert.equal(f.sent(), f.size - prefix);
     assert.equal(f.requests[0].start, prefix);
     assert.ok(f.requests.every(r => r.guard === '"release1"'));
+  }
+});
+
+test('live lanes: a single resumed hole that later needs a tail handoff uses the new cap', async t => {
+  const f = await fixture(t, { size: 9 * MiB, policy: () => ({ stall: true }) });
+  const file = f.task();
+  await f.center.configure({ parallelism: 4 });
+  // Seven MiB is too small for two initial ranges, but a slow response can
+  // later lend two smaller pieces. Shrink before the first balance sample.
+  const prefix = 2 * MiB;
+  const slot = await f.center.store.reserve(rangeKey(url, file.options, ['core.install', 'A']));
+  await writeFile(slot.path, data.subarray(0, prefix), { mode: 0o600 });
+  await slot.checkpoint({ size: f.size, tag: '"release1"', parts: [{ start: 0, next: prefix, end: f.size }] });
+  slot.release();
+  let now = 0, requests = 0;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.method(performance, 'now', () => now);
+  const first = new PassThrough();
+  const stopped = assert.rejects(file.start({ requestImpl: async (address, options) => {
+    if (requests++) return f.requestImpl(address, options);
+    return { status: 206, stream: first, headers: { etag: '"release1"',
+      'content-range': 'bytes ' + prefix + '-' + (f.size - 1) + '/' + f.size } };
+  } }), { code: 'CANCELED' });
+  try {
+    first.write(data.subarray(prefix, prefix + 4096));
+    await waitFor(() => file.view().bytes === prefix + 4096);
+    await f.center.configure({ parallelism: 2 });
+    assert.equal(requests, 1);
+    assert.equal(file.view().liveParallelism, undefined);
+    now = 250;
+    t.mock.timers.tick(250);
+    first.write(data.subarray(prefix + 4096, prefix + 8192));
+    await waitFor(() => file.view().bytes === prefix + 8192);
+    now += 1250;
+    t.mock.timers.tick(1250);
+    await waitFor(() => f.requests.length > 0);
+    assert.equal(requests, 2);
+    assert.equal(file.view().connections, 2);
+    assert.deepEqual(file.view().liveParallelism, { target: 2, pending: 0 });
+    assert.equal(f.requests[0].guard, '"release1"');
+  } finally {
+    file.op.controller.abort();
+    await stopped;
   }
 });
 

@@ -262,6 +262,195 @@ test('a faster worker takes another bounded interval while the first one is stil
   assert.equal(f.requests[3].end, f.size);
 });
 
+test('live lanes: 2 → 4 → 1 fills pending ranges, then drains excess sockets without reassigning a byte', async t => {
+  // Six intervals. Hold only the first grant on each of the four real HTTP
+  // sockets, so the ordering assertions don't depend on machine throughput.
+  const f = await fixture(t, { size: 66 * MiB + 7 });
+  const file = f.task();
+  const gates = Array.from({ length: 4 }, () => Promise.withResolvers());
+  const take = f.center.bandwidth.take.bind(f.center.bandwidth);
+  let grants = 0;
+  t.mock.method(f.center.bandwidth, 'take', async (...args) => {
+    const gate = gates[grants++];
+    if (gate) await gate.promise;
+    return take(...args);
+  });
+  const done = file.start();
+  try {
+    await waitFor(() => grants === 2);
+    assert.deepEqual(file.view().liveParallelism, { target: 2, pending: 4 });
+    const revoked = () => { throw Error('revoked'); };
+    await assert.rejects(f.center.configure({ parallelism: 4 }, revoked), /revoked/);
+    assert.equal(file.view().connections, 2);
+    assert.deepEqual(file.view().liveParallelism, { target: 2, pending: 4 });
+    await f.center.configure({ parallelism: 4 });
+    await waitFor(() => grants === 4);
+    assert.deepEqual(file.view().liveParallelism, { target: 4, pending: 2 });
+    assert.equal(f.peak(), 4);
+    for (const parallelism of [1, 2, 4, 1]) {
+      await f.center.configure({ parallelism });
+      assert.deepEqual(file.view().liveParallelism, { target: parallelism, pending: 2 });
+      assert.equal(file.view().connections, 4);
+    }
+    for (let i = 0; i < 3; i++) {
+      gates[i].resolve();
+      await waitFor(() => file.view().connections === 3 - i);
+      assert.deepEqual(file.view().liveParallelism, { target: 1, pending: 2 });
+      assert.equal(f.requests.length, 4);
+    }
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await done;
+  }
+  assert.equal(f.requests.length, 6);
+  assert.deepEqual(f.requests.slice(4).map(r => r.active), [0, 0]);
+  assert.ok(f.requests.slice(1).every(r => r.guard === '"release1"'));
+  let next = 0;
+  for (const request of [...f.requests].sort((a, b) => a.start - b.start)) {
+    assert.equal(request.start, next);
+    next = request.end;
+  }
+  assert.equal(next, f.size);
+  assert.equal(f.sent(), f.size);
+  assert.equal(file.view().receivedBytes, f.size);
+  assert.equal(file.view().liveParallelism, undefined);
+  assert.equal(digest(await readFile(file.dest)), f.sha256);
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('live lanes: wait for a valid 206, honor changes during pause and refill only remaining holes', async t => {
+  const f = await fixture(t, { size: 36 * MiB });
+  const file = f.task();
+  const probe = Promise.withResolvers();
+  let requests = 0;
+  const done = file.start({ requestImpl: async (...args) => {
+    if (++requests === 1) await probe.promise;
+    return f.requestImpl(...args);
+  } });
+  try {
+    await waitFor(() => requests === 1);
+    await f.center.configure({ parallelism: 4, limitKiBps: 128 });
+    assert.equal(requests, 1);
+    assert.equal(file.view().liveParallelism, undefined);
+    probe.resolve();
+    await waitFor(() => file.view().segments?.length === 4 && file.view().segments.every(p => p.bytes > 0));
+    assert.deepEqual(file.view().liveParallelism, { target: 4, pending: 0 });
+    assert.equal(file.view().connections, 4);
+    file.control('pause');
+    await waitFor(() => file.view().pauseCheckpoint?.state === 'saved');
+    const saved = file.view().pauseCheckpoint.bytes;
+    await f.center.configure({ parallelism: 1 });
+    assert.equal(file.view().liveParallelism, undefined);
+    assert.equal(requests, 4);
+    file.control('resume');
+    await waitFor(() => file.view().liveParallelism?.target === 1);
+    assert.equal(file.view().resumedBytes, saved);
+    assert.equal(file.view().connections, 1);
+    await f.center.configure({ parallelism: 4 });
+    await waitFor(() => f.requests.length === 8);
+    assert.equal(file.view().connections, 4);
+    assert.ok(f.requests.slice(4).every(r => r.guard === '"release1"'));
+    const resumed = f.requests.slice(4).sort((a, b) => a.start - b.start);
+    assert.equal(resumed.reduce((sum, r, i) => sum + r.start - i * 9 * MiB, 0), saved);
+    await f.center.configure({ limitKiBps: 0 });
+    assert.equal((await done).hashes.sha256, f.sha256);
+    assert.equal(requests, 8);
+    assert.deepEqual(await f.leftovers(), []);
+  } finally {
+    probe.resolve();
+    file.op.controller.abort();
+    await done.catch(() => {});
+  }
+});
+
+test('live lanes: a full GET, a refused range and an occupied final wave never spawn speculative requests', async t => {
+  for (const mode of ['serial', 'ignored', 'last wave']) await t.test(mode, async t => {
+    const f = await fixture(t, { policy: () => ({ full: mode === 'ignored' }) });
+    await f.center.configure({ parallelism: mode === 'serial' ? 1 : 2, limitKiBps: 128 });
+    const file = f.task();
+    const done = file.start();
+    const expected = mode === 'last wave' ? 2 : 1;
+    try {
+      await waitFor(() => file.view().bytes > 0 && f.requests.length === expected);
+      await f.center.configure({ parallelism: 4 });
+      const row = file.view();
+      assert.equal(row.connections, expected);
+      assert.deepEqual(row.liveParallelism, mode === 'last wave' ? { target: 4, pending: 0 } : undefined);
+      await f.center.configure({ limitKiBps: 0 });
+      assert.equal((await done).hashes.sha256, f.sha256);
+      assert.equal(f.requests.length, expected);
+      assert.equal(f.sent(), f.size);
+    } finally {
+      file.op.controller.abort();
+      await done.catch(() => {});
+    }
+  });
+});
+
+test('live lanes: a refusal on a new lane or repeated network errors pin the file to serial', async t => {
+  for (const [reason, refusal] of [['limit', { status: 429 }], ['limit', { status: 503 }],
+    ['range', { tag: '"other"' }], ['network', { status: 500 }]]) {
+    await t.test(reason + ' ' + (refusal.status ?? 'validator'), async t => {
+      const f = await fixture(t, { size: 36 * MiB,
+        policy: i => (reason === 'network' ? i < 2 : i === 2) ? refusal : {} });
+      await f.center.configure({ limitKiBps: 128 });
+      const file = f.task();
+      const done = file.start();
+      try {
+        if (reason !== 'network') {
+          await waitFor(() => file.view().segments?.filter(p => p.bytes > 0).length === 2);
+          await f.center.configure({ parallelism: 4 });
+        }
+        // A refusal sets the fallback reason while the previous round's
+        // offsets can still be visible. Wait for actual replacement bytes.
+        const attempts = reason === 'network' ? 3 : 2;
+        await waitFor(() => {
+          const row = file.view();
+          return row.fallback === reason && row.attempt === attempts && row.state === 'downloading'
+            && row.connections === 1 && row.bytes > row.resumedBytes;
+        });
+        const start = f.requests.length - 1;
+        for (const parallelism of [1, 4]) {
+          await f.center.configure({ parallelism });
+          assert.equal(file.view().connections, 1);
+          assert.equal(file.view().liveParallelism, undefined);
+        }
+        await f.center.configure({ limitKiBps: 0 });
+        const result = await done;
+        assert.equal(result.hashes.sha256, f.sha256);
+        assert.equal(result.attempts, attempts);
+        assert.ok(f.requests.slice(start + 1).every(r => r.active === 0));
+        if (reason === 'range') assert.equal(f.requests[start].range, undefined);
+        if (reason === 'limit') assert.ok(f.requests[start].start > 0);
+        assert.deepEqual(await f.leftovers(), []);
+      } finally {
+        file.op.controller.abort();
+        await done.catch(() => {});
+      }
+    });
+  }
+});
+
+test('live lanes: corrupt bytes from an added worker are never published', async t => {
+  const f = await fixture(t, { size: 36 * MiB, policy: i => ({ corrupt: i === 3 }) });
+  await f.center.configure({ limitKiBps: 128 });
+  const file = f.task();
+  const failed = assert.rejects(file.start(), { code: 'HASH_MISMATCH' });
+  try {
+    await waitFor(() => file.view().bytes > 0);
+    await f.center.configure({ parallelism: 4 });
+    await waitFor(() => f.requests.length === 4);
+    await f.center.configure({ limitKiBps: 0 });
+    await failed;
+    await assert.rejects(stat(file.dest), { code: 'ENOENT' });
+    assert.equal(f.requests.length, 4);
+    assert.deepEqual(await f.leftovers(), []);
+  } finally {
+    file.op.controller.abort();
+    await failed;
+  }
+});
+
 test('Temurin archive staging uses ranges, revalidates the redirect on every request and never executes the fixture', async t => {
   const f = await fixture(t);
   const a = f.task(f.center, 'runtime.library.install', null);

@@ -293,6 +293,11 @@ class Task {
     const errorCode = /^[A-Z0-9_]{1,64}$/.test(this.op.error?.code) ? this.op.error.code : null;
     const segments = running && !window && (state === 'paused' ? this.#pausedSegments?.map(segment => ({ ...segment }))
       : state === 'downloading' ? segmentSnapshot(this, displayedBytes) : null);
+    // Expose a target only for a validated, live range round. A higher cap
+    // does not mean more sockets opened: the last wave may have no work left.
+    const liveParallelism = state === 'downloading' && this.adjustParallelism && segments && segments.some(part => part.active)
+      ? { target: this.center.parallelism, pending: segments.filter(part => !part.active && part.bytes < part.size).length }
+      : null;
     const connections = state === 'downloading' ? window?.connections ?? this.connections : 0;
     const retry = state === 'retrying' && running
       ? this.#cooling ?? (window ? window.retry : this.retryState?.window) : null;
@@ -307,6 +312,7 @@ class Task {
       connections,
       ...(group && connections > 1 && window?.parallelProgress && { parallelProgress: window.parallelProgress }),
       ...(segments && { segments }),
+      ...(liveParallelism && { liveParallelism }),
       ...(running && state === 'paused' && !window && this.#pauseCheckpoint &&
         { pauseCheckpoint: pauseReceipt(this.#pauseCheckpoint) }),
       ...(this.slowRestarts && { slowRestarts: this.slowRestarts }),
@@ -515,6 +521,8 @@ export class TransferCenter {
   // the effective cap or any information about running instances.
   get limitKiBps() { return this.#limitKiBps; }
 
+  get canAdjustParallelism() { return this.available === true && !this.closing; }
+
   get limitReason() { return this.#applyLimit().limitReason; }
 
   preferences(includeGame, includeDaily = false) {
@@ -584,6 +592,7 @@ export class TransferCenter {
     this.#saving = true;
     try {
       await this.store.write(preferences, next, authorize);
+      const resize = this.parallelism !== next.parallelism;
       this.parallelism = next.parallelism;
       this.#limitKiBps = next.limitKiBps;
       this.#gameLimitKiBps = gameLimit;
@@ -592,6 +601,9 @@ export class TransferCenter {
       // Apply them to the committed settings without waking paused jobs.
       this.#applyLimit();
       this.available = true;
+      if (resize && !this.closing) {
+        for (const task of this.#recent.values()) task.adjustParallelism?.();
+      }
     } finally { this.#saving = false; }
   }
 

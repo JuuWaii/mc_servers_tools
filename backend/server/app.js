@@ -1257,6 +1257,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (canConfigure) authorize();
       return sendJson(res, 200, { items, canConfigure, canControlQueue: operate, resumable: Boolean(center.available),
         ...(canPrioritize ? { canPrioritize: true } : {}),
+        ...(canConfigure && center.canAdjustParallelism === true && { canAdjustParallelism: true }),
         ...center.preferences(canConfigure, canConfigure),
         ...(canConfigure && partialsAvailable() ? { canManagePartials: true } : {}) }, requestId);
     }

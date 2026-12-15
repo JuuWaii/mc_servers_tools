@@ -4,7 +4,9 @@ const live = new WeakMap();
 const MAX_SEGMENTS = 24; // 16 checkpoint entries + at most 4 splits and 4 handoffs.
 
 export function followSegments(task, parts, assigned) {
-  if (parts.length > 1) live.set(task, { parts, assigned });
+  // A resumed hole may split later. Keep the live array, but publish only
+  // once segmentSnapshot sees at least two actual intervals.
+  live.set(task, { parts, assigned });
 }
 
 export function forgetSegments(task) {
