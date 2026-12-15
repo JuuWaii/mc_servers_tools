@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { createApp } from '../server/app.js';
-import { pinKitChecker, kitCheckerBytes } from '../server/kit-checker.js';
+import { pinKitChecker, pinKitDownloader, kitCheckerBytes } from '../server/kit-checker.js';
 import { staticEncoding } from '../server/static-encoding.js';
 
 test('static encoding honors explicit exclusions, wildcards, priorities and older bundles', () => {
@@ -286,6 +286,8 @@ test('built console JS and CSS negotiate GET and HEAD without changing URLs, CSP
   assert.equal(Number(toolHead.headers['content-length']), tool.body.length);
   const checker = pinKitChecker(fileURLToPath(new URL('../../frontend/dist', import.meta.url)));
   assert.ok(kitCheckerBytes(checker).equals(offline.body), 'player kit must use the exact built offline checker');
+  const downloader = pinKitDownloader(fileURLToPath(new URL('../../frontend/dist', import.meta.url)));
+  assert.ok(kitCheckerBytes(downloader).equals(tool.body), 'extended kit must use the exact standalone downloader');
   assert.equal((await fetchRaw('/app/BlockIsle-Check.html', 'gzip', 'HEAD')).body.length, 0);
   const html = index.body.toString();
   assert.doesNotMatch(html, /encoded\/|\.gz/);

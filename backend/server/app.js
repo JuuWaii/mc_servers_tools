@@ -3,7 +3,7 @@
 // failure rate limiting, per-session instance ACL and bounded SSE are baseline.
 import { createHash } from 'node:crypto';
 import { staticEncoding } from './static-encoding.js';
-import { pinKitChecker, checkKitBuild, kitCheckerBytes } from './kit-checker.js';
+import { pinKitChecker, pinKitDownloader, checkKitBuild, kitModsAvailable, kitCheckerBytes } from './kit-checker.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -83,6 +83,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   }
   const hasStatic = staticRoot !== undefined;
   const kitChecker = hasStatic ? pinKitChecker(staticDir) : null;
+  const kitDownloader = kitChecker && pinKitDownloader(staticDir);
   const authFailures = new Map();
   let coreVersions;
   let fabricServer;
@@ -332,6 +333,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       requireScope(session, 'read');
       const meta = metaBody(config, hasStatic, hasAiRoutes, services);
       if (kitChecker) meta.capabilities.clientPackKit = true;
+      if (kitModsAvailable(kitChecker, kitDownloader)) meta.capabilities.clientPackKitMods = true;
       if (services.instances?.get && config.dataDir) meta.capabilities.clientPackReference = true;
       const canManagePackShares = services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore);
       if (canManagePackShares) {
@@ -715,7 +717,8 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (req.method !== (reference ? 'POST' : 'GET')) throw ERRORS.METHOD_NOT_ALLOWED();
       const action = reference ? 6 : 5;
       const download = parts.length === action + 1 && parts[action] === 'download';
-      const kit = parts.length === action + 1 && parts[action] === 'kit';
+      const kitMods = parts.length === action + 1 && parts[action] === 'kit-mods';
+      const kit = kitMods || (parts.length === action + 1 && parts[action] === 'kit');
       if ((!download && !kit && parts.length !== action) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(instanceId)) {
         throw ERRORS.NOT_FOUND('未知客户端包');
       }
@@ -743,11 +746,11 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           throw ERRORS.BAD_REQUEST('请提交 1 至 512 个不重复的 Modrinth 版本编号，每个编号为 8 位英文字母或数字。');
         }
         referenceVersions = body.versions;
-      } else if (kit && (req.url !== '/api/v1/instances/' + instanceId + '/client-pack/kit' ||
+      } else if (kit && (req.url !== '/' + parts.join('/') ||
           req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0)) {
         throw ERRORS.BAD_REQUEST('下载玩家安装包时请勿附加参数或请求正文。');
       }
-      if (kit) checkKitBuild(kitChecker);
+      if (kit) checkKitBuild(kitChecker, kitMods ? kitDownloader : undefined);
       const prepare = await loadClientPacks();
       const buildKit = kit ? (await import('../runtime/client-pack/kit.js')).playerKit : null;
       if (res.destroyed) return;
@@ -770,7 +773,13 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (req.headers['if-match'] !== undefined && req.headers['if-match'] !== etag) {
         throw ERRORS.CONFLICT('客户端包已变更，请重新检查。', { code: 'CHANGED' });
       }
-      const payload = kit ? buildKit(preview, archive, kitCheckerBytes(kitChecker)) : archive;
+      let payload = archive;
+      if (kit) {
+        const checker = kitCheckerBytes(kitChecker);
+        const downloader = kitMods ? kitCheckerBytes(kitDownloader) : undefined;
+        if (kitMods) checkKitBuild(kitChecker);
+        payload = buildKit(preview, archive, checker, downloader);
+      }
       const filename = kit ? 'blockisle-kit-' + instanceId + '.zip' : 'blockisle-' + instanceId + '.mrpack';
       res.writeHead(200, {
         ...securityHeaderValues(), 'content-type': 'application/zip', 'content-length': payload.length,

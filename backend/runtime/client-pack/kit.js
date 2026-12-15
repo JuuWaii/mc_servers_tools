@@ -7,10 +7,11 @@ const changed = () => ERRORS.CONFLICT('客户端包信息无法核对，请重�
 
 // Only the already reviewed archive, numeric versions and aggregate counts
 // cross the boundary. Never interpolate instance names or upstream mod text.
-export function playerKit(preview, archive, checker) {
+export function playerKit(preview, archive, checker, downloader) {
   const { versionId, dependencies, mods } = preview;
   if (!preview.ready || typeof versionId !== 'string' || !/^[0-9a-f]{64}$/.test(versionId) ||
       !Buffer.isBuffer(archive) || !archive.length || !Buffer.isBuffer(checker) || !checker.length ||
+      (downloader !== undefined && (!Buffer.isBuffer(downloader) || !downloader.length)) ||
       !dependencies || typeof dependencies.minecraft !== 'string' ||
       !/^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/.test(dependencies.minecraft) ||
       !Array.isArray(mods) || mods.length > 512) throw changed();
@@ -36,10 +37,15 @@ export function playerKit(preview, archive, checker) {
     '2. 从启动器官网下载支持 .mrpack 的版本，用拥有 Minecraft Java 版的正版账号登录。新建游戏实例，导入解压得到的 ' + name + '。',
     '3. 启动器会按清单联网下载所需文件。核对游戏版本和加载器，保留必需模组，可选模组按需安装。',
     '4. 如需核对模组，用浏览器打开 BlockIsle-Check.html，选择本套件 ZIP 或解压出的 .mrpack，再选择游戏实例的 mods 文件夹。只核对顶层 .jar 文件，也可以手动多选。核对在本机完成。',
-    '5. 启动游戏，在多人游戏中加入服务器。连接地址请另向服主索取。',
+    ...(downloader ? [
+      '5. 若仍缺少模组，可用浏览器打开 BlockIsle-Mods.html，选择本套件 ZIP 或解压出的 .mrpack，再选择当前 mods 文件夹。请先核对来源，只勾选需要的模组。点击下载后，浏览器才会连接 Modrinth 官方 CDN 获取文件。',
+      '6. 保存模组 ZIP，退出游戏后将其中的 .jar 文件放入对应实例的 mods 文件夹。先备份原有文件，避免同时保留同一模组的多个版本。再用 BlockIsle-Check.html 离线核对。',
+    ] : []),
+    (downloader ? '7' : '5') + '. 启动游戏，在多人游戏中加入服务器。连接地址请另向服主索取。',
     '',
   ].join('\n');
   const entries = [['README.txt', Buffer.from(readme)], [name, archive], ['BlockIsle-Check.html', checker]];
+  if (downloader) entries.push(['BlockIsle-Mods.html', downloader]);
   const checksums = entries.map(([file, data]) => createHash('sha256').update(data).digest('hex') + '  ' + file + '\n');
   entries.push(['SHA256SUMS', Buffer.from(checksums.join(''))]);
   return storedArchive(entries, 8 * 1024 ** 2);
