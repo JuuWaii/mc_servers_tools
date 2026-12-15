@@ -233,6 +233,7 @@ function AppShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aiReceipt, setAiReceipt] = useState<AiFileReceipt | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [keptCreation, setKeptCreation] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
   // Keep only the ordered IDs when navigating to an individual memory
   // setting. A session change remounts this shell, clearing the selection.
@@ -307,8 +308,14 @@ function AppShell({
   const canCreate = meta.capabilities.instances.create && meta.canPrepareCore !== false && meta.canOperateInstances !== false;
   const navigation = <ConsoleNavigation route={route} meta={meta} recent={recent} close={() => setMenuOpen(false)} />;
 
+  // The optional native idle policy requires both a quiet session and a
+  // default list. An unknown session or a retained editor keeps its WebView.
+  const idleHome = meta.localSession === true && route.kind === "instances" &&
+    !menuOpen && !paletteOpen && !createOpen && !keptCreation && !aiReceipt && !toast &&
+    previewIds === null && configSession && ![...configSession.values()].some(workspace => workspace.dirty);
+
   return (
-    <div className="shell">
+    <div className="shell" data-idle-home={idleHome ? "ready" : undefined}>
       <header className="titlebar">
         <div className="titlebar__brand">
           <ConsoleMark />
@@ -432,6 +439,7 @@ function AppShell({
       <CreateInstanceDialog
         managedLoaders={meta?.capabilities.core?.managedLoaders}
         open={createOpen}
+        onKeptChange={setKeptCreation}
         api={api}
         onClose={() => setCreateOpen(false)}
         onCreated={(instance) => {

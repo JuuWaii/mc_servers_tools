@@ -4,27 +4,33 @@ import AppKit
     @MainActor static func main() {
         // A fresh process must observe the choice, without arguments
         // overriding it or touching the user's real preference domain.
-        if CommandLine.arguments.count == 4 {
+        if CommandLine.arguments.count == 5 {
             let key = UUID(uuidString: CommandLine.arguments[1])!
             let prefs = UserDefaults(suiteName: "island-check-" + key.uuidString)!
             precondition(LaunchView.current(in: prefs).rawValue == Int(CommandLine.arguments[2]))
             precondition(prefs.bool(forKey: LaunchView.downloadRate) == (CommandLine.arguments[3] == "on"))
+            precondition(prefs.bool(forKey: LaunchView.releaseIdle) == (CommandLine.arguments[4] == "on"))
             return
         }
         let key = UUID().uuidString
         let suite = "island-check-" + key
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
-        func restart(_ expected: LaunchView, rate: Bool = false) {
+        func restart(_ expected: LaunchView, rate: Bool = false, idle: Bool = false) {
             precondition(prefs.synchronize())
             let check = Process()
             check.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-            check.arguments = [key, String(expected.rawValue), rate ? "on" : "off"]
+            check.arguments = [key, String(expected.rawValue), rate ? "on" : "off", idle ? "on" : "off"]
             try! check.run()
             check.waitUntilExit()
             precondition(check.terminationReason == .exit && check.terminationStatus == 0)
         }
         precondition(LaunchView.current(in: prefs) == .console)
+        precondition(!prefs.bool(forKey: LaunchView.releaseIdle))
+        prefs.set(true, forKey: LaunchView.releaseIdle)
+        restart(.console, idle: true)
+        precondition(!prefs.bool(forKey: LaunchView.menuVisible))
+        prefs.set(false, forKey: LaunchView.releaseIdle)
         prefs.set(true, forKey: "BlockIsleOpenGlance")
         precondition(LaunchView.current(in: prefs) == .glance)
         restart(.glance)

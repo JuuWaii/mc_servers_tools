@@ -129,12 +129,17 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
 }) {
   const [filter, setFilter] = useState<Filter>("all");
   const [order, setOrder] = useState<SortMode>("default");
+  // A launch behind the lock screen can defer the very first list read.
+  // This placeholder holds no editable data. Never mark an error or refresh.
+  const deferred = !instances.data && instances.status === "loading" && document.hidden;
+  const idleList = filter === "all" && order === "default" && (instances.status === "success" || deferred)
+    ? "ready" : undefined;
   const items = instances.data?.items ?? [];
   const visible = useMemo(() => selectRows(items, filter, order), [items, filter, order]);
   const openImport = () => navigate({ kind: "library", section: "imports" });
 
   if (instances.status === "error") return <ErrorState error={instances.error} onRetry={reload} />;
-  if (!instances.data) return <div className="center-block"><Spinner label="正在加载实例列表" /></div>;
+  if (!instances.data) return <div className="center-block" data-idle-list={idleList}><Spinner label="正在加载实例列表" /></div>;
 
   const available = meta.capabilities.memoryPreview === true && preview;
   if (available && preview.ids) {
@@ -143,7 +148,7 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
   }
 
   if (!items.length) return (
-    <section className="fleet-empty" aria-labelledby="page-title">
+    <section className="fleet-empty" data-idle-list={idleList} aria-labelledby="page-title">
       <WorldArt />
       <h1 id="page-title" className="page__title">{canCreate ? "创建你的第一台服务器" : "还没有可查看的实例"}</h1>
       {canCreate ? <>
@@ -163,7 +168,7 @@ export function InstancesPage({ api, meta, instances, reload, onOpen, onCreate, 
   );
 
   return (
-    <section className="page fleet" aria-labelledby="page-title">
+    <section className="page fleet" data-idle-list={idleList} aria-labelledby="page-title">
       <header className="page__header">
         <h1 id="page-title" className="page__title">实例概览</h1>
         <div className="page__actions">

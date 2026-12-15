@@ -1,5 +1,5 @@
 // 新建实例对话框：真实 POST /api/v1/instances；错误按 code 显示（不把 409 当成功）。
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useState } from "react";
 import { ApiError } from "../../api/errors";
 import type { ConsoleClient } from "../../api/console-client";
 import type { CoreType, ManagedLoaderChoice } from "../../api/types";
@@ -38,8 +38,10 @@ export function CreateInstanceDialog({
   api,
   onClose,
   onCreated,
+  onKeptChange,
 }: {
   open: boolean;
+  onKeptChange?: (kept: boolean) => void;
   managedLoaders?: ManagedLoaderChoice[];
   api: ConsoleClient;
   onClose: () => void;
@@ -62,6 +64,9 @@ export function CreateInstanceDialog({
       setSubmitting(false);
     }
   }, [open]);
+
+  const kept = submitting || core !== "paper" || mcVersion !== DEFAULT_VERSION;
+  useLayoutEffect(() => { onKeptChange?.(kept); }, [kept, onKeptChange]);
 
   // Keep the chosen core/version, but skip constructing the closed form.
   if (!open) return null;

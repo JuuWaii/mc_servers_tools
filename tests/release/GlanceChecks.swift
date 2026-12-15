@@ -34,6 +34,15 @@ import Foundation
             precondition(partial.destination(at: 0) == nil && partial.destination(at: 1) == nil)
         }
         let base = "http://127.0.0.1:12345/app/"
+        for path in ["", "#/", "#/instances"] {
+            precondition(LaunchView.isInstanceHome(URL(string: base + path)!, port: 12345))
+            precondition(!LaunchView.isInstanceHome(URL(string: base + path)!, port: 12346))
+        }
+        for path in ["?pair=one", "#check-pack", "#/instance/" + first + "/config", "#/transfers",
+                     "#/instances?new", "#/instances/", "#/%69nstances", "guide/", "#watch"] {
+            precondition(!LaunchView.isInstanceHome(URL(string: base + path)!, port: 12345))
+        }
+        precondition(!LaunchView.isInstanceHome(URL(string: "http://localhost:12345/app/")!, port: 12345))
         for path in ["", "#/instances", "#/transfers", "#/instance/" + first + "/tasks"] {
             precondition(target.accepts(page: URL(string: base + path)!, port: 12345))
         }

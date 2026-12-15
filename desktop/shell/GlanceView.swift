@@ -10,6 +10,14 @@ enum LaunchView: Int, CaseIterable {
 
     static let menuVisible = "BlockIsleShowStatusItem"
     static let downloadRate = "BlockIsleShowDownloadRate"
+    static let releaseIdle = "BlockIsleReleaseIdleConsole"
+    static let idleDelay: TimeInterval = 30
+
+    static func isInstanceHome(_ page: URL, port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        let base = "http://127.0.0.1:\(port)/app/"
+        return [base, base + "#/", base + "#/instances"].contains(page.absoluteString)
+    }
 
     static func setDownloadRate(_ enabled: Bool, in preferences: UserDefaults = .standard) {
         if enabled { preferences.set(true, forKey: menuVisible) }

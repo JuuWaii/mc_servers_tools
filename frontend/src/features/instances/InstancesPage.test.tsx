@@ -36,6 +36,7 @@ it("filters transitions and failures without counting either as running", async 
   const user = userEvent.setup();
   const { onOpen } = display([item("A", "installing"), item("B", "crashed"), item("C", "unknown")]);
   await user.click(screen.getByRole("button", { name: /异常.*2/ }));
+  expect(document.querySelector("[data-idle-list]")).toBeNull();
   expect(screen.getAllByRole("listitem")).toHaveLength(2);
   await user.click(screen.getByRole("button", { name: /处理中.*1/ }));
   const row = within(screen.getByRole("listitem"));
@@ -68,7 +69,9 @@ it("sorts only the visible list without refetching or reordering the source reco
   const items = [item("二号", "running"), item("一号", "crashed"), item("三号", "stopped")];
   const { getInstanceMetrics } = display(items);
   const order = screen.getByRole("combobox", { name: "实例排序" });
+  expect(document.querySelector("[data-idle-list]")).toBeVisible();
   await user.selectOptions(order, "attention");
+  expect(document.querySelector("[data-idle-list]")).toBeNull();
   expect(screen.getAllByRole("listitem")[0]).toHaveTextContent("一号");
   await user.selectOptions(order, "running");
   expect(screen.getAllByRole("listitem")[0]).toHaveTextContent("二号");

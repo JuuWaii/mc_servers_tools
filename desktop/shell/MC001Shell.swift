@@ -15,6 +15,7 @@ let bundledBackendDir = Bundle.main.bundlePath + "/Contents/Resources/backend"
 let backendDir = env["MC001_BACKEND_DIR"] ?? bundledBackendDir
 let smokeHoldMs = Int(env["MC001_SHELL_SMOKE_HOLD_MS"] ?? "") ?? 0
 let smokeKeepDaemon = env["MC001_SHELL_KEEP_DAEMON"] == "1"
+let smokeIdleClose = isSmoke && env["MC001_SHELL_SMOKE_IDLE_CLOSE"] == "1"
 let smokeReopen = isSmoke && env["MC001_SHELL_SMOKE_REOPEN"] == "1"
 let smokeStopAndQuit = isSmoke && env["MC001_SHELL_SMOKE_STOP_AND_QUIT"] == "1"
 // Smoke-only safety watchdog: normal app must never auto-exit. Budget includes
@@ -496,8 +497,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     private var reopenSmokeStarted = false
     private var instanceMenuContext: InstanceMenuContext?
 
-    // This mode deliberately closes the console session. Normal minimize,
-    // close and Dock reopen still preserve the active page and its drafts.
+    // Explicit glance switches retire the page. Minimize and normal close
+    // preserve it, except for an opted-in, clean home closed for 30 seconds.
     private var glanceView: GlanceView?
     private var glanceRefresh: Timer?
     private var glanceRequest: UUID?
@@ -583,8 +584,66 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
     }
 
+    // A normal close preserves the whole WebView session. With explicit
+    // opt-in, check just once after the grace period. A later close, reopen
+    // or settings change invalidates even a pending JavaScript reply.
+    private var idleTicket: UUID?
+    private var idleReleaseEnabled: Bool {
+        isSmoke ? smokeIdleClose : UserDefaults.standard.bool(forKey: LaunchView.releaseIdle)
+    }
+
+    @objc func toggleIdleRelease(_ sender: NSMenuItem) {
+        guard !isSmoke, !finished, !quitting, !stopInProgress else { return }
+        idleTicket = nil
+        UserDefaults.standard.set(!idleReleaseEnabled, forKey: LaunchView.releaseIdle)
+    }
+
+    private func idleCandidate(_ host: NSWindow, _ web: WKWebView) -> Bool {
+        guard idleReleaseEnabled, host === window, web === webView, host.contentView === web,
+              !quitting, !finished, !stopInProgress, !eulaInProgress,
+              !archiveSaveInProgress, !directoryPickerInProgress, host.attachedSheet == nil,
+              !host.isMiniaturized, !host.styleMask.contains(.fullScreen),
+              verifiedDaemon != nil, attachedVersionLabel == nil, !token.isEmpty,
+              !web.isLoading, recovery.phase == .ready, let url = web.url else { return false }
+        return LaunchView.isInstanceHome(url, port: daemonPort)
+    }
+
+    private func scheduleIdleRelease(_ host: NSWindow, _ web: WKWebView) {
+        let ticket = UUID()
+        idleTicket = ticket
+        let delay = LaunchView.idleDelay
+        if smokeIdleClose { emit(["stage": "idle-scheduled", "seconds": delay]) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak host, weak web] in
+            guard let self, let host, let web, self.idleTicket == ticket,
+                  self.windowClosed, !host.isVisible, self.idleCandidate(host, web) else { return }
+            self.checkIdleHome(web) { [weak self, weak host, weak web] ready in
+                guard let self, let host, let web, self.idleTicket == ticket else { return }
+                self.idleTicket = nil
+                guard ready, self.windowClosed, !host.isVisible, self.idleCandidate(host, web) else { return }
+                self.retireWindowForMenu(host)
+            }
+        }
+    }
+
+    private func checkIdleHome(_ web: WKWebView, completion: @escaping (Bool) -> Void) {
+        // Isolated main frame. Read only the home markers, never field
+        // contents or storage values. A suspended or failed read cannot fold.
+        web.evaluateJavaScript("""
+            document.readyState === "complete" &&
+            sessionStorage.length === 0 &&
+            !!document.querySelector('[data-idle-home="ready"] [data-idle-list="ready"]') &&
+            !document.querySelector('[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open],form,input,textarea,[contenteditable="true"]')
+            """, in: nil, in: .defaultClient) { result in
+            completion((try? result.get() as? Bool) == true)
+        }
+    }
+
     private func leaveWindowForMenu() {
         guard supportsGlance, let window else { return }
+        retireWindowForMenu(window)
+    }
+
+    private func retireWindowForMenu(_ window: NSWindow) {
         installStatusMenu()
         if glanceView == nil { consoleFrame = window.frame }
         cancelGlanceRefresh()
@@ -599,7 +658,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.delegate = nil
         window.orderOut(nil)
         window.contentView = nil
-        window.close()
+        if !windowClosed { window.close() }
+        windowClosed = false
         self.window = nil
         awaitingWindow = true
         emit(["stage": "menu-folded"])
@@ -1917,6 +1977,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             menuItem.state = LaunchView.current().rawValue == menuItem.tag ? .on : .off
             return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
         }
+        if menuItem.action == #selector(toggleIdleRelease(_:)) {
+            menuItem.state = idleReleaseEnabled ? .on : .off
+            return !isSmoke && !quitting && !finished && !stopInProgress && (window != nil || awaitingWindow)
+        }
         if menuItem.action == #selector(toggleDownloadRate) {
             menuItem.state = statusMenu.showsRate ? .on : .off
             return !isSmoke && !quitting && !finished && !stopInProgress && (statusMenu.showsRate || canShowRate)
@@ -2015,6 +2079,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func retireWebView() {
+        idleTicket = nil
         let old = webView
         webView = nil
         recoveryNavigation = nil
@@ -2141,6 +2206,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let host = notification.object as? NSWindow, host === window else { return }
+        idleTicket = nil
+        if let web = webView, idleCandidate(host, web) { scheduleIdleRelease(host, web) }
         windowClosed = true
         cancelGlanceRefresh()
         suspendRecovery()
@@ -2241,6 +2309,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     func restoreMainWindow(_ app: NSApplication) {
+        idleTicket = nil
         if awaitingWindow {
             guard !finished, !quitting, !stopInProgress else { return }
             awaitingWindow = false
@@ -2651,6 +2720,45 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
     private var testedMenuFold = false
 
+    private func smokeClosedHome() {
+        guard smokeIdleClose, let host = window, let web = webView, supportsGlance else {
+            finish(code: 18); return
+        }
+        // A pending editor in the document must veto release. Closing and
+        // reopening in the grace period must keep this exact page.
+        web.evaluateJavaScript("""
+            (() => {
+              const marker = document.createElement('textarea');
+              marker.id = 'island-idle-test';
+              const flags = [document.readyState === 'complete', !!document.querySelector('[data-idle-home]'),
+                !!document.querySelector('[data-idle-list]'), !!document.querySelector('.statusbar__scope'),
+                !!document.querySelector('form,input,textarea,dialog[open],[role="dialog"]'), sessionStorage.length === 0];
+              document.body.append(marker);
+              return flags;
+            })()
+            """) { flags, error in
+            emit(["stage": "idle-eligibility", "flags": flags ?? [], "candidate": self.idleCandidate(host, web)])
+            guard error == nil else { self.finish(code: 18); return }
+            self.checkIdleHome(web) { ready in
+                guard !ready else { self.finish(code: 18); return }
+                web.evaluateJavaScript("document.getElementById('island-idle-test').remove()") { _, error in
+                    guard error == nil else { self.finish(code: 18); return }
+                    self.checkIdleHome(web) { ready in
+                        emit(["stage": "idle-home-check", "valid": ready])
+                        guard ready else { self.finish(code: 18); return }
+                        host.close()
+                        guard self.windowClosed, self.idleTicket != nil else { self.finish(code: 18); return }
+                        self.restoreMainWindow(NSApp)
+                        guard self.idleTicket == nil, self.window === host, self.webView === web,
+                              host.isVisible, self.pageLifetime.isCurrent else { self.finish(code: 18); return }
+                        emit(["stage": "idle-preserved", "editor": true, "quickReopen": true])
+                        DispatchQueue.main.async { self.smokeMenuFold() }
+                    }
+                }
+            }
+        }
+    }
+
     private func smokeMenuFold() {
         guard isSmoke, !testedMenuFold, let web = webView, let owner = verifiedDaemon,
               supportsGlance, let host = window else { finish(code: 17); return }
@@ -2658,13 +2766,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         let launch = LaunchView.current()
         let lifetime = pageLifetime
         let frame = host.frame
-        leaveWindowForMenu()
-        guard awaitingWindow, statusMenu.installed, !lifetime.isCurrent, window == nil,
-              webView == nil, !host.isVisible, host.contentView == nil, !supportsGlance,
-              glanceView == nil, glanceRefresh == nil else { finish(code: 17); return }
+        if smokeIdleClose {
+            host.close()
+            guard idleTicket != nil, windowClosed, !host.isVisible, webView === web else { finish(code: 18); return }
+        } else {
+            leaveWindowForMenu()
+            guard awaitingWindow, statusMenu.installed, !lifetime.isCurrent, window == nil,
+                  webView == nil, !host.isVisible, host.contentView == nil, !supportsGlance,
+                  glanceView == nil, glanceRefresh == nil else { finish(code: 17); return }
+        }
         let pause = Double(max(0, min(smokeHoldMs, 60000))) / 1000.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + pause) { [weak web] in
-            guard web == nil, self.awaitingWindow, launch == LaunchView.current(),
+        let grace = smokeIdleClose ? LaunchView.idleDelay : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + grace + 1.5 + pause) { [weak web] in
+            guard web == nil, self.awaitingWindow, self.statusMenu.installed, !lifetime.isCurrent,
+                  self.window == nil, self.webView == nil, !self.windowClosed, launch == LaunchView.current(),
                   owner == self.verifiedDaemon else { self.finish(code: 17); return }
             self.readGlance { snapshot in
                 guard snapshot != nil else { self.finish(code: 17); return }
@@ -2845,7 +2960,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                     let knownTitle = title == "方屿 BlockIsle" ||
                         (self.attachedVersionLabel != nil && title == "MC-001 服务器控制台")
                     let ok = knownTitle && text.contains("实例")
-                    if ok && !self.testedMenuFold && env["MC001_SHELL_SMOKE_FOLD"] == "1" {
+                    if ok && !self.testedMenuFold && smokeIdleClose {
+                        DispatchQueue.main.async { self.smokeClosedHome() }
+                    } else if ok && !self.testedMenuFold && env["MC001_SHELL_SMOKE_FOLD"] == "1" {
                         DispatchQueue.main.async { self.smokeMenuFold() }
                     } else if ok && smokeStopAndQuit { self.stopAndQuit() }
                     else { self.finish(code: ok ? 0 : 4) }
@@ -3082,6 +3199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
         glance.target = shell
         window.addItem(withTitle: "收起到菜单栏…", action: #selector(Shell.foldIntoMenu(_:)), keyEquivalent: "").target = shell
+        let idle = window.addItem(withTitle: "关闭空闲实例列表 30 秒后收起到菜单栏", action: #selector(Shell.toggleIdleRelease(_:)), keyEquivalent: "")
+        idle.target = shell
+        idle.toolTip = "下次关闭默认实例列表后释放页面。最小化、其他页面和未保存的编辑会保留，后台服务继续运行。"
         window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
         window.addItem(withTitle: "在菜单栏显示下载速度", action: #selector(Shell.toggleDownloadRate), keyEquivalent: "").target = shell
         window.addItem(.separator())
