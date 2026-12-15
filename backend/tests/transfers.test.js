@@ -569,7 +569,7 @@ test('history is opt-in, projects measured receipts on restart and never seeds t
   assert.deepEqual(await reopened.history(), { enabled: true, items: [] });
 });
 
-test('only verified public library selections generate labels, including reuse and an interrupted download', async t => {
+test('history returns only revalidated library choices and labels, including reuse and an interrupted download', async t => {
   const bytes = Buffer.from('synthetic core');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   let cacheRoot;
@@ -616,6 +616,13 @@ test('only verified public library selections generate labels, including reuse a
   assert.doesNotMatch(index, /private|token|https:|Temurin|Mojang 原版/);
   const restarted = await f.open();
   const { items } = await restarted.history();
+  const core = { source: 'mojang', gameVersion: '1.21.4', build: '1.21.4' };
+  assert.deepEqual(items.slice(3).map(row => row.selection), [
+    { major: 21, architecture: 'arm64', version: '21.0.6+7-LTS' }, core, core,
+  ]);
+  assert.ok(items.slice(0, 3).every(row => !Object.hasOwn(row, 'selection')));
+  assert.doesNotMatch(JSON.stringify(items), /private|https:|binding|fingerprint|fileName|sha256|cacheKey/);
+  assert.equal(gets, 1);
   assert.deepEqual(items.map(row => row.label), [undefined, undefined, undefined, 'Temurin 21.0.6+7-LTS',
     'Mojang 原版 1.21.4', 'Mojang 原版 1.21.4']);
   assert.ok(items.every(row => row.instanceId === null && row.instanceName === null));
@@ -626,6 +633,40 @@ test('only verified public library selections generate labels, including reuse a
   assert.deepEqual((await restarted.history()).items, items.slice(0, 3));
   await restarted.history('clear');
   assert.deepEqual(await readFile(join(f.root, 'cache', 'artifacts', sha256, 'blob')), bytes);
+});
+
+test('library choices stay out of live rows, instance work, unsupported sources and unbound receipts', async t => {
+  const f = await historyFixture(t);
+  await f.history(true);
+  const core = { source: 'paper', gameVersion: '1.21.4', build: '232' };
+  const java = { major: 21, architecture: 'arm64', version: '21.0.6+7-LTS' };
+  const add = (kind, choice, instanceId = null) => f.start(task => {
+    task.label = 'Paper 1.21.4 · 构建 232';
+    task.noteLibrary(choice);
+  }, kind, instanceId).done;
+  await add('core.library.download', { ...core, source: 'purpur' });
+  await add('runtime.library.install', { ...java, major: 17 });
+  await add('runtime.library.install', { ...java, architecture: 'other' });
+  await add('core.install', core, f.instanceId);
+  await add('runtime.provision', java, f.instanceId);
+  await add('core.library.download', core);
+  await add('core.library.download', { ...core, source: 'folia', build: '6' });
+  const { items } = await f.history();
+  assert.equal(items.length, 7);
+  assert.deepEqual(items.slice(0, 2).map(row => row.selection), [{ ...core, source: 'folia', build: '6' }, core]);
+  assert.ok(items.slice(2).every(row => !('selection' in row) && !('label' in row)));
+  assert.ok((await f.request('')).body.items.every(row => !('selection' in row)));
+
+  // Keep the outer checksum valid but feed the writer an unbound library
+  // and a selection copied from another operation. Neither is a lookup hint.
+  const saved = f.db.prepare('SELECT library_json FROM transfer_history WHERE operation_id=?').get(items[1].id);
+  for (const library of [core, JSON.parse(saved.library_json)]) {
+    const inject = t.mock.method(f.transfers, 'takeHistoryReceipt', () => ({ elapsedMs: 1, library }));
+    try { await add('core.library.download', core); }
+    finally { inject.mock.restore(); }
+  }
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM transfer_history').get().n, 9);
+  assert.deepEqual((await f.history()).items, items);
 });
 
 test('history read, opt-in and clear require the same direct unrestricted static admin at commit', async t => {

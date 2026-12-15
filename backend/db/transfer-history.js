@@ -29,6 +29,8 @@ function project(row) {
     try { library = JSON.parse(row.library); } catch { return null; }
     const { choice, description } = checkpointDetails(id, { kind, library });
     if (!choice) return null;
+    // Only the normalized inputs for a fresh plan, never the stored binding.
+    item.selection = choice;
     item.label = description.label ?? 'Temurin ' + choice.version;
   }
   return item;
