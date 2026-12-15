@@ -1,4 +1,6 @@
 export class DownloadError extends Error {}
+/** A validated source refused the requested range or supplied an unusable range description. */
+export class RangeRejected extends DownloadError {}
 export class AttemptError extends DownloadError {
   constructor(message: string, readonly interruptedBody: boolean, readonly timeout?: "response" | "body") {
     super(message);
@@ -61,7 +63,7 @@ export function checkResponse(response: Response, url: string, throttled: Thrott
     }
     throw new AttemptError(busySource, false);
   }
-  if (response.status === 416) throw new DownloadError(wrongRange);
+  if (response.status === 416) throw new RangeRejected(wrongRange);
   if ((response.status !== 200 && response.status !== 206) || !response.body) {
     throw new DownloadError("官方文件暂时不可用，请稍后重试或检查 Modrinth 版本页。");
   }

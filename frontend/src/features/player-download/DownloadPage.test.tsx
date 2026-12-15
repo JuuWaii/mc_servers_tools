@@ -647,6 +647,35 @@ it("offers dual mode only for selected large files and makes its single connecti
   expect(get).not.toHaveBeenCalled();
 });
 
+it("offers a single-stream retry only for rejected pairs and keeps verified siblings", async () => {
+  const data = new Uint8Array(MIN_DUAL_BYTES).fill(7);
+  const large = row(1, "required", data.byteLength);
+  large.hashes.sha1 = createHash("sha1").update(data).digest("hex");
+  large.hashes.sha512 = createHash("sha512").update(data).digest("hex");
+  await load(pack([large, row(2)]));
+  chooseLanes(4);
+  fireEvent.click(screen.getByRole("checkbox", { name: "大文件双路" }));
+  const server = (status: number) => Object.defineProperties(new Response(status === 200 ? data : "", { status }), {
+    url: { value: source(1) }, type: { value: "cors" },
+  });
+  get.mockImplementation(async url => url === source(1) ? server(416) : response(2));
+  press("下载并校验");
+  await screen.findByRole("button", { name: "单路重试" });
+  expect(screen.getByRole("heading", { name: "分段不可用" })).toBeVisible();
+  expect(screen.getByText(/文件的分段信息无法核对/)).toHaveTextContent("已通过的文件会保留");
+  expect(screen.getByText(/重试时此文件将用单路从头下载/)).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: "大文件双路" })).toBeNull();
+  expect(get).toHaveBeenCalledTimes(2);
+  get.mockResolvedValueOnce(server(200));
+  press("单路重试");
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已用单路重试/)).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(3);
+  const [url, request] = get.mock.calls[2]!;
+  expect(url).toBe(source(1));
+  expect(new Headers(request.headers).has("Range")).toBe(false);
+});
+
 async function pausedPair() {
   await load(pack([row(1234), row(2)]));
   let reading = false;

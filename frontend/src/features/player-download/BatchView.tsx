@@ -36,7 +36,7 @@ function Segment({ name, value, total }: { name: string; value: number; total: n
 }
 
 const FileRow = memo(function FileRow({
-  mod, status, bytes, error, dual, tailBytes, resumedBytes, restarted, autoRetry, local, fullRestarted, first, prioritize,
+  mod, status, bytes, error, dual, singleOnly, tailBytes, resumedBytes, restarted, autoRetry, local, fullRestarted, first, prioritize,
 }: FileProps) {
   const middle = Math.floor(mod.size / 2);
   const partial = bytes > 0 && (status === "queued" || status === "failed");
@@ -51,6 +51,8 @@ const FileRow = memo(function FileRow({
         {dual === "parallel" && (status === "verified" ? " · 已用双路下载" : " · 双路分段")}
         {dual === "serial" && " · 已调至单路"}
         {dual === "single" && " · 来源返回完整文件，使用单路"}
+        {singleOnly && !local && (status === "verified" ? " · 已用单路重试" :
+          status === "downloading" || status === "verifying" ? " · 使用单路" : "")}
         {!!resumedBytes && !partial && <> · 续传复用 {size(resumedBytes)}</>}
         {autoRetry === "waiting" && " · 等待自动续传"}
         {autoRetry === "attempted" && " · 已尝试自动续传"}
@@ -96,6 +98,9 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
   const nextGroup = groups[index + 1];
   const waitForNext = !assembly && cooling;
   const missing = items.length - verified;
+  const rejected = items.filter(item => item.status === "failed" && item.dual === "rejected").length;
+  const singleRetry = failed > 0 && items.every(item => item.status === "verified" ||
+    (item.singleOnly && item.status === "failed" && !item.bytes));
   const { bytesPerSecond, secondsLeft } = view.reading;
   const kept = items.reduce((sum, row) => sum + (row.status === "queued" || row.status === "failed" ? row.bytes : 0), 0);
   const fullSize = items.reduce((sum, row) => sum + (row.status === "verified" ? 0 : row.mod.size), 0);
@@ -121,7 +126,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
     : "正在核对本机 JAR";
   const state = matching ? matchingText : phase === "ready" ? "还差 " + missing + " 个模组" : phase === "exporting" ? "正在保存进度" : saving ? "正在打包" : active ? sourceBusy ? "正在完成已开始的文件" : "下载中"
     : sourceBusy ? "下载源繁忙" : complete ? "全部通过校验"
-    : phase === "stopped" ? "已暂停" : verified ? "部分文件未通过" : "下载未通过";
+    : phase === "stopped" ? "已暂停" : rejected > 0 && rejected === missing ? "分段不可用" : verified ? "部分文件未通过" : "下载未通过";
   const query = search.trim().toLowerCase();
   const filtered = failuresOnly && failed ? items.filter(row => row.status === "failed") : items;
   const visible = query ? filtered.filter(({ mod }) =>
@@ -206,6 +211,9 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         <span className="pd-total"><b>{percentage(receivedBytes, totalBytes)}</b> · {size(receivedBytes)} / {size(totalBytes)}</span>
       </div>
       <progress aria-label="本批已读取" max={totalBytes} value={receivedBytes} />
+      {phase === "finished" && !sourceBusy && rejected > 0 && <p className="pd-warning" role="status">
+        有 {rejected} 个文件的分段信息无法核对。重试时会用单路从头下载{rejected === 1 ? "这个文件" : "这些文件"}。{verified > 0 && "已通过的文件会保留。"}
+      </p>}
       {active && <div className="pd-rate">
         <b>{!transferring ? waiting ? "等待自动续传" : "等待校验" : bytesPerSecond === null ? "速度待测" : size(bytesPerSecond) + "/s"}</b>
         {transferring && <span>{receivingCount} 个文件下载中{!sourceBusy &&
@@ -233,7 +241,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving}
         dualEligible={complete ? nextGroup?.some(mod => mod.size >= MIN_DUAL_BYTES)
-          : items.some(item => item.status !== "verified" && !item.bytes && item.mod.size >= MIN_DUAL_BYTES)}
+          : items.some(item => item.status !== "verified" && !item.singleOnly && !item.bytes && item.mod.size >= MIN_DUAL_BYTES)}
         batchSize={complete ? nextGroup?.length : missing} />}
       {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR 或模组 ZIP。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">
@@ -250,7 +258,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
         <div className="pd-actions">
           {active && <button type="button" onClick={batch.stop}>暂停下载</button>}
           {!active && !complete && <button type="button" className="pd-primary" disabled={saving || cooling}
-            onClick={() => downloadMissing("resume")}>{phase === "ready" ? "下载剩余 " + missing + " 个" : sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : "重试未通过项"}</button>}
+            onClick={() => downloadMissing("resume")}>{phase === "ready" ? "下载剩余 " + missing + " 个" : sourceBusy ? "继续下载 " + missing + " 个文件" : phase === "stopped" ? "继续下载" : singleRetry ? "单路重试" : "重试未通过项"}</button>}
           {!active && !complete && receivedBytes > 0 &&
             <button type="button" disabled={saving} onClick={() => void save(true)}>保存下载进度</button>}
           {!active && verified > 0 && <button type="button" className={complete ? "pd-primary" : undefined} disabled={saving} onClick={() => void save()}>
@@ -286,7 +294,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
       {!active && items.some(item => item.tailBytes) && <p className="pd-kept">已保留后段数据。保存后请使用支持双段进度的新版工具打开，继续下载时会先补齐前段。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}
-      {phase === "finished" && !sourceBusy && !complete && timedOut === 0 && <p className="pd-warning">还有 {missing} 个模组未通过校验。{verified > 0 && "ZIP 中只包含已验证的文件。"}可以重试，或到对应版本页手动下载。</p>}
+      {phase === "finished" && !sourceBusy && !complete && rejected !== missing && timedOut === 0 && <p className="pd-warning">还有 {missing} 个模组未通过校验。{verified > 0 && "ZIP 中只包含已验证的文件。"}可以重试，或到对应版本页手动下载。</p>}
       {timedOut > 0 && verified > 0 && <p>当前 ZIP 只包含已验证的 {verified} 个文件。</p>}
       {!active && !complete && receivedBytes > 0 && (savedProgress > 0 ?
         <p className="pd-saved" role="status">已请求保存 {size(savedProgress)} 进度，请在浏览器中确认。下次先选择原客户端包，再点「打开下载进度」。</p>

@@ -3,7 +3,7 @@ import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
 import { readLocalDirectory, type LocalEntry } from "./localArchive";
 import {
-  AttemptError, DownloadError, busySource, checkResponse, extendedSeconds, interruptible, network, requestFile,
+  AttemptError, DownloadError, RangeRejected, busySource, checkResponse, extendedSeconds, interruptible, network, requestFile,
   resumableTag, type Throttled, wrongRange, wrongSize,
 } from "./cdn";
 import { MIN_DUAL_BYTES, readPair, validTail, type SecondLane } from "./dual";
@@ -31,7 +31,9 @@ export interface DownloadItem {
   /** Verified against the manifest from a local selection in this session. */
   local?: boolean;
   /** Actual delivery of a fresh, optional two-part request (never a resume). */
-  dual?: "parallel" | "serial" | "single";
+  dual?: "parallel" | "serial" | "single" | "rejected";
+  /** This file declined parallel ranges. Limited to this in-memory selection. */
+  singleOnly?: boolean;
   /** Bytes from the midpoint, included in bytes. Persisted only while there is a gap. */
   tailBytes?: number;
   /** Bytes kept from earlier attempts once this attempt actually appends a 206 body. */
@@ -289,6 +291,7 @@ async function receive(row: Row, full: boolean, extendedWait: boolean, parent: A
     return { project: mod.project, version: mod.version, crc, blob: new Blob([data]) };
   } catch (error) {
     if (pairing) throw error;
+    if (pair && error instanceof RangeRejected) { discard(row); active(parent); throw error; }
     // A failed full GET before the first write leaves the old prefix intact.
     // After a write only an interrupted, strictly incomplete body can survive.
     const keep = (replacing && !advanced) ||
@@ -585,14 +588,14 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
 
   function snapshot(): DownloadProgress {
     let receivedBytes = 0, transferredBytes = 0, totalBytes = 0, verified = 0, failed = 0;
-    const items = rows.map(({ mod, status, bytes: continuous, buffered = 0, dual, prefix, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, timeout, error }) => {
+    const items = rows.map(({ mod, status, bytes: continuous, buffered = 0, dual, singleOnly, prefix, local, transferred, resumedBytes, restarted, fullRestarted, autoRetry, timeout, error }) => {
       const bytes = continuous + buffered;
       receivedBytes += bytes;
       transferredBytes += transferred;
       totalBytes += mod.size;
       if (status === "verified") verified++;
       if (status === "failed") failed++;
-      return { mod, status, bytes, ...(dual && { dual }),
+      return { mod, status, bytes, ...(dual && { dual }), ...(singleOnly && { singleOnly }),
         ...(prefix?.tailBytes ? { tailBytes: prefix.tailBytes } :
           status === "downloading" && (dual === "parallel" || dual === "serial") && { tailBytes: buffered }),
         ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
@@ -776,7 +779,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           // Use only a spare lane after reserving one per waiting file. Both
           // connections count against the live cap. A downshift before the
           // second GET drains the first half before asking for the rest.
-          const pair = config.dual && !retry && !full && !row.bytes && row.mod.size >= MIN_DUAL_BYTES &&
+          const pair = config.dual && !row.singleOnly && !retry && !full && !row.bytes && row.mod.size >= MIN_DUAL_BYTES &&
             workers + (queue.length - cursor) + waiting.length < limit;
           if (pair) workers++;
           const lane: SecondLane = () => sourceBusy || batch.signal.aborted ? "closed" : workers > limit ? "serial" : "start";
@@ -797,7 +800,14 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
               row.autoRetry = "waiting";
               waiting.push(delayedRetry(row));
             } else {
-              row.error = error instanceof DownloadError ? error.message : network;
+              if (pair && error instanceof RangeRejected) {
+                // This is not an invitation to retry the request automatically. No
+                // untrusted range survives, and siblings keep their own settings.
+                discard(row);
+                row.dual = "rejected";
+                row.singleOnly = true;
+                row.error = "无法核对双路分段或文件标识。已丢弃分段，重试时此文件将用单路从头下载。";
+              } else row.error = error instanceof DownloadError ? error.message : network;
               if (error instanceof AttemptError && error.timeout) row.timeout = error.timeout;
               row.status = "failed";
             }

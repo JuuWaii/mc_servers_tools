@@ -1,7 +1,7 @@
 import { active } from "../client-pack/compare";
 import { updateCrc } from "./zip";
 import {
-  AttemptError, DownloadError, busySource, checkResponse, extendedSeconds, interruptible, network,
+  AttemptError, DownloadError, RangeRejected, busySource, checkResponse, extendedSeconds, interruptible, network,
   requestFile, resumableTag, type Throttled, wrongSize,
 } from "./cdn";
 import type { DownloadItem } from "./engine";
@@ -19,7 +19,6 @@ export function validTail(size: number, received: number, tail: number, tagged: 
 export type SecondLane = () => "start" | "serial" | "closed";
 type BufferState = { data: Uint8Array<ArrayBuffer>; tag: string; crc: number; tailBytes?: number };
 type Transfer = DownloadItem & { url: string; transferred: number; buffered?: number };
-const mismatch = "无法核对双路分段或文件标识。请关闭「大文件双路」后重试。";
 
 // A single bounded Range is CORS-safelisted. Never send a token, If-Range,
 // ETag, referrer or multipart request. Require a strong common ETag for
@@ -32,7 +31,7 @@ function checkPart(response: Response, from: number, end: number, total: number,
       h.get("content-range") !== "bytes " + from + "-" + (end - 1) + "/" + total ||
       (h.has("content-length") && h.get("content-length") !== String(end - from)) ||
       /^multipart\//i.test(h.get("content-type") ?? "") || (encoding && encoding.toLowerCase() !== "identity")) {
-    throw new DownloadError(mismatch);
+    throw new RangeRejected("无法核对双路分段或文件标识。");
   }
   return tag;
 }

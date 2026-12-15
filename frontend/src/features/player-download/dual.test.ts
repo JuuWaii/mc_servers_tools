@@ -167,6 +167,44 @@ describe("borrowing a spare player connection", () => {
     await expect(b.zip(fresh())).rejects.toThrow(DownloadError);
   });
 
+  it.each(["first", "second", "weak", "changed", "ignored"])(
+    "switches only on a manual retry after rejecting %s range metadata", async reason => {
+      const b = batch({ ...options, retryInterrupted: true });
+      const refused = () => reply("", 416);
+      if (reason === "first") get.mockResolvedValueOnce(refused());
+      else if (reason === "weak") get.mockResolvedValueOnce(piece(0, middle, data.slice(0, middle), { etag: 'W/"cache"' }));
+      else {
+        get.mockResolvedValueOnce(left()).mockResolvedValueOnce(reason === "second" ? refused()
+          : reason === "ignored" ? reply(data) : piece(middle, total, data.slice(middle), { etag: '"new"' }));
+      }
+      const calls = reason === "first" || reason === "weak" ? [both[0]] : both;
+      expect(await b.run(fresh())).toMatchObject({ failed: 1, receivedBytes: 0,
+        items: [{ singleOnly: true, error: expect.stringContaining("单路从头下载") }] });
+      expect(ranges()).toEqual(calls);
+      await expect(b.savePieces(fresh())).rejects.toThrow("还没有可保存的进度");
+      get.mockResolvedValueOnce(reply(data));
+      expect(await b.run(fresh())).toMatchObject({ verified: 1, receivedBytes: total });
+      expect(ranges()).toEqual([...calls, null]);
+      get.mockResolvedValueOnce(left()).mockResolvedValueOnce(right());
+      expect(await batch().run(fresh())).toMatchObject({ verified: 1, items: [{ dual: "parallel" }] });
+      expect(ranges()).toEqual([...calls, null, ...both]);
+    });
+
+  it("keeps full-file verification and the per-file choice even when a single retry is corrupt", async () => {
+    const b = batch();
+    get.mockResolvedValueOnce(reply("", 416));
+    await b.run(fresh());
+    const bad = data.slice();
+    bad[10] = 255;
+    get.mockResolvedValueOnce(reply(bad));
+    expect(await b.run(fresh())).toMatchObject({ failed: 1, receivedBytes: 0,
+      items: [{ singleOnly: true, error: expect.stringContaining("SHA-512") }] });
+    await expect(b.zip(fresh())).rejects.toThrow(DownloadError);
+    get.mockResolvedValueOnce(reply(data));
+    expect(await b.run(fresh())).toMatchObject({ verified: 1 });
+    expect(ranges()).toEqual([both[0], null, null]);
+  });
+
   it.each([429, 503])("closes admission and cancels retries on a %i while opening the second stream", async code => {
     const a = stream();
     get.mockResolvedValueOnce(piece(0, middle, a.body)).mockResolvedValueOnce(reply("private", code, { "retry-after": "30" }));
@@ -174,6 +212,7 @@ describe("borrowing a spare player connection", () => {
     const result = await b.run(fresh());
     expect(result).toMatchObject({ failed: 1, sourceBusy: code });
     expect(result.retryAtMs).toBeGreaterThan(Date.now() + 20000);
+    expect(result.items[0]?.singleOnly).toBeUndefined();
     expect(get).toHaveBeenCalledTimes(2);
     expect(a.cancel).toHaveBeenCalledOnce();
   });
