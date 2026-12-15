@@ -272,6 +272,7 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | GET | `/api/v1/instances` | read | 分页；`?state=`；返回摘要 |
 | POST | `/api/v1/instances` | operate | 创建元数据和目录骨架。请求含 `name`、`mcVersion`、`core` 等字段。省略 `port` 或传 `null` 由系统自动分配可绑定的回环端口。 |
 | GET | `/api/v1/instances/{id}` | read + 实例 ACL | 完整对象，异常退出时可含 [本次退出线索](#异常退出线索) |
+| POST | `/api/v1/instances/{id}/components/mac-audit` | 本机完整管理员 | 请求体 `{}`，按需[检查组件的 Mac 原生库](#组件的-mac-原生库) |
 | POST | `/api/v1/instances/{id}/components/plugin-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查服务端插件](#服务端插件检查) |
 | POST | `/api/v1/instances/{id}/components/forge-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Forge 与 NeoForge 模组](#forge-与-neoforge-模组检查) |
 | POST | `/api/v1/instances/{id}/components/fabric-audit` | operate + 实例 ACL | 请求体 `{}`，按需[检查 Fabric 模组](#fabric-模组检查) |
@@ -323,6 +324,14 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 1. 用 `POST /api/v1/instances/{id}/components/plan` 提交 `{source:"modrinth",projectIdOrSlug:projectId,kind,versionId}`，向用户展示安装计划。要求 `plan.installable` 且 `plan.project.id`、`plan.version.id`、`plan.file.sha512` 都与本次候选一致。
 2. 用户明确确认并停服后，向 `POST /api/v1/instances/{id}/components/{componentId}/upgrade` 提交 `{versionId,expectedSha512,expectedCurrentSha256,confirm:true}`。两个摘要分别取自候选 `sha512` 和本次检查的 `currentSha256`。任一确认字段出现就必须提交完整四项，缺项返回 400。旧客户端仅用 `versionId` 选择版本和本地升级的接口继续可用。
 3. 后台重新核对权限、本地文件和官方候选。依据变化返回 409，无法查询官方时返回 502。202 表示已受理，按返回的 `operation.id` 查询结果。同一组件已有确认升级在排队、暂停或执行时，再次提交返回 409 `COMPONENT_UPDATE_PENDING`，请查看原任务。下载沿用共享限速和校验，取得实例锁后复核停服状态、原文件、记录和依赖。发生冲突请重新检查。成功后保留原启用状态和逐项回退入口。全过程不会自动启停或补装依赖。
+
+#### 组件的 Mac 原生库
+
+仅在 `capabilities.macComponentAudit === true` 时提供入口。须持本机完整管理员静态凭据，配对会话不可用。在检查前后重新验证权限。请求不接受路径、查询参数和非空对象。插件服读取 `plugins`，模组服读取 `mods`。原版返回 409。结果不缓存。
+
+`audit` 返回 `scanned`、`recognized`、`skipped`、`incomplete`、`totals`、`issuesTotal` 和 `issues`。`recognized` 计入可读取但没有 Mac 库的 JAR。`issuesTotal` 统计含 Mac 库或内容未查全的可读 JAR。`totals` 按 `intelOnly`、`armOnly`、`both` 和 `uncertain` 统计。列表最多 100 项，先列仅 Intel 的文件。每项含去掉扩展名的外层文件名 `name`（隐藏时为 `null`）、分组 `group`、文件计数 `intel`、`arm`、`universal`、`unknown` 和是否未查完 `partial`。不返回内部文件名、路径、元数据和原始异常。
+
+复用组件检查的单工作线程和 8 秒上限。最多 512 个外层 JAR，总计 2 GiB，每个不超过 256 MiB。只读取一层内嵌 JAR 及 `.dylib`、`.jnilib`，单个选中条目解压后上限 16 MiB，累计 64 MiB。遇到限制、不可读内容或不能判定架构时，按不完整处理。只表示文件内的架构分布，不推断运行时一定加载的库。
 
 #### 服务端插件检查
 

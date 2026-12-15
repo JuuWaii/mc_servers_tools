@@ -181,6 +181,7 @@ export interface Capabilities {
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };
   fabricAudit?: boolean;
   forgeAudit?: boolean;
+  macComponentAudit?: boolean;
   pluginAudit?: boolean;
   fabricServerPrepare?: boolean;
   componentUpdates?: true;
@@ -557,6 +558,23 @@ export interface ForgeIssue extends Omit<FabricIssue, "kind"> {
 export interface ForgeAudit extends Omit<FabricAudit, "nested" | "issues"> {
   declared: number;
   issues: ForgeIssue[];
+}
+
+export type MacLibraryGroup = "intelOnly" | "armOnly" | "both" | "uncertain";
+
+export interface MacJar {
+  name: string | null;
+  group: MacLibraryGroup;
+  intel: number;
+  arm: number;
+  universal: number;
+  unknown: number;
+  partial: boolean;
+}
+
+export interface MacComponentAudit extends Omit<FabricAudit, "nested" | "issues"> {
+  totals: Record<MacLibraryGroup, number>;
+  issues: MacJar[];
 }
 
 export interface PluginIssue {

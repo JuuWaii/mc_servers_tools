@@ -74,8 +74,8 @@ async function payload(zip, entry, directoryStart, nested) {
   return data;
 }
 
-// Only selected root descriptors and explicitly requested embedded archives
-// may be read. The parser cannot supply a filesystem path or a ZIP offset.
+// Only selected descriptors, native libraries and embedded archives may be
+// read. The parser cannot supply a filesystem path or a ZIP offset.
 export async function inspectArchive(source, size, budget, wanted, inspect) {
   const reader = new Reader(source, size, budget);
   const zip = await yauzl.fromRandomAccessReaderPromise(reader, size, { autoClose: false, strictFileNames: true });

@@ -335,6 +335,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       if (services.instances?.get && config.dataDir) meta.capabilities.clientPackReference = true;
       const canManagePackShares = services.instances?.get && config.dataDir && isLocalStaticAdmin(req, session, tokenStore);
       if (canManagePackShares) {
+        meta.capabilities.macComponentAudit = true;
         meta.capabilities.clientPackReferenceShare = true;
         meta.capabilities.clientPackDiscovery = true;
       }
@@ -485,6 +486,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         if (requireRead) requireScope(current, 'read');
         requireScope(current, 'operate');
         requireInstanceAccess(current, parts[3]);
+        return current;
       };
       const authorizeUpdate = () => authorizeComponent(true);
       if (parts.length === 6 && parts[5] === 'check-updates') {
@@ -508,30 +510,38 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
           return;
         } finally { res.off('close', disconnect); }
       }
-      if (parts.length === 6 && ['fabric-audit', 'plugin-audit', 'forge-audit'].includes(parts[5])) {
+      if (parts.length === 6 && ['fabric-audit', 'plugin-audit', 'forge-audit', 'mac-audit'].includes(parts[5])) {
         if (req.method !== 'POST') throw ERRORS.METHOD_NOT_ALLOWED();
         const instanceId = parts[3];
         const check = parts[5];
+        const mac = check === 'mac-audit';
+        const authorizeAudit = caller => {
+          if (mac && (services.isClosing?.() || !isLocalStaticAdmin(req, caller, tokenStore))) {
+            throw ERRORS.FORBIDDEN('仅本机管理员可检查 Mac 原生库。');
+          }
+        };
         requireScope(session, 'operate');
         requireInstanceAccess(session, instanceId);
-        const invalid = () => ERRORS.BAD_REQUEST((check === 'plugin-audit' ? '插件' : '模组') + '检查只接受空对象，不能指定文件或路径。');
+        authorizeAudit(session);
+        const invalid = () => ERRORS.BAD_REQUEST((mac ? 'Mac 架构' : check === 'plugin-audit' ? '插件' : '模组') + '检查只接受空对象，不能指定文件或路径。');
         const canonical = '/api/v1/instances/' + instanceId + '/components/' + check;
         if (url.search || (check !== 'fabric-audit' && req.url !== canonical)) throw invalid();
-        const body = check === 'forge-audit' ? await readGuestJson(req, 1024) : await readJson(req, 1024, check === 'plugin-audit');
+        const body = mac || check === 'forge-audit' ? await readGuestJson(req, 1024) : await readJson(req, 1024, check === 'plugin-audit');
         if (Object.keys(body).length) throw invalid();
         let inspect;
-        if (check === 'forge-audit') inspect = (await import('../components/forge-audit-service.mjs')).auditForgeInstance;
+        if (mac) inspect = (await import('../components/component-audit-service.mjs')).auditMacInstance;
+        else if (check === 'forge-audit') inspect = (await import('../components/forge-audit-service.mjs')).auditForgeInstance;
         else if (check === 'plugin-audit') inspect = (await import('../components/component-audit-service.mjs')).auditPluginInstance;
         else inspect = (await import('../components/fabric-audit-service.mjs')).auditFabricInstance;
         if (res.destroyed) return;
-        authorizeComponent();
+        authorizeAudit(authorizeComponent(mac));
         const abort = new AbortController();
         const disconnect = () => abort.abort();
         res.once('close', disconnect);
         try {
           const audit = await inspect(services, config.dataDir, instanceId, abort.signal);
           if (res.destroyed) return;
-          authorizeComponent();
+          authorizeAudit(authorizeComponent(mac));
           return sendJson(res, 200, { audit }, requestId);
         } finally {
           res.off('close', disconnect);

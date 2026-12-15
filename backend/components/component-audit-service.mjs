@@ -3,10 +3,10 @@
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ApiError, ERRORS } from '../core/errors.js';
-import { BUKKIT_CORES } from './preflight.mjs';
+import { BUKKIT_CORES, MOD_CORES } from './preflight.mjs';
 
 function errors(kind) {
-  const name = kind === 'plugin' ? '插件' : '模组';
+  const name = kind === 'mac' ? 'Mac 原生库' : kind === 'plugin' ? '插件' : '模组';
   const error = (type, message, status) => new ApiError(kind.toUpperCase() + '_AUDIT_' + type, message, { status });
   return {
     unavailable: () => error('UNAVAILABLE', '暂时无法安全检查' + name + '，请稍后重试。', 503),
@@ -72,6 +72,18 @@ function plugin(_, instance) {
     throw new ApiError('PLUGIN_AUDIT_UNSUPPORTED', '只有 Paper、Purpur 和 Folia 实例可以检查插件。', { status: 409 });
   }
   return { versions: { folia: instance.core === 'folia' } };
+}
+
+function mac(_, instance) {
+  const plugins = BUKKIT_CORES.has(instance.core);
+  if (!plugins && !MOD_CORES.has(instance.core)) {
+    throw new ApiError('MAC_AUDIT_UNSUPPORTED', '此实例不使用插件或模组目录。', { status: 409 });
+  }
+  return { versions: { plugins } };
+}
+
+export function auditMacInstance(services, dataDir, instanceId, signal) {
+  return auditInstance(services, dataDir, instanceId, signal, { kind: 'mac', inspect: mac });
 }
 
 export function auditPluginInstance(services, dataDir, instanceId, signal) {

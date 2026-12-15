@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { macReport, MacResult } from "./MacResult";
+import type { MacComponentAudit } from "../../api/types";
 import type { ApiClient } from "../../api/client";
 import { ApiError } from "../../api/errors";
 import { fabricReport, forgeReport, pluginReport, type AuditReport } from "./auditReport";
@@ -8,10 +10,10 @@ import "./fabric-audit.css";
 
 function failure(error: unknown, plugin: boolean) {
   if (error instanceof ApiError) {
-    if (error.status === 409 && (error.code === "PLUGIN_AUDIT_CHANGED" || error.code === "FABRIC_AUDIT_CHANGED" || error.code === "FORGE_AUDIT_CHANGED")) {
+    if (error.status === 409 && (error.code === "PLUGIN_AUDIT_CHANGED" || error.code === "FABRIC_AUDIT_CHANGED" || error.code === "FORGE_AUDIT_CHANGED" || error.code === "MAC_AUDIT_CHANGED")) {
       return "检查期间文件或实例发生变化。请核对目录中的链接，等文件不再变动后重试。";
     }
-    if (error.status === 503 && (error.code === "PLUGIN_AUDIT_TIMEOUT" || error.code === "FABRIC_AUDIT_TIMEOUT" || error.code === "FORGE_AUDIT_TIMEOUT")) {
+    if (error.status === 503 && (error.code === "PLUGIN_AUDIT_TIMEOUT" || error.code === "FABRIC_AUDIT_TIMEOUT" || error.code === "FORGE_AUDIT_TIMEOUT" || error.code === "MAC_AUDIT_TIMEOUT")) {
       return "检查超时，暂时无法判断。请等服务器空闲时重试。";
     }
     switch (error.status) {
@@ -23,7 +25,8 @@ function failure(error: unknown, plugin: boolean) {
   return plugin ? "未能取得有效结果，请检查连接和插件目录的读取权限后重试。" : "未能取得有效结果，请检查连接和模组文件的读取权限后重试。";
 }
 
-type Status = { phase: "idle" | "busy" } | { phase: "failed"; message: string } | { phase: "done"; audit: AuditReport };
+type Status = { phase: "idle" } | { phase: "busy"; mac: boolean } | { phase: "failed"; mac: boolean; message: string }
+  | { phase: "done"; audit: AuditReport } | { phase: "mac"; audit: MacComponentAudit };
 
 type FindDependency = {
   onFind?: (dependency: string) => void;
@@ -32,7 +35,7 @@ type FindDependency = {
 
 const loaderName = { fabric: "Fabric", forge: "Forge", neoforge: "NeoForge" } as const;
 type Target = "plugin" | keyof typeof loaderName;
-type PanelProps = { api: ApiClient; instanceId: string; target: Target } & FindDependency;
+type PanelProps = { api: ApiClient; instanceId: string; target: Target; mac?: boolean } & FindDependency;
 
 async function readAudit(api: ApiClient, id: string, target: Target, signal: AbortSignal) {
   if (target === "plugin") return pluginReport((await api.auditPlugins(id, signal)).audit);
@@ -40,41 +43,48 @@ async function readAudit(api: ApiClient, id: string, target: Target, signal: Abo
   return forgeReport((await api.auditForgeMods(id, signal)).audit);
 }
 
-export function ComponentAuditPanel({ api, instanceId, target, onFind, review }: PanelProps) {
+export function ComponentAuditPanel({ api, instanceId, target, onFind, review, mac = false }: PanelProps) {
   const plugin = target === "plugin";
   const resource = plugin ? "插件" : loaderName[target] + " 模组";
   const [status, setStatus] = useState<Status>({ phase: "idle" });
   const request = useRef<AbortController | null>(null);
   const start = useRef<HTMLButtonElement>(null);
+  const macStart = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     setStatus({ phase: "idle" });
     return () => {
       request.current?.abort();
       request.current = null;
     };
-  }, [api, instanceId, target]);
+  }, [api, instanceId, target, mac]);
 
-  async function run() {
-    if (request.current || status.phase === "busy") return;
+  async function run(native = false) {
+    if ((native && !mac) || request.current || status.phase === "busy") return;
     const controller = new AbortController();
     request.current = controller;
-    setStatus({ phase: "busy" });
+    setStatus({ phase: "busy", mac: native });
     try {
+      if (native) {
+        const { audit } = await api.auditMacComponents(instanceId, controller.signal);
+        if (!controller.signal.aborted) setStatus({ phase: "mac", audit: macReport(audit) });
+        return;
+      }
       const audit = await readAudit(api, instanceId, target, controller.signal);
       if (!controller.signal.aborted) setStatus({ phase: "done", audit });
     } catch (error) {
-      if (!controller.signal.aborted) setStatus({ phase: "failed", message: failure(error, plugin) });
+      if (!controller.signal.aborted) setStatus({ phase: "failed", mac: native, message: failure(error, plugin) });
     } finally {
       if (request.current === controller) request.current = null;
     }
   }
 
   const busy = status.phase === "busy";
+  const native = status.phase === "mac" || ((busy || status.phase === "failed") && status.mac);
   function close() {
     request.current?.abort();
     request.current = null;
     setStatus({ phase: "idle" });
-    start.current?.focus();
+    (native ? macStart : start).current?.focus();
   }
 
   return <section className="fabric-audit" aria-label={plugin ? "服务端插件检查" : resource + "检查"}>
@@ -85,13 +95,18 @@ export function ComponentAuditPanel({ api, instanceId, target, onFind, review }:
       </div>
       <div className="fabric-audit__actions">
         <button ref={start} type="button" className="btn btn--secondary" onClick={() => void run()} aria-disabled={busy}>
-          {busy ? "正在检查…" : status.phase === "done" ? "重新检查" : status.phase === "failed" ? "重试检查" : plugin ? "检查插件" : "检查 " + resource}
+          {busy && !native ? "正在检查…" : status.phase === "done" ? "重新检查" : status.phase === "failed" && !native ? "重试检查" : plugin ? "检查插件" : "检查 " + resource}
         </button>
+        {mac && <button ref={macStart} type="button" className="btn btn--secondary"
+          title="只读检查已启用的 JAR 中包含的 Mac 原生库" onClick={() => void run(true)} aria-disabled={busy}>
+          {native && busy ? "正在检查架构…" : native && status.phase === "failed" ? "重试 Mac 检查" : "检查 Mac 架构"}
+        </button>}
         {status.phase !== "idle" && <Button variant="ghost" onClick={close}>{busy ? "停止等待" : "收起"}</Button>}
       </div>
     </div>
-    {busy && <p role="status">{plugin ? "正在核对插件声明和必需的前置…" : "正在核对模组 ID、前置依赖和版本…"}</p>}
+    {busy && <p role="status">{native ? "正在读取 JAR 中的 Mac 原生库，不会运行组件…" : plugin ? "正在核对插件声明和必需的前置…" : "正在核对模组 ID、前置依赖和版本…"}</p>}
     {status.phase === "failed" && <p role="alert">{status.message}</p>}
+    {status.phase === "mac" && mac && <MacResult audit={status.audit} />}
     {status.phase === "done" && <Result plugin={plugin} audit={status.audit} onFind={onFind} review={review} />}
   </section>;
 }

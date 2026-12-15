@@ -217,7 +217,7 @@ export function ComponentsPanel({
           onInstalled={message => { setRollbackNotice(null); onNotify(message); reload(); }} />}
       {/* Discard the snapshot and abort pending reads when the installation changes or the list is refreshed. */}
       {audit && auditReady && (!install || install.lookup) &&
-        <ComponentAuditPanel review={inventory.review} key={revision} target={audit} api={api} instanceId={instance.id}
+        <ComponentAuditPanel mac={meta?.capabilities.macComponentAudit === true} review={inventory.review} key={revision} target={audit} api={api} instanceId={instance.id}
           onFind={canFind ? dependency => setInstall({ instanceId: instance.id, lookup: { dependency, revision } }) : undefined} />}
       {state.status === "loading" && !response ? <Spinner label="正在读取组件" /> : null}
       {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}

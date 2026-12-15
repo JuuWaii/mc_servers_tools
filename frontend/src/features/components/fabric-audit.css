@@ -40,6 +40,9 @@
 .fabric-audit code { white-space: pre-wrap; color: var(--color-text-primary); user-select: all; }
 .fabric-audit textarea { display: block; width: 100%; height: auto; padding-block: 6px; margin-top: 4px; resize: vertical; }
 .fabric-audit__result > .fabric-audit__actions { justify-content: center; }
+.fabric-audit .mac-libraries select { max-width: 100%; width: auto; }
+.fabric-audit .mac-libraries li strong[data-kind="both"],
+.fabric-audit .mac-libraries li strong[data-kind="armOnly"] { color: var(--color-text-secondary); }
 @container (max-width: 540px) {
   .fabric-audit { padding: 10px; }
   .fabric-audit li { grid-template-columns: minmax(0, 1fr); }

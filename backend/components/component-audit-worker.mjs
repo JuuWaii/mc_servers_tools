@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { scanBudget } from './component-audit-jar.mjs';
 
@@ -23,7 +23,8 @@ function inventory(dataDir, instanceId, scan) {
   const base = realpathSync(dataDir);
   const instances = join(base, 'instances');
   const root = join(instances, instanceId);
-  const folder = join(root, scan.kind === 'plugin' ? 'plugins' : 'mods');
+  const plugins = scan.kind === 'plugin' || (scan.kind === 'mac' && scan.versions.plugins);
+  const folder = join(root, plugins ? 'plugins' : 'mods');
   const parents = [base, instances, root].map(path => ({ path, info: directory(path) }));
   const before = stat(folder) && directory(folder);
   function verifyRoot() {
@@ -43,7 +44,8 @@ function inventory(dataDir, instanceId, scan) {
       for (let entry; (entry = dir.readSync());) {
         if (++count > 4096) { scan.complete = false; break; }
         const name = entry.name;
-        if (name.startsWith('.') || !name.endsWith('.jar') || entry.isDirectory()) continue;
+        const jar = scan.kind === 'mac' ? /\.jar$/i.test(name) : name.endsWith('.jar');
+        if (name.startsWith('.') || !jar || entry.isDirectory()) continue;
         if (files.length >= 512) { scan.complete = false; break; }
         if (name.includes('\uFFFD')) { scan.complete = false; continue; }
         const path = join(folder, name);
@@ -80,7 +82,7 @@ async function inspect(file, verifyRoot, scan) {
     };
     verifyRoot();
     check();
-    const recognized = await scan.inspectJar(fd, size, scan);
+    const recognized = await scan.inspectJar(fd, size, scan, scan.kind === 'mac' ? basename(path) : undefined);
     check();
     return recognized;
   } catch (error) {
@@ -92,6 +94,10 @@ async function inspect(file, verifyRoot, scan) {
 }
 
 async function adapter(kind) {
+  if (kind === 'mac') {
+    const { inspectMacJar, summarizeMacLibraries } = await import('./mac-audit.mjs');
+    return { inspectJar: inspectMacJar, analyze: summarizeMacLibraries };
+  }
   if (kind === 'forge') {
     const { inspectForgeJar } = await import('./forge-audit-jar.mjs');
     const { auditForgeMetadata } = await import('./forge-audit.mjs');
@@ -123,12 +129,13 @@ async function run({ dataDir, instanceId, versions, kind }) {
   return { scanned, recognized, skipped: scanned - recognized,
     ...(kind === 'fabric' && { nested: scan.records.length - recognized }),
     ...(kind === 'forge' && { declared: scan.records.length }),
+    ...(kind === 'mac' && { totals: result.totals }),
     incomplete: !scan.complete || result.incomplete, issuesTotal: result.issuesTotal, issues: result.issues.slice(0, 100) };
 }
 
 try {
   parentPort.postMessage({ audit: await run(workerData) });
 } catch (error) {
-  // No path, untrusted text, archive name or exception leaves this worker.
+  // A failed scan discloses no paths, archive names or exception text.
   parentPort.postMessage({ changed: error === changed });
 }

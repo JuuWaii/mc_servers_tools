@@ -40,6 +40,7 @@ import type {
   ComponentsResponse,
   FabricAudit,
   ForgeAudit,
+  MacComponentAudit,
   PluginAudit,
   ImportedComponentInventory,
   ImportInboxResponse,
@@ -695,6 +696,12 @@ export class ApiClient extends ConsoleClient {
 
   auditForgeMods(instanceId: string, signal: AbortSignal): Promise<{ audit: ForgeAudit }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/components/forge-audit`, {
+      method: "POST", body: "{}", signal, cache: "no-store", redirect: "error",
+    });
+  }
+
+  auditMacComponents(instanceId: string, signal: AbortSignal): Promise<{ audit: MacComponentAudit }> {
+    return this.request(`/instances/${encodeURIComponent(instanceId)}/components/mac-audit`, {
       method: "POST", body: "{}", signal, cache: "no-store", redirect: "error",
     });
   }
