@@ -1,0 +1,70 @@
+// Manual comparison, Node 22.23.4, from the repository root:
+// node tests/sources/node/range-weight-benchmark.mjs --baseline
+// node tests/sources/node/range-weight-benchmark.mjs
+// Optionally append case names. Uses only synthetic files and loopback HTTP.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+
+const baseline = '561947461f8bdf5409b53819813072a922875cfb';
+const args = process.argv.slice(2);
+const before = args[0] === '--baseline';
+if (before) {
+  args.shift();
+  // Compare just the planner and its caller on the same fixture and runtime.
+  // Load the exact frozen sources in memory, without switching checkouts.
+  const originals = new Map(['range-balance', 'range-transfer'].map(name => {
+    const path = 'backend/sources/' + name + '.mjs';
+    return [new URL('../../../' + path, import.meta.url).href,
+      execFileSync('git', ['show', baseline + ':' + path], { encoding: 'utf8' })];
+  }));
+  registerHooks({ load(url, context, next) {
+    return originals.has(url) ? { shortCircuit: true, format: 'module', source: originals.get(url) } : next(url, context);
+  } });
+}
+
+const { fixture, MiB, observeRates } = await import('../transfer-fixture.mjs');
+// Size (MiB), lanes, first socket block (KiB), its interval (ms), other
+// sockets' interval per 64 KiB. Timers and backpressure affect actual rates.
+const cases = {
+  pair: [32, 2, 32, 100, 16],
+  four: [48, 4, 32, 100, 16],
+  waves: [96, 4, 16, 100, 8],
+  trickle: [32, 4, 8, 167, 16],
+  moderate: [24, 2, 32, 64, 32],
+  wide: [64, 4, 32, 64, 16],
+  uniform: [24, 4, 64, 16, 16],
+  reversal: [32, 2, 32, 100, 16],
+};
+for (const name of args.length ? args : Object.keys(cases)) {
+  const [size, parallelism, block, firstDelay, fastDelay] = cases[name];
+  test(name, async t => {
+    const f = await fixture(t, { size: size * MiB, policy: index => {
+      if (!index) return { chunkBytes: block * 1024, delay: firstDelay };
+      // After two good measurements, the next socket unexpectedly slows.
+      if (name === 'reversal' && index === 3) return { chunkBytes: 32 * 1024, delay: 125 };
+      return { delay: fastDelay };
+    } });
+    await f.center.configure({ parallelism });
+    const file = f.task();
+    const grants = observeRates(t, f.center, [file]);
+    const start = performance.now();
+    const result = await file.start();
+    const ms = Math.round(performance.now() - start);
+    const { receivedBytes, bytes, slowRestarts = 0 } = file.view();
+    const ranges = f.requests.map(r => +((r.end - r.start) / MiB).toFixed(3));
+    t.diagnostic(JSON.stringify({ name, version: before ? baseline.slice(0, 12) : 'current',
+      size, parallelism, ms, peak: f.peak(), ranges, slowRestarts, extra: receivedBytes - f.size }));
+    assert.equal(bytes, f.size);
+    assert.equal(result.hashes.sha256, f.sha256);
+    assert.equal(result.attempts, 1);
+    assert.equal(grants.counts()[0], receivedBytes);
+    assert.ok(f.sent() >= receivedBytes && receivedBytes >= bytes);
+    assert.ok(f.peak() <= parallelism && slowRestarts <= 1);
+    const initial = parallelism * Math.ceil(size / (16 * parallelism));
+    assert.ok(ranges.length <= initial + 4 + slowRestarts);
+    if (name === 'uniform') assert.equal(ranges.length, initial);
+    assert.deepEqual(await f.leftovers(), []);
+  });
+}

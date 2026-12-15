@@ -274,6 +274,9 @@ export async function downloadRanges(url, options, task) {
         origin: status === 206 ? new URL(response.finalUrl).origin : null };
       if (status === 206) {
         owners.add(lease);
+        lease.opened = performance.now();
+        lease.wireEnd = part.end;
+        lease.validator = declared != null ? current : null;
         if (current && declared != null) lease.onUnspent = (chunk, offset) => {
           // A sibling failed while this validated response waited for quota.
           // Copy at most one block per lane, never its underlying socket slab
@@ -400,8 +403,10 @@ export async function downloadRanges(url, options, task) {
           // Existing leases can provide new evidence, never credit bytes
           // transferred under a previous lane count or bandwidth policy.
           for (const owner of owners) {
-            owner.since = now;
+            owner.opened = owner.since = now;
             owner.from = owner.part.next;
+            owner.localMs = 0;
+            if (owner.busySince !== undefined) owner.busySince = now;
           }
         }
         const last = !pending.length && task.connections === 1 && owners.size === 1
@@ -422,7 +427,11 @@ export async function downloadRanges(url, options, task) {
       const candidates = [...owners].filter(o => !o.retired && o.part.next < o.part.end);
       for (const owner of candidates) {
         const slots = Math.min(lanes - task.connections, handoffs, candidates.length > 1 ? 1 : lanes);
-        const helpers = lendTail(parts, owner, slots, now);
+        // A donor's idle window can begin while another peer is still
+        // finishing. Measure its local waits from that first sample.
+        if (recovery && owner.validator) owner.observing = true;
+        const peerRate = task.connections === 1 && recovery ? recovery.helperRate(now, owner) : 0;
+        const helpers = lendTail(parts, owner, slots, now, peerRate);
         if (!helpers.length) continue;
         handoffs -= helpers.length;
         pending.push(...helpers);

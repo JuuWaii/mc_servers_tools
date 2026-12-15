@@ -4,7 +4,38 @@ const MIN_TAIL_SHARE = 2 * MiB;
 const WINDOW_MS = 1250;
 const MIN_TAIL_MS = 3200;
 const STALLED_MS = 2500;
+const SLOW_WINDOW_MS = 2500;
+const PEER_MEAN_LIMIT = 192 * 1024;
 export const MAX_HANDOFFS = 4;
+
+// A fast request is not a promise that the next socket will be as fast.
+// Discount the slower of two peers by half. Keep at least a quarter
+// with the donor when relying on a single helper. With several helpers
+// the risk is spread out; even then the donor keeps at least 512 KiB
+// (8 MiB to lend to three workers, divided into at most 16 shares).
+function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
+  if (!peerRate || sample.localMs == null || lease.busySince !== undefined || lease.stream.readableLength ||
+      lease.stream.destroyed || lease.stream.readableEnded) return normal;
+  const window = now - sample.now;
+  const local = lease.localMs - sample.localMs;
+  const age = now - lease.opened;
+  if (window > 2 * WINDOW_MS || age < 2 * WINDOW_MS || local > window / 4 ||
+      lease.localMs > age / 4) return normal;
+  // A transient dip or a recent recovery is insufficient. Compare the
+  // faster donor estimate, excluding handshake, disk and pacing waits.
+  const recent = 1000 * (lease.part.next - sample.next) / (window - local);
+  const rate = Math.max(recent, 1000 * (lease.part.next - lease.from) / (age - lease.localMs));
+  if (!(rate > 0 && peerRate >= rate * 3)) return normal;
+  const weight = Math.min(count === 1 ? 3 : 5, peerRate / rate / 2);
+  let keep = Math.ceil(remaining / (1 + count * weight));
+  // Don't strand a trickle below SlowTail's evidence floor after its two
+  // windows. If it can't finish within those windows, leave at least the
+  // same minimum interval it would have retained in an equal split.
+  if (recent <= PEER_MEAN_LIMIT && keep > recent * 2 * SLOW_WINDOW_MS / 1000) {
+    keep = Math.max(MIN_TAIL_SHARE, keep);
+  }
+  return normal - keep >= rate * 1.5 ? keep : normal;
+}
 
 // Folding an adjacent completed prefix into the next interval changes neither
 // its cursor nor the sum of durable bytes. Never change live writer objects.
@@ -56,32 +87,34 @@ export function spreadResume(saved, lanes) {
 
 // Called synchronously on the JS thread only while there are idle workers.
 // A request already inside file.write owns its entire chunk until it settles.
-export function lendTail(parts, lease, slots, now) {
+export function lendTail(parts, lease, slots, now, peerRate = 0) {
   const { part } = lease;
   const remaining = part.end - part.next;
   if (slots < 1 || lease.writing || lease.retired || remaining < MIN_RANGE) return [];
-  if (!lease.sample) {
-    lease.sample = { now, next: part.next };
+  const sample = lease.sample;
+  if (!sample) {
+    lease.sample = { now, next: part.next, localMs: lease.observing ? lease.localMs : null };
     return [];
   }
-  const elapsed = now - lease.sample.now;
+  const elapsed = now - sample.now;
   if (elapsed < WINDOW_MS) return [];
-  const advance = part.next - lease.sample.next;
+  const advance = part.next - sample.next;
   if (advance === 0 && elapsed < STALLED_MS) return [];
-  lease.sample = { now, next: part.next };
+  lease.sample = { now, next: part.next, localMs: lease.observing ? lease.localMs : null };
   // Don't add handshakes to short, nearly complete or well-balanced jobs.
   if (advance * MIN_TAIL_MS > remaining * elapsed) return [];
 
-  // Spread work across spare sockets. With just one helper, cap its first
-  // share near 30%: the replacement may be slower than the existing stream.
-  // If it finishes quickly, a fresh idle window can justify another handoff.
+  // Without corroborated peers, retain the normal 30% single-helper
+  // loan or equal split. Weighting changes only the boundary, not the
+  // decision to lend, number of sockets or single-owner write protocol.
   const moving = advance > 0;
   if (!moving && typeof lease.stream?.destroy !== 'function') return [];
   const count = Math.min(slots, Math.floor(remaining / MIN_TAIL_SHARE) - Number(moving));
   if (!count) return [];
-  const keep = !moving ? 0 : count === 1
+  const normal = !moving ? 0 : count === 1
     ? remaining - Math.max(MIN_TAIL_SHARE, Math.floor(remaining * 0.3))
     : Math.floor(remaining / (count + 1));
+  const keep = moving ? weightedKeep(lease, now, sample, count, remaining, normal, peerRate) : 0;
   const helpers = intervals(part.next + keep, part.end, count);
   lease.sample = null;
   part.end = part.next + keep;
@@ -97,7 +130,6 @@ export function lendTail(parts, lease, slots, now) {
 
 // A small hole can outlive all four ordinary loans. For a moving socket
 // require actual progress in two slow windows. Silence is handled separately.
-const SLOW_WINDOW_MS = 2500;
 const MIN_REMAINDER = 256 * 1024;
 const MAX_SLOW_RATE = 64 * 1024;
 const MIN_REMAINING_SECONDS = 20;
@@ -116,7 +148,7 @@ function worthReplacing(previous, current, peerRate, remaining) {
   const peak = Math.max(previous.rate, current.rate);
   if (peak > PEAK_RATE || peak * 3 > peerRate) return false;
   const mean = (previous.delta + current.delta) * 1000 / (previous.duration + current.duration);
-  return mean <= 192 * 1024 && mean * 4 <= peerRate &&
+  return mean <= PEER_MEAN_LIMIT && mean * 4 <= peerRate &&
     remaining / Math.max(mean, current.rate) - remaining / peerRate >= MIN_GAIN_SECONDS;
 }
 
@@ -128,6 +160,7 @@ export class SlowTail {
   #sample;
   #previous;
   #peer;
+  #helpers = [];
 
   constructor(now, bytes, lanes) {
     this.#start = { now, bytes };
@@ -136,13 +169,29 @@ export class SlowTail {
   }
 
   completed(now, lease) {
-    if (!lease.origin || lease.retired || lease.part.next !== lease.part.end) return;
     const advance = lease.part.next - lease.from;
+    // Keep only consecutive, fully consumed and strongly identified 206s.
+    // Include request setup in the helper cost; reject instantaneous bursts.
+    if (lease.origin && lease.validator && !lease.retired && lease.part.next === lease.wireEnd &&
+        lease.part.end === lease.wireEnd && advance >= MIN_TAIL_SHARE &&
+        lease.since <= lease.opened && now - lease.opened >= 250) {
+      if (this.#helpers.length === 2) this.#helpers.shift();
+      this.#helpers.push({ now, origin: lease.origin, validator: lease.validator,
+        rate: advance * 1000 / (now - lease.since) });
+    } else this.#helpers.length = 0;
+    if (!lease.origin || lease.retired || lease.part.next !== lease.part.end) return;
     if (advance < MiB) return;
     // Charge even a very short response at least two seconds. Use the
     // latest substantial completion, not a peak from an earlier wave.
     const rate = advance * 1000 / Math.max(2000, now - lease.since);
     this.#peer = { origin: lease.origin, now, rate };
+  }
+
+  helperRate(now, owner) {
+    if (!owner.validator || this.#helpers.length !== 2 || this.#helpers.some(peer =>
+      peer.origin !== owner.origin || peer.validator !== owner.validator || peer.rate < MiB ||
+      peer.now < owner.opened || peer.now > now || now - peer.now > PEER_TTL_MS)) return 0;
+    return Math.min(this.#helpers[0].rate, this.#helpers[1].rate);
   }
 
   // bytes is the sum of real file cursors; the starting point includes
