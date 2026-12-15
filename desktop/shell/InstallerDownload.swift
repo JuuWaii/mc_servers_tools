@@ -6,6 +6,7 @@ import Darwin
 
 enum InstallerDownload {
     typealias Progress = @Sendable (Int64, Int64) -> Void
+    typealias Reconnect = @Sendable (_ attempt: Int, _ savedBytes: Int64, _ delaySeconds: Int) -> Void
 
     enum Failure: Error, LocalizedError, Equatable {
         case invalid, unavailable, limited, network, busy, exists, destination, space, changed, mismatch, quarantine
@@ -37,8 +38,9 @@ enum InstallerDownload {
         }
     }
 
-    static func receive(_ release: MacRelease, to destination: URL, progress: @escaping Progress) async throws {
-        try await receive(release, to: destination, configuration: .ephemeral, progress: progress)
+    static func receive(_ release: MacRelease, to destination: URL, progress: @escaping Progress,
+                        reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
+        try await receive(release, to: destination, configuration: .ephemeral, progress: progress, reconnect: reconnect)
     }
 
     static func discard(_ release: MacRelease, at destination: URL) async throws {
@@ -52,7 +54,7 @@ enum InstallerDownload {
 
     // Only protocol classes are injectable for the isolated URLProtocol tests.
     static func receive(_ release: MacRelease, to destination: URL, configuration: URLSessionConfiguration,
-                        progress: @escaping Progress) async throws {
+                        progress: @escaping Progress, reconnect: @escaping Reconnect = { _, _, _ in }) async throws {
         try Task.checkCancellation()
         let folder = try InstallerFolder(release, destination)
         try folder.requireVacant()
@@ -65,12 +67,28 @@ enum InstallerDownload {
             if !part.complete {
                 var url = release.downloadURL
                 var fresh = false
+                let delays = [1, 3]
+                var retries = 0
                 while true {
                     try Task.checkCancellation()
+                    try part.validateRequest()
                     let transfer = InstallerRequest(part: part, url: url, fresh: fresh, progress: progress)
                     switch try await transfer.run(protocols: configuration.protocolClasses) {
                     case .redirect(let next): url = next; continue
                     case .restart: fresh = true; continue
+                    case .interrupted:
+                        guard retries < delays.count else { throw Failure.network }
+                        let saved = try part.checkpointForReconnect()
+                        try Task.checkCancellation()
+                        let delay = delays[retries]
+                        retries += 1
+                        // Signed asset URLs expire. Re-enter via the exact release
+                        // endpoint, with the same locked file and operation budget.
+                        url = release.downloadURL
+                        fresh = false
+                        reconnect(retries, saved, delay)
+                        try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+                        continue
                     case .finished: break
                     }
                     break
@@ -359,9 +377,24 @@ private final class InstallerPartial {
         count > 0 && record.origin == origin ? Self.strong(record.validator) : nil
     }
 
-    func begin(total: Int64, origin: String, tag: String?, fresh: Bool) throws {
+    func validateRequest() throws {
         try validate()
         try folder.requireVacant()
+    }
+
+    func checkpointForReconnect() throws -> Int64 {
+        // A fresh body can still be comparing an older prefix or an
+        // unconfirmed crash suffix. Don't promote that replay cursor or
+        // pair it with a validator belonging to the previous response.
+        guard response == nil || count == observed.st_size else { throw Failure.network }
+        try checkpoint()
+        try validateRequest()
+        guard record.length == count else { throw Failure.changed }
+        return record.length
+    }
+
+    func begin(total: Int64, origin: String, tag: String?, fresh: Bool) throws {
+        try validateRequest()
         guard total >= observed.st_size else { throw Failure.changed }
         // A different object, weak validator or ignored Range starts at zero.
         // Keep the old bytes and receipt until their replacements match.
@@ -465,7 +498,7 @@ private final class InstallerPartial {
 // One request, one serial URLSession delegate queue. The delegate owns the
 // file until didCompleteWithError; cancellation waits for all writes to drain.
 private final class InstallerRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    enum Result { case redirect(URL), restart, finished }
+    enum Result { case redirect(URL), restart, interrupted, finished }
 
     private let part: InstallerPartial
     private let url: URL
@@ -479,6 +512,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var decision: Result?
     private var failure: Failure?
     private var lastProgress: TimeInterval = 0
+    private var bodyStart: Int64 = 0
 
     init(part: InstallerPartial, url: URL, fresh: Bool, progress: @escaping InstallerDownload.Progress) {
         self.part = part
@@ -582,6 +616,7 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
                   part.folder.release.size.map({ $0 == length }) ?? true else { throw Failure.invalid }
             try part.begin(total: length, origin: origin, tag: tag, fresh: true)
         }
+        bodyStart = part.count
         progress(part.count, part.total)
         return .finished
     }
@@ -610,6 +645,17 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         }
     }
 
+    // HTTP errors (including 5xx) and policy failures never enter this
+    // allowlist, even if their public explanation is also "network".
+    private static func transient(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .networkConnectionLost, .timedOut, .cannotConnectToHost, .notConnectedToInternet,
+             .cannotFindHost, .dnsLookupFailed: return true
+        default: return false
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let reply = continuation
@@ -619,10 +665,17 @@ private final class InstallerRequest: NSObject, URLSessionDataDelegate, @uncheck
         lock.unlock()
         if aborted { reply?.resume(throwing: CancellationError()) }
         else if let failure { reply?.resume(throwing: failure) }
-        else if let decision {
-            if case .finished = decision, error != nil || !part.complete {
-                reply?.resume(throwing: Failure.network)
-            } else { reply?.resume(returning: decision) }
+        else if case .redirect(let next) = decision { reply?.resume(returning: .redirect(next)) }
+        else if case .restart = decision { reply?.resume(returning: .restart) }
+        else if let error {
+            if !part.complete && Self.transient(error) { reply?.resume(returning: .interrupted) }
+            else { reply?.resume(throwing: Failure.network) }
+        } else if case .finished = decision, part.complete {
+            reply?.resume(returning: .finished)
+        } else if case .finished = decision, part.count > bodyStart {
+            // A valid, length-delimited 200/206 can hit EOF without an
+            // NSError. Only a real, short prefix qualifies for reconnect.
+            reply?.resume(returning: .interrupted)
         } else { reply?.resume(throwing: Failure.network) }
     }
 }

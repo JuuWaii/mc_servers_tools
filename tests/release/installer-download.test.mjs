@@ -40,6 +40,11 @@ test('native installer transfer, cancellation, quarantine and exclusive publicat
     await exec(bin, ['recover-' + mode], { cwd, env, timeout: 8_000 });
   }
   t.diagnostic('Verified ' + modes.length + ' independent SIGKILL/relaunch scenarios');
+  // Use real backoff delays. Keep each suite within the original per-process timeout.
+  for (const stage of ['ranges', 'reconnect', 'reconnect-boundaries']) {
+    await exec(bin, [stage], { cwd: dir, env, timeout: 15_000 });
+    t.diagnostic('Verified ' + stage);
+  }
   const { stdout } = await exec(bin, [], { cwd: dir, env, timeout: 15_000 });
   assert.match(stdout, /Installer offline checks passed/);
 });

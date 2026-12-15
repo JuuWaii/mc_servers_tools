@@ -39,6 +39,10 @@ private final class MockGitHub: URLProtocol {
     }
     override func stopLoading() {}
 
+    func fail(_ code: URLError.Code) {
+        client!.urlProtocol(self, didFailWithError: URLError(code))
+    }
+
     func reply(_ code: Int, fields: [String: String] = [:], data: Data? = nil, hang: Bool = false,
                failure: Bool = false) {
         let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: fields)!
@@ -83,11 +87,15 @@ private final class Progress: @unchecked Sendable {
     }
 }
 
-private func download(_ file: URL, release: MacRelease = source, log: Progress = Progress()) async throws {
+private func download(_ file: URL, release: MacRelease = source, log: Progress = Progress(),
+                      reconnect: @escaping InstallerDownload.Reconnect = { _, _, _ in
+                          fatalError("unexpected reconnect")
+                      }) async throws {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [MockGitHub.self]
     config.httpAdditionalHeaders = ["Authorization": "must-not-be-used", "Cookie": "a=b"]
-    try await InstallerDownload.receive(release, to: file, configuration: config) { log.add($0, $1) }
+    try await InstallerDownload.receive(release, to: file, configuration: config,
+                                        progress: { log.add($0, $1) }, reconnect: reconnect)
 }
 
 private func expect(_ error: Failure, _ fn: () async throws -> Void,
@@ -121,14 +129,57 @@ private func verified(_ file: URL) async throws {
     precondition(names == [source.fileName])
 }
 
+private final class ReconnectLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var saved: [Int64] = []
+    private var due: TimeInterval = 0
+    var values: [Int64] { lock.withLock { saved } }
+
+    // Observe the actual checkpoint *before* the delay begins, not just
+    // the progress callback or whatever is flushed on final failure.
+    func record(_ file: URL, _ attempt: Int, _ count: Int64, _ seconds: Int) {
+        let path = try! partial(file)
+        let raw = try! marker(path)
+        let meta = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
+        precondition(meta["length"] as? Int64 == count && meta["inFlight"] as? Bool == false)
+        let text = String(decoding: raw, as: UTF8.self)
+        precondition(!text.contains("PRIVATE") && !text.contains("https:") && !text.contains(file.path))
+        let onDisk = try! Data(contentsOf: path)
+        precondition(onDisk.count == count && onDisk == bytes.prefix(Int(count)))
+        if count > 0 {
+            let hash = SHA256.hash(data: onDisk).map { String(format: "%02x", $0) }.joined()
+            precondition(meta["digest"] as? String == hash)
+        }
+        lock.withLock {
+            precondition(attempt == saved.count + 1 && attempt <= 2 && seconds == (attempt == 1 ? 1 : 3))
+            saved.append(count)
+            due = ProcessInfo.processInfo.systemUptime + Double(seconds)
+        }
+    }
+
+    func checkDelay(_ number: Int) {
+        lock.withLock {
+            precondition(saved.count == number && ProcessInfo.processInfo.systemUptime >= due - 0.05)
+        }
+    }
+}
+
+private func refuseReconnect(_ server: MockGitHub) {
+    precondition(server.request.url == source.downloadURL)
+    server.expectRange(false)
+    server.reply(503)
+}
+
 private func interrupted(_ file: URL, validator: String = tag) async throws {
     MockGitHub.script([redirect(asset + "?token=PRIVATE"), {
         $0.expectRange(false)
         // Deterministic short body. URLProtocol may discard queued bytes if
         // didFailWithError is called before dataTask has consumed them.
         $0.body(bytes.prefix(cut), fields: ["ETag": validator])
-    }])
-    await expect(.network) { try await download(file) }
+    }, refuseReconnect])
+    let retries = ReconnectLog()
+    await expect(.network) { try await download(file) { retries.record(file, $0, $1, $2) } }
+    precondition(retries.values == [Int64(cut)])
     let path = try partial(file)
     let saved = try Data(contentsOf: path)
     precondition(saved == bytes.prefix(cut))
@@ -136,6 +187,119 @@ private func interrupted(_ file: URL, validator: String = tag) async throws {
     let n = getxattr(path.path, "local.blockisle.installer", &marker, marker.count, 0, 0)
     let text = String(decoding: marker.prefix(max(n, 0)), as: UTF8.self)
     precondition(n > 0 && !text.contains("PRIVATE") && !text.contains("https:") && !text.contains(file.path))
+}
+
+private func reconnectTests() async throws {
+    let file = try target()
+    let log = Progress(), retries = ReconnectLog()
+    let second = mib + 710
+    MockGitHub.script([
+        redirect(asset + "?sig=PRIVATE1"),
+        { server in
+            server.expectRange(false)
+            server.body(bytes.prefix(cut), hang: true)
+            // Deliver a real URL loading error only *after* the serial
+            // delegate has committed the data handed to it.
+            _ = Task {
+                for _ in 0..<200 where log.values.last != Int64(cut) {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+                precondition(log.values.last == Int64(cut))
+                server.fail(.networkConnectionLost)
+            }
+        },
+        { retries.checkDelay(1); redirect(asset + "?sig=PRIVATE2", status: 307)($0) },
+        {
+            precondition($0.request.url?.absoluteString == asset + "?sig=PRIVATE2")
+            $0.expectRange(true)
+            $0.body(bytes[cut..<second], status: 206)
+        },
+        { retries.checkDelay(2); redirect(asset + "?sig=PRIVATE3")($0) },
+        {
+            precondition($0.request.url?.absoluteString == asset + "?sig=PRIVATE3")
+            $0.expectRange(true, offset: second)
+            $0.body(bytes.dropFirst(second), status: 206, offset: second)
+        },
+    ])
+    try await download(file, log: log) { retries.record(file, $0, $1, $2) }
+    precondition(retries.values == [Int64(cut), Int64(second)])
+    precondition(log.values.first == 0 && log.values.last == Int64(bytes.count) && log.values == log.values.sorted())
+    try await verified(file)
+
+    // The budget is shared across a pre-header timeout and two truncated
+    // bodies. Even the last failed attempt must checkpoint its new bytes.
+    let stopped = try target()
+    let budget = ReconnectLog()
+    let last = 2 * cut
+    MockGitHub.script([
+        { $0.fail(.timedOut) },
+        { budget.checkDelay(1); redirect()($0) },
+        { $0.expectRange(false); $0.body(bytes.prefix(cut)) },
+        { budget.checkDelay(2); redirect()($0) },
+        { $0.expectRange(true); $0.body(bytes[cut..<last], status: 206) },
+    ])
+    await expect(.network) { try await download(stopped) { budget.record(stopped, $0, $1, $2) } }
+    precondition(budget.values == [0, Int64(cut)] && MockGitHub.steps.isEmpty)
+    let prefix = try Data(contentsOf: partial(stopped))
+    precondition(prefix == bytes.prefix(last))
+
+    // A new explicit action gets a new budget, but a changed ETag must
+    // still force one full replay instead of splicing two representations.
+    let manual = ReconnectLog()
+    MockGitHub.script([
+        redirect(), { $0.expectRange(true, offset: last); $0.fail(.cannotConnectToHost) },
+        { manual.checkDelay(1); redirect(asset + "?sig=rotated")($0) },
+        {
+            $0.expectRange(true, offset: last)
+            $0.body(Data(), status: 206, offset: last, fields: ["ETag": "\"changed\""])
+        },
+        { $0.expectRange(false); $0.body(fields: ["ETag": "\"changed\""]) },
+    ])
+    try await download(stopped) { manual.record(stopped, $0, $1, $2) }
+    precondition(manual.values == [Int64(last)])
+    try await verified(stopped)
+}
+
+private func reconnectBoundaries() async throws {
+    let file = try target()
+    let retries = ReconnectLog()
+    MockGitHub.script([redirect(), { $0.body(bytes.prefix(cut)) }])
+    let running = Task { try await download(file) { retries.record(file, $0, $1, $2) } }
+    for _ in 0..<200 where retries.values.isEmpty {
+        try await Task.sleep(nanoseconds: 5_000_000)
+    }
+    precondition(retries.values == [Int64(cut)])
+    await expect(.busy) { try await download(file) }
+    await expect(.busy) { try await InstallerDownload.discard(source, at: file) }
+    running.cancel()
+    do { try await running.value; fatalError("reconnect was not cancelled") } catch is CancellationError {}
+    let kept = try Data(contentsOf: partial(file))
+    precondition(kept == bytes.prefix(cut))
+    MockGitHub.script([redirect(), { $0.expectRange(true); $0.body(bytes.dropFirst(cut), status: 206) }])
+    try await download(file)
+    try await verified(file)
+
+    // Intervening changes during the wait must be detected *before*
+    // another request, even before a request for a new signed URL.
+    for replace in [false, true] {
+        let target = try target(), events = ReconnectLog()
+        MockGitHub.script([redirect(), { $0.body(bytes.prefix(cut)) }])
+        await expect(replace ? .exists : .changed) {
+            try await download(target) { attempt, count, seconds in
+                events.record(target, attempt, count, seconds)
+                if replace {
+                    try! Data([1]).write(to: target, options: .withoutOverwriting)
+                } else {
+                    let edit = try! FileHandle(forWritingTo: partial(target))
+                    try! edit.write(contentsOf: Data([71]))
+                    try! edit.close()
+                }
+            }
+        }
+        precondition(events.values == [Int64(cut)])
+        let data = try Data(contentsOf: replace ? target : partial(target))
+        precondition(data.first == (replace ? 1 : 71))
+    }
 }
 
 private func pauseTests() async throws {
@@ -225,8 +389,14 @@ private func policyTests() async throws {
         MockGitHub.script([{ $0.body(Data(), fields: fields) }])
         await expect(.invalid) { try await download(file, release: release(size: nil)) }
     }
-    MockGitHub.script([{ $0.body(Data(), failure: true) }])
-    await expect(.network) { try await download(file) }
+    for error in [URLError.Code.secureConnectionFailed, .cancelled, .badServerResponse] {
+        MockGitHub.script([{ $0.fail(error) }])
+        await expect(.network) { try await download(file) }
+    }
+    MockGitHub.script([{ $0.body(Data(), failure: true) }, refuseReconnect])
+    let retries = ReconnectLog()
+    await expect(.network) { try await download(file) { retries.record(file, $0, $1, $2) } }
+    precondition(retries.values == [0])
     MockGitHub.script([{ $0.body(bytes + Data([1])) }])
     await expect(.invalid) { try await download(file) }
     MockGitHub.script([{ $0.body(Data(repeating: 0, count: bytes.count)) }])
@@ -380,7 +550,7 @@ private func crash(_ file: URL, point: String) async throws {
     MockGitHub.script([redirect(asset + "?sig=PRIVATE"), { server in
         server.body(bytes.prefix(point == "timer" ? cut : length), hang: true)
         if point == "timer" {
-            Task {
+            _ = Task {
                 while progress.values.last != Int64(cut) { try await Task.sleep(nanoseconds: 10_000_000) }
                 try await Task.sleep(nanoseconds: 5_100_000_000)
                 server.client?.urlProtocol(server, didLoad: bytes[cut..<length])
@@ -496,6 +666,9 @@ private struct InstallerTests {
         if let stage = CommandLine.arguments.dropFirst().first {
             let file = URL(fileURLWithPath: fs.currentDirectoryPath).appendingPathComponent(source.fileName)
             switch stage {
+            case "reconnect": try await reconnectTests()
+            case "reconnect-boundaries": try await reconnectBoundaries()
+            case "ranges": try await rangeTests()
             case "checkpoint":
                 try await interrupted(file)
             case "resume":
@@ -541,8 +714,6 @@ private struct InstallerTests {
         print("Verified range resume passed")
         try await pauseTests()
         print("Cancellation, locking and discard passed")
-        try await rangeTests()
-        print("Response changes and fallback passed")
         try await policyTests()
         print("Source and payload policy passed")
         try await diskTests()
