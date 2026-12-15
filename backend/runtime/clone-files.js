@@ -1,7 +1,7 @@
 // A positive list is intentional. The instance root can contain arbitrary files
 // created by the server, plugins or users, including credentials and backups.
 import fs from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { checkQuota } from '../storage/paths.js';
 import { ApiError } from '../core/errors.js';
@@ -10,6 +10,7 @@ import { parseJavaProperties } from './java-properties.js';
 import { managedServerProperties } from './managed-server-properties.js';
 import { initializeEulaFile } from './eula-consent.js';
 import { SKELETON } from './instance-service.js';
+import { MANAGED_LOADER_MANIFEST } from './managed-loader-spec.js';
 
 const GAME_SETTINGS = new Set([
   'allow-flight', 'allow-nether', 'difficulty', 'enable-command-block', 'enforce-secure-profile',
@@ -64,7 +65,7 @@ const PLAYER = /^(?:(?:playerdata\/[0-9a-f-]{36}\.dat)|(?:(?:advancements|stats)
 const DATA = /^(?:(?:DIM-1|DIM1)\/)?data\/(?:raids(?:_end)?|map_\d+|idcounts|scoreboard|command_storage_minecraft|random_sequences|chunks|forcedchunks|villages(?:_end|_nether)?)\.dat$/;
 const WORLD_DIR = /^(?:DIM-1|DIM1|playerdata|advancements|stats|(?:(?:DIM-1|DIM1)\/)?(?:region|entities|poi|data))$/;
 
-export async function stageClone({ source, receipt, stage, port, copyWorld, signal, progress }) {
+export async function stageClone({ source, receipt, stage, targetId, port, copyWorld, signal, progress }) {
   const root = source.rootDir;
   const canonical = await fs.realpath(root);
   const expected = new Map();
@@ -92,12 +93,12 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
       return await handle.readFile('utf8');
     } finally { await handle.close(); }
   }
-  async function add(rel, hash = null, size = null) {
+  async function add(rel, hash = null, size = null, sealed = false) {
     const s = await inspect(rel, false);
     if (size !== null && s.size !== BigInt(size)) invalid('核心或组件大小不符，请先修复源实例');
     totalBytes += Number(s.size);
     if (!Number.isSafeInteger(totalBytes)) invalid('复制内容过大');
-    files.push({ rel, hash });
+    files.push({ rel, hash, sealed });
   }
   async function world(name, sub = '') {
     const dir = join(name, sub);
@@ -129,7 +130,13 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
   progress({ phase: 'inspect' });
   await inspect('', true);
   const props = parseJavaProperties(await read('server.properties', 1024 * 1024) ?? '');
-  if (receipt) {
+  let loader;
+  let display = '';
+  if (source.core === 'forge' || source.core === 'neoforge') {
+    if (copyWorld || !targetId || !receipt) invalid('受管加载器仅支持克隆到新世界');
+    loader = await import('./loader-clone.js');
+    display = await loader.planLoaderClone({ source, receipt, signal, inspect, add, dirs });
+  } else if (receipt) {
     if (receipt.artifactPathRelative !== 'server/server.jar') invalid('当前核心不是单 JAR 安装');
     await inspect('server', true);
     await add('server/server.jar', receipt.artifactSha256, receipt.artifactSize);
@@ -166,26 +173,45 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
   // margin as restores, including metadata and directory allocation overhead.
   const indexText = JSON.stringify({ schemaVersion: 1, components });
   const properties = settings(props, port);
-  const required = totalBytes + Buffer.byteLength(indexText) + Buffer.byteLength(properties)
-    + (files.length + dirs.size + 3) * 4096;
+  const required = totalBytes + Buffer.byteLength(indexText) + Buffer.byteLength(properties) + Buffer.byteLength(display)
+    + (files.length + dirs.size + (loader ? 4 : 3)) * 4096;
   if (!checkQuota(stage, required).ok) {
     throw new ApiError('STORAGE_INSUFFICIENT_SPACE', '克隆所需的磁盘空间不足，请清理空间或选择新世界', { status: 507 });
   }
-  for (const dir of dirs) await fs.mkdir(join(stage, dir), { mode: 0o700 });
+  for (const dir of dirs) {
+    signal.throwIfAborted();
+    await fs.mkdir(join(stage, dir), { mode: 0o700 });
+  }
   initializeEulaFile(stage);
   await writeFileDurable(join(stage, 'server.properties'), properties, { mode: 0o600 });
+  if (loader) await writeFileDurable(join(stage, '.mc-core.json'), display, { mode: 0o600 });
   if (dirs.has('.mc-components')) {
     await writeFileDurable(join(stage, '.mc-components/index.json'), indexText, { mode: 0o600 });
+  }
+  // The launch validator covers only the sealed runtime. Protect the
+  // generated settings and independent component copies through commit too.
+  function rememberTarget(rel) {
+    const dest = join(stage, rel);
+    const info = lstatSync(dest, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n) invalid();
+    expected.set(dest, stamp(info));
+  }
+  if (loader) {
+    for (const rel of ['eula.txt', 'server.properties', '.mc-core.json']) rememberTarget(rel);
+    if (dirs.has('.mc-components')) rememberTarget('.mc-components/index.json');
   }
   let core = null;
   let done = 0;
   let last = 0;
   progress({ phase: 'copy', done, total: files.length });
-  for (const { rel, hash } of files) {
+  for (const { rel, hash, sealed } of files) {
     await inspect(rel, false);
-    const copied = await copyFileDurable(join(root, rel), join(stage, rel), { signal });
+    const target = join(stage, rel);
+    if (loader && await fs.realpath(dirname(target)) !== dirname(target)) invalid();
+    const copied = await copyFileDurable(join(root, rel), target, { signal, mode: sealed ? 0o400 : 0o600 });
     if (hash && copied.sha256 !== hash) invalid('核心或组件校验失败，请先修复源实例');
-    if (rel === 'server/server.jar') core = copied;
+    if (loader && !sealed) rememberTarget(rel);
+    if (rel === 'server/server.jar' || rel === MANAGED_LOADER_MANIFEST) core = copied;
     done++;
     if (Date.now() - last > 250 || done === files.length) {
       progress({ phase: 'copy', done, total: files.length });
@@ -193,8 +219,21 @@ export async function stageClone({ source, receipt, stage, port, copyWorld, sign
     }
   }
   progress({ phase: 'verify' });
-  for (const dir of [...dirs].reverse()) await fsyncDir(join(stage, dir));
+  for (const dir of [...dirs].reverse()) {
+    signal.throwIfAborted();
+    await fsyncDir(join(stage, dir));
+  }
   await fsyncDir(stage);
+  if (loader) {
+    signal.throwIfAborted();
+    // Small, bounded inventory only. Recheck after the last async recovery
+    // gate without opening a window between the check and publication.
+    return loader.verifyLoaderClone({ source, receipt, stage, targetId, copied: core, dirs, files, recheckFiles() {
+      for (const [file, before] of expected) {
+        if (stamp(lstatSync(file, { bigint: true, throwIfNoEntry: false })) !== before) invalid();
+      }
+    } });
+  }
   for (const [file, before] of [...expected].reverse()) {
     signal.throwIfAborted();
     if (stamp(await stat(file, true)) !== before) invalid();

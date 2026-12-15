@@ -159,15 +159,22 @@ async function inspectTree(root) {
   return { root, rootIdentity, entries: baseline.entries };
 }
 
-export async function verifyManagedLoaderLaunch(instance, receipt) {
+// Reading the receipt-bound inventory is sufficient to select the files to
+// stage for a clone. It is NOT a launch proof until the actual bytes are checked.
+export function readManagedLoaderManifest(instance, receipt) {
   if (receipt.artifactPathRelative !== MANAGED_LOADER_MANIFEST) throw fail('RECEIPT_LAYOUT');
+  const manifest = path.join(instance.rootDir, MANAGED_LOADER_MANIFEST);
+  const manifestRoot = path.dirname(manifest);
+  if (fs.realpathSync(manifestRoot) !== manifestRoot) throw fail('ROOT_UNSAFE');
+  const bytes = readPinnedFile(manifest, receipt.artifactSize, receipt.artifactSha256, MANIFEST_BYTES);
+  const { spec, files } = readManifest(bytes, receipt);
+  if (installedLoaderSpec(instance, receipt) !== spec) throw fail('INSTANCE_LOADER_CHANGED');
+  return { spec, files, manifestRoot };
+}
+
+export async function verifyManagedLoaderLaunch(instance, receipt) {
   try {
-    const manifest = path.join(instance.rootDir, MANAGED_LOADER_MANIFEST);
-    const manifestRoot = path.dirname(manifest);
-    if (fs.realpathSync(manifestRoot) !== manifestRoot) throw fail('ROOT_UNSAFE');
-    const bytes = readPinnedFile(manifest, receipt.artifactSize, receipt.artifactSha256, MANIFEST_BYTES);
-    const { spec, files } = readManifest(bytes, receipt);
-    if (installedLoaderSpec(instance, receipt) !== spec) throw fail('INSTANCE_LOADER_CHANGED');
+    const { spec, files, manifestRoot } = readManagedLoaderManifest(instance, receipt);
     const manifestTree = await inspectTree(manifestRoot);
     const trees = [manifestTree];
     let shim = null;

@@ -53,6 +53,8 @@ test('console boot and authenticated reads do not initialize the WebSocket clien
   ]);
   assert.equal(meta.status, 200);
   assert.equal(JSON.parse(meta.body).capabilities.startupEligibility, true);
+  assert.equal(JSON.parse(meta.body).capabilities.core.managedLoaderClone, false);
+  assert.equal(loaded.has(new URL('../sources/loader-library-pins.mjs', import.meta.url).href), false);
   assert.equal(list.status, 200);
   assert.deepEqual(JSON.parse(list.body).items, [{ name: '松林' }]);
   assert.equal(denied.status, 401);

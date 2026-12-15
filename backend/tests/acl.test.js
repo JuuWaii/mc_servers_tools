@@ -313,6 +313,10 @@ test('cloning and target lookup require an unrestricted administrator even with 
   const capabilities = await json(await fetch(ctx.base + '/api/v1/meta', { headers }));
   assert.equal(capabilities.body.capabilities.instances.create, false);
   assert.equal(capabilities.body.canCloneInstance, false);
+  assert.equal(capabilities.body.capabilities.core.managedLoaderClone, process.platform === 'darwin');
+  const adminMeta = await json(await fetch(ctx.base + '/api/v1/meta', { headers: AUTH_ADMIN }));
+  assert.equal(adminMeta.body.canCloneInstance, true);
+  assert.equal(adminMeta.body.capabilities.core.managedLoaderClone, process.platform === 'darwin');
   const response = await json(await post(AUTH_ADMIN));
   assert.equal(response.status, 202);
   const op = response.body.operation;
@@ -325,6 +329,23 @@ test('cloning and target lookup require an unrestricted administrator even with 
   assert.equal(completed.state, 'succeeded');
   assert.notEqual(completed.result.instanceId, id);
   assert.equal((await json(await post(AUTH_ADMIN))).body.operation.id, op.id);
+});
+
+test('loader clones check unrestricted access before disclosing installation or world requirements', async t => {
+  const { id } = (await create({ name: 'Loader without a receipt', core: 'forge', mcVersion: '1.20.1' })).body.instance;
+  const limited = randomUUID();
+  ctx.sessions.set(limited, { actor: 'limited', scopes: ['read', 'admin', 'operate'], instanceIds: [id] });
+  t.after(() => ctx.sessions.delete(limited));
+  for (const copyWorld of [false, true]) {
+    const post = headers => fetch(ctx.base + '/api/v1/instances/' + id + '/clone', {
+      method: 'POST', headers, body: JSON.stringify({ name: 'blocked', attemptId: randomUUID(), copyWorld }),
+    });
+    assert.equal((await post(auth(limited))).status, 403);
+    const response = await json(await post(AUTH_ADMIN));
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error.code, 'CLONE_SOURCE_INVALID');
+  }
+  assert.equal(ctx.db.prepare('SELECT 1 FROM instance_clone WHERE source_id=?').get(id), undefined);
 });
 
 test('renaming is instance-scoped, conditional and atomic without touching server data or history', async t => {

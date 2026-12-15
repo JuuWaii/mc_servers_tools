@@ -3,7 +3,7 @@
 // holding the core-write operation lock) may create an active receipt.
 import { uuidv7 } from '../core/ids.js';
 import { ERRORS } from '../core/errors.js';
-import { MANAGED_LOADER_MANIFEST, managedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
+import { MANAGED_LOADER_MANIFEST, installedLoaderSpec, managedLoaderSpec, validCoreReceiptPath } from './managed-loader-spec.js';
 
 const OFFICIAL_HOSTS = {
   mojang: ['piston-data.mojang.com', 'piston-meta.mojang.com'],
@@ -143,16 +143,18 @@ export class CoreReceiptStore {
   }
 
   // Only for a brand new, unpublished destination in the clone transaction.
-  cloneVerifiedJar(source, targetId, operationId, ownerToken, receipt, copied) {
+  cloneVerifiedCore(source, targetId, operationId, ownerToken, receipt, copied) {
     this.#assertLockProof(source.id, ownerToken, 'storage-write');
-    if (!this.db.isTransaction || receipt.artifactPathRelative !== 'server/server.jar'
+    const loader = receipt.artifactPathRelative === MANAGED_LOADER_MANIFEST;
+    if (!this.db.isTransaction || !copied || receipt.instanceId !== source.id
+        || (loader && (!installedLoaderSpec(source, receipt) || copied.loaderTargetId !== targetId || typeof copied.recheck !== 'function'))
         || receipt.instanceCore !== source.core || receipt.gameVersion !== source.mcVersion
         || this.getActive(source.id)?.id !== receipt.id || this.getActive(targetId)
         || !this.db.prepare('SELECT 1 FROM instance_clone WHERE operation_id=? AND source_id=? AND target_id=? AND pending=1')
           .get(operationId, source.id, targetId)) throw fail('CLONE_CORE_INVALID', '核心凭证已变化');
-    this.#validateCommit({ ...receipt, source: receipt.provider });
+    this.#validateCommit({ ...receipt, source: receipt.provider, loaderVersion: source.loaderVersion });
     this.assertActiveMatches(source.id, { provider: receipt.provider, gameVersion: source.mcVersion,
-      artifactSha256: copied.sha256, artifactSize: copied.size });
+      artifactPathRelative: receipt.artifactPathRelative, artifactSha256: copied.sha256, artifactSize: copied.size });
     const url = new URL(receipt.artifactSourceUrl);
     if (url.username || url.password || url.search || url.hash) throw fail('CLONE_CORE_INVALID', '核心来源含附加参数');
     this.db.prepare(`INSERT INTO instance_core_receipt

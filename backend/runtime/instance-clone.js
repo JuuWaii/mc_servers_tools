@@ -8,6 +8,9 @@ import { durableWrite } from './operations.js';
 import { buildStartupEligibility } from './startup-eligibility.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
 import { stageClone } from './clone-files.js';
+import { installedLoaderSpec } from './managed-loader-spec.js';
+import { assertManagedLoaderJava } from './managed-loader-launch.js';
+import { assertNativeJavaBinding, nativeJavaArch } from './java.js';
 
 const pending = (db, opId) => db.prepare('SELECT * FROM instance_clone WHERE operation_id=? AND pending=1').get(opId);
 const conflict = message => new ApiError('CLONE_SOURCE_INVALID', message, { status: 409 });
@@ -64,7 +67,40 @@ export async function recoverClones(db, dataDir) {
   }
 }
 
-function sourceFor(services, id) {
+export function managedLoaderCloneAvailable(services) {
+  return process.platform === 'darwin' && Boolean(services.instances?.db) && [
+    services.instances.get, services.instanceService?.withReservedPort, services.instanceLocks?.withLock,
+    services.operations?.create, services.operations?.start, services.coreReceipts?.getActive,
+    services.coreReceipts?.cloneVerifiedCore, services.bindings?.activeForInstance, services.runtimes?.get,
+    services.javaService?.setBinding,
+  ].every(fn => typeof fn === 'function');
+}
+
+function loaderIdentity(services, source, receipt, binding, copyWorld) {
+  if (copyWorld) throw conflict('Forge 和 NeoForge 仅支持克隆到新世界，请取消复制已有世界');
+  const spec = receipt && installedLoaderSpec(source, receipt);
+  if (!spec || source.coreVersion !== spec.build || receipt.instanceCore !== source.core ||
+      receipt.receiptVersion !== 1 || receipt.artifactSha1 !== null || receipt.migrationId !== null ||
+      !Array.isArray(receipt.launchFlags) || receipt.launchFlags.length) {
+    throw conflict('仅支持已受管安装且版本和核心凭证一致的 Forge 或 NeoForge 实例');
+  }
+  try {
+    const runtime = binding && services.runtimes.get(binding.runtimeId);
+    if (!runtime || !(runtime.verifiedAtMs > 0) || source.javaBindingId !== binding.id || binding.instanceId !== source.id ||
+        binding.checksum !== runtime.sha256 || binding.resolvedArch !== nativeJavaArch()) throw new Error();
+    assertManagedLoaderJava(services.instances.db, binding, spec.javaMajor);
+    assertNativeJavaBinding(runtime);
+    // A runtime checksum may identify the original JDK archive. Pin the
+    // installed executable separately across the asynchronous copy.
+    const java = fs.lstatSync(binding.resolvedAbsPath, { bigint: true });
+    if (!java.isFile() || java.nlink !== 1n) throw new Error();
+    return [java.dev, java.ino, java.size, java.ctimeNs, java.mtimeNs].join(':');
+  } catch {
+    throw conflict('请先为源实例重新绑定已验证的本机 Java ' + spec.javaMajor);
+  }
+}
+
+function sourceFor(services, id, copyWorld) {
   const { instances, instanceService, bindings, coreReceipts } = services;
   const db = instances.db;
   const source = instances.get(id);
@@ -75,14 +111,23 @@ function sourceFor(services, id) {
     UNION ALL SELECT 1 FROM instance_port_change WHERE instance_id=?`).get(id, id, id)) {
     throw conflict('请先正常停服并完成端口变更，再克隆实例');
   }
-  if (!['vanilla', 'paper', 'purpur', 'folia', 'fabric'].includes(source.core)) {
-    throw conflict('当前仅支持普通单 JAR 核心，安装器实例请单独创建');
-  }
-  if (source.rootDir !== locations(instanceService.dataDir, id).root || !fs.lstatSync(source.rootDir, { throwIfNoEntry: false })?.isDirectory()) {
-    throw conflict('仅支持管理器内的普通实例目录');
+  const loader = source.core === 'forge' || source.core === 'neoforge';
+  if (loader && !managedLoaderCloneAvailable(services)) throw conflict('当前环境无法克隆受管加载器实例');
+  if (!loader && !['vanilla', 'paper', 'purpur', 'folia', 'fabric'].includes(source.core)) throw conflict('此核心不支持克隆');
+  if (source.id !== id || source.rootDir !== locations(instanceService.dataDir, id).root) throw conflict('实例目录与登记不符');
+  const root = fs.lstatSync(source.rootDir, { bigint: true, throwIfNoEntry: false });
+  if (!root?.isDirectory()) throw conflict('仅支持管理器内的普通实例目录');
+  const binding = bindings.activeForInstance(id);
+  let receipt;
+  try { receipt = coreReceipts.getActive(id); }
+  catch (error) {
+    if (loader && error instanceof SyntaxError) throw conflict('受管核心凭证无法解析，请核对源实例');
+    throw error;
   }
   return {
-    source, binding: bindings.activeForInstance(id), receipt: coreReceipts.getActive(id),
+    source, binding, receipt,
+    loaderRoot: loader ? [root.dev, root.ino, root.ctimeNs].join(':') : null,
+    loaderJava: loader ? loaderIdentity(services, source, receipt, binding, copyWorld) : null,
     heap: db.prepare('SELECT * FROM instance_memory_settings WHERE instance_id=?').get(id),
   };
 }
@@ -111,7 +156,7 @@ function publish(services, snapshot, job, ownerToken, port, copied) {
     db.exec('BEGIN IMMEDIATE');
     try {
       instanceLocks.assertOwned(source.id, ownerToken, { purpose: 'storage-write' });
-      if (JSON.stringify(sourceFor(services, source.id)) !== JSON.stringify(snapshot)
+      if (JSON.stringify(sourceFor(services, source.id, copyWorld)) !== JSON.stringify(snapshot)
           || !owned(stage, pending(db, opId)) || fs.lstatSync(root, { throwIfNoEntry: false })) {
         throw conflict('源实例或目标目录已变化，请重新克隆');
       }
@@ -119,7 +164,7 @@ function publish(services, snapshot, job, ownerToken, port, copied) {
       instances.insert({ id, name, rootDir: root, port, state: 'stopped', core: source.core,
         mcVersion: source.mcVersion, coreVersion: source.coreVersion, loader: source.loader,
         loaderVersion: source.loaderVersion, createdAtMs: now, updatedAtMs: now });
-      if (receipt) coreReceipts.cloneVerifiedJar(source, id, opId, ownerToken, receipt, copied);
+      if (receipt) coreReceipts.cloneVerifiedCore(source, id, opId, ownerToken, receipt, copied);
       if (heap) db.prepare('INSERT INTO instance_memory_settings VALUES (?,?,?)').run(id, heap.initial_heap_mib, heap.max_heap_mib);
       if (binding) {
         const runtime = services.runtimes.get(binding.runtimeId);
@@ -130,6 +175,7 @@ function publish(services, snapshot, job, ownerToken, port, copied) {
       db.prepare(`UPDATE operation SET state='succeeded',result_json=?,cancellable=0,updated_at_ms=? WHERE id=?`)
         .run(JSON.stringify(result), now, opId);
       db.prepare('UPDATE instance_clone SET pending=0 WHERE operation_id=?').run(opId);
+      copied?.recheck?.();
       fs.renameSync(stage, root);
       syncDirectory(parent);
       db.exec('COMMIT');
@@ -152,7 +198,9 @@ async function execute(services, job, ctx) {
   try {
     return await instanceLocks.withLock(sourceId, { purpose: 'storage-write', operationId: opId, signal: ctx.signal },
       async ({ ownerToken }) => {
-        const snapshot = sourceFor(services, sourceId);
+        const snapshot = sourceFor(services, sourceId, copyWorld);
+        if ((snapshot.loaderJava || job.loaderSnapshot) && JSON.stringify(snapshot) !== job.loaderSnapshot)
+          throw conflict('源实例在准备克隆时已变化，请重新克隆');
         await checkRecovery(services, sourceId);
         return instanceService.withReservedPort(job, async ({ port }) => {
           const { stage, parent } = locations(dataDir, id);
@@ -161,7 +209,7 @@ async function execute(services, job, ctx) {
           durableWrite(db, () => db.prepare('UPDATE instance_clone SET stage_dev=?,stage_ino=? WHERE operation_id=?')
             .run(String(s.dev), String(s.ino), opId));
           syncDirectory(parent);
-          const copied = await stageClone({ ...snapshot, stage, port, copyWorld, signal: ctx.signal, progress: ctx.progress });
+          const copied = await stageClone({ ...snapshot, targetId: id, stage, port, copyWorld, signal: ctx.signal, progress: ctx.progress });
           await checkRecovery(services, sourceId);
           ctx.beginCommit();
           return publish(services, snapshot, job, ownerToken, port, copied);
@@ -202,7 +250,8 @@ export function startClone(services, sourceId, input, { actor, requestId }) {
     if (prior.input_hash !== digest) throw ERRORS.CONFLICT('同一克隆请求的参数已变更');
     return operations.get(prior.operation_id);
   }
-  const { source } = sourceFor(services, sourceId);
+  const snapshot = sourceFor(services, sourceId, copyWorld);
+  const { source } = snapshot;
   if (source.name === name) throw ERRORS.INSTANCE_NAME_INVALID('请为副本选择不同的名称');
   if (db.prepare('SELECT 1 FROM instance_clone WHERE source_id=? AND pending=1').get(sourceId)) {
     throw ERRORS.CONFLICT('已有克隆任务或暂存目录待清理，请查看实例任务');
@@ -212,6 +261,7 @@ export function startClone(services, sourceId, input, { actor, requestId }) {
   const op = operations.create({ kind: 'instance.clone', instanceId: sourceId,
     writeCompanion: opId => db.prepare(`INSERT INTO instance_clone(operation_id,source_id,request_id,input_hash,target_id)
       VALUES (?,?,?,?,?)`).run(opId, sourceId, attemptId, digest, id) });
-  operations.start(op, ctx => execute(services, { id, sourceId, opId: op.id, actor, requestId, name, port, copyWorld }, ctx));
+  const loaderSnapshot = snapshot.loaderJava === null ? null : JSON.stringify(snapshot);
+  operations.start(op, ctx => execute(services, { id, sourceId, opId: op.id, actor, requestId, name, port, copyWorld, loaderSnapshot }, ctx));
   return operations.view(op);
 }
