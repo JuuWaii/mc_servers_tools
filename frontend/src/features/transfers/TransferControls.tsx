@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import type { ApiClient } from "../../api/client";
 import { Button } from "../../components/primitives";
 import type { Parallelism, TransferList } from "./types";
 
 import { customRate, presets, rate } from "./transferLimit";
+import { connectionInfo } from "./LiveConnections";
 import { DailyLimitSettings } from "./DailyLimitSettings";
 
 type Props = { data: TransferList; client: ApiClient; reload: () => void };
@@ -18,7 +19,7 @@ const reasons = {
 
 type Policy = "normal" | "game";
 
-export function TransferSettings({ data, client, reload }: Props) {
+export function TransferSettings({ data, client, reload, connectionsRef }: Props & { connectionsRef?: Ref<HTMLSelectElement> }) {
   const [custom, setCustom] = useState<{ policy: Policy; text: string; unit: string } | null>(null);
   const [error, setError] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -27,6 +28,8 @@ export function TransferSettings({ data, client, reload }: Props) {
   const limit = data.limitKiBps;
   const gameLimit = data.canConfigure ? data.gameLimitKiBps : undefined;
   const editable = data.resumable && data.canConfigure;
+  const sharedCap = editable && data.canAdjustParallelism === true && (data.effectiveLimitKiBps ?? 0) > 0 &&
+    data.items.some(item => connectionInfo(item));
   const value = custom && customRate(custom.text, custom.unit);
   const invalid = !!custom?.text && !value;
   const current = custom?.policy === "game" ? gameLimit : limit;
@@ -91,7 +94,7 @@ export function TransferSettings({ data, client, reload }: Props) {
       {limit !== undefined && limitControl("normal", limit)}
       {gameLimit !== undefined && limitControl("game", gameLimit)}
       {data.resumable && (editable ? <label>下载连接
-        <select aria-describedby="transfer-parallelism-hint" value={data.parallelism} disabled={saving} onChange={event => {
+        <select ref={connectionsRef} aria-describedby="transfer-parallelism-hint" value={data.parallelism} disabled={saving} onChange={event => {
           const lanes = Number(event.currentTarget.value) as Parallelism;
           void save(() => client.setTransferParallelism(lanes));
         }}>
@@ -108,6 +111,7 @@ export function TransferSettings({ data, client, reload }: Props) {
       <div className="transfer-effective" role="status">
         <strong>当前总上限 · {rate(data.effectiveLimitKiBps)}</strong>
         <span>{reasons[data.limitReason]}</span>
+        {sharedCap && <span>所有连接共享总上限，调高连接数不会提高限速值。</span>}
         {data.dailyLimitActive && data.limitReason !== "daily" && <span>当前在限速时段内，已按较低的上限执行</span>}
       </div>}
     {current !== undefined && editable && custom && <form key={custom.policy} className="transfer-custom" onSubmit={event => {

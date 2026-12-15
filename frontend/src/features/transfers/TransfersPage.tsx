@@ -11,6 +11,7 @@ import { SavedPartials } from "./SavedPartials";
 import { IconChevronRight, IconSliders } from "../../components/icons";
 import { rate } from "./transferLimit";
 import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
+import { LiveConnections } from "./LiveConnections";
 import { FileProgress } from "./FileProgress";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
@@ -152,9 +153,9 @@ function GroupMeter({ pack, done, rate, libraries }: {
 }
 
 type RowProps = { item: Transfer; api: ApiClient; reload: () => void; position?: number;
-  prioritize?: () => void; moving?: string | null };
+  prioritize?: () => void; moving?: string | null; adjust?: () => void };
 
-function TransferRow({ item, api, reload, position, prioritize, moving }: RowProps) {
+function TransferRow({ item, api, reload, position, prioritize, moving, adjust }: RowProps) {
   const row = useRef<HTMLElement>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -214,7 +215,7 @@ function TransferRow({ item, api, reload, position, prioritize, moving }: RowPro
         <strong>{position ? "排队第 " + position : status(item, pack)}</strong>
         {files && <span>{libraries ? "已核对依赖 " : pack ? "已完成文件 " : "文件 "}{files.completed} / {files.total}</span>}
         {!pack && attempt}
-        {active && item.connections > 0 && <span>{item.connections} 个连接</span>}
+        <LiveConnections item={item} adjust={adjust} />
       </div>
       {pack ? <GroupMeter pack={pack} done={done} rate={rate} libraries={libraries} /> : fileMeter}
       {liveFiles ? <ParallelFiles rows={liveFiles} libraries={libraries} size={size} /> : <>
@@ -269,9 +270,9 @@ function priorityError(error: unknown) {
   return "未能确认调整结果，请核对最新队列后再试。";
 }
 
-function ActiveJobs({ active, data, api, reload, snapshot }: {
+function ActiveJobs({ active, data, api, reload, snapshot, adjust }: {
   active: Transfer[]; data: TransferList; api: ApiClient; reload: () => void;
-  snapshot: AsyncState<TransferList>;
+  snapshot: AsyncState<TransferList>; adjust?: () => void;
 }) {
   const [moving, setMoving] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
@@ -324,7 +325,7 @@ function ActiveJobs({ active, data, api, reload, snapshot }: {
         <p className="transfer-order">排队序号只计算当前可见、可调度的任务。优先下载会将任务移至队首，不会中断当前下载。</p>}
       {jobs.map(item => {
         const rank = position(item);
-        return <TransferRow key={item.id} item={item} api={api} reload={reload} position={rank} moving={moving}
+        return <TransferRow key={item.id} item={item} api={api} reload={reload} position={rank} moving={moving} adjust={adjust}
           prioritize={rank && rank > 1 ? () => void prioritize(item) : undefined} />;
       })}
     </section>;
@@ -342,6 +343,7 @@ function ActiveJobs({ active, data, api, reload, snapshot }: {
 // request credentials itself, so embedding this page there needs no props.
 export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?: boolean } = {}) {
   const preferencesId = useId();
+  const connectionsRef = useRef<HTMLSelectElement>(null);
   const [expanded, setExpanded] = useState(false);
   const client = useMemo(() => api ?? new ApiClient(), [api]);
   const [state, reload] = useVisibleRead(signal => client.getTransfers(signal), [client], {
@@ -349,6 +351,15 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
       ? undefined : snapshot.data?.items.some(item => !isFinished(item)) ? 1000 : 5000,
   });
   const data = state.data;
+  const canAdjust = data?.canConfigure === true && data.resumable === true && data.canAdjustParallelism === true;
+  const laneHint = canAdjust
+    ? "连接数对全部任务生效。分段下载会按新上限分配剩余分段，已有连接会传完手上的分段。整文件下载不会中断。"
+    : "连接数从下个文件生效。";
+  function adjust() {
+    setExpanded(true);
+    // The narrow layout reveals its controls on the next render.
+    requestAnimationFrame(() => connectionsRef.current?.focus());
+  }
   const canManagePartials = data?.canManagePartials === true && data.canConfigure === true && data.resumable === true;
   const [partialsClient, setPartialsClient] = useState<ApiClient>();
   useEffect(() => {
@@ -395,29 +406,30 @@ export function TransfersPage({ api, packReuse }: { api?: ApiClient; packReuse?:
           <IconChevronRight />
         </button>}
         <div id={preferencesId} className="transfer-preferences" onFocusCapture={() => setExpanded(true)}>
-          <TransferSettings data={data} client={client} reload={reload} />
+          <TransferSettings data={data} client={client} reload={reload} connectionsRef={connectionsRef} />
           {data.limitKiBps !== undefined && (!data.canConfigure || data.dailyLimit === undefined) && <p className="transfer-scope">
             {data.canConfigure && data.gameLimitKiBps !== undefined
               ? "本机开服时取两个上限中较低的值，最后一台服务器退出后恢复普通限速。"
-              : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}连接数从下个文件生效。
+              : "限速适用于所有受管文件和分段，速度只汇总可见任务。"}{laneHint}
           </p>}
           {packReuse === true && data.canConfigure === true && <PackCacheSettings client={client} />}
         </div>
       </div>
       {!data.resumable && <p role="alert">断点目录不可用，当前使用单连接下载。请检查数据目录权限。</p>}
-      <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} />
+      <ActiveJobs active={active} data={data} api={client} reload={reload} snapshot={state} adjust={canAdjust ? adjust : undefined} />
       {canManagePartials
         ? <SavedPartials client={client} reloadQueue={reload} activeJobs={active.map(item => item.id + (item.resumedBytes > 0 ? ":resumed" : "")).sort().join(",")} />
         : data.resumable && partialsClient === client && <p role="alert">断点管理权限或服务已变化，请检查当前会话。已提交的任务请在下载队列中核对。</p>}
       <details className="transfer-help">
         <summary>并行下载与断点保留规则</summary>
         {data.canControlQueue && <p>全部暂停只影响你当前可控制的下载和排队任务。恢复队列只继续本会话批量暂停的任务。单独暂停的任务请在对应行继续。新加入的任务不受影响。</p>}
-        {data.canConfigure && data.dailyLimit !== undefined && <p>时段按后台所在电脑的时钟生效。普通、开服和时段限速同时生效时，取其中最低的上限。连接数从下个文件生效。</p>}
+        {data.canConfigure && data.dailyLimit !== undefined && <p>时段按后台所在电脑的时钟生效。普通、开服和时段限速同时生效时，取其中最低的上限。</p>}
         {data.canConfigure && data.gameLimitKiBps !== undefined && <p>只有当前后台启动并管理的服务器会触发开服限速。启动游戏进程时立即切换，停服保存期间仍然有效。后台重启后，失去管理的旧进程不计入。</p>}
         {data.limitKiBps !== undefined && <p>总限速不含版本查询、浏览器下载或第三方安装器自行联网。网络缓冲会带来短时波动。后台重启后会保留下载设置。</p>}
         {data.items.some(item => item.libraries) && <p>安装 Forge 或 NeoForge 时，依赖总进度包括已核对的缓存和当前传输中的文件。单个文件的编号表示它在清单中的位置。依赖就绪后还需要运行安装器。</p>}
         {data.items.some(item => item.pack || item.libraries) && <p>总进度包含已校验的内容和正在接收的部分。下方按清单编号显示当前文件。重试或让出连接时进度可能回退，剩余时间不含安装。</p>}
-        <p id="transfer-parallelism-hint">单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。新版后台在空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
+        <p id="transfer-parallelism-hint">{laneHint}单连接时，同一批次的文件逐个下载。双连接或四连接时，大文件可分段，符合条件的整合包文件和加载器依赖可并行下载。新版后台在空闲时最多同时下载 4 个小文件。有其他下载排队时会让出连接。</p>
+        {canAdjust && <p>点任务行里的连接数可以跳到全局下载设置。没有待分配的分段时，调高上限可能不会增开连接。来源限流或不支持分段时，方屿会继续使用单连接。</p>}
         <p>大小和校验值明确、达到 8 MiB 的大文件可分段下载。不限速时，如果最后一段持续变慢，下载器会尝试重连一次。遇到限流或来源不支持分段时，会降为单连接。</p>
         <p>暂停会让出下载位置。小文件继续时从头下载。后台重启后可在保留的断点或原入口重新确认。符合条件的断点最多保留 24 小时，超出缓存限额时会提前清理。取消任务会清除当前断点。</p>
       </details>

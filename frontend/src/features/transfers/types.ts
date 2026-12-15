@@ -59,6 +59,8 @@ export interface Transfer {
   meter?: "starting" | "active" | "stalled" | null;
   eta: number | null;
   connections: number;
+  /** Only validated ranges. Pending excludes every already assigned piece. */
+  liveParallelism?: { target: Parallelism; pending: number };
   resumedBytes: number;
   /** Current paused file only. A saved checkpoint can include writes completed after the progress bar froze. */
   pauseCheckpoint?: { state: "saving" | "unavailable" } | { state: "saved"; bytes: number };
@@ -94,6 +96,7 @@ export interface TransferList {
   canControlQueue?: boolean;
   canManagePartials?: boolean;
   canPrioritize?: true;
+  canAdjustParallelism?: true;
   resumable: boolean;
   parallelism: Parallelism;
 }

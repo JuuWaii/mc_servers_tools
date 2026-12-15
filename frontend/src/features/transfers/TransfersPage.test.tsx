@@ -25,6 +25,77 @@ function client(items: Transfer[]) {
   };
 }
 const show = (mock: ReturnType<typeof client>) => render(<TransfersPage api={mock as unknown as ApiClient} />);
+
+it("jumps from an active file to the global limit without submitting any change on focus", async () => {
+  const api = client([]);
+  const item = transfer({ liveParallelism: { target: 2, pending: 7 } });
+  api.getTransfers.mockResolvedValue(response([item], { canAdjustParallelism: true }));
+  show(api);
+  const info = await screen.findByRole("button", { name: /2 个连接.*调整全局下载连接/ });
+  expect(info).toHaveAccessibleDescription("待分配 7 段");
+  const select = screen.getByLabelText("下载连接");
+  expect(select).toHaveAccessibleDescription(/按新上限分配剩余分段/);
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frame = callback; return 1; });
+  fireEvent.click(info);
+  act(() => frame!(10));
+  expect(select).toHaveFocus();
+  expect(api.setTransferParallelism).not.toHaveBeenCalled();
+  api.getTransfers.mockResolvedValue(response([transfer({ connections: 2,
+    liveParallelism: { target: 1, pending: 4 } })], { canAdjustParallelism: true, parallelism: 1 }));
+  fireEvent.change(select, { target: { value: "1" } });
+  expect(await screen.findByText(/正在降至 1 个/)).toBeVisible();
+  expect(select).toHaveValue("1");
+  expect(api.setTransferParallelism).toHaveBeenCalledExactlyOnceWith(1);
+  expect(api.controlTransfer).not.toHaveBeenCalled();
+  expect(api.cancelOperation).not.toHaveBeenCalled();
+});
+
+it("explains a real bandwidth cap while adjusting live lanes but does not surface private policy to scoped users", async () => {
+  const api = client([]);
+  const item = transfer({ liveParallelism: { target: 2, pending: 7 } });
+  const cap = { canAdjustParallelism: true, gameLimitKiBps: 0, effectiveLimitKiBps: 2048, limitReason: "disabled" } as const;
+  api.getTransfers.mockResolvedValue(response([item], cap));
+  const view = show(api);
+  await screen.findByText(/所有连接共享总上限/);
+  view.unmount();
+  api.getTransfers.mockResolvedValue(response([item], { ...cap, canConfigure: false }));
+  show(api);
+  await screen.findByText("paper.jar");
+  expect(screen.queryByText(/共享总上限|开服限速已关闭/)).toBeNull();
+});
+
+it("shows the cap separately from active connections and never promises an idle tail will accelerate", async () => {
+  const api = client([]);
+  api.getTransfers.mockResolvedValue(response([
+    transfer({ connections: 1, liveParallelism: { target: 4, pending: 0 } }),
+    transfer({ id: "second", connections: 3, liveParallelism: { target: 4, pending: 3 } }),
+  ], { canAdjustParallelism: true, parallelism: 4 }));
+  show(api);
+  const first = (await screen.findByRole("button", { name: /1 个连接.*调整全局/ })).closest("article")!;
+  expect(first).toHaveTextContent("没有待分配的分段");
+  expect(first).not.toHaveTextContent(/已加速|4 个连接/);
+  expect(screen.getByText(/可用上限 4 个，待分配 3 段/)).toBeVisible();
+});
+
+it.each([
+  ["older backend", {}, {}],
+  ["restricted", { canAdjustParallelism: true, canConfigure: false }, {}],
+  ["no partial storage", { canAdjustParallelism: true, resumable: false }, {}],
+  ["downgraded", { canAdjustParallelism: true }, { fallback: "limit" }],
+  ["paused", { canAdjustParallelism: true }, { state: "paused" }],
+  ["invalid target", { canAdjustParallelism: true }, { liveParallelism: { target: 3, pending: 1 } }],
+  ["invalid waiting count", { canAdjustParallelism: true }, { liveParallelism: { target: 2, pending: -1 } }],
+  ["single whole file", { canAdjustParallelism: true }, { liveParallelism: undefined, connections: 1 }],
+] as const)("does not offer live tuning for %s", async (_name, options, patch) => {
+  const api = client([]);
+  const item = transfer({ liveParallelism: { target: 2, pending: 1 }, ...patch } as Partial<Transfer>);
+  api.getTransfers.mockResolvedValue(response([item], options));
+  show(api);
+  await screen.findByText("paper.jar");
+  expect(screen.queryByRole("button", { name: /调整全局下载连接/ })).toBeNull();
+  expect(screen.queryByText(/待分配 1 段/)).toBeNull();
+});
 const button = (name: string) => screen.getByRole("button", { name });
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
