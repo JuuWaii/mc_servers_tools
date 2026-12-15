@@ -129,4 +129,32 @@ describe("strict stored mod ZIP layout", () => {
     const output = Buffer.from(await readLocalFile(await batch.zip(signal()), signal()));
     expect(output.equals(original)).toBe(true);
   });
+
+  it("charges each inspected body once and rejects the next candidate before exceeding 256 MiB", { timeout: 15000 }, async () => {
+    // Eight distinct selections share one backing archive. Each JAR occupies
+    // one block, and only the first project matches the new manifest.
+    const block = 1024 ** 2, data = Buffer.alloc(block);
+    const mods = Array.from({ length: 33 }, (_, i) => {
+      const code = String(i).padStart(7, "0");
+      return { ...expected(i ? Buffer.of(i) : data), project: "P" + code, version: "V" + code, size: block };
+    });
+    const image: Buffer = storedArchive(mods.map(mod => ["mods/" + mod.project + "-" + mod.version + ".jar", data]));
+    const reads = Array<number>(8).fill(0);
+    const files = reads.map((_, i) => Object.defineProperties(file(Buffer.alloc(0)), {
+      size: { value: image.length },
+      slice: { value: (start: number, stop: number) => {
+        if (stop - start !== block) return new Blob([Uint8Array.from(image.subarray(start, stop))]);
+        reads[i] = reads[i]! + 1;
+        // Reuse the identical block so the fixture need not hold 256 MiB.
+        return { size: block, arrayBuffer: async () => data.buffer };
+      } },
+    }));
+    const batch = createDownloadBatch(mods);
+    const before = batch.snapshot();
+    await expect(batch.addLocal(files, signal())).rejects.toThrow(/256 MiB/);
+    // The first match skips seven later copies. Each SHA mismatch remains
+    // eligible, but block 257 must not be read, even in the final archive.
+    expect(reads).toEqual([33, 32, 32, 32, 32, 32, 32, 31]);
+    expect(batch.snapshot()).toEqual(before);
+  });
 });

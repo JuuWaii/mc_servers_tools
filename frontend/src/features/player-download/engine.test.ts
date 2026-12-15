@@ -384,16 +384,133 @@ describe("local completion from a previously saved mod ZIP", () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it("rejects mixed or multiple ZIPs before reads and keeps loose JAR summaries unchanged", async () => {
+  it("combines full and partial exports in one pass, keeping order and skipping previously matched copies", async () => {
+    const first = await save([1, 2, 3], [2, 3]);
+    const second = await save([3, 4, 1, 2, 5]);
+    const last = await save([1, 4], [4]);
+    const mods = [mod(4), mod(3), mod(1), { ...mod(2), version: "Version9" }, { ...mod(5), size: 10 }];
+    const batch = createDownloadBatch(mods);
+    await batch.addLocal([local(1)], fresh());
+    const before = batch.snapshot();
+    const selected = [first, second, last];
+    const reads = selected.map(file => vi.spyOn(file, "slice"));
+    const report = vi.fn((_index: number, _total: number) => {
+      selected.length = 0;
+      expect(batch.snapshot()).toEqual(before);
+      expect(batch.prioritize(mod(2).project)).toBe(false);
+    });
+    expect(await batch.addLocal(selected, fresh(), report)).toEqual({
+      archive: true, archives: 3, added: 2, skipped: 6, bytes: 18,
+    });
+    expect(report.mock.calls).toEqual([[1, 3], [2, 3], [3, 3]]);
+    expect(reads.map(spy => spy.mock.calls.filter(([a, b]) => b! - a! === 9))).toEqual([
+      [[121, 130]], [[121, 130]], [],
+    ]);
+    expect(batch.snapshot()).toMatchObject({ verified: 3, receivedBytes: 27, transferredBytes: 0 });
+    expect(batch.snapshot().items.map(row => row.mod)).toEqual(mods);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(4, 3, 1));
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("allows a later match after an earlier wrong SHA, and accepts eight distinct ZIPs with identical names", async () => {
+    const mismatch = zip(storedArchive([["mods/Project1-Version1.jar", jar(9)]]));
+    const batch = createDownloadBatch([mod(1), mod(2)]);
+    const copies = Array.from({ length: 7 }, () => zip(expected(1, 2)));
+    const report = vi.fn();
+    const digest = vi.spyOn(webcrypto.subtle, "digest");
+    expect(await batch.addLocal([mismatch, ...copies], fresh(), report)).toEqual({
+      archive: true, archives: 8, added: 2, skipped: 13, bytes: 18,
+    });
+    expect(report.mock.calls).toEqual(Array.from({ length: 8 }, (_, i) => [i + 1, 8]));
+    expect(digest).toHaveBeenCalledTimes(3);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2));
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original Range prefix and 429 delay while matching a different project from multiple ZIPs", async () => {
+    const mods = [1, 2, 3, 4].map(mod);
+    const batch = createDownloadBatch(mods, { connections: 1, retryInterrupted: false });
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(0, 3)), { headers: { etag: '"prefix"' } }))
+      .mockResolvedValueOnce(reply(url(2), null, { status: 429, headers: { "retry-after": "120" } }));
+    const before = await batch.run(fresh());
+    expect(before).toMatchObject({ sourceBusy: 429, transferredBytes: 3, receivedBytes: 3 });
+    const first = await batch.savePieces(fresh());
+    expect(first[0]?.tagHash).toMatch(/^[0-9a-f]{64}$/);
+    const summary = await batch.addLocal([zip(expected(2, 3)), zip(expected(2, 9))], fresh());
+    expect(summary).toEqual({ archive: true, archives: 2, added: 2, skipped: 2, bytes: 18 });
+    expect(batch.snapshot()).toMatchObject({
+      sourceBusy: 429, retryAtMs: before.retryAtMs, verified: 2, transferredBytes: 3, receivedBytes: 21,
+    });
+    expect(batch.snapshot().items[0]).toEqual(before.items[0]);
+    const pieces = await batch.savePieces(fresh());
+    expect(pieces[0]?.tagHash).toBe(first[0]?.tagHash);
+    expect(await blobBytes(pieces[0]!.blob)).toEqual(jar(1).subarray(0, 3));
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(2, 3));
+    await batch.addLocal([zip(expected(4)), zip(expected(1))], fresh());
+    expect(batch.snapshot()).not.toHaveProperty("sourceBusy");
+    expect(batch.snapshot()).toMatchObject({ verified: 4, transferredBytes: 3, retryAtMs: before.retryAtMs });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3, 4));
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["directory", "CRC", "read", "cancel", "dispose", "callback"])(
+    "rolls back every ZIP if the second archive fails during %s", async problem => {
+      const batch = createDownloadBatch([1, 2, 3].map(mod));
+      await batch.restore([1, 3].map(n => ({
+        project: mod(n).project, bytes: Uint8Array.from(jar(n).subarray(0, n === 1 ? 3 : 9)), tagHash: null,
+      })), fresh());
+      const before = batch.snapshot();
+      const stop = new AbortController();
+      const last = expected(2);
+      if (problem === "CRC") last[56] ^= 1;
+      if (problem === "directory") last[0] ^= 1;
+      const second = zip(last);
+      const slice = second.slice.bind(second);
+      const reads = vi.spyOn(second, "slice").mockImplementation((start, end) => {
+        if (problem === "read" && start === 56) throw new Error("PRIVATE/secret.jar");
+        return slice(start, end);
+      });
+      const report = vi.fn((index: number) => {
+        if (index !== 2) return;
+        if (problem === "cancel") stop.abort("PRIVATE");
+        if (problem === "dispose") batch.dispose();
+        if (problem === "callback") throw new DownloadError("PRIVATE/secret.zip");
+      });
+      // The directory of a later ZIP must still be validated if all JARs
+      // were already satisfied by the earlier selection.
+      const first = problem === "directory" ? zip(expected(1, 2)) : zip(expected(1));
+      const pending = batch.addLocal([first, second, zip(expected(2))], stop.signal, report);
+      if (problem === "cancel" || problem === "dispose") {
+        await expect(pending).rejects.toMatchObject({ name: "AbortError", message: "已取消。" });
+        expect(reads).not.toHaveBeenCalled();
+      } else {
+        await expect(pending).rejects.toThrow(DownloadError);
+        await expect(pending).rejects.not.toThrow(/PRIVATE|secret|private-name/);
+      }
+      expect(report.mock.calls).toEqual([[1, 3], [2, 3]]);
+      if (problem === "dispose") expect(batch.snapshot().items).toEqual([]);
+      else {
+        expect(batch.snapshot()).toEqual(before);
+        expect((await batch.savePieces(fresh())).map(piece => piece.blob.size)).toEqual([3, 9]);
+        expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(3));
+      }
+      expect(get).not.toHaveBeenCalled();
+    });
+
+  it("rejects mixed, repeated or excessive selections before reads and reports only for multiple ZIPs", async () => {
     const batch = createDownloadBatch([mod(1)]);
     const previous = zip(expected(1));
     const slice = vi.spyOn(previous, "slice");
-    for (const files of [[previous, local(1)], [local(1), previous], [previous, previous]]) {
-      await expect(batch.addLocal(files, fresh())).rejects.toThrow(/单独选择/);
+    const report = vi.fn();
+    for (const files of [[previous, local(1)], [local(1), previous], [previous, previous],
+      [previous, ...Array.from({ length: 8 }, () => zip(expected(1)))], [previous, zip(expected(2)), local(2)]]) {
+      await expect(batch.addLocal(files, fresh(), report)).rejects.toThrow(/单独选择/);
     }
     expect(slice).not.toHaveBeenCalled();
     expect(batch.snapshot().verified).toBe(0);
-    expect(await batch.addLocal([local(1)], fresh())).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(await batch.addLocal([local(1)], fresh(), report)).toEqual({ added: 1, skipped: 0, bytes: 9 });
+    expect(await batch.addLocal([previous], fresh(), report)).toEqual({ archive: true, added: 0, skipped: 1, bytes: 0 });
+    expect(report).not.toHaveBeenCalled();
     expect(get).not.toHaveBeenCalled();
   });
 });

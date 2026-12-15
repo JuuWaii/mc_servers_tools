@@ -6,6 +6,9 @@ import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
 const MAX_LOCAL_READ = 2 * MAX_BATCH_BYTES;
+const MAX_LOCAL_ARCHIVES = 8;
+const readLimit = "一次最多核对 256 MiB 本地文件。请分次选择。";
+type ReportArchive = (index: number, total: number) => void;
 export class DownloadError extends Error {}
 class AttemptError extends DownloadError {
   constructor(message: string, readonly interruptedBody: boolean, readonly timeout?: DownloadItem["timeout"]) {
@@ -57,8 +60,9 @@ export interface DownloadProgress {
 
 export interface DownloadBatch {
   snapshot(): DownloadProgress;
-  /** Verify loose JARs or a single saved mod ZIP. Counts always refer to JARs. */
-  addLocal(files: readonly File[], signal: AbortSignal): Promise<{ added: number; skipped: number; bytes: number; archive?: true }>;
+  /** Verify loose JARs or 1–8 saved mod ZIPs. Report the 1-based start of each ZIP only for multi-ZIP selections. */
+  addLocal(files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive):
+    Promise<{ added: number; skipped: number; bytes: number; archive?: true; archives?: number }>;
   /** Restore only into a fresh batch. This does not grant permission to run. */
   restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
@@ -397,44 +401,59 @@ function verifiedLocal({ mod, url, transferred }: Row, { crc, data }: Awaited<Re
   return { mod, url, transferred, jar, local: true, bytes: mod.size, status: "verified" };
 }
 
-async function completeArchive(rows: Row[], file: File, signal: AbortSignal) {
-  let entries: LocalEntry[];
-  try {
-    entries = await readLocalDirectory(file, MAX_BATCH_BYTES, signal);
-  } catch {
-    active(signal);
-    throw new DownloadError("请使用方屿玩家工具保存的原始模组 ZIP（1 至 512 个 JAR，合计最多 128 MiB）。服主发来的玩家套件请在选择清单时打开。");
-  }
+async function completeArchives(rows: Row[], files: File[], signal: AbortSignal, reportArchive?: ReportArchive) {
   const staged = rows.slice();
   const projects = new Map(rows.map(({ mod }, i) => [mod.project, i]));
-  let added = 0, bytes = 0;
-  for (const entry of entries) {
+  let added = 0, bytes = 0, count = 0, read = 0;
+  for (const [i, file] of files.entries()) {
     active(signal);
-    const index = projects.get(entry.project);
-    if (index === undefined) continue;
-    const row = rows[index]!;
-    // Names and sizes only avoid irrelevant reads. A matching CRC does not
-    // establish identity: require the new manifest's digest for this exact row.
-    if (row.jar || row.mod.version !== entry.version || row.mod.size !== entry.size) continue;
-    const result = await localJar(file, entry.size, signal, entry);
-    active(signal);
-    if (result.hash !== row.mod.sha512) continue;
-    staged[index] = verifiedLocal(row, result);
-    added++;
-    bytes += entry.size;
+    if (files.length > 1 && reportArchive) {
+      try { reportArchive(i + 1, files.length); }
+      catch { throw new DownloadError("无法更新核对进度，请重新选择。"); }
+      active(signal);
+    }
+    // Validate every directory, even if an earlier ZIP filled the batch.
+    let entries: LocalEntry[];
+    try {
+      entries = await readLocalDirectory(file, MAX_BATCH_BYTES, signal);
+    } catch {
+      active(signal);
+      throw new DownloadError("请使用方屿玩家工具保存的原始模组 ZIP（1 至 512 个 JAR，合计最多 128 MiB）。服主发来的玩家套件请在选择清单时打开。");
+    }
+    count += entries.length;
+    for (const entry of entries) {
+      active(signal);
+      const index = projects.get(entry.project);
+      if (index === undefined) continue;
+      const row = staged[index]!;
+      // A verified copy skips later bodies. Charge mismatches too, but keep
+      // looking for a matching SHA-512 in the remaining ZIPs.
+      if (row.jar || row.mod.version !== entry.version || row.mod.size !== entry.size) continue;
+      if (entry.size > MAX_LOCAL_READ - read) throw new DownloadError(readLimit);
+      read += entry.size;
+      const result = await localJar(file, entry.size, signal, entry);
+      active(signal);
+      if (result.hash !== row.mod.sha512) continue;
+      staged[index] = verifiedLocal(row, result);
+      added++;
+      bytes += entry.size;
+    }
   }
-  return { staged, summary: { added, skipped: entries.length - added, bytes, archive: true as const } };
+  return { staged, summary: { added, skipped: count - added, bytes, archive: true as const,
+    ...(files.length > 1 && { archives: files.length }) } };
 }
 
-async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal) {
+async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive) {
   if (!Array.isArray(files) || !files.length || files.length > MAX_MODS) {
     throw new DownloadError("请一次选择 1 至 512 个 JAR 文件。");
   }
   const count = files.length;
-  const archive = files.find(file => file instanceof File && /^.+\.zip$/i.test(file.name));
-  if (archive) {
-    if (count !== 1) throw new DownloadError("请单独选择一个方屿模组 ZIP，或一次选择多个 JAR 文件。");
-    return completeArchive(rows, archive, signal);
+  const archives = files.filter(file => file instanceof File && /^.+\.zip$/i.test(file.name));
+  if (archives.length) {
+    if (archives.length !== count || count > MAX_LOCAL_ARCHIVES || new Set(archives).size !== count) {
+      throw new DownloadError("请单独选择 1 至 8 份不同的方屿模组 ZIP，或只选择 JAR 文件。");
+    }
+    return completeArchives(rows, archives, signal, reportArchive);
   }
   // plan() guarantees a unique digest. Keep the old rows, including all
   // prefixes, intact until every candidate has been checked successfully.
@@ -458,7 +477,7 @@ async function completeLocal(rows: Row[], files: readonly File[], signal: AbortS
     const size = file.size;
     if (!Number.isSafeInteger(size) || size < 0) throw new DownloadError("文件大小无效，请重新选择。");
     if (!missing.has(size) || selected.has(file)) continue;
-    if (size > MAX_LOCAL_READ - planned) throw new DownloadError("一次最多核对 256 MiB 本地文件。请分次选择。");
+    if (size > MAX_LOCAL_READ - planned) throw new DownloadError(readLimit);
     planned += size;
     selected.set(file, size);
   }
@@ -579,7 +598,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     prioritize(project) {
       return order?.prioritize(project) ?? false;
     },
-    async addLocal(files, signal) {
+    async addLocal(files, signal, reportArchive) {
       ready(signal);
       if (downloading) throw new DownloadError(busyBatch);
       const batch = new AbortController();
@@ -588,7 +607,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       busy = downloading = true;
       running = batch;
       try {
-        const { staged, summary } = await completeLocal(rows, files, batch.signal);
+        const { staged, summary } = await completeLocal(rows, files, batch.signal, reportArchive);
         active(batch.signal);
         if (summary.added) {
           rows = staged;
