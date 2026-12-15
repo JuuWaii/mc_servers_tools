@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '1.10.0';
+export const VERSION = '1.11.0';
 export const HOST = '127.0.0.1';
 export const DEFAULT_HTTP_TIMEOUTS = Object.freeze({ requestTimeoutMs: 30000, headersTimeoutMs: 10000, keepAliveTimeoutMs: 5000 });
 
