@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { once } from 'node:events';
-import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -334,7 +334,9 @@ test('original mrpack, optional client files and copied registered bytes never e
   });
   const { archive } = clientArchive({ forge: '54.0.1', minecraft: '1.21.4' },
     [row(installed, 'mods/installed.jar', 'required'), row(optional, 'mods/optional.jar', 'optional')]);
-  const path = join(f.dataDir, 'imports', 'original.mrpack');
+  // Mirror the import route. On macOS tmpdir() may point into /var while
+  // the recorded inbox path is under /private/var.
+  const path = join(await realpath(f.dataDir), 'imports', 'original.mrpack');
   await mkdir(join(f.dataDir, 'imports'), { recursive: true });
   await writeFile(path, archive);
   await writeFile(join(f.root, '.mc-import.json'), JSON.stringify({
