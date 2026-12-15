@@ -721,9 +721,49 @@ describe("manual same-batch continuation", () => {
     const result = await batch.run(fresh(), p => history.push(p));
     expect(get).toHaveBeenCalledTimes(2);
     expect(get.mock.calls[1]?.[1].headers).toEqual({ Range: "bytes=3-" });
-    expect(history.some(p => p.items[0]?.restarted && !p.receivedBytes && p.transferredBytes === 3)).toBe(true);
+    expect(history[0]?.items[0]).toEqual({ mod: mod(1), status: "downloading", bytes: 3 });
+    expect(history.every(p => p.receivedBytes > 0 && !p.items[0]?.fullRestarted)).toBe(true);
+    expect(history.some(p => p.items[0]?.restarted && p.receivedBytes === 9 && p.transferredBytes === 12)).toBe(true);
     expect(result).toMatchObject({ receivedBytes: 9, transferredBytes: 12, verified: 1 });
     expect(result.items[0]).toEqual({ mod: mod(1), bytes: 9, status: "verified", restarted: true });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+  });
+
+  it.each(["pause", "timeout", "disconnect"])("keeps the original tag, bytes and CRC on %s before an ignored Range's first byte", async stage => {
+    const batch = createDownloadBatch([mod(1)]);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    get.mockResolvedValueOnce(first()).mockResolvedValueOnce(reply(url(1), new ReadableStream({
+      start(c) { stream = c; },
+    }), { headers: { etag: '"different"', "content-length": "9" } })).mockResolvedValueOnce(tail());
+    await batch.run(fresh());
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    const run = batch.run(stop.signal, undefined, { connections: 1, retryInterrupted: true, extendedWait: true });
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), status: "downloading", bytes: 3 });
+    if (stage === "pause") {
+      stop.abort();
+      await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    } else {
+      if (stage === "disconnect") stream.error(new TypeError("SECRET"));
+      else await vi.advanceTimersByTimeAsync(1);
+      expect((await run).failed).toBe(1);
+    }
+    const item = batch.snapshot().items[0]!;
+    expect(item.timeout).toBe(stage === "timeout" ? "body" : undefined);
+    expect(item.bytes).toBe(3);
+    expect(item).not.toHaveProperty("restarted");
+    expect(item).not.toHaveProperty("fullRestarted");
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    const [saved] = await batch.savePieces(fresh());
+    expect(saved?.tagHash).toBe(hash(Buffer.from(tag.etag), "sha256"));
+    expect(await blobBytes(saved!.blob)).toEqual(jar(1).subarray(0, 3));
+    const done = await batch.run(fresh());
+    expect(done.items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9, resumedBytes: 3 });
+    expect(done.transferredBytes).toBe(9);
+    expect(get.mock.calls.slice(1).map(([, init]) => init.headers)).toEqual([{ Range: "bytes=3-" }, { Range: "bytes=3-" }]);
     expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
   });
 
@@ -927,6 +967,7 @@ describe("explicit one-run full GET", () => {
     expect(get.mock.calls[0]?.[1].signal?.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     expect(batch.snapshot()).toMatchObject({ receivedBytes: 4, transferredBytes: 0 });
+    expect(batch.snapshot().items[0]?.timeout).toBe(stage === "pause" ? undefined : stage === "headers" ? "response" : "body");
     expect(batch.snapshot().items[0]).not.toHaveProperty("fullRestarted");
     expect((await batch.savePieces(fresh()))[0]?.tagHash).toBe(oldPrefix.tagHash);
   });
@@ -984,6 +1025,150 @@ describe("explicit one-run full GET", () => {
     expect(get.mock.calls.map(([, init]) => init.headers)).toEqual([undefined, undefined]);
     expect((await batch.savePieces(fresh())).map(piece => piece.project)).toEqual([mod(2).project]);
     await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+  });
+});
+
+describe("one-run extended network wait", () => {
+  const patient: DownloadOptions = { connections: 1, retryInterrupted: false, extendedWait: true };
+  const silence = () => new Promise<Response>(() => {});
+
+  it("continues an 800 KiB prefix after a normal timeout, late 206 headers and a slow body", async () => {
+    vi.useFakeTimers();
+    const offset = 800 * 1024;
+    const content = Buffer.concat([Buffer.alloc(offset, 0x31), jar(1)]);
+    const batch = createDownloadBatch([{ ...mod(1), size: content.length, sha512: hash(content) }]);
+    const tag = { etag: '"same"' };
+    let headers!: (response: Response) => void;
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    get.mockResolvedValueOnce(reply(url(1), interrupted(content.subarray(0, offset)), { headers: tag }))
+      .mockImplementationOnce(silence)
+      .mockImplementationOnce(() => new Promise(resolve => { headers = resolve; }));
+    expect((await batch.run(fresh())).receivedBytes).toBe(offset);
+    const ordinary = batch.run(fresh());
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await ordinary).items[0]).toMatchObject({ bytes: offset, timeout: "response" });
+    const patientRun = batch.run(fresh(), undefined, patient);
+    await vi.advanceTimersByTimeAsync(42_000);
+    headers(reply(url(1), new ReadableStream({ start(c) { body = c; } }), {
+      status: 206, headers: { ...tag, "content-length": "9",
+        "content-range": "bytes " + offset + "-" + (content.length - 1) + "/" + content.length },
+    }));
+    await vi.advanceTimersByTimeAsync(78_000);
+    expect(batch.snapshot().items[0]).toMatchObject({ status: "downloading", bytes: offset });
+    body.enqueue(content.subarray(offset));
+    body.close();
+    const done = await patientRun;
+    expect(done).toMatchObject({ verified: 1, transferredBytes: content.length, receivedBytes: content.length });
+    expect(done.items[0]?.resumedBytes).toBe(offset);
+    expect(done.items[0]).not.toHaveProperty("timeout");
+    expect(get.mock.calls.map(([, init]) => init.headers)).toEqual([undefined, { Range: "bytes=819200-" }, { Range: "bytes=819200-" }]);
+    vi.useRealTimers();
+    const archive = storedArchive([["mods/Project1-Version1.jar", content]]);
+    expect(hash(await blobBytes(await batch.zip(fresh())))).toBe(hash(archive));
+  });
+
+  it.each(["run", "creation"])("snapshots a single 90-second response wait at %s and returns to 30 seconds", async stage => {
+    vi.useFakeTimers();
+    const options = { ...patient };
+    const batch = createDownloadBatch([mod(1)], stage === "creation" ? options : undefined);
+    await batch.restore([{ project: mod(1).project, bytes: Uint8Array.from(jar(1).subarray(0, 3)), tagHash: null }], fresh());
+    get.mockImplementation(silence);
+    const run = batch.run(fresh(), undefined, stage === "run" ? options : undefined);
+    options.extendedWait = false;
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), status: "downloading", bytes: 3 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await run).items[0]).toMatchObject({ timeout: "response", bytes: 3, error: expect.stringMatching(/续传.*90 秒/) });
+    const retry = batch.run(fresh());
+    expect(batch.snapshot().items[0]).not.toHaveProperty("timeout");
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(batch.snapshot().items[0]?.status).toBe("downloading");
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await retry).items[0]).toMatchObject({ timeout: "response", bytes: 3, error: expect.stringMatching(/续传.*30 秒/) });
+    expect(get.mock.calls.map(([, init]) => init.headers)).toEqual([{ Range: "bytes=3-" }, { Range: "bytes=3-" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("renews the 120-second idle deadline on data and labels only the timed-out file", async () => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch([1, 2, 3, 4].map(mod));
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    get.mockResolvedValueOnce(reply(url(1), new ReadableStream({ start(c) { stream = c; } })))
+      .mockImplementationOnce(silence)
+      .mockResolvedValueOnce(reply(url(3), null, { status: 408 }))
+      .mockRejectedValueOnce(new DOMException("SECRET", "TimeoutError"));
+    const run = batch.run(fresh(), undefined, { ...patient, connections: 4 });
+    expect(get).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(batch.snapshot().items.map(row => row.timeout)).toEqual([undefined, "response", undefined, undefined]);
+    stream.enqueue(jar(1).subarray(0, 4));
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), status: "downloading", bytes: 4 });
+    await vi.advanceTimersByTimeAsync(1);
+    const done = await run;
+    expect(done.items.map(row => row.timeout)).toEqual(["body", "response", undefined, undefined]);
+    expect(done.items[0]?.error).toMatch(/120 秒/);
+    expect(done).toMatchObject({ transferredBytes: 4, receivedBytes: 4, failed: 4 });
+    expect(JSON.stringify(done)).not.toContain("SECRET");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    await batch.addLocal([new File([Uint8Array.from(jar(1))], "local.jar")], fresh());
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9, local: true });
+    expect(batch.snapshot().items[1]?.timeout).toBe("response");
+    expect(get).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not expose the body timeout while an authorized auto-retry waits or runs", async () => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch([mod(1)]);
+    get.mockResolvedValueOnce(reply(url(1), new ReadableStream({
+      start(c) { c.enqueue(jar(1).subarray(0, 3)); },
+    }))).mockImplementationOnce(silence);
+    const history: DownloadProgress[] = [];
+    const run = batch.run(fresh(), p => history.push(p), { ...patient, retryInterrupted: true });
+    await vi.advanceTimersByTimeAsync(121_999);
+    expect(batch.snapshot().items[0]).toEqual({ mod: mod(1), status: "queued", bytes: 3, autoRetry: "waiting" });
+    expect(get).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(batch.snapshot().items[0]?.status).toBe("downloading");
+    expect(history.every(p => !p.items[0]?.timeout)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await run).items[0]).toMatchObject({ status: "failed", bytes: 3, timeout: "response", autoRetry: "attempted" });
+    expect(get.mock.calls.map(([, init]) => init.headers)).toEqual([undefined, { Range: "bytes=3-" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps both local digest deadlines at 60 seconds without reporting a network timeout", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(webcrypto.subtle, "digest").mockImplementation(() => new Promise(() => {}));
+    const batch = createDownloadBatch([mod(1), mod(2)]);
+    await batch.restore([{ project: mod(1).project, bytes: Uint8Array.of(80), tagHash: "0".repeat(64) }], fresh());
+    get.mockResolvedValueOnce(reply(url(1), jar(1).subarray(1), {
+      status: 206, headers: { "content-range": "bytes 1-8/9", etag: '"tag"' },
+    })).mockResolvedValueOnce(reply(url(2), jar(2)));
+    const run = batch.run(fresh(), undefined, { ...patient, connections: 2, retryInterrupted: true });
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(batch.snapshot().items.map(row => row.status)).toEqual(["downloading", "verifying"]);
+    await vi.advanceTimersByTimeAsync(1);
+    const done = await run;
+    expect(done.failed).toBe(2);
+    expect(done.items.every(row => !row.timeout && row.error?.includes("校验超时"))).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
+    await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects truthy non-booleans and inherited wait flags", async () => {
+    vi.useFakeTimers();
+    get.mockImplementation(silence);
+    for (const options of [{ ...patient, extendedWait: "true" }, { ...patient, extendedWait: 1 },
+      { ...patient, extendedWait: false }, { ...patient, extra: true },
+      Object.assign(Object.create({ extendedWait: true }), { connections: 1, retryInterrupted: false })]) {
+      const run = createDownloadBatch([mod(1)]).run(fresh(), undefined, options);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await run).items[0]).toMatchObject({ timeout: "response", error: expect.stringMatching(/30 秒/) });
+    }
+    expect(get).toHaveBeenCalledTimes(5);
   });
 });
 
@@ -1130,7 +1315,9 @@ describe("bounded streaming and interruption", () => {
     expect(history.at(-1)?.receivedBytes).toBe(4);
     expect(batch.snapshot().items[0]?.status).toBe("downloading");
     await vi.advanceTimersByTimeAsync(1001);
-    expect((await retry).items[0]).toMatchObject({ error: expect.stringMatching(/接收文件超时.*60 秒/), status: "failed", bytes: 4 });
+    expect((await retry).items[0]).toMatchObject({
+      error: expect.stringMatching(/接收文件超时.*60 秒/), timeout: "body", status: "failed", bytes: 4,
+    });
     expect(get).toHaveBeenCalledTimes(2);
     get.mockImplementationOnce(() => new Promise(() => {}));
     const stalledResume = batch.run(fresh());
