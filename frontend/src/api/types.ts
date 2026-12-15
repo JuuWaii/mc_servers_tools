@@ -187,6 +187,7 @@ export interface Capabilities {
   packReuse?: true;
   clientPackKit?: boolean;
   clientPackReference?: boolean;
+  clientPackDiscovery?: boolean;
   clientPackReferenceShare?: boolean;
   marketplace?: boolean;
   downloadSources?: boolean;

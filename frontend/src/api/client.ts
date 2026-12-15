@@ -95,6 +95,22 @@ import type {
 export type { ApiClientOptions } from "./console-client";
 
 export class ApiClient extends ConsoleClient {
+  // Keep discovery separate from regular exports. Only the confirmation
+  // action may disclose the SHA-512 values of the reviewed local inventory.
+  discoverClientMods(id: string, signal: AbortSignal, input: { action: "preview" } |
+    { action: "lookup"; snapshot: string; consent: true }): Promise<unknown> {
+    if (input.action !== "preview" && (input.action !== "lookup" || input.consent !== true ||
+      typeof input.snapshot !== "string" || !/^[0-9a-f]{64}$/.test(input.snapshot))) {
+      throw new Error("请在本机重新扫描。");
+    }
+    const body = input.action === "preview" ? { action: "preview" } :
+      { action: "lookup", snapshot: input.snapshot, consent: true };
+    return this.request(`/instances/${encodeURIComponent(id)}/client-pack/discover`, {
+      method: "POST", signal, cache: "no-store", redirect: "error", mode: "same-origin",
+      credentials: "omit", body: JSON.stringify(body),
+    });
+  }
+
   listPackShares(instanceId: string, signal: AbortSignal): Promise<{ items: PackShare[] }> {
     return this.request(`/instances/${encodeURIComponent(instanceId)}/pack-shares`, {
       method: "GET", signal, cache: "no-store", redirect: "error", mode: "same-origin",

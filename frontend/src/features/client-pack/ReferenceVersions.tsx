@@ -2,8 +2,12 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { droppedPack, useFileDrop } from "./fileDrop";
 import { readPlayerManifest } from "./verify";
 import { MAX_MODS } from "./compare";
+import type { ApiClient } from "../../api/client";
+import { DiscoverMods } from "./DiscoverMods";
 
 interface Props {
+  instanceId: string;
+  discoveryApi?: ApiClient;
   busy: boolean;
   onReview: (versions: readonly string[]) => void;
 }
@@ -27,17 +31,19 @@ export function parseVersionText(value: string) {
   return [...entries];
 }
 
-export function ReferenceVersions({ busy, onReview }: Props) {
+export function ReferenceVersions({ busy, onReview, instanceId, discoveryApi }: Props) {
   const [fileIDs, setFileIDs] = useState<readonly string[]>([]);
   const [manual, setManual] = useState("");
+  const [discovering, setDiscovering] = useState(false);
+  const [recognized, setRecognized] = useState<{ ids: readonly string[]; unmatched: number }>();
   const [issue, setIssue] = useState("");
   const [reading, setReading] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const active = useRef<AbortController | null>(null);
   const id = useId();
   const extra = parseVersionText(manual);
-  const versions = Array.from(new Set([...fileIDs, ...(extra ?? [])]));
-  const disabled = reading || busy;
+  const versions = Array.from(new Set([...fileIDs, ...(recognized?.ids ?? []), ...(extra ?? [])]));
+  const disabled = reading || busy || discovering;
   const invalid = !extra ? "请使用 8 位版本编号，或含该编号的 Modrinth 模组版本链接。请移除查询参数。"
     : versions.length > MAX_MODS ? "合并后超过 512 个版本，请减少编号。" : "";
   const drop = useFileDrop(!disabled, dt => { void inspect(droppedPack(dt)); });
@@ -47,7 +53,7 @@ export function ReferenceVersions({ busy, onReview }: Props) {
   }, []);
 
   async function inspect(file: File | null) {
-    if (busy || active.current) return;
+    if (disabled || active.current) return;
     setIssue("");
     setFileIDs([]);
     if (!file) { setIssue("请一次只选一个旧客户端包或玩家套件。"); return; }
@@ -74,8 +80,24 @@ export function ReferenceVersions({ busy, onReview }: Props) {
   return <div className="pack-reference" {...drop}>
     <div>
       <strong>为手动放入的模组补充来源</strong>
-      <p>选择旧包或粘贴公开版本编号。方屿会逐个核对服务器上的 JAR，忽略旧包里多余的模组。不会改写实例文件。</p>
+      <p>{discoveryApi ? "可在本机扫描、使用旧包或粘贴公开版本编号。" : "选择旧包或粘贴公开版本编号。"}方屿会逐个核对服务器上的 JAR，忽略旧包里多余的模组。不会改写实例文件。</p>
     </div>
+    {discoveryApi && <>
+      {!recognized ? <DiscoverMods api={discoveryApi} instanceId={instanceId} disabled={busy || reading}
+        onPending={setDiscovering} onApply={(ids, unmatched) => {
+          if (new Set([...fileIDs, ...ids, ...(extra ?? [])]).size > MAX_MODS) {
+            setIssue("合并后超过 512 个版本。请先移除旧包或减少手动输入的编号。");
+            return false;
+          }
+          setIssue("");
+          setRecognized({ ids, unmatched });
+          return true;
+        }} /> : <div className="client-pack__buttons">
+        <span role="status">已填入 {recognized.ids.length} 个识别到的编号。{recognized.unmatched
+          ? `另有 ${recognized.unmatched} 个模组需要用旧包或编号补齐。` : "重复编号会自动合并。"}</span>
+        <button type="button" disabled={disabled} onClick={() => setRecognized(undefined)}>移除识别结果</button>
+      </div>}
+    </>}
     <div className="client-pack__buttons">
       <input ref={picker} type="file" hidden accept=".mrpack,.zip" disabled={disabled} aria-label="选择来源清单"
         onChange={event => {
@@ -105,7 +127,7 @@ export function ReferenceVersions({ busy, onReview }: Props) {
       <summary>查看将用于核对的 {versions.length} 个版本编号</summary>
       <code>{versions.join("  ")}</code>
     </details>}
-    <p id={id}>点击后，管理器只用公开编号向 Modrinth 查询。不会上传旧包、服务器 JAR、文件名或校验值。本次核对只用于下载客户端包和导出套件。</p>
+    <p id={id}>点击「核对补充来源」时，只用列表中的公开版本编号向 Modrinth 查询。不会上传旧包、JAR、文件名或校验值。</p>
     <div className="client-pack__buttons">
       <button type="button" className="client-pack__download" aria-describedby={id}
         disabled={disabled || !!invalid || !versions.length} onClick={() => onReview(Object.freeze(versions))}>

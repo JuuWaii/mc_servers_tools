@@ -10,7 +10,7 @@ import "./client-pack.css";
 
 const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
 const ReferenceVersions = deferredPanel(() => import("./ReferenceVersions").then(module => module.ReferenceVersions));
-type Props = { instance: InstanceDetail; shareApi?: ApiClient; kit?: boolean; reference?: boolean; referenceShare?: boolean };
+type Props = { instance: InstanceDetail; shareApi?: ApiClient; discoveryApi?: ApiClient; kit?: boolean; reference?: boolean; referenceShare?: boolean };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
@@ -95,10 +95,10 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
 export function ClientPack(props: Props) {
   const { instance, reference, referenceShare } = props;
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key + String(!!reference) + String(!!referenceShare)} {...props} />;
+  return <ClientTools key={key + String(!!reference) + String(!!referenceShare) + String(!!props.discoveryApi)} {...props} />;
 }
 
-function ClientTools({ instance, shareApi, kit, reference, referenceShare }: Props) {
+function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referenceShare }: Props) {
   const [sharing, setSharing] = useState<ApiClient>();
   useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
@@ -254,7 +254,8 @@ function ClientTools({ instance, shareApi, kit, reference, referenceShare }: Pro
         {reviewed && <button type="button" disabled={!!busy} onClick={() => editReferences(true)}>更换来源</button>}
       </div>
       {adding && <div hidden={!!reviewed}>
-        <ReferenceVersions busy={!!busy || !!reviewed} onReview={ids => void run("check", ids)} />
+        <ReferenceVersions instanceId={instance.id} discoveryApi={discoveryApi} busy={!!busy || !!reviewed}
+          onReview={ids => void run("check", ids)} />
       </div>}
       {reviewed && plan && <div className="pack-reference" role="status">
         <strong>已匹配 {plan.referenceMatches} 个手动放入的模组</strong>
