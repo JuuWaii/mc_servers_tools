@@ -41,6 +41,7 @@ export async function downloadWithRetries(url, options, packFile = null) {
         }
       };
       const request = { ...options, signal, onProgress,
+        onBody: active.onBody,
         onReceived: bytes => owner.recordReceived(bytes),
         onRetryWrite: bytes => owner.recordRetryWrite(bytes),
         onReassign: count => owner.recordReassignment(count),

@@ -83,7 +83,7 @@ function accountHandoff(lease, onHandoffOverlap) {
   }
 }
 
-async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived, onHandoffOverlap }, earlyResume) {
+async function consume(stream, file, part, signal, idleMs, report, lease, { take, onReceived, onHandoffOverlap, onBody }, earlyResume) {
   const wireEnd = part.end;
   const interrupt = () => stream.destroy?.();
   const beforeWrite = (bytes, active) => {
@@ -115,7 +115,7 @@ async function consume(stream, file, part, signal, idleMs, report, lease, { take
   try {
     throwIfSourceAborted(signal);
     for await (const chunk of fileBody(stream, { signal, idleTimeoutMs: idleMs, take: beforeWrite,
-      size: wireEnd, start: part.next, earlyResume, onReceived, onUnspent: lease.onUnspent })) {
+      size: wireEnd, start: part.next, earlyResume, onReceived, onBody, onUnspent: lease.onUnspent })) {
       throwIfSourceAborted(signal);
       if (lease.retired) return;
       lease.writing = true;

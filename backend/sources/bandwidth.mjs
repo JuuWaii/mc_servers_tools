@@ -1,3 +1,5 @@
+import { randomInt } from 'node:crypto';
+
 // One clock per backend, one outstanding request per response stream. Give
 // each file its own share before scheduling the connections of that file.
 // No bytes or stream chunks are copied into this queue.
@@ -21,6 +23,8 @@ export class Bandwidth {
   #revision = 0;
   #window = WINDOW_MS;
   #whole = false;
+  #preferred;
+  #offers = new WeakMap();
 
   get limitKiBps() {
     this.#refresh?.();
@@ -32,12 +36,42 @@ export class Bandwidth {
     return this.#revision;
   }
 
+  // A revision names this file's live choice, not the cap itself. In
+  // particular, switching A to preferred invalidates B's old offer as well.
+  offer(file) {
+    let revision = this.#offers.get(file);
+    if (!revision) {
+      revision = randomInt(1, 2 ** 47);
+      this.#offers.set(file, revision);
+    }
+    return { revision, preferred: this.#preferred === file };
+  }
+
+  invalidateOffers(file) {
+    if (file) this.#offers.delete(file);
+    else this.#offers = new WeakMap();
+  }
+
+  prefer(file) {
+    this.#preferred = file;
+    this.invalidateOffers();
+    // Do not refill or restart the clock. Grants already in use stand;
+    // the next distribution apportions the same remaining bucket.
+  }
+
+  withdraw(file) {
+    this.#offers.delete(file);
+    if (file === this.#preferred) this.prefer(undefined);
+  }
+
   setLimit(value, refresh) {
     if (!validLimit(value)) throw new RangeError('Invalid download rate');
     this.#refresh = refresh;
     if (this.#limit === value) return false;
     this.#limit = value;
     this.#revision++;
+    if (!value) this.#preferred = undefined;
+    this.invalidateOffers();
     this.#credit.clear();
     this.#writing = undefined;
     this.#tokens = 0;
@@ -142,6 +176,7 @@ export class Bandwidth {
   }
 
   release(file) {
+    this.withdraw(file);
     this.#credit.delete(file);
     if (this.#writing === file) this.#writing = undefined;
   }
@@ -165,26 +200,38 @@ export class Bandwidth {
       else this.#credit.delete(file);
     }
     let budget = Math.floor(this.#tokens) - carry;
+    // Count files, not lanes. A writer between two reads is eligible for
+    // exactly one turn like any other file, with the same relative weight.
+    const preferred = this.#preferred;
+    let weight = this.#pending.size + (preferred && this.#pending.has(preferred) ? 2 : 0);
     if (writer !== undefined) {
-      const reserved = Math.floor(budget / 2);
+      const writerWeight = writer === preferred ? 3 : 1;
+      const reserved = Math.floor(budget * writerWeight / (weight + writerWeight));
       budget -= reserved;
       this.#credit.set(writer, reserved + (this.#credit.get(writer) ?? 0));
     }
     this.#last = now;
-    let files = this.#pending.size;
+    const files = this.#pending.size;
     // The whole-block threshold funds a pair. With more independent files
     // their combined minimum could exceed the 75 ms bucket forever. Split
     // this turn's grants instead of waiting for four complete blocks.
     const whole = this.#whole && files <= 2;
     const pair = this.#whole && files === 2;
+    // At the whole-block threshold a window funds two blocks. The smaller
+    // share can earn just half a block. If every turn runs late enough to
+    // discard carry, waiting for a full block would starve that file.
+    const weightedPair = pair && weight > files;
     for (const [file, group] of this.#pending) {
-      const earned = Math.floor(budget / files--);
+      const fileWeight = preferred && file === preferred ? 3 : 1;
+      const minimum = weightedPair && fileWeight === 1 ? BLOCK / 2 : BLOCK;
+      const earned = Math.floor(budget * fileWeight / weight);
+      weight -= fileWeight;
       budget -= earned;
       let share = earned + (this.#credit.get(file) ?? 0);
       for (const request of group) {
         // FIFO for block grants. At low rates serve every lane on every
         // tick, even at 1 KiB/s with two four-connection transfers.
-        if (whole && share < Math.min(request.bytes, BLOCK)) break;
+        if (whole && share < Math.min(request.bytes, minimum)) break;
         const count = !this.#limit ? request.bytes :
           Math.min(request.bytes, whole ? share : Math.floor(share / group.size));
         if (this.#limit) {

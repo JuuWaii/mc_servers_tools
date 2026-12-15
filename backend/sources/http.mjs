@@ -637,7 +637,7 @@ export async function hashPrefix(fh, before, digests, signal) {
 // Check each network chunk before pacing it. Limit consumption at the stream
 // boundary so socket backpressure bounds buffering. A local wait must not
 // look like a network stall, even when one chunk takes minutes to deliver.
-export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume, onReceived, onUnspent }) {
+export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume, onReceived, onUnspent, onBody }) {
   let timer;
   let stalled = false;
   let received = start;
@@ -679,8 +679,9 @@ export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take,
     if (remaining <= 0) throw new SourcePolicyError("TIMEOUT", "download timed out");
     timer = setTimeout(expire, remaining);
   }
-  arm();
+  const closeBody = onBody?.(signal);
   try {
+    arm();
     for await (const chunk of stream) {
       throwIfSourceAborted(signal);
       if (!chunk.length) continue;
@@ -717,6 +718,7 @@ export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take,
     }
   } finally {
     clearTimeout(timer);
+    closeBody?.();
     if (stalled) throw new SourcePolicyError("TIMEOUT", "download stalled");
   }
 }
@@ -738,6 +740,7 @@ export async function downloadVerified(rawUrl, {
   requestImpl,
   onProgress = undefined,
   onReceived = undefined,
+  onBody = undefined,
   userAgent = USER_AGENT,
   idleTimeoutMs = undefined,
   take = undefined,
@@ -846,7 +849,7 @@ export async function downloadVerified(rawUrl, {
       await fh.truncate(0);
     }
     const ranges = append || String(headerValue(responseHeaders, "accept-ranges")).trim().toLowerCase() === "bytes";
-    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, onReceived,
+    for await (const chunk of fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, onReceived, onBody,
       size: expected.size, start, earlyResume: ranges ? earlyResume : undefined })) {
       bytes += chunk.length;
       for (const d of Object.values(digests)) d.update(chunk);

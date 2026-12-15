@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
@@ -342,4 +343,259 @@ test('an initially unlimited GET adopts the saved limit in place; competing pref
   await f.center.configure({ limitKiBps: 0 });
   assert.equal((await running).hashes.sha256, f.sha256);
   assert.equal(f.requests.length, 1);
+});
+
+const offer = (center, file) => center.bandwidthOffer(file.op.id);
+const change = (center, file, preferred) => {
+  const before = offer(center, file);
+  const result = center.setBandwidthPriority(file.op.id, before.revision, preferred);
+  assert.deepEqual(result, offer(center, file));
+  assert.ok(Number.isSafeInteger(result.revision) && result.revision > 0);
+  assert.notEqual(before.revision, result.revision);
+  assert.deepEqual(result, { revision: result.revision, preferred });
+  return result.revision;
+};
+const conflict = (center, file, revision, preferred) => assert.throws(
+  () => center.setBandwidthPriority(file.op.id, revision, preferred), { code: 'CONFLICT', status: 409 });
+const at = (hour, day = 1) => new Date(2026, 2, day, hour).getTime();
+
+test('loopback HTTP: switch 4+1 file weights in flight, retain one cap and restore equal shares', async t => {
+  const f = await fixture(t, { size: data.length });
+  const { center } = f;
+  await center.configure({ parallelism: 4, limitKiBps: 4096 });
+  const a = f.task(center, 'runtime.library.install', null);
+  const b = f.task(center, 'core.install', 'B');
+  const { counts } = observeRates(t, center, [a, b]);
+  const sample = async target => {
+    const before = counts();
+    const start = performance.now();
+    await sleep(1300);
+    const elapsed = performance.now() - start;
+    const [left, right] = counts().map((n, i) => n - before[i]);
+    const total = left + right;
+    const perMs = 4096 * 1024 / 1000;
+    t.diagnostic(JSON.stringify({ target, share: +(left / total).toFixed(3),
+      totalKiBps: Math.round(total * 1000 / elapsed / 1024) }));
+    assert.ok(total > perMs * elapsed * 0.8 && total <= perMs * (elapsed + 75) + 1);
+    assert.ok(Math.abs(left / total - target) < 0.08);
+  };
+  const results = await withActivePair([a, b], async () => {
+    // Wait for all four checked bodies, not just their worker reservations.
+    await waitFor(() => a.view().segments?.every(s => s.bytes > 0));
+    const first = offer(center, a);
+    const other = offer(center, b);
+    assert.equal(first.preferred, false);
+    assert.deepEqual(offer(center, a), first);
+    assert.equal(center.bandwidthOffer('absent'), null);
+    for (const revision of [null, '1', String(first.revision), 0, other.revision]) conflict(center, a, revision, true);
+    for (const preferred of [false, null, undefined, 1, 'true']) conflict(center, a, first.revision, preferred);
+    const chosen = change(center, a, true);
+    conflict(center, a, first.revision, true);
+    conflict(center, a, chosen, true);
+    conflict(center, b, other.revision, true);
+    await sample(0.75);
+    const replace = change(center, b, true);
+    assert.equal(offer(center, a).preferred, false);
+    conflict(center, a, chosen, false);
+    conflict(center, a, offer(center, a).revision, false);
+    await sample(0.25);
+    change(center, b, false);
+    conflict(center, b, replace, false);
+    await sample(0.5);
+    assert.equal(f.requests.length, 5);
+    await center.configure({ limitKiBps: 0 });
+  });
+  assert.deepEqual(counts(), [f.size, f.size]);
+  assert.equal(f.sent(), 2 * f.size);
+  assert.equal(f.requests.length, 5);
+  assert.ok(results.every(r => r.attempts === 1 && r.hashes.sha256 === f.sha256));
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('game and overnight caps refresh offers, including masked settings, without persisting a choice', async t => {
+  const f = await fixture(t);
+  const { center } = f;
+  const file = f.task();
+  const dailyLimit = { start: '23:00', end: '05:00', limitKiBps: 4 };
+  t.mock.timers.enable({ apis: ['Date'], now: at(23) });
+  await center.configure({ dailyLimit, gameLimitKiBps: 2 });
+  const done = file.start();
+  try {
+    await waitFor(() => file.view().segments?.every(s => s.bytes > 0));
+    const first = change(center, file, true);
+    center.setGameActive(true);
+    assert.equal(center.bandwidth.limitKiBps, 2);
+    conflict(center, file, first, false);
+    const game = offer(center, file);
+    assert.equal(game.preferred, true);
+    await assert.rejects(center.configure({ limitKiBps: 16 }, () => { throw new Error('revoked'); }), /revoked/);
+    assert.deepEqual(offer(center, file), game);
+    await center.configure({ limitKiBps: 16 });
+    conflict(center, file, game.revision, false);
+    center.setGameActive(false);
+    const evening = offer(center, file);
+    t.mock.timers.setTime(at(5, 2));
+    conflict(center, file, evening.revision, false);
+    assert.equal(center.bandwidth.limitKiBps, 16);
+    const morning = offer(center, file);
+    assert.equal(morning.preferred, true);
+    t.mock.timers.setTime(at(23, 2));
+    await center.configure({ limitKiBps: 0 });
+    assert.equal(offer(center, file).preferred, true);
+    t.mock.timers.setTime(at(5, 3));
+    assert.equal(offer(center, file), null);
+    t.mock.timers.setTime(at(23, 3));
+    assert.equal(offer(center, file).preferred, false);
+    conflict(center, file, morning.revision, false);
+    assert.deepEqual(await center.store.read('preferences.json'), { parallelism: 2, limitKiBps: 0, dailyLimit, gameLimitKiBps: 2 });
+    assert.equal(f.requests.length, 2);
+    await center.configure({ dailyLimit: null });
+    assert.equal((await done).hashes.sha256, f.sha256);
+  } finally {
+    file.op.controller.abort();
+    await done.catch(() => {});
+  }
+});
+
+test('pause, re-entry, cancel and file release revoke the choice immediately and invalidate peers', async t => {
+  const f = await fixture(t);
+  const { center } = f;
+  await center.configure({ limitKiBps: 256, parallelism: 1 });
+  const a = f.task(), b = f.task(center, 'runtime.provision', 'B'), c = f.task(center, 'core.fabric.prepare', 'C');
+  assert.equal(offer(center, a), null);
+  const runs = [a, b, c].map(file => assert.rejects(file.start(), { code: 'CANCELED' }));
+  try {
+    await waitFor(() => a.view().bytes > 0 && b.view().bytes > 0);
+    assert.equal(c.view().state, 'queued');
+    assert.equal(offer(center, c), null);
+    const first = change(center, a, true);
+    const old = offer(center, b);
+    a.control('pause');
+    assert.equal(offer(center, a), null);
+    conflict(center, b, old.revision, true);
+    await waitFor(() => offer(center, c));
+    const next = change(center, c, true);
+    a.control('resume');
+    assert.equal(offer(center, a), null);
+    const peer = offer(center, b);
+    c.op.controller.abort();
+    assert.equal(offer(center, c), null);
+    conflict(center, b, peer.revision, true);
+    conflict(center, c, next, false);
+    await waitFor(() => offer(center, a) && a.view().resumedBytes > 0);
+    assert.equal(offer(center, a).preferred, false);
+    conflict(center, a, first, false);
+    change(center, a, true);
+    for (const item of [...center.liveDownloads(), ...center.list(), a.op.progress]) {
+      for (const key of ['preferred', 'bandwidthOffer', 'revision']) assert.ok(!Object.hasOwn(item, key));
+    }
+    center.closing = true;
+    assert.equal(offer(center, a), null);
+  } finally {
+    center.closing = false;
+    for (const file of [a, b, c]) file.op.controller.abort();
+    await Promise.all(runs);
+  }
+  assert.deepEqual(await f.leftovers(), []);
+});
+
+test('a short retry without releasing the file permit still loses priority and checks a new body', async t => {
+  const f = await fixture(t, { size: 512 * 1024 });
+  const { center } = f;
+  await center.configure({ limitKiBps: 1024 });
+  const a = f.task();
+  const first = new PassThrough();
+  const headers = Promise.withResolvers();
+  const prefix = 64 * 1024;
+  let calls = 0;
+  const done = a.start({ adaptive: false, retryDelayMs: 200, requestImpl: async (...args) => {
+    if (++calls === 1) return { status: 200, headers: {}, stream: first };
+    await headers.promise;
+    return f.requestImpl(...args);
+  } });
+  try {
+    first.write(data.subarray(0, prefix));
+    await waitFor(() => a.view().bytes === prefix);
+    const old = change(center, a, true);
+    first.destroy(Object.assign(new Error('lost'), { code: 'ECONNRESET' }));
+    await waitFor(() => a.view().state === 'retrying');
+    assert.equal(offer(center, a), null);
+    await waitFor(() => calls === 2);
+    assert.equal(offer(center, a), null);
+    headers.resolve();
+    await waitFor(() => offer(center, a));
+    conflict(center, a, old, false);
+    assert.equal(offer(center, a).preferred, false);
+    change(center, a, true);
+    assert.equal((await done).hashes.sha256, f.sha256);
+    assert.equal(f.requests[0].start, prefix);
+    assert.equal(offer(center, a), null);
+    assert.equal(calls, 2);
+  } finally {
+    headers.resolve();
+    a.op.controller.abort();
+    await done.catch(() => {});
+  }
+});
+
+test('normal segment turnover expires revisions, a manual reconnect also releases the preference', async t => {
+  const prefix = 64 * 1024;
+  const f = await fixture(t, { size: 8 * MiB, policy: i => i === 1 ? {} : { stopAfter: prefix } });
+  const { center } = f;
+  await center.configure({ limitKiBps: 16 * 1024 });
+  const file = f.task();
+  const second = Promise.withResolvers();
+  const done = file.start({ requestImpl: async (...args) => {
+    if (f.requests.length === 1) await second.promise;
+    return f.requestImpl(...args);
+  } });
+  try {
+    await waitFor(() => file.view().bytes === prefix);
+    const initial = change(center, file, true);
+    second.resolve();
+    await waitFor(() => file.view().bytes === prefix + f.size / 2 && file.view().connections === 1);
+    conflict(center, file, initial, false);
+    const one = offer(center, file);
+    assert.equal(one.preferred, true);
+    const now = performance.now.bind(performance);
+    t.mock.method(performance, 'now', () => now() + 10_000);
+    center.reconnect(file.op.id, file.view().reconnectRevision);
+    assert.equal(offer(center, file), null);
+    await waitFor(() => file.view().bytes === 2 * prefix + f.size / 2);
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests[2].start, prefix);
+    assert.equal(offer(center, file).preferred, false);
+    conflict(center, file, one.revision, true);
+  } finally {
+    second.resolve();
+    file.op.controller.abort();
+    await assert.rejects(done, { code: 'CANCELED' });
+  }
+});
+
+test('only a live cancellable single Java or core file can be selected', async t => {
+  const f = await fixture(t, { size: 64 * 1024 });
+  const { center } = f;
+  await center.configure({ limitKiBps: 1 });
+  for (const kind of ['core.installer.download', 'core.library.download', 'core.installer.install',
+    'components.install', 'components.upgrade', 'import.commit']) {
+    const file = f.task(center, kind);
+    const stopped = assert.rejects(file.start(), { code: 'CANCELED' });
+    try {
+      await waitFor(() => file.view().bytes > 0);
+      if (kind === 'core.installer.download' || kind === 'core.library.download') {
+        assert.equal(offer(center, file).preferred, false);
+        for (const [target, property, value] of [[file.op, 'committing', true], [file.op, 'cancellable', false],
+          [file.op, 'state', 'failed'], [transferFor(file.op.controller.signal), 'status', 'verifying']]) {
+          const saved = target[property];
+          target[property] = value;
+          assert.equal(offer(center, file), null);
+          target[property] = saved;
+        }
+      } else assert.equal(offer(center, file), null);
+    } finally {
+      file.op.controller.abort();
+      await stopped;
+    }
+  }
 });

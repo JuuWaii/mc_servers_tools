@@ -67,8 +67,13 @@ class Task {
   #reassignedSegments = 0;
   #handoffOverlapBytes = 0;
   #library;
-  #freeze = () => { this.#finishedAt ??= performance.now(); };
+  #freeze = () => {
+    this.#finishedAt ??= performance.now();
+    this.center.bandwidth.withdraw(this);
+  };
   #held = false;
+  #bodies = 0;
+  #bodySignal;
   #cooling;
   #group = null;
   #groupFileActive = false;
@@ -284,12 +289,40 @@ class Task {
     return this.hasFile || (!this.op.kind.startsWith('components.') && this.op.kind !== 'import.commit');
   }
 
+  // Workers can be waiting for headers, opening a checkpoint or draining
+  // a failed round. Only a checked response body is a live connection.
+  // All streams in a range round share the same cancellation signal.
+  onBody = signal => {
+    if (!isReconnectKind(this.op.kind)) return;
+    this.#bodySignal = signal;
+    this.#bodies++;
+    this.center.bandwidth.invalidateOffers(this);
+    return () => {
+      if (!--this.#bodies) this.#bodySignal = undefined;
+      this.center.bandwidth.invalidateOffers(this);
+    };
+  };
+
+  get #activeSingleFile() {
+    return this.#held && !this.#group && !this.window && !this.cacheIO && !this.center.closing &&
+      !this.pause && !this.signal.aborted && this.#finishedAt === undefined &&
+      this.status === 'downloading' && !this.retryState?.window &&
+      isReconnectKind(this.op.kind) && this.op.state === 'running' && this.op.cancellable && !this.op.committing;
+  }
+
+  get bandwidthEligible() {
+    return this.#activeSingleFile && this.connections > 0 && this.#bodySignal && !this.#bodySignal.aborted;
+  }
+
+  restartConnection(offer) {
+    this.#bodySignal = undefined;
+    this.center.bandwidth.withdraw(this);
+    offer.restart();
+  }
+
   get reconnectOffer() {
-    if (!this.rangeOffer || !this.#held || this.#group || this.window || this.cacheIO ||
-        this.#finishedAt !== undefined || this.center.closing || this.signal.aborted || this.pause ||
-        !isReconnectKind(this.op.kind) || this.op.state !== 'running' || !this.op.cancellable ||
-        this.op.committing || this.manualRestarts || this.status !== 'downloading' || this.fallback ||
-        this.retryState?.window || this.retryState?.rangeRejected) return;
+    if (!this.rangeOffer || !this.#activeSingleFile || this.manualRestarts || this.fallback ||
+        this.retryState?.rangeRejected) return;
     return this.rangeOffer();
   }
 
@@ -384,6 +417,7 @@ class Task {
     this.batchSession = this.pause ? batchSession : null;
     this.#pauseCheckpoint = undefined;
     if (this.pause) {
+      this.center.bandwidth.withdraw(this);
       this.#pausedBytes = this.bytes;
       this.#pausedSegments = segmentSnapshot(this, this.bytes, true);
       // Only a live writer can acknowledge this pause. A second click while
@@ -449,6 +483,7 @@ class Task {
 
   async backoff(retry, local) {
     this.status = 'retrying';
+    this.center.bandwidth.withdraw(this);
     if (this.#group && this.fallback === 'limit') this.smallFilesLimited = true;
     try {
       if (retry.yieldSlot) {
@@ -649,6 +684,10 @@ export class TransferCenter {
     try {
       await this.store.write(preferences, next, authorize);
       const resize = this.parallelism !== next.parallelism;
+      // Invalidate even when a lower game/daily cap masks a settings change.
+      if (next.limitKiBps !== this.#limitKiBps || gameLimit !== this.#gameLimitKiBps ||
+          daily?.start !== this.#dailyLimit?.start || daily?.end !== this.#dailyLimit?.end ||
+          daily?.limitKiBps !== this.#dailyLimit?.limitKiBps) this.bandwidth.invalidateOffers();
       this.parallelism = next.parallelism;
       this.#limitKiBps = next.limitKiBps;
       this.#gameLimitKiBps = gameLimit;
@@ -751,8 +790,25 @@ export class TransferCenter {
     if (!task) throw ERRORS.OPERATION_NOT_FOUND();
     const offer = task.reconnectOffer;
     if (!offer || offer.revision !== revision) throw ERRORS.CONFLICT('下载连接已变化或正在处理数据，请刷新后查看。');
-    offer.restart();
+    task.restartConnection(offer);
     return task.view();
+  }
+
+  bandwidthOffer(id) {
+    const task = this.#recent.get(id);
+    // Refresh civil time once, before validation. Changing preference and
+    // issuing the next revision then use exactly that limit snapshot.
+    return task?.bandwidthEligible && this.bandwidth.limitKiBps ? this.bandwidth.offer(task) : null;
+  }
+
+  setBandwidthPriority(id, revision, preferred) {
+    const offer = this.bandwidthOffer(id);
+    if (!offer || offer.revision !== revision || typeof preferred !== 'boolean' || preferred === offer.preferred) {
+      throw ERRORS.CONFLICT('下载连接或限速分配已变化，请刷新后查看。');
+    }
+    const task = this.#recent.get(id);
+    this.bandwidth.prefer(preferred ? task : undefined);
+    return this.bandwidth.offer(task);
   }
 
   // Link the caller's freshly ACL-filtered rows to this center's live

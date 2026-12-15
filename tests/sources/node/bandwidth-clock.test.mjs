@@ -107,11 +107,12 @@ test('partial group distribution survives cancellation, a switch to 1 KiB/s and 
 // One read per stream, then one write per grant as in fileBody(). Timer
 // callbacks run before same-tick write completions. No stalls or sleep on
 // the host machine, and no new take() until the preceding write finishes.
-async function simulate(t, { cap = 4096, sizes = [[64]], width = [4, 1], write = 1, step = () => 1 }) {
+async function simulate(t, { cap = 4096, sizes = [[64]], width = [4, 1], write = 1, step = () => 1, preferred }) {
   const { limiter, advance, clock } = setup(t);
   const target = cap * KiB / 1000;
   limiter.setLimit(cap);
   const files = width.map(() => ({}));
+  if (preferred !== undefined) limiter.prefer(files[preferred]);
   const lanes = width.flatMap((count, index) => Array.from({ length: count }, () => ({
     file: files[index], sizes: sizes[index] ?? sizes[0], chunk: 0, remaining: 0, written: 0,
   })));
@@ -161,6 +162,11 @@ async function simulate(t, { cap = 4096, sizes = [[64]], width = [4, 1], write =
   t.diagnostic(JSON.stringify({ cap, totalKiBps: Math.round(total), files: rates.map(Math.round),
     grantedKiBps: Math.round(granted / 3 / KiB), peakMs: +(peak / target).toFixed(2) }));
   assert.ok(total <= cap);
+  if (preferred !== undefined) {
+    assert.ok(lanes.every(lane => lane.written > 0));
+    assert.ok(Math.abs(rates[preferred] / total - 0.75) < 0.03);
+    return total;
+  }
   const equalShare = total / files.length;
   assert.ok(rates.every(n => n > equalShare * 0.8 && n < equalShare * 1.2));
   return total;
@@ -210,6 +216,44 @@ test('late grants still require both multi-lane queues and spend the shared burs
 // are late, but the two writers could consume far more than the shared cap.
 const jitter = now => now % 120 === 119 ? 61 : 1;
 const mixed = [[64, 37, 27, 64, 64, 16, 16, 32], [64, 64, 48, 16, 64, 4, 60, 64]];
+for (const [cap, width, preferred, options] of [
+  [1, [4, 4], 1, {}],
+  [1024, [1, 4], 0, {}],
+  // Every timer misses the carry window. Even here a quarter of the
+  // 75 ms burst is less than a single block at this cap.
+  [2560, [4, 4], 0, { step: () => 80 }],
+  [4096, [4, 1], 1, { step: jitter, sizes: mixed }],
+  [8192, [4, 1], 0, { step: jitter, sizes: mixed }],
+]) {
+  test('weighted shares at ' + cap + ' KiB/s count files, not lanes, without starving a writer', async t => {
+    const total = await simulate(t, { cap, width, preferred, ...options });
+    assert.ok(total > cap * (cap === 2560 ? 0.8 : 0.9));
+  });
+}
+
+test('unused preferred credit stays in the same bucket and a released preference cannot hold back a peer', async t => {
+  const { limiter, advance } = setup(t);
+  limiter.setLimit(1000); // one KiB per millisecond
+  const { signal } = new AbortController();
+  const a = {}, b = {};
+  limiter.prefer(a);
+  const tiny = limiter.take(a, KiB, signal);
+  const other = limiter.take(b, block, signal);
+  advance(50);
+  assert.deepEqual(await Promise.all([tiny, other]), [KiB, 12800]);
+  // A is idle. B can spend the remaining credit, at most a 75 ms burst.
+  const part = limiter.take(b, 2 * block, signal);
+  advance(50);
+  assert.equal(await part, 75 * KiB);
+  const first = limiter.take(a, block, signal);
+  const second = limiter.take(b, block, signal);
+  // No new credit minted by replacing, withdrawing or reassigning.
+  for (let i = 0; i < 100; i++) limiter.prefer(i % 2 ? a : b);
+  limiter.release(a);
+  advance(50);
+  assert.deepEqual(await Promise.all([first, second]), [25600, 25600]);
+});
+
 for (const [name, options] of [
   ['4+1 full blocks with periodic stalls', { step: jitter }],
   ['4+1 uneven blocks with periodic stalls', { step: jitter, sizes: mixed }],
