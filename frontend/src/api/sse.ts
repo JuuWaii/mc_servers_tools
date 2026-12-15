@@ -63,7 +63,7 @@ export type SseStatus = "idle" | "connecting" | "connected" | "reconnecting" | "
 
 export interface SseClientOptions {
   url: string;
-  /** 传给 fetch 的额外头（例如 topics 不需要，但可加 Accept）。不在此放 token。 */
+  /** 传给 fetch 的额外请求头。身份凭据只放在 Authorization 中。 */
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
   onMessage: (message: SseMessage) => void;
@@ -82,6 +82,8 @@ export class SseClient {
   private abort: AbortController | null = null;
   private stopped = true;
   private lastEventId: string | null = null;
+  private epoch: string | null = null;
+  private exhausted = false;
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -104,31 +106,63 @@ export class SseClient {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
+    this.exhausted = false;
     this.attempt = 0;
     void this.connect();
   }
 
+  // Cancel just the backoff. A stopped session and a connection already in
+  // flight must never start a second reader, even on a rapid double click.
+  retryNow(): void {
+    if (this.timer === null && !this.exhausted) return;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+    this.stopped = true;
+    this.start();
+  }
+
   stop(): void {
     this.stopped = true;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
+    this.exhausted = false;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
     this.abort?.abort();
     this.abort = null;
     this.opts.onStatus?.("closed");
   }
 
-  /** 供「重连后重放」测试/手动触发使用。 */
   setLastEventId(id: string | null): void {
     this.lastEventId = id;
   }
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
-    this.opts.onStatus?.(this.attempt === 0 ? "connecting" : "reconnecting", { attempt: this.attempt });
     const controller = new AbortController();
     this.abort = controller;
+    const { signal } = controller;
+    const active = () => !this.stopped && !signal.aborted && this.abort === controller;
+    this.opts.onStatus?.(this.attempt === 0 ? "connecting" : "reconnecting", { attempt: this.attempt });
+    if (!active()) return;
+    // Both server streams send a heartbeat every 15 s. Count comments and
+    // partial chunks too. One timer per stream, not one per incoming log.
+    const timeout = 60_000;
+    let lastData = Date.now();
+    const checkSilence = () => {
+      if (!active()) return;
+      const remaining = timeout - Math.max(0, Date.now() - lastData);
+      if (remaining > 0) {
+        watchdog = setTimeout(checkSilence, remaining);
+        return;
+      }
+      controller.abort();
+      this.scheduleReconnect("60 秒未收到后台响应");
+    };
+    let watchdog = setTimeout(checkSilence, timeout);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    signal.addEventListener("abort", () => {
+      clearTimeout(watchdog);
+      void reader?.cancel().catch(() => {});
+    }, { once: true });
     try {
       const headers: Record<string, string> = {
         Accept: "text/event-stream",
@@ -136,41 +170,62 @@ export class SseClient {
         ...this.opts.headers,
       };
       if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
-      const response = await this.fetchImpl(this.opts.url, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      if (!response.ok) throw new Error(`SSE HTTP ${response.status}`);
-      if (!response.body) throw new Error("SSE 响应没有可读流");
-      this.attempt = 0;
+      if (this.epoch) headers["X-BlockIsle-Event-Epoch"] = this.epoch;
+      const response = await this.fetchImpl(this.opts.url, { method: "GET", headers, signal, cache: "no-store" });
+      const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+      if (!active() || !response.ok || (type && type !== "text/event-stream")) {
+        void response.body?.cancel().catch(() => {});
+        if (!active()) return;
+        this.scheduleReconnect(!response.ok ? `实时连接失败（HTTP ${response.status}）` : "后台没有返回实时数据流");
+        return;
+      }
+      if (!response.body) {
+        this.scheduleReconnect("后台没有返回实时数据");
+        return;
+      }
+      // A new daemon may already be past the old sequence. Keep the old
+      // epoch paired with its cursor until the first new ID (including 0).
+      const epoch = response.headers.get("X-BlockIsle-Event-Epoch");
+      const nextEpoch = epoch && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(epoch) ? epoch : null;
+      this.epoch ??= nextEpoch;
+      reader = response.body.getReader();
       this.opts.onStatus?.("connected", { attempt: 0 });
-      const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      for (;;) {
+      while (active()) {
         const { done, value } = await reader.read();
+        if (!active()) return;
         if (done) break;
+        if (value.length === 0) continue;
+        lastData = Date.now();
+        this.attempt = 0;
         buffer += decoder.decode(value, { stream: true });
         const parsed = parseSseBuffer(buffer);
         buffer = parsed.rest;
-        for (const message of parsed.messages) this.dispatch(message);
+        for (const message of parsed.messages) {
+          if (!active()) return;
+          if (message.id !== null) this.epoch = nextEpoch;
+          this.dispatch(message);
+        }
       }
-      if (!this.stopped) this.scheduleReconnect("连接已结束");
-    } catch (error) {
-      if (this.stopped) return;
-      this.scheduleReconnect(error instanceof Error ? error.message : String(error));
+      if (active()) this.scheduleReconnect("连接已结束");
+    } catch {
+      if (active()) this.scheduleReconnect(reader ? "与后台的连接已中断" : "暂时无法连接后台");
+    } finally {
+      clearTimeout(watchdog);
+      if (this.abort === controller) this.abort = null;
+      controller.abort();
     }
   }
 
   private dispatch(message: SseMessage): void {
-    if (message.id) this.lastEventId = message.id;
+    if (message.id !== null) this.lastEventId = message.id || null;
     if (message.event === "stream.reset") {
       let firstSeq: number | null = null;
       try {
-        const parsed = JSON.parse(message.data) as { firstSeq?: unknown };
-        if (typeof parsed.firstSeq === "number") firstSeq = parsed.firstSeq;
+        const body = JSON.parse(message.data);
+        const seq = body?.data?.firstSeq ?? body?.firstSeq;
+        if (Number.isSafeInteger(seq) && seq >= 0) firstSeq = seq;
       } catch {
         firstSeq = null;
       }
@@ -183,16 +238,17 @@ export class SseClient {
     if (this.stopped) return;
     this.attempt += 1;
     if (this.attempt > this.opts.maxAttempts) {
-      this.opts.onStatus?.("closed", { attempt: this.attempt, error: `重连次数用尽：${reason}` });
       this.stopped = true;
+      this.exhausted = true;
+      this.opts.onStatus?.("closed", { attempt: this.attempt, error: `自动重连已停止，${reason}` });
       return;
     }
     const delay = Math.min(this.opts.maxDelayMs, this.opts.baseDelayMs * 2 ** (this.attempt - 1));
-    this.opts.onStatus?.("reconnecting", { attempt: this.attempt, error: reason });
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer !== null) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.connect();
     }, delay);
+    this.opts.onStatus?.("reconnecting", { attempt: this.attempt, error: reason });
   }
 }

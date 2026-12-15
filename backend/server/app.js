@@ -65,6 +65,13 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     throw new TypeError('HTTP app requires a limits configuration object');
   }
   const state = { port: config.port || null };
+  // Sequence numbers are local to this daemon. A busy new process can
+  // already have reached the previous number by the time a client returns.
+  const streamEpoch = uuidv4();
+  function previousStream(req) {
+    const epoch = req.headers['x-blockisle-event-epoch'];
+    return isUuid(epoch) && epoch !== streamEpoch;
+  }
   const { instances } = services;
   const staticIndex = path.join(staticDir, 'index.html');
   const hasAiRoutes = fs.existsSync(fileURLToPath(new URL('../ai/routes.mjs', import.meta.url)));
@@ -1636,13 +1643,14 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const buffer = services.processManager.logBuffer(instanceId);
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
+        'x-blockisle-event-epoch': streamEpoch,
         'cache-control': 'no-store',
         'x-accel-buffering': 'no',
         ...securityHeaderValues(),
       });
       // Compare with this instance's log sequence before the first write can
       // block. A cursor from a previous daemon may be ahead of the new ring.
-      let last = cursor > buffer.seq ? null : cursor;
+      let last = previousStream(req) || cursor > buffer.seq ? null : cursor;
       let blocked = !res.write(': connected\n\n');
       const send = (line) => {
         last = line.seq;
@@ -1706,6 +1714,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
 
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
+        'x-blockisle-event-epoch': streamEpoch,
         'cache-control': 'no-store',
         'x-accel-buffering': 'no',
         ...securityHeaderValues(),
@@ -1739,7 +1748,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       };
 
       const first = bus.firstSeq();
-      if (lastEventId > bus.seq || (lastEventId > 0 && lastEventId < first - 1)) {
+      if (previousStream(req) || lastEventId > bus.seq || (lastEventId > 0 && lastEventId < first - 1)) {
         lastSent = first - 1;
         writeStreamReset(res, first, null);
       }

@@ -1671,6 +1671,18 @@ select:enabled { cursor: pointer; }
   font-size: var(--text-xs);
 }
 
+.statusbar__button.conn-retry {
+  min-height: 24px;
+  color: var(--color-warning);
+  background: var(--color-surface-subtle);
+}
+
+.conn-retry span:last-child {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .statusbar__button:hover {
   background: var(--color-surface-subtle);
   color: var(--color-text-primary);

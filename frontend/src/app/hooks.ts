@@ -56,9 +56,10 @@ export function useLiveEvents(options: {
   onStreamReset: (firstSeq: number | null) => void;
   onReconnectWithoutCursor?: () => void;
   baseDelayMs?: number;
-}): LiveEventsState {
+}): LiveEventsState & { retry: () => void } {
   const { enabled, url = "/api/v1/events", baseDelayMs = 1000, token = null } = options;
   const [state, setState] = useState<LiveEventsState>({ status: "idle", attempt: 0, error: null, lastSeq: null });
+  const subscription = useRef<SseClient | null>(null);
   const callbacks = useRef(options);
   callbacks.current = options;
 
@@ -67,47 +68,54 @@ export function useLiveEvents(options: {
       setState({ status: "idle", attempt: 0, error: null, lastSeq: null });
       return;
     }
+    setState({ status: "connecting", attempt: 0, error: null, lastSeq: null });
     let reconnecting = false;
     const client = new SseClient({
       url,
       baseDelayMs,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       onMessage: (message) => {
-        if (message.id) {
-          const seq = Number(message.id);
-          if (Number.isInteger(seq)) setState((current) => ({ ...current, lastSeq: seq }));
+        if (message.event === "stream.dropped") {
+          callbacks.current.onStreamReset(null);
+          return;
         }
+        let seq = message.id ? Number(message.id) : NaN;
         try {
           const payload = JSON.parse(message.data) as SseEventPayload;
           if (typeof payload === "object" && payload !== null) {
-            if (typeof payload.seq === "number") setState((current) => ({ ...current, lastSeq: payload.seq }));
+            if (typeof payload.seq === "number") seq = payload.seq;
             callbacks.current.onEvent(payload);
           }
         } catch {
-          // 事件载荷不是 JSON 时不崩溃；连接状态照常显示
+          // 载荷不完整时仍可显示事件编号。
         }
+        if (Number.isSafeInteger(seq)) setState(current => current.lastSeq === seq ? current : { ...current, lastSeq: seq });
       },
       onStatus: (status, detail) => {
         // A quiet filtered stream may have no ID yet. Without a cursor,
         // changes lost from the replay ring cannot trigger stream.reset.
         if (status === "reconnecting") reconnecting = true;
-        if (status === "connected" && reconnecting && !client.currentLastEventId) {
+        if (status === "connected" && reconnecting && (!client.currentLastEventId || client.currentLastEventId === "0")) {
           callbacks.current.onReconnectWithoutCursor?.();
         }
         setState((current) => ({
           ...current,
           status,
           attempt: detail?.attempt ?? current.attempt,
-          error: detail?.error ?? (status === "connected" ? null : current.error),
+          error: detail?.error ?? null,
         }));
       },
       onStreamReset: (firstSeq) => {
         callbacks.current.onStreamReset(firstSeq);
       },
     });
+    subscription.current = client;
     client.start();
-    return () => client.stop();
+    return () => {
+      subscription.current = null;
+      client.stop();
+    };
   }, [enabled, url, baseDelayMs, token]);
 
-  return state;
+  return { ...state, retry: () => subscription.current?.retryNow() };
 }

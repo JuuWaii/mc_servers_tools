@@ -38,20 +38,23 @@ async function fixture(t) {
 
   // Delimit replay + live frames with a comment, so absence of an event can
   // be checked without waiting for a timeout or a heartbeat.
-  async function read(path, id, live) {
+  async function read(path, id, live, epoch) {
     let outgoing, closed;
     server.prependOnceListener('request', (_req, res) => {
       outgoing = res;
       closed = once(res, 'close');
     });
     const headers = { authorization };
+    if (epoch) headers['X-BlockIsle-Event-Epoch'] = epoch;
     if (id !== undefined) headers['Last-Event-ID'] = String(id);
     const request = get(base + path, { headers, signal: AbortSignal.timeout(3000) });
     const [response] = await once(request, 'response');
     let text = '';
     try {
       assert.equal(response.statusCode, 200);
-      live?.(outgoing);
+      const current = response.headers['x-blockisle-event-epoch'];
+      assert.match(current, /^[0-9a-f-]{36}$/);
+      live?.(outgoing, current);
       outgoing.write(': done\n\n');
       response.setEncoding('utf8');
       for await (const chunk of response) {
@@ -99,6 +102,21 @@ for (const [name, path, action] of [
     // Last-Event-ID: 0 must take precedence over the old URL cursor.
     assert.deepEqual(await ctx.read(path, frames[0].reset, () => emit()), [1, 2]);
     assert.deepEqual(await ctx.read(path, 2, () => emit()), [3]);
+  });
+
+  test(name + ' uses the daemon identity if new sequence numbers have already caught up', async t => {
+    const before = await fixture(t);
+    before[action]();
+    let oldEpoch, newEpoch;
+    assert.deepEqual(await before.read(path, 0, (_, e) => { oldEpoch = e; }), [1]);
+    const after = await fixture(t);
+    after[action]();
+    assert.deepEqual(await after.read(path, 1, (_, e) => { newEpoch = e; }, oldEpoch), [{ reset: 0 }, 1]);
+    assert.notEqual(newEpoch, oldEpoch);
+    after[action]();
+    assert.deepEqual(await after.read(path, 1, undefined, oldEpoch), [{ reset: 0 }, 1, 2]);
+    assert.deepEqual(await after.read(path, 1, undefined, newEpoch), [2]);
+    assert.deepEqual(await after.read(path, 1), [2]);
   });
 
   test(name + ' SSE accepts the first live event immediately after an empty reset', async t => {

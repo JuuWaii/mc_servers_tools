@@ -41,7 +41,7 @@ async function openHome(topics?: boolean) {
     await act(async () => stream.close());
     await advance(1000);
   };
-  return { list, streams, emit, reconnect, unmount: view.unmount };
+  return { list, streams, emit, reconnect, disconnect: () => act(async () => stream.close()), unmount: view.unmount };
 }
 
 it("subscribes only to instance changes and recovers a gap even before the first matching event", async () => {
@@ -137,4 +137,20 @@ it("warms both chunks on deliberate hover, immediate mouse press or keyboard foc
   await advance(150);
   expect(client).toHaveBeenCalledTimes(3);
   expect(page).toHaveBeenCalledTimes(3);
+});
+
+it("reconnects the status bar on demand, leaving a single subscription with its previous cursor", async () => {
+  const { list, streams, emit, disconnect } = await openHome(true);
+  await emit("instance.changed", 35);
+  await advance(500);
+  await disconnect();
+  const retry = screen.getByRole("button", { name: "立即重连实例状态" });
+  fireEvent.click(retry);
+  await advance(0);
+  expect(screen.queryByRole("button", { name: "立即重连实例状态" })).not.toBeInTheDocument();
+  expect(streams[1]?.headers.get("Last-Event-ID")).toBe("35");
+  await emit("stream.dropped", 36);
+  await advance(1_500);
+  expect(streams).toHaveLength(2);
+  expect(list).toHaveBeenCalledTimes(3);
 });

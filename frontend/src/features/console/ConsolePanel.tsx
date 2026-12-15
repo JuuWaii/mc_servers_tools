@@ -47,12 +47,16 @@ export function ConsolePanel({
   logSequence?: number;
   onLocateLog?: (seq?: number) => void;
 }) {
-  const [history, reloadHistory] = useAsync<LogsPage>(() => api.listLogs(instance.id, { limit: 200 }), [instance.id]);
+  const [generation, setGeneration] = useState(0);
+  const connection = useRef<SseClient | null>(null);
+  const [history, reloadHistory] = useAsync<{ generation: number; page: LogsPage }>(async () => ({
+    generation, page: await api.listLogs(instance.id, { limit: 200 }),
+  }), [api, instance.id, generation]);
   const [located, reloadLocated] = useAsync(async () => {
     if (logSequence === undefined) return null;
     const page = await api.listLogs(instance.id, { cursor: String(Math.max(0, logSequence - 21)), limit: 61 });
-    return { seq: logSequence, page };
-  }, [api, instance.id, logSequence]);
+    return { seq: logSequence, page, generation };
+  }, [api, instance.id, logSequence, generation]);
   const [liveLines, setLiveLines] = useState<LogLine[]>([]);
   const [streamDropped, setStreamDropped] = useState(0);
   const [streamStatus, setStreamStatus] = useState<SseStatus>("idle");
@@ -66,10 +70,11 @@ export function ConsolePanel({
   const [sequenceInput, setSequenceInput] = useState("");
   const [sequenceError, setSequenceError] = useState(false);
   const focused = logSequence !== undefined;
-  const locatedPage = located.data?.seq === logSequence ? located.data?.page : undefined;
+  const locatedPage = located.data?.generation === generation && located.data.seq === logSequence ? located.data.page : undefined;
 
-  const historyLines = history.data?.items ?? [];
-  const dropped = history.data?.dropped ?? 0;
+  const currentHistory = history.data?.generation === generation ? history.data.page : undefined;
+  const historyLines = currentHistory?.items ?? [];
+  const dropped = currentHistory?.dropped ?? 0;
   const lastSeq = useMemo(() => {
     const all = [...historyLines, ...liveLines];
     return all.reduce((max, line) => Math.max(max, line.seq), 0);
@@ -86,6 +91,18 @@ export function ConsolePanel({
       onStatus: (status, detail) => {
         setStreamStatus(status);
         setStreamError(detail?.error ?? null);
+      },
+      onStreamReset: () => {
+        // Sequence numbers can be reused after a daemon restart. Never
+        // deduplicate the new buffer against old, pending or hidden rows.
+        clearTimeout(timer);
+        timer = undefined;
+        batch = [];
+        setLiveLines([]);
+        setStreamDropped(0);
+        setHiddenThrough(0);
+        setPaused(null);
+        setGeneration(value => value + 1);
       },
       onMessage: (message) => {
         try {
@@ -113,8 +130,9 @@ export function ConsolePanel({
         }
       },
     });
+    connection.current = client;
     client.start();
-    return () => { client.stop(); clearTimeout(timer); };
+    return () => { connection.current = null; client.stop(); clearTimeout(timer); };
     // lastSeq 只用于首次 fromSeq；连接建立后由 SSE 自己维护 Last-Event-ID。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instance.id, api]);
@@ -180,9 +198,15 @@ export function ConsolePanel({
           {sequenceError ? <p className="inline-note" role="alert">请输入大于 0 的日志行号。</p> : null}
         </form>
       ) : null}
+      {generation > 0 && <p className="inline-note" role="status">日志编号已重新开始，当前仅显示本轮记录。</p>}
       {!focused ? (
       <div className="console__toolbar">
         <span className={`conn conn--${streamStatus}`}>{STATUS_LABEL[streamStatus]}</span>
+        {streamError && (streamStatus === "reconnecting" || streamStatus === "closed") && (
+          <Button variant="secondary" onClick={() => connection.current?.retryNow()}>
+            <IconRefresh size={14} /> 立即重连日志
+          </Button>
+        )}
         {streamError ? <span className="console__error">{streamError}</span> : null}
         <label className="console__filter">
           级别
@@ -209,7 +233,7 @@ export function ConsolePanel({
       </div>
       ) : null}
 
-      {!focused && history.status === "loading" && !history.data ? <Spinner label="正在读取日志历史" /> : null}
+      {!focused && history.status === "loading" && !currentHistory ? <Spinner label="正在读取日志历史" /> : null}
       {!focused && history.status === "error" ? <ErrorState error={history.error} onRetry={reloadHistory} compact /> : null}
       {focused && located.status === "loading" && !locatedPage ? <Spinner label="正在定位日志" /> : null}
       {focused && located.status === "error" ? <ErrorState error={located.error} onRetry={reloadLocated} compact /> : null}

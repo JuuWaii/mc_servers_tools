@@ -420,7 +420,7 @@ function AppShell({
         <span className="statusbar__item" title={health?.app}>方屿 {meta.version ? `v${meta.version}` : ""}</span>
         <ConnectionStatus enabled={meta.capabilities.events.sse} topics={meta.capabilities.events.topics === true}
           token={token} scheduleRefresh={scheduleRefresh}
-          notifyReset={() => notify("事件缓冲已重置，正在重新加载数据", "warning")} />
+          notifyReset={() => notify("实时状态有更新遗漏，正在同步实例", "warning")} />
         {meta.localSession === true && <span className="statusbar__scope">
           本机会话
         </span>}
@@ -477,6 +477,16 @@ function ConnectionStatus({ enabled, topics, token, scheduleRefresh, notifyReset
       scheduleRefresh();
     },
   });
+  if (events.error && (events.status === "reconnecting" || events.status === "closed")) {
+    return (
+      <button type="button" className="statusbar__button conn-retry" onClick={events.retry}
+        title={events.error} aria-label="立即重连实例状态">
+        <span className="conn-dot" aria-hidden="true" />
+        <span>{events.status === "closed" ? "状态已断开" : "状态重连中"}</span>
+        <span>立即重连</span>
+      </button>
+    );
+  }
   return (
     <span className={`statusbar__item conn conn--${events.status}`} title={events.error ?? (events.lastSeq != null ? `最近事件 #${events.lastSeq}` : undefined)}>
       <span className="conn-dot" aria-hidden="true" />
