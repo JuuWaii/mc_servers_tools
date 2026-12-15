@@ -8,6 +8,31 @@ const SLOW_WINDOW_MS = 2500;
 const PEER_MEAN_LIMIT = 192 * 1024;
 export const MAX_HANDOFFS = 4;
 
+// Only predict the end of a read on this validated 206, in this idle
+// window. The cursor is already a boundary; the file offset need not be
+// a multiple of the read size. A different cadence later is always legal.
+function measuredBlock(lease, sample, now) {
+  const { block, blocks, lastRead, localMs } = sample;
+  const elapsed = now - sample.now;
+  if (!block || block < 4096 || block > 32 * 1024 || blocks < 8 ||
+      !lease.validator || !lease.origin || lease.buffered || lease.busySince !== undefined ||
+      localMs == null || lease.localMs - localMs > elapsed / 4 || elapsed > 2 * WINDOW_MS ||
+      now - lastRead > WINDOW_MS / 2 || lease.stream.readableLength || lease.stream.destroyed ||
+      lease.stream.readableEnded || lease.stream.errored || lease.stream.complete) return 0;
+  return block;
+}
+
+// Give the donor only bytes it is likely to pull anyway. Skip small wins
+// (a late phase shift could cost almost a block), and never round it into
+// eligibility for another helper or below the original helper size floor.
+function alignKeep(keep, block, ceiling) {
+  if (!block) return keep;
+  const aligned = Math.ceil(keep / block) * block;
+  if (aligned - keep < block / 2 || aligned > ceiling ||
+      (aligned >= MIN_RANGE && Math.floor(keep / MIN_TAIL_SHARE) !== Math.floor(aligned / MIN_TAIL_SHARE))) return keep;
+  return aligned;
+}
+
 // A fast request is not a promise that the next socket will be as fast.
 // With only one helper a sudden reversal can leave the new socket
 // responsible for most of the file. Lend no more than half of the
@@ -15,27 +40,30 @@ export const MAX_HANDOFFS = 4;
 // the risk is spread out; even then the donor keeps at least 512 KiB
 // (8 MiB to lend to three workers, divided into at most 16 shares).
 function weightedKeep(lease, now, sample, count, remaining, normal, peerRate) {
+  const block = measuredBlock(lease, sample, now);
+  const ceiling = remaining - count * MIN_TAIL_SHARE;
+  const ordinary = alignKeep(normal, block, ceiling);
   if (!peerRate || sample.localMs == null || lease.busySince !== undefined || lease.stream.readableLength ||
-      lease.stream.destroyed || lease.stream.readableEnded) return normal;
+      lease.stream.destroyed || lease.stream.readableEnded) return ordinary;
   const window = now - sample.now;
   const local = lease.localMs - sample.localMs;
   const age = now - lease.opened;
   if (window > 2 * WINDOW_MS || age < 2 * WINDOW_MS || local > window / 4 ||
-      lease.localMs > age / 4) return normal;
+      lease.localMs > age / 4) return ordinary;
   // A transient dip or a recent recovery is insufficient. Compare the
   // faster donor estimate, excluding handshake, disk and pacing waits.
   const recent = 1000 * (lease.part.next - sample.next) / (window - local);
   const rate = Math.max(recent, 1000 * (lease.part.next - lease.from) / (age - lease.localMs));
-  if (!(rate > 0 && peerRate >= rate * 3)) return normal;
+  if (!(rate > 0 && peerRate >= rate * 3)) return ordinary;
   const weight = count === 1 ? Math.min(1, peerRate / rate / 4) : Math.min(5, peerRate / rate / 2);
   let keep = Math.ceil(remaining / (1 + count * weight));
   // Don't strand a trickle below SlowTail's evidence floor after its two
   // windows. If it can't finish within those windows, leave at least the
   // same minimum interval it would have retained in an equal split.
-  if (recent <= PEER_MEAN_LIMIT && keep > recent * 2 * SLOW_WINDOW_MS / 1000) {
-    keep = Math.max(MIN_TAIL_SHARE, keep);
-  }
-  return normal - keep >= rate * 1.5 ? keep : normal;
+  const slowWindow = recent <= PEER_MEAN_LIMIT ? recent * 2 * SLOW_WINDOW_MS / 1000 : Infinity;
+  if (keep > slowWindow) keep = Math.max(MIN_TAIL_SHARE, keep);
+  if (normal - keep < rate * 1.5) return ordinary;
+  return alignKeep(keep, block, Math.min(ceiling, normal - rate * 1.5, keep < MIN_TAIL_SHARE ? slowWindow : Infinity));
 }
 
 // Folding an adjacent completed prefix into the next interval changes neither

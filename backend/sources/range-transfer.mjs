@@ -96,7 +96,20 @@ async function consume(stream, file, part, signal, idleMs, report, lease, { take
       if (!stream.destroyed) interrupt();
     }
     if (lease.observing) lease.busySince = performance.now();
-    return take ? take(bytes, active) : bytes;
+    const grant = take ? take(bytes, active) : bytes;
+    // fileBody has checked the response bounds. It may call take repeatedly
+    // for one read: disqualify the whole idle window on any wait or split.
+    // A read in progress is never used until its write has drained.
+    const sample = lease.sample;
+    if (sample && lease.validator && lease.observing) {
+      if (grant !== bytes || (sample.block ?? bytes) !== bytes) sample.block = 0;
+      else if (part.next !== lease.from) { // headers can shorten the first read
+        sample.block = bytes;
+        sample.blocks = (sample.blocks ?? 0) + 1;
+        sample.lastRead = lease.busySince;
+      }
+    }
+    return grant;
   };
   signal.addEventListener('abort', interrupt, { once: true });
   try {
