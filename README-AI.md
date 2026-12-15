@@ -112,11 +112,11 @@ git status --short
 
 [Paper 到 Purpur 试服](tests/acceptance/round103-real-purpur-trial.mjs)使用本地 Paper 1.21.4 build 232、Purpur 1.21.4 build 2416 和 Temurin 21。可预置 `.local/acceptance/artifacts/vanilla-1.21.4/server.jar`，脚本先校验 SHA-256 再注入临时目录。缺失时启动器可能自行联网。试服证明写入 `tests/acceptance/evidence/round104-real-purpur-attestation.json`，Git 仅忽略这一份生成文件。用全新检出防止覆盖以往结果。
 
-另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
+另有两份按需运行的联网脚本，均需明确的隔离测试 EULA 授权。[受管加载器](tests/acceptance/managed-loader-live.mjs)默认使用 Java 25 测试 Minecraft 26.3 上的 Forge 66.1.8、NeoForge 26.3.0.109，逐项检查手动保存、重启时的旧进程保存确认、新进程就绪和监听、最终正常停服及端口释放。离线回归可运行 `node --test --test-concurrency=1 backend/tests/{save-confirmation,process-stop,log,scheduler}.test.js`。[Fabric 整合包](tests/acceptance/online-fabric-pack.mjs)使用固定摘要的 Java 21、Server Optimization 1.21.4-1.1（Modrinth 版本 `SiWz904n`）和 Fabric Loader 0.16.10。它们通过临时后台的桌面通道确认测试协议，不接受已有实例目录。
 
 在隔离环境运行上述 Fabric 脚本时，设置 `MC001_FABRIC_TEST_PREPARE=1` 可先从方屿预下载原版包。设置 `MC001_FABRIC_TEST_FAILURE=1` 可验证异常退出排查。脚本首次正常停服后，加入只含 `fabric.mod.json` 的临时 JAR，声明一项不存在的强依赖。脚本对比原包、加入测试模组后和移除后的三次依赖检查，再核对真实加载器报错、实例详情与定位行，确认正常保存后旧提示消失。两个选项同时开启时，还会在该临时实例进入维护后模拟一个 65,537 字节的遗留文件，复测重新准备、真实 JVM 重启和停服后原文件身份、属性与内容不变。接口隔离、截断与异常日志判别可单独运行 `node --test backend/tests/{exit-diagnosis,exit-triage}.test.js`。
 
-[受管安装预取](docs/MANAGED_LOADERS.md)的联网脚本默认从空目录开始。一次选择一个加载器，运行前把 `JAVA25` 和 `JAVA17` 分别设为测试 JDK 的 `bin/java` 绝对路径。仅在已获授权同意测试 EULA 的隔离环境使用以下命令。
+[受管安装预取](docs/MANAGED_LOADERS.md)的联网脚本默认从空目录开始。一次选择一个加载器，运行前把 `JAVA25`、`JAVA21` 和 `JAVA17` 分别设为对应测试 JDK 的 `bin/java` 绝对路径。仅在已获授权同意测试 EULA 的隔离环境使用以下命令。
 
 ```sh
 MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
@@ -124,7 +124,23 @@ MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
   --authorized-loader-test-eula "$JAVA25" "$JAVA17"
 ```
 
-可将 `MC001_LOADER_SOURCES` 换为 `forge`。设 `MC001_LOADER_WARM_CACHE=1` 会先通过核心库 API 获取并验证相同原版文件，随后检查安装阶段是否复用。输出中的 `prefetch` 记录各阶段、观察到的峰值连接数和字节数，以及安装器执行前后文件标识、时间戳与摘要是否保持一致。瞬时阶段可能落在两个采样点之间。
+测试其他构建时，请同时切换加载器、游戏版本和 Java。参数中的两个可执行文件依次为正确、错误主版本，用于验证绑定拒绝路径。以下命令同样只用于已授权的隔离环境。
+
+```sh
+MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=forge \
+  MC001_LOADER_GAME_VERSION=1.20.1 MC001_LOADER_REPEAT=1 \
+  "$APP/Contents/Resources/runtime/node" tests/acceptance/managed-loader-live.mjs \
+  --authorized-loader-test-eula "$JAVA17" "$JAVA21"
+
+MC001_LOADER_TEST_APP="$APP" MC001_LOADER_SOURCES=neoforge \
+  MC001_LOADER_GAME_VERSION=1.21.1 MC001_LOADER_REPEAT=1 \
+  "$APP/Contents/Resources/runtime/node" tests/acceptance/managed-loader-live.mjs \
+  --authorized-loader-test-eula "$JAVA21" "$JAVA17"
+```
+
+上述两项还会复核版本映射并验证修改后无法启动。第二个实例应复用已核验的外置依赖，文件副本应互相独立。核对[版本、摘要与来源](docs/MANAGED_LOADERS.md)和[保存回执](backend/runtime/save-confirmation.js)。测试本地构建时需要配套的 release 清单。对于已独立核验的 DMG，`MC001_LOADER_INSTALLER_PROOF` 可指向验收记录，脚本会比对版本、架构、提交、原生 Node 测试和内嵌清单摘要。
+
+测试 26.3 时也可将 `MC001_LOADER_SOURCES` 换为 `forge`。设 `MC001_LOADER_WARM_CACHE=1` 会先通过核心库 API 获取并验证相同原版文件，随后检查安装阶段是否复用。输出中的 `prefetch` 记录各阶段、观察到的峰值连接数和字节数，以及安装器执行前后文件标识、时间戳与摘要是否保持一致。瞬时阶段可能落在两个采样点之间。
 
 设 `MC001_LOADER_REPEAT=1` 可在同一测试数据目录新建第二个实例，重新安装相同构建。`libraries` 给出首次与第二次安装耗时、受管文件数、外部缓存复用数。脚本比较两份输出的 SHA-256 和文件标识，并确认重复安装没有改写缓存或共用可写副本。
 

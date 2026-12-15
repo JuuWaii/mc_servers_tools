@@ -62,6 +62,7 @@
 | 核对下载量 | 在「下载中心 → [最近结束](docs/DOWNLOADS.md#核对实际下载量)」按实例、文件和结果查记录，核对实际接收量、续传进度与总耗时。 |
 | Fabric 第一次启动慢 | 在「启动实例」或概览里[预下载原版服务端](docs/USER_GUIDE.md#加速-fabric-首次启动)。下载中心支持暂停和续传。遇到下载超时，按[异常退出提示](docs/USER_GUIDE.md#fabric-下载原版服务端时超时)恢复。 |
 | 开服前检查插件 | 给 Paper、Purpur 和 Folia [查缺少的前置、重名和循环依赖](docs/USER_GUIDE.md#开服前检查服务端插件)，可以直接查看已禁用的文件。 |
+| 创建模组服 | [按模组版本选核心和 Java](docs/USER_GUIDE.md#选择-forge-或-neoforge)。支持 Forge 1.20.1 和 NeoForge 1.21.1，也可选择两者的 26.3 构建。 |
 | 开服前检查模组 | 在「组件」里为 [Fabric](docs/USER_GUIDE.md#开服前检查-fabric-模组)、[Forge 和 NeoForge](docs/USER_GUIDE.md#开服前检查-forge-和-neoforge-模组) 检查前置依赖和版本。缺少前置时可把 ID 带到安装窗口。 |
 | 找模组和插件 | 从资源市场浏览，或在「组件」按当前核心与游戏版本筛选。可[选择兼容版本](docs/USER_GUIDE.md#选择模组或插件版本)、[逐项补齐前置](docs/USER_GUIDE.md#安装缺少的前置)、[检查兼容更新](docs/USER_GUIDE.md#检查模组和插件更新)，或用中文和原字段名对照编辑[插件设置](docs/PLUGIN_SETTINGS.md)。 |
 | 调整规则、管理玩家 | 在「服务器属性」编辑 `server.properties`，在「玩家与终端」看日志、管理在线玩家或按 Tab 补全命令。 |

@@ -185,7 +185,10 @@
 - 存档默认提供停服备份、校验和恢复。设置 `MC001_BACKUPS_ENABLED=0` 可关闭备份和快照计划，保存操作和保存计划仍可用。
 - 存档启用时显式设置 `MC001_ALLOW_HOT_BACKUPS=1`，可为 macOS arm64 上经固定 Mojang 工件启动、绑定 Temurin 17.0.21+9 的 Vanilla 1.20.4 实例显式请求 `mode: "hot"`。全局 `GET /storage/capabilities` 返回 `storage.hotBackup`。单实例可用性由 `GET /storage/instances/{id}/capabilities` 的 `hotBackup` 布尔值给出。未启用时显式热备请求返回 501，启用后不符合条件的实例返回 409 `STORAGE_QUIESCE_UNSUPPORTED`。正常热备须经 `save-on` 回显才发布。
 - 远程（显式 opt-in）：默认 `remote=false`，`/api/v1/auth/pair` 返回 501；`MC001_REMOTE=1` + `MC001_REMOTE_ORIGINS` 白名单启用一次性配对码（5min）→ 12h session（DB 仅存 hash）→ revoke；CORS preflight 仅白名单；TLS 由反代终止，daemon 不自行监听公网。
-Forge 66.1.8 与 NeoForge 26.3.0.109 支持 macOS 上的 Minecraft 26.3 受管安装。先绑定 Java 25，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。
+
+`GET /api/v1/meta` 的 `capabilities.core.managedLoaders` 列出当前管理器可受管安装的组合。每项只含 `source`、`gameVersion`、`build`、`javaMajor`。非 macOS 返回空数组。旧管理器可能缺少字段，执行前始终以计划为准。选择 `latest` 会解析为已核验的构建，安装记录须为具体版本。
+
+[受管构建](MANAGED_LOADERS.md)包括 Minecraft 1.20.1 的 Forge 47.4.28（Java 17）、1.21.1 的 NeoForge 21.1.268（Java 21）和 26.3 的 Forge 66.1.8、NeoForge 26.3.0.109（Java 25）。先绑定对应 Java，使用 `POST /api/v1/instances/{id}/core/plan` 核对官方安装器。向同实例的 `POST .../core` 提交核对后的 `build`、`expectedSha1`、`installerTrusted:true`、`confirm:true` 及 `downloadOnly:false`。该操作只准备实例核心。备用流程提交 `downloadOnly:true` 以校验并暂存安装器。
 
 `core.installer.install` 的 `download` 表示下载官方安装器，`verifying-installer` 表示核对安装器和 Java。随后按[指定版本的预取规则](MANAGED_LOADERS.md)准备 Mojang 原版服务端。已有文件会重新校验，缺少文件时进入 `downloading`。两个下载阶段的字节进度分别对应当前文件，不能相加或当作整项安装的完成率。`checking-libraries` 可出现在运行安装器前后，`installing` 表示官方安装器正在准备其余依赖，`publishing` 表示写入实例。这些阶段不提供完成百分比，请以任务终态确认结果。
 
@@ -844,7 +847,7 @@ runtime.stop(instanceId, { graceful: true, timeoutMs: number }):
 - 仅当 `capabilities.actions.stopTracking` 为真才使用短等待。普通 `stop` 可省略参数或传 `graceful:true`，`graceful:false` 返回 400。等待时间 `timeoutMs` 为 1–120000 的整数，默认 15000。重复请求共享对同一进程的一次停服命令，分别等待。超时和客户端断线均不会升级为强制结束。
 - HTTP 202 的 `result.state=stopping` 表示仍在等待。用实例详情或事件确认最终状态。200 表示已结束，只有 `graceful:true` 且 `save:confirmed` 才能确认保存。未收到回执仍可能正常退出。详情中的 `stateReason` 区分 `stop-save-confirmed`、`stop-save-unconfirmed`、`stop-forced` 和 `stop-write-failed`。异常退出或写入失败返回 409。
 - 官方 Folia 1.21.4 #6 按构建 SHA-256 识别，实例返回可选字段 `saveRestriction: "folia-shutdown-only"`。停服只发送 `stop`，同一进程的标准输出须按顺序确认调度器停止、世界保存、玩家数据保存、等待和完成 I/O，再正常退出。手动保存、新建或重新启用保存计划返回 409 和 `details.code=SAVE_UNSUPPORTED`。已有保存计划到期记录 `skipped` 和 `save-unsupported`，仍可暂停或删除。停服备份和保留策略不受影响。
-- 已核验的 Vanilla 26.3、Forge 66.1.8 和 NeoForge 26.3.0.109 在就绪后，手动保存、计划保存及普通停服均向同一进程依次发送带一次性标记的 `function`、`save-all flush`，停服时再接 `stop`。只接受同一进程标准输出中按序出现的标记、保存开始和完成三条完整回执。停服还须正常退出。服务器尚未就绪时只发送停服命令，保存状态仍为未确认。手动保存无法确认时返回 409 和 `details.code=SAVE_CONFIRM_UNAVAILABLE`。在线快照仍受独立的核心摘要及 Java 版本限制。
+- 已核验的 Vanilla 26.3 和[四个受管 Forge 系构建](MANAGED_LOADERS.md)在就绪后，手动保存、计划保存及普通停服均向同一进程依次发送带一次性标记的 `function`、`save-all flush`，停服时再接 `stop`。只接受同一进程标准输出中按序出现的标记、保存开始和完成三条完整回执。停服还须正常退出。服务器尚未就绪时只发送停服命令，保存状态仍为未确认。手动保存无法确认时返回 409 和 `details.code=SAVE_CONFIRM_UNAVAILABLE`。在线快照仍受独立的核心摘要及 Java 版本限制。
 - `restart` 最多等待旧进程 60 秒。未确认保存并正常退出时返回 409 和 `details.code=RESTART_STOP_UNCONFIRMED`，即使稍后退出也不会自动启动。独立的 `kill` 校验权限、进程归属和热备互斥后才发送信号，等待退出后报告 `killed`，仍在等待返回 202。不会据此确认保存。
 - `stop` 内部按 `pid + start_token + 所有权` 校验，storage 不得自行 kill。
 - 事件仍走 `/api/v1/events`，`topics=storage` 过滤。
