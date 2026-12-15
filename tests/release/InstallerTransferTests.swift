@@ -16,24 +16,34 @@ private actor Writer {
     private var calls = 0
     private var destinations: [URL] = []
     private var progress: InstallerDownload.Progress?
+    private var previous: InstallerDownload.Traffic?
     func count() -> Int { calls }
 
-    func write(_ item: MacRelease, _ destination: URL, _ report: @escaping InstallerDownload.Progress) async throws {
+    func write(_ item: MacRelease, _ destination: URL, _ report: @escaping InstallerDownload.Progress,
+               _ traffic: @escaping InstallerDownload.Traffic) async throws {
+        traffic(0, 0)
         calls += 1
         destinations.append(destination)
         if calls == 1 {
             progress = report
+            previous = traffic
+            traffic(2_000_000, 0)
             report(2_000_000, 8_000_000)
             try await Task.sleep(nanoseconds: 30_000_000_000)
         } else {
             precondition(calls == 2 && destinations.first == destination)
             progress?(7_000_000, 8_000_000)
+            previous?(7_000_000, 0)
+            traffic(1_000_000, 0)
             report(3_000_000, 8_000_000)
             try await Task.sleep(nanoseconds: 60_000_000)
         }
     }
 
-    func lateCallback() { progress?(7_999_999, 8_000_000) }
+    func lateCallback() {
+        progress?(7_999_999, 8_000_000)
+        previous?(7_999_999, 0)
+    }
 }
 
 private actor TransferModes {
@@ -95,12 +105,46 @@ struct TransferTests {
         unknown.interrupted(attempt: 1, saved: 5_000_000, delay: 1, at: 0)
         precondition(unknown.bytes == 5_000_000 && unknown.total == 0 && !unknown.complete)
 
+        // The on-disk prefix, body traffic and uncommitted later range are
+        // different counters. Promoting a buffer is not another download.
+        let mib: Int64 = 1_048_576
+        var wire = InstallerReading()
+        wire.recordTraffic(0, buffered: 0, at: 0)
+        wire.record(4 * mib, of: 16 * mib, at: 1)
+        precondition(wire.speed == nil && wire.received == 0)
+        wire.recordTraffic(mib, buffered: mib, at: 2)
+        precondition(wire.speed == mib && wire.bytes == 4 * mib && wire.buffered == mib)
+        wire.recordTraffic(2 * mib, buffered: 2 * mib, at: 6)
+        precondition(!wire.waiting(at: 7) && wire.speed == mib / 4)
+        precondition(wire.waiting(at: 10.1))
+        wire.recordTraffic(2 * mib, buffered: 0, at: 11)
+        wire.record(6 * mib, of: 16 * mib, at: 11)
+        precondition(wire.received == 2 * mib && wire.buffered == 0 && wire.speed == 0)
+        precondition(wire.waiting(at: 11))
+        wire.recordTraffic(1, buffered: 0, at: 12)
+        wire.recordTraffic(2 * mib, buffered: 2 * mib + 1, at: 12)
+        wire.recordTraffic(8 * mib, buffered: 4 * mib + 1, at: 12)
+        wire.recordTraffic(3 * mib, buffered: -1, at: 12)
+        wire.recordTraffic(3 * mib, buffered: 1, at: 10)
+        wire.recordTraffic(3 * mib, buffered: 1, at: .infinity)
+        precondition(wire.received == 2 * mib && wire.buffered == 0)
+        wire.recordTraffic(6 * mib, buffered: 4 * mib, at: 12)
+        wire.interrupted(attempt: 1, saved: 6 * mib, delay: 1, at: 13)
+        precondition(wire.received == 6 * mib && wire.buffered == 0 && wire.speed == nil)
+        wire.record(6 * mib, of: 16 * mib, at: 14)
+        wire.recordTraffic(7 * mib, buffered: 0, at: 15)
+        precondition(wire.reconnect == nil && wire.speed == mib)
+        wire.record(0, of: 16 * mib, at: 16)
+        precondition(wire.received == 7 * mib && wire.speed == nil)
+        wire.recordTraffic(8 * mib, buffered: 0, at: 17)
+        precondition(wire.speed == mib && wire.bytes == 0)
+
         let item = release()
         let writer = Writer()
         let transfer = InstallerTransfer(receive: { item, url, request, report, _ in
             precondition(!request.parallel)
             request.reportMethod(.single)
-            try await writer.write(item, url, report)
+            try await writer.write(item, url, report, request.reportTraffic)
         },
                                          discard: { _, _ in fatalError("discard while active or after save") })
         transfer.start(item, in: URL(string: "https://example.org")!)
@@ -110,6 +154,7 @@ struct TransferTests {
         transfer.discardPartial(item)
         try await wait { transfer.reading.bytes == 2_000_000 }
         precondition(transfer.phase == .running && transfer.target?.lastPathComponent == item.fileName)
+        precondition(transfer.reading.received == 2_000_000)
         let shutdown = transfer.prepareToQuit()
         precondition(shutdown != nil)
         transfer.pause()
@@ -120,10 +165,11 @@ struct TransferTests {
         transfer.retry(release(digest: "b"))
         precondition(transfer.phase == .paused)
         transfer.retry(release(withSize: false))
+        precondition(transfer.reading.received == nil)
         try await wait { transfer.phase == .saved }
         await writer.lateCallback()
         try await Task.sleep(nanoseconds: 30_000_000)
-        precondition(transfer.reading.bytes == 3_000_000)
+        precondition(transfer.reading.bytes == 3_000_000 && transfer.reading.received == 1_000_000)
         transfer.discardPartial(item)
         transfer.retry(item)
         precondition(transfer.phase == .saved)
@@ -200,17 +246,21 @@ struct TransferTests {
 
         let rapid = InstallerTransfer(receive: { _, _, request, progress, reconnect in
             request.reportMethod(.segmented)
+            request.reportTraffic(0, 0)
+            request.reportTraffic(2_050_000, 2_000_000)
             progress(50_000, 8_000_000)
             reconnect(1, 60_000, 1)
             progress(60_000, 8_000_000)
             reconnect(2, 100_000, 3)
             request.reportMethod(.single)
             progress(100_000, 8_000_000)
+            request.reportTraffic(10_000_000, 0)
             progress(8_000_000, 8_000_000)
         })
         rapid.start(large, in: here, parallel: true)
         try await wait { rapid.phase == .saved }
         precondition(rapid.method == .single)
+        precondition(rapid.reading.received == 10_000_000 && rapid.reading.buffered == 0)
         precondition(rapid.reading.complete && rapid.reading.reconnectCount == 2 && rapid.reading.reconnect == nil)
 
         let exhausted = InstallerTransfer(receive: { _, _, _, progress, reconnect in

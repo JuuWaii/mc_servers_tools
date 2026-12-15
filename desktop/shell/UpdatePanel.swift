@@ -273,6 +273,14 @@ private struct UpdateView: View {
     }
 
     private func methodDetail(_ method: InstallerDownload.Method) -> String {
+        let read = transfer.reading
+        if let received = read.received {
+            let tally = "本次接收 " + amount(received)
+            if read.buffered > 0 { return tally + " · 其中 " + amount(read.buffered) + " 等待写入" }
+            if read.reconnectCount > 0 { return tally + " · 已重连 " + String(read.reconnectCount) + " 次" }
+            if method == .single && model.tryParallel { return tally + " · 此次未启用分段" }
+            return tally
+        }
         if method == .segmented { return "按顺序保存，进度只统计已写入的数据。" }
         if transfer.reading.reconnectCount > 0 { return "已重新连接，完成后会核对整个文件。" }
         return model.tryParallel ? "此次未启用分段，暂停后可更改选项。" : "暂停后可以切换下载方式。"
@@ -284,7 +292,8 @@ private struct UpdateView: View {
                 HStack(spacing: 10) {
                     Label(method == .segmented ? "双路分段下载" : "单路下载",
                           systemImage: method == .segmented ? "rectangle.split.2x1" : "arrow.down")
-                    Text(methodDetail(method)).font(.caption).foregroundStyle(.secondary)
+                    Text(methodDetail(method)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .help("从点击下载或继续时起，统计本次接收的安装包数据，包括自动重连时重复接收的部分。进度条只统计按顺序写入的部分。")
                 }
             } else {
                 // Keep the progress bar in place during the redirect and reconnect delay.
@@ -350,7 +359,7 @@ private struct UpdateView: View {
     }
 
     private func amount(_ value: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+        value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
 
     private var meter: some View {
@@ -379,13 +388,13 @@ private struct UpdateView: View {
                 } else if read.complete {
                     Text("正在核对安装包和 SHA-256…")
                 } else if read.total > 0 {
-                    Text(amount(read.bytes) + " / " + amount(read.total)).monospacedDigit()
+                    Text("已写入 " + amount(read.bytes) + " / " + amount(read.total)).monospacedDigit()
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         if read.waiting(at: ProcessInfo.processInfo.systemUptime) {
-                            Text("等待网络响应…").foregroundStyle(.secondary)
+                            Text(read.buffered > 0 ? "等待前段数据…" : "等待网络响应…").foregroundStyle(.secondary)
                         } else if let speed = read.speed, speed > 0 {
-                            Text(amount(speed) + "/s").monospacedDigit()
+                            Text((read.received == nil ? "" : "接收 ") + amount(speed) + "/s").monospacedDigit()
                         }
                     }
                 } else {

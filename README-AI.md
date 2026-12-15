@@ -75,6 +75,7 @@
 - 桌面端手动更新使用 [ReleaseUpdate.swift](desktop/shell/ReleaseUpdate.swift) 与 [UpdatePanel.swift](desktop/shell/UpdatePanel.swift)。仅查询固定仓库的最新正式版。保留架构、下载链接、版本、大小范围和摘要校验。REST 返回匿名配额耗尽时，根据 GitHub 的[发行文件链接规则](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)读取 `SHA256SUMS`。该文件需包含两个架构的同版本 DMG、64 位小写十六进制摘要、双空格和 LF 换行。仓库迁移时同步检查固定仓库编号与域名。用 `node --test tests/release/update.test.mjs` 验证，联网探测独立运行。
 - [安装包传输](desktop/shell/InstallerDownload.swift)和[界面状态](desktop/shell/InstallerTransfer.swift)仅由原生更新窗口触发，使用独立会话。保留固定资产地址、显式重定向校验、隔离标记、断点与文件身份校验、排他写入、提交前的流式与磁盘 SHA-256 校验。正常退出要同时等待存档传输收尾和安装包断点保存。运行 `node --test tests/release/installer-*.test.mjs`。勿自动安装、挂载镜像或把远端签名链接写入日志。
 - 更新窗口里的双路下载仅本次窗口显式开启。默认单路。仅在已知大小、剩余至少 8 MiB、已核验的发行附件地址上才允许两条相邻的有界请求。每段 4 MiB，末段按实际余量。后段必须匹配强 ETag、If-Range、Content-Range 和长度，提前收到的后段数据不得独立写盘或计入进度。取消、降回单路或显示可重试之前需等关联请求收尾。分段传输中断后使用已写入的连续前缀，重连沿用同一操作的预算。限流、服务端拒绝和校验失败不触发自动重连。
+- 原生 DMG 的 `reportTraffic` 从一次手动开始、继续或重试算起，只累计通过响应头检查后接收的正文。自动重连保留累计数，重收部分计入。后段缓冲量是累计数的子集，上限 4 MiB。断点前缀和缓冲转写不得计入接收速度。`progress` 只报告连续写入量，重连以实际保留的断点为准。两组读数都不能代替最终文件校验。
 - 开发或发布用的测试资料应位于独立临时目录。浏览器联测可运行 `node tests/ui/blockisle-navigation.mjs /含有playwright-core的工程目录`，需要本机 Chrome 或配置 `MC001_TEST_CHROME`。脚本使用一次性后台和会话。
 
 ## 安装依赖与运行面板

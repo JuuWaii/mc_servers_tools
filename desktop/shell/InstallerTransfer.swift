@@ -18,6 +18,10 @@ struct InstallerReading {
     private(set) var bytes: Int64 = 0
     private(set) var total: Int64 = 0
     private(set) var speed: Int64?
+    // All accepted body bytes since this Start/Resume, including retries.
+    // buffered is a subset of received. Neither is a durable checkpoint.
+    private(set) var received: Int64?
+    private(set) var buffered: Int64 = 0
     private(set) var reconnect: InstallerReconnect?
     private(set) var reconnectCount = 0
     private var last: (time: TimeInterval, bytes: Int64)?
@@ -36,6 +40,7 @@ struct InstallerReading {
         guard attempt > reconnectCount, saved >= 0, saved <= 536_870_912, delay >= 0 else { return }
         if saved > total { total = 0 }
         bytes = saved
+        buffered = 0
         last = nil
         speed = nil
         lastByte = nil
@@ -45,6 +50,31 @@ struct InstallerReading {
 
     mutating func endReconnect() { reconnect = nil }
 
+    mutating func recordTraffic(_ count: Int64, buffered pending: Int64,
+                                at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard count >= (received ?? 0), (0...4 * 1024 * 1024).contains(pending),
+              pending <= count, now.isFinite, now >= (last?.time ?? 0) else { return }
+        if received == nil {
+            // Early progress (including a restored prefix) is not a speed sample.
+            last = nil
+            speed = nil
+        }
+        if count > (received ?? 0) { lastByte = now }
+        received = count
+        buffered = pending
+        updateSpeed(count, at: now)
+    }
+
+    private mutating func updateSpeed(_ count: Int64, at now: TimeInterval) {
+        if let last {
+            let duration = now - last.time
+            guard duration >= 0.65 else { return }
+            let rate = Double(count - last.bytes) / duration
+            speed = rate >= 0 && rate < Double(Int64.max) ? Int64(rate) : nil
+        }
+        last = (now, count)
+    }
+
     mutating func record(_ bytes: Int64, of total: Int64,
                          at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard total > 0, total <= 536_870_912, (0...total).contains(bytes) else { return }
@@ -52,20 +82,22 @@ struct InstallerReading {
             endReconnect()
             lastByte = now
         }
-        if self.total != total || bytes < self.bytes {
+        let begins = self.total != total || bytes < self.bytes
+        if begins {
             last = nil
             speed = nil
         }
-        if bytes != self.bytes || total != self.total { lastByte = now }
+        if begins || (received == nil && bytes != self.bytes) { lastByte = now }
         self.bytes = bytes
         self.total = total
-        // A resumed prefix is on disk. It contributes to the fraction but
-        // never to bytes received per second.
-        if let last {
-            guard now - last.time >= 0.65 else { return }
-            speed = Int64(Double(bytes - last.bytes) / (now - last.time))
+        if let received {
+            // Account for the first response or a restart. Subsequent writes
+            // may promote a whole staged segment with zero network traffic.
+            if last == nil { last = (now, received) }
+        } else {
+            // Older progress-only adapters have no separate network signal.
+            updateSpeed(bytes, at: now)
         }
-        last = (now, bytes)
     }
 }
 
@@ -74,12 +106,14 @@ final class InstallerTransfer: ObservableObject {
     struct Request: Sendable {
         let parallel: Bool
         let reportMethod: InstallerDownload.ReportMethod
+        let reportTraffic: InstallerDownload.Traffic
     }
 
     typealias Receive = @Sendable (MacRelease, URL, Request, @escaping InstallerDownload.Progress,
                                    @escaping InstallerDownload.Reconnect) async throws -> Void
     private enum Update: Sendable {
         case method(InstallerDownload.Method)
+        case traffic(Int64, Int64, TimeInterval)
         case progress(Int64, Int64, TimeInterval)
         case interrupted(Int, Int64, Int, TimeInterval)
     }
@@ -108,7 +142,8 @@ final class InstallerTransfer: ObservableObject {
 
     init(receive: @escaping Receive = { release, file, request, progress, reconnect in
         try await InstallerDownload.receive(release, to: file, parallel: request.parallel,
-                                            reportMethod: request.reportMethod, progress: progress, reconnect: reconnect)
+                                            reportMethod: request.reportMethod, reportTraffic: request.reportTraffic,
+                                            progress: progress, reconnect: reconnect)
     },
          discard: @escaping Discard = { try await InstallerDownload.discard($0, at: $1) }) {
         self.receive = receive
@@ -140,7 +175,7 @@ final class InstallerTransfer: ObservableObject {
         session = id
         task = Task { [weak self, receive] in
             // A checkpoint may immediately follow the last progress sample.
-            // Deliver both callbacks in order and close the old stream before
+            // Deliver all callbacks in order and close the old stream before
             // a manual retry can start. Late callbacks have no live receiver.
             let (events, sink) = AsyncStream<Update>.makeStream()
             let reader = Task { @MainActor [weak self] in
@@ -149,6 +184,8 @@ final class InstallerTransfer: ObservableObject {
                     switch event {
                     case let .method(selected):
                         self.method = selected
+                    case let .traffic(received, buffered, now):
+                        self.reading.recordTraffic(received, buffered: buffered, at: now)
                     case let .progress(bytes, total, now):
                         self.reading.record(bytes, of: total, at: now)
                     case let .interrupted(attempt, saved, delay, now):
@@ -159,7 +196,11 @@ final class InstallerTransfer: ObservableObject {
             }
             let result: Phase
             do {
-                let request = Request(parallel: tryParallel) { method in sink.yield(.method(method)) }
+                let request = Request(parallel: tryParallel, reportMethod: { method in
+                    sink.yield(.method(method))
+                }, reportTraffic: { received, buffered in
+                    sink.yield(.traffic(received, buffered, ProcessInfo.processInfo.systemUptime))
+                })
                 try await receive(item, file, request, { bytes, total in
                     sink.yield(.progress(bytes, total, ProcessInfo.processInfo.systemUptime))
                 }, { attempt, saved, delay in
