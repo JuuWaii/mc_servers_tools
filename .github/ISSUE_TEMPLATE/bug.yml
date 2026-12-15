@@ -11,7 +11,7 @@ body:
     attributes:
       label: 运行环境
       description: 方屿版本、macOS 版本和芯片类型。浏览器访问时请补充浏览器名称。
-      placeholder: 方屿 1.2.0，macOS 26，Apple M 系列
+      placeholder: 方屿 1.3.0，macOS 26，Apple M 系列
     validations:
       required: true
   - type: input
