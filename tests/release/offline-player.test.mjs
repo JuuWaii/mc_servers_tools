@@ -20,7 +20,7 @@ function fixture(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.symlinkSync(join(frontend, "node_modules"), join(dir, "node_modules"), "dir");
   for (const file of [builder, "package.json", "src/offline-player.tsx", "src/offline-player.css",
-    "design/tokens.css", "public/blockisle.png"]) {
+    "src/features/player-check/summaryFile.ts", "design/tokens.css", "public/blockisle.png"]) {
     fs.cpSync(join(frontend, file), join(dir, file));
   }
   fs.mkdirSync(join(dir, "src/features/player-check"), { recursive: true });

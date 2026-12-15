@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type RefObject } from "react";
+import { saveReportText } from "./summaryFile";
 import { MissingMods } from "./MissingMods";
 import { IconAlert, IconCheck, IconSearch } from "../../components/icons";
 import type { ExpectedMod, PlayerCheck, PlayerManifest } from "../client-pack/verify";
@@ -55,12 +56,21 @@ export function CheckResult({ result, plan, heading }: {
     groups.needed.length ? "有必需模组未匹配" : groups.duplicate.length ? "有相同模组的多份副本" :
     groups.extra.length ? "有清单以外的文件" : total ? "必需模组全部匹配" : "这份清单只有可选模组";
   const summary = [
-    "方屿模组核对 · Minecraft " + plan.dependencies.minecraft + " · 清单 " + plan.versionId.slice(0, 12),
+    "方屿模组核对 · Minecraft " + plan.dependencies.minecraft + " · 清单 " + plan.versionId,
     total ? "必需模组已匹配 " + found + " / " + total : "只有可选模组",
     types.filter(key => key !== "good").map(key => labels[key] + " " + groups[key].length).join(" · "),
     ...groups.needed.map(row => "未匹配 " + row.detail),
     ...groups.duplicate.map(row => "重复 " + row.detail),
   ].filter(Boolean).join("\n");
+
+  function saveSummary() {
+    try {
+      saveReportText(summary);
+      setCopied("请在下载记录中确认已保存 BlockIsle-Check.txt。");
+    } catch {
+      setCopied("浏览器没有保存摘要，请改用复制。");
+    }
+  }
 
   async function copy() {
     const area = preview.current;
@@ -130,10 +140,11 @@ export function CheckResult({ result, plan, heading }: {
     </div>}
     <details className="pc-share">
       <summary>向服主反馈</summary>
-      <p>摘要涵盖全部核对结果，只列版本、数量、清单编号和有关模组的公开编号。请确认内容后自行发送。</p>
+      <p>摘要涵盖全部核对结果，只列版本、数量、清单编号和有关模组的公开编号。可复制给服主，内容太长时可保存 TXT 发送。请先核对内容。</p>
       <textarea aria-label="核对摘要" ref={preview} readOnly rows={4} value={summary} />
       <div className="pc-actions">
         <button type="button" onClick={() => void copy()}>复制核对摘要</button>
+        <button type="button" onClick={saveSummary}>保存摘要 TXT</button>
         {copied && <span role="status">{copied}</span>}
       </div>
     </details>

@@ -5,6 +5,7 @@ import { deferredPanel } from "../../app/deferredPanel";
 import type { InstanceDetail } from "../../api/types";
 import { IconArchive } from "../../components/icons";
 import { formatBytes } from "../../components/primitives";
+import { PlayerReport } from "./PlayerReport";
 import { PackComparison } from "./PackComparison";
 import "./client-pack.css";
 
@@ -289,6 +290,7 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referen
       </>} />}
       <button type="button" disabled={!!busy} onClick={() => run("copy")}>复制指引和清单</button>
     </div>}
+    {!!plan?.mods.length && plan.mods.every(mod => mod.project) && <PlayerReport key={"feedback-" + plan.versionId} plan={plan} disabled={!!busy} />}
     {plan && <PackComparison key={plan.versionId} plan={plan} disabled={!!busy} />}
   </section>;
 }
