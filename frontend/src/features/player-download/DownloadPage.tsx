@@ -157,11 +157,11 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
           }} />}
         {!manifest ? <section className="pd-drop" {...drop}>
           <h2>拖入客户端包或玩家套件</h2>
-          <p>方屿导出的 .mrpack 或 ZIP，无需解压。</p>
+          <p>先选服主发来的 .mrpack 或玩家套件 ZIP，无需解压。</p>
           <button type="button" className="pd-primary" disabled={!secure || busy} onClick={select}>
             {busy ? "正在读取…" : "选择 .mrpack 或 ZIP"}
           </button>
-          <small>清单只在本机读取，确认下载后才会联网。已有 .biresume 文件？先打开原来的清单，再点「打开下载进度」。</small>
+          <small>清单只在本机读取，确认下载后才会联网。已有模组 ZIP 或 .biresume？打开清单后，点「复用模组 ZIP」或「打开下载进度」。</small>
         </section> : !manifest.mods.length ? <section className="pd-drop">
           <h2>这个客户端包没有玩家模组</h2>
           <p>请在启动器里核对游戏和加载器版本。插件通常只需要装在服务端。</p>

@@ -33,9 +33,18 @@
 | Apple 芯片（M 系列） | [方屿 0.79.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.79.0/BlockIsle-0.79.0-macos-arm64.dmg) |
 | Intel 处理器 | [方屿 0.79.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.79.0/BlockIsle-0.79.0-macos-x86_64.dmg) |
 
-**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容启动器即可，无需安装管理器。已有游戏实例时，保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.79.0/BlockIsle-Mods.html) 并用浏览器打开。你可以[用本地 JAR 离线核对并打包](docs/CLIENT_PACK.md#用本地-jar-补齐)，只联网下载缺少的模组。[查看操作步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+**只想加入朋友的服务器？** 把服主发来的 `.mrpack` 导入兼容的启动器即可。已有游戏实例时，可保存 [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v0.79.0/BlockIsle-Mods.html) 并在浏览器中打开，选择服主发来的清单。工具能[复用之前保存的模组 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip)，或[核对本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，只下载缺少的模组。
 
-可选择[同时下载几个模组](docs/CLIENT_PACK.md#调整同时下载的文件数)，也能让[大文件先下载](docs/CLIENT_PACK.md#先下载较大的模组)，或在下载过程中[把某个模组移到队首](docs/CLIENT_PACK.md#让某个模组先下载)。需要中途离开时，可[保存进度，关掉浏览器后再继续](docs/CLIENT_PACK.md#关掉浏览器后继续下载)。遇到限流可[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。响应超时可[多等一会再续传](docs/CLIENT_PACK.md#下载超时时多等一会)。如果总在续传时断开，可[只重下未完成的文件](docs/CLIENT_PACK.md#续传一直失败时)。
+<details>
+<summary>调整下载顺序、暂停和续传</summary>
+
+- **有几个大模组特别慢**，可[调整同时下载的文件数](docs/CLIENT_PACK.md#调整同时下载的文件数)，试试[大文件优先](docs/CLIENT_PACK.md#先下载较大的模组)，或[把某个模组移到队首](docs/CLIENT_PACK.md#让某个模组先下载)。
+- **想关掉浏览器**，先[保存下载进度](docs/CLIENT_PACK.md#关掉浏览器后继续下载)，保留原清单。下次打开清单后，载入进度即可。
+- **下载源限流**，可以[先保存已验证的模组](docs/CLIENT_PACK.md#下载源繁忙时怎样继续)。响应超时可以[延长等待](docs/CLIENT_PACK.md#下载超时时多等一会)。反复断开时，可[只重下未完成的文件](docs/CLIENT_PACK.md#续传一直失败时)。
+
+[查看完整步骤](docs/CLIENT_PACK.md#只下载缺少的模组)
+
+</details>
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 

@@ -403,7 +403,7 @@ async function completeArchive(rows: Row[], file: File, signal: AbortSignal) {
     entries = await readLocalDirectory(file, MAX_BATCH_BYTES, signal);
   } catch {
     active(signal);
-    throw new DownloadError("请使用方屿“保存模组 ZIP”生成的原始文件（1 至 512 个 JAR，合计最多 128 MiB）。请勿重新压缩。");
+    throw new DownloadError("请使用方屿玩家工具保存的原始模组 ZIP（1 至 512 个 JAR，合计最多 128 MiB）。服主发来的玩家套件请在选择清单时打开。");
   }
   const staged = rows.slice();
   const projects = new Map(rows.map(({ mod }, i) => [mod.project, i]));

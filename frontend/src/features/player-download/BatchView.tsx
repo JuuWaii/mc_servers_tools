@@ -210,7 +210,7 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
       {draining && <p className="pd-kept" role="status">已开始的 {occupied} 个文件会继续下载或校验。空出位置后按新上限继续。</p>}
       {!active && (!complete || nextGroup) && <NetworkOptions {...network} disabled={saving}
         batchSize={complete ? nextGroup?.length : missing} />}
-      {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR。</p>}
+      {!active && !sourceBusy && cooling && (!complete || nextGroup) && <p className="pd-warning">请等待 {time} 后再联网下载。仍可使用本地 JAR 或模组 ZIP。</p>}
       {sourceBusy && <div className="pd-warning pd-source-busy">
         <strong>{sourceBusy === 429 ? "下载源限制了请求频率" : "下载源暂时无法服务"}（HTTP {sourceBusy}）</strong>
         <p>不会自动重试。{deferred > 0 && <>还有 {deferred} 个文件在等待。</>}已验证的文件会保留。</p>
@@ -242,11 +242,12 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           onClick={() => downloadMissing("full")}>从头下载未完成项</button>
       </details>}
       {!active && !complete && <div className="pd-split pd-local" {...drop}>
-        <p id="pd-local-help">拖入已下载的 JAR，按大小和 SHA-512 核对本批未完成项。文件只在本机读取。</p>
+        <p id="pd-local-help">拖入 JAR 或一份方屿模组 ZIP，按大小和 SHA-512 核对本批未完成项。文件只在本机读取。</p>
         {matching ? <button type="button" onClick={batch.stop}>取消核对</button> :
           <LocalJars label="从本机补齐" description="pd-local-help" disabled={saving} onChoose={files => void addLocal(files)} />}
       </div>}
       {localResult && <p className={localResult.added ? "pd-saved" : "pd-warning"} role="status">
+        {localResult.archive && <>已核对模组 ZIP。</>}
         {localResult.added ? <>本次补齐 {localResult.added} 个（{size(localResult.bytes)}）。</> : "没有找到本批可补齐的文件。"}
         {localResult.skipped > 0 && <>已跳过 {localResult.skipped} 个重复或不匹配的文件。</>}
       </p>}
@@ -309,10 +310,11 @@ export function BatchView({ network, run: { batch, groups, index }, version, onB
           <button type="button" disabled={intent === "next" && cooling} onClick={() => leave(intent)}>{intent === "back" ? "放弃并返回" : "跳过并下载下一批"}</button>
         </div>
       </div>}
+      {nextGroup && complete && saved === verified && <small id="pd-next-local">下一批也可以先选本地 JAR 或方屿模组 ZIP。</small>}
       <div className="pd-split">
         <button type="button" disabled={saving} onClick={() => leave("back")}>返回选择</button>
         {nextGroup && complete && saved === verified &&
-          <LocalJars label={`本机补齐第 ${index + 2} 批`} disabled={saving} onChoose={onNext} />}
+          <LocalJars label={`本机补齐第 ${index + 2} 批`} description="pd-next-local" disabled={saving} onChoose={onNext} />}
         {nextGroup && <button type="button" disabled={saving || cooling || (complete && saved !== verified)}
           className="pd-primary" onClick={() => leave("next")}>下载第 {index + 2} 批 · {nextGroup.length} 个</button>}
       </div>

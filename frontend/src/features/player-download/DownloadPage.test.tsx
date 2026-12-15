@@ -281,6 +281,67 @@ const unavailable = (n: number, status: number, seconds?: string) =>
 const fromDisk = (contents: string, name = "private-file.jar") => new File([contents], name);
 const firstJars = "先用本地 JAR（选择文件）";
 const moreJars = "从本机补齐（选择文件）";
+const pickZip = "选择方屿模组 ZIP";
+const savedMods = (...ids: number[]) => new File([Uint8Array.from(
+  storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))]))
+)], "my-private-previous-partial.ZIP");
+
+it("reuses ZIP entries offline and asks before requesting just the missing selection", async () => {
+  await load(pack([row(1), row(2), row(3), row(4, "optional")]));
+  expect(button("复用模组 ZIP")).toHaveAccessibleDescription(/方屿保存的模组 ZIP/);
+  expect(screen.getByLabelText(pickZip)).toHaveAttribute("accept", ".zip");
+  expect(screen.getByLabelText(pickZip)).not.toHaveAttribute("multiple");
+  expect(screen.getByLabelText(firstJars)).toHaveAttribute("accept", ".jar");
+  input(pickZip, savedMods(3, 4, 5, 1));
+  await screen.findByText("还差 1 个模组");
+  expect(screen.getByText(/已核对模组 ZIP/)).toHaveTextContent("本次补齐 2 个");
+  expect(screen.getByText(/已核对模组 ZIP/)).toHaveTextContent("已跳过 2 个");
+  expect(screen.getAllByText(/本机补齐 · 校验通过/)).toHaveLength(2);
+  expect(document.body.textContent).not.toContain("my-private");
+  expect(get).not.toHaveBeenCalled();
+  expect(screen.getByLabelText(moreJars)).toHaveAttribute("accept", ".jar,.zip");
+  get.mockResolvedValueOnce(response(2));
+  press("下载剩余 1 个");
+  await screen.findByText("全部通过校验");
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(2)]);
+  press("保存 3 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  const read = (f: Blob) => readLocalFile(f, new AbortController().signal);
+  expect(new Uint8Array(await read(save.mock.calls[0]![0]))).toEqual(new Uint8Array(await read(savedMods(1, 2, 3))));
+});
+
+it("keeps verified contents after an incompatible ZIP and recovers via a partial ZIP drop", async () => {
+  await load(pack([row(1), row(2)]));
+  input(firstJars, fromDisk("1"));
+  await screen.findByText("还差 1 个模组");
+  input(moreJars, new File([pack()], "private-kit.zip"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/ZIP/);
+  expect(document.body.textContent).not.toContain("private-kit");
+  expect(button("保存 1 个模组 ZIP")).toBeEnabled();
+  const area = button("从本机补齐").closest(".pd-local")!;
+  fireEvent.drop(area, { dataTransfer: { types: ["Files"], files: [savedMods(1, 2)] } });
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已核对模组 ZIP/)).toHaveTextContent("已跳过 1 个");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(button("保存 2 个模组 ZIP")).toBeEnabled();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("uses a previously saved ZIP while the source is busy, without resetting the source deadline", async () => {
+  await load(pack([row(1), row(2)]));
+  chooseLanes(1);
+  get.mockResolvedValueOnce(unavailable(1, 429, "120"));
+  press("下载并校验");
+  await screen.findByText("下载源繁忙");
+  input(moreJars, savedMods(1, 2));
+  await screen.findByText("全部通过校验");
+  expect(screen.getByText(/已核对模组 ZIP/)).toHaveTextContent("本次补齐 2 个");
+  press("返回选择");
+  press("放弃并返回");
+  expect(button("下载并校验")).toBeDisabled();
+  expect(button("复用模组 ZIP")).toBeEnabled();
+  expect(get).toHaveBeenCalledOnce();
+});
 
 it("packages an offline selection using manifest paths, excluding wrong, duplicate and unselected files", async () => {
   await load(pack([row(1), row(2), row(3, "optional")]));

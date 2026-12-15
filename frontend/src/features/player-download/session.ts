@@ -123,7 +123,7 @@ function session(batch: DownloadBatch, start: "network" | "local" | "restored", 
       return result;
     } catch (error) {
       if (!closed) update(before, batch.snapshot(), controller.signal.aborted ? "已取消本机核对，原有进度已保留。"
-        : error instanceof DownloadError ? error.message : "无法核对本机文件，请重新选择 JAR。");
+        : error instanceof DownloadError ? error.message : "无法核对本机文件，请重新选择 JAR 或方屿模组 ZIP。");
     } finally { current = undefined; }
   }
   if (start === "network") void run(initialOptions);
