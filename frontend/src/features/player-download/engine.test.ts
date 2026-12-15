@@ -370,8 +370,10 @@ describe("validated selection, fixed public requests and deterministic ZIP", () 
   });
 });
 
-describe("optional largest remaining file first", () => {
+describe("player file order and manual priority", () => {
   const options: DownloadOptions = { connections: 2, retryInterrupted: false, largeFirst: true };
+  const serial: DownloadOptions = { connections: 1, retryInterrupted: false };
+  const project = (n: number) => "Project" + n;
   const ids = [1, 2, 3, 4, 5, 6];
   const bodies = [12, 28, 28, 15, 45, 60].map((size, i) => Buffer.alloc(size, i + 1));
   const body = (n: number) => bodies[n - 1]!;
@@ -388,6 +390,167 @@ describe("optional largest remaining file first", () => {
       headers: { "content-range": "bytes " + start + "-" + (data.length - 1) + "/" + data.length } })
       : reply(address, data);
   };
+
+  it("moves only unassigned files, reports immediately and rejects re-entry without disturbing manifest order", async () => {
+    const batch = createDownloadBatch(mods, serial);
+    expect(batch.prioritize(project(5))).toBe(false);
+    expect(batch.snapshot()).not.toHaveProperty("nextProject");
+    await batch.addLocal([new File([Uint8Array.from(body(2))], "local.jar")], fresh());
+    const history: DownloadProgress[] = [];
+    const reentry: boolean[] = [];
+    get.mockImplementation(serve);
+    const run = batch.run(fresh(), view => {
+      history.push(view);
+      if (history.length <= 3) reentry.push(batch.prioritize(project(6)));
+    });
+    expect(history[0]?.nextProject).toBe(project(3));
+    for (const value of [null, 5, "", " Project5", "project5", project(7), project(1), project(2), project(3)]) {
+      expect(batch.prioritize(value as string)).toBe(false);
+    }
+    expect(history).toHaveLength(1);
+    expect(batch.prioritize(project(5))).toBe(true);
+    expect(history.at(-1)).toEqual(batch.snapshot());
+    expect(batch.prioritize(project(5))).toBe(false);
+    expect(batch.prioritize(project(4))).toBe(true);
+    expect(history.map(view => view.nextProject)).toEqual([3, 5, 4].map(project));
+    expect(reentry).toEqual([false, false, false]);
+    expect(calls()).toEqual([url(1)]);
+    expect(await run).not.toHaveProperty("nextProject");
+    expect(calls()).toEqual([1, 4, 5, 3, 6].map(url));
+    for (const view of history) {
+      expect(view.items.map(item => item.mod)).toEqual(mods);
+      if (view.nextProject) expect(view.items.find(item => item.mod.project === view.nextProject)?.status).toBe("queued");
+    }
+    expect(batch.prioritize(project(3))).toBe(false);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(archive);
+  });
+
+  it("promotes ahead of the large-first suffix across upshifts and downshifts without preemption", async () => {
+    const batch = createDownloadBatch(mods, options);
+    get.mockImplementation(serve);
+    const run = batch.run(fresh());
+    expect(batch.snapshot().nextProject).toBe(project(2));
+    expect(batch.prioritize(project(1))).toBe(true);
+    expect(calls()).toEqual([6, 5].map(url));
+    expect(batch.setConnections(4)).toBe(true);
+    expect(calls()).toEqual([6, 5, 1, 2].map(url));
+    expect(batch.setConnections(1)).toBe(true);
+    expect(batch.snapshot().nextProject).toBe(project(3));
+    expect(batch.prioritize(project(4))).toBe(true);
+    expect(batch.snapshot().nextProject).toBe(project(4));
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(await run).toMatchObject({ verified: 6, transferredBytes: 188 });
+    expect(calls()).toEqual([6, 5, 1, 2, 4, 3].map(url));
+    expect(get.mock.calls.every(([, init]) => !init.signal?.aborted)).toBe(true);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(archive);
+  });
+
+  it("restores the next marker if a synchronous downshift returns a reserved row before GET", async () => {
+    const batch = createDownloadBatch(mods, serial);
+    get.mockImplementation(serve);
+    let latest: DownloadProgress | undefined;
+    const adjustments: boolean[] = [];
+    const run = batch.run(fresh(), view => {
+      latest = view;
+      if (view.items[1]?.status === "downloading") adjustments.push(batch.setConnections(1));
+      else if (adjustments.length === 1) adjustments.push(batch.setConnections(4));
+    });
+    batch.setConnections(4);
+    expect(calls()).toEqual([url(1)]);
+    expect(adjustments).toEqual([true, false]);
+    expect(latest?.nextProject).toBe(project(2));
+    expect(latest).toEqual(batch.snapshot());
+    expect(batch.prioritize(project(4))).toBe(true);
+    await run;
+    expect(calls()).toEqual([1, 4, 2, 3, 5, 6].map(url));
+  });
+
+  it("forgets promotions on pause, keeps checkpoint order and resumes with a new queue", async () => {
+    const batch = createDownloadBatch(mods, serial);
+    await batch.restore([piece(2, 7), piece(4, 5)], fresh());
+    const controller = new AbortController();
+    get.mockImplementationOnce(() => new Promise(() => {})).mockImplementation(serve);
+    const run = batch.run(controller.signal);
+    expect(batch.prioritize(project(4))).toBe(true);
+    controller.abort();
+    expect(batch.snapshot()).not.toHaveProperty("nextProject");
+    expect(batch.prioritize(project(5))).toBe(false);
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    expect(batch.prioritize(project(4))).toBe(false);
+    const saving = batch.savePieces(fresh());
+    expect(batch.prioritize(project(6))).toBe(false);
+    expect((await saving).map(p => p.project)).toEqual([2, 4].map(project));
+    expect(await batch.run(fresh())).toMatchObject({ verified: 6, transferredBytes: 176 });
+    expect(calls()).toEqual([1, ...ids].map(url));
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(archive);
+  });
+
+  it("rejects verifying rows, never changes a pending digest and drops the queue on disposal", async () => {
+    const batch = createDownloadBatch(mods, serial);
+    get.mockImplementation(serve);
+    let finish!: (value: ArrayBuffer) => void;
+    vi.spyOn(webcrypto.subtle, "digest").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const run = batch.run(fresh());
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(batch.snapshot().items[0]?.status).toBe("verifying");
+    expect(batch.prioritize(project(1))).toBe(false);
+    expect(batch.prioritize(project(4))).toBe(true);
+    batch.dispose();
+    expect(batch.snapshot()).not.toHaveProperty("nextProject");
+    expect(batch.prioritize(project(3))).toBe(false);
+    finish(Uint8Array.from(Buffer.from(mods[0]!.sha512, "hex")).buffer);
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls()).toEqual([url(1)]);
+  });
+
+  it("leaves failed files and waiting retries out of the queue and always admits due retries first", async () => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch(mods, { ...serial, retryInterrupted: true });
+    const controller = new AbortController();
+    get.mockResolvedValueOnce(reply(url(1), interrupted(body(1).subarray(0, 3))))
+      .mockResolvedValueOnce(reply(url(2), null, { status: 404 }))
+      .mockImplementation(() => new Promise(() => {}));
+    const run = batch.run(controller.signal);
+    try {
+      await vi.advanceTimersByTimeAsync(1999);
+      const view = batch.snapshot();
+      expect(view.items[0]).toMatchObject({ status: "queued", autoRetry: "waiting" });
+      expect(view.items[1]?.status).toBe("failed");
+      expect(view.nextProject).toBe(project(4));
+      expect(batch.prioritize(project(1))).toBe(false);
+      expect(batch.prioritize(project(2))).toBe(false);
+      expect(batch.prioritize(project(6))).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batch.setConnections(2)).toBe(true);
+      expect(calls()).toEqual([1, 2, 3, 1].map(url));
+      expect(get.mock.calls[3]![1].headers).toEqual({ Range: "bytes=3-" });
+      expect(batch.snapshot().nextProject).toBe(project(6));
+      expect(batch.setConnections(4)).toBe(true);
+      expect(calls()).toEqual([1, 2, 3, 1, 6, 4].map(url));
+      expect(batch.snapshot().nextProject).toBe(project(5));
+    } finally {
+      controller.abort();
+      await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([429, 503])("hides the next project and blocks changes on %i while a sibling is active", async status => {
+    const batch = createDownloadBatch(mods);
+    let release!: (response: Response) => void;
+    get.mockResolvedValueOnce(reply(url(1), null, { status, headers: { "Retry-After": "20" } }))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const history: DownloadProgress[] = [];
+    const run = batch.run(fresh(), view => history.push(view));
+    expect(batch.prioritize(project(5))).toBe(true);
+    await vi.waitFor(() => expect(batch.snapshot().sourceBusy).toBe(status));
+    expect(batch.prioritize(project(6))).toBe(false);
+    expect(history.at(-1)).not.toHaveProperty("nextProject");
+    expect(batch.snapshot()).not.toHaveProperty("nextProject");
+    release(reply(url(2), body(2)));
+    expect(await run).toMatchObject({ sourceBusy: status, verified: 1, failed: 1 });
+    expect(calls()).toEqual([1, 2].map(url));
+  });
 
   it.each([2, 4] as const)("starts the largest tail first on %i lanes, retaining ties, views and ZIP order", async connections => {
     get.mockImplementation(serve);

@@ -46,6 +46,8 @@ export interface DownloadProgress {
   totalBytes: number;
   verified: number;
   failed: number;
+  /** Next unassigned file in this run. An automatic retry can still go first. */
+  nextProject?: string;
   /** The CDN stopped admission for this run. In-flight files can still finish. */
   sourceBusy?: 429 | 503;
   /** Latest explicit Retry-After deadline (Unix milliseconds), never a timer. */
@@ -64,6 +66,8 @@ export interface DownloadBatch {
     mode?: "resume" | "full"): Promise<DownloadProgress>;
   /** Resize this run only. Never starts a run or changes its retry policy. */
   setConnections(n: DownloadOptions["connections"]): boolean;
+  /** Move a waiting file to the front without opening or interrupting a GET. */
+  prioritize(project: string): boolean;
   zip(signal: AbortSignal): Promise<Blob>;
   dispose(): void;
 }
@@ -500,6 +504,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
   let disposed = false;
   let running: AbortController | undefined;
   let resize: DownloadBatch["setConnections"] | undefined;
+  let order: { next(): string | undefined; prioritize(project: string): boolean } | undefined;
   let sourceBusy: DownloadProgress["sourceBusy"];
   let retryAtMs: number | undefined;
 
@@ -514,7 +519,8 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       return { mod, status, bytes, ...(local && { local }), ...(resumedBytes && { resumedBytes }), ...(restarted && { restarted }),
         ...(fullRestarted && { fullRestarted }), ...(autoRetry && { autoRetry }), ...(timeout && { timeout }), ...(error && { error }) };
     });
-    return { items, receivedBytes, transferredBytes, totalBytes, verified, failed,
+    const nextProject = order?.next();
+    return { items, receivedBytes, transferredBytes, totalBytes, verified, failed, ...(nextProject && { nextProject }),
       ...(sourceBusy && { sourceBusy }), ...(retryAtMs && { retryAtMs }) };
   }
 
@@ -528,6 +534,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     snapshot,
     setConnections(n) {
       return validConnections(n) && !!resize && resize(n);
+    },
+    prioritize(project) {
+      return order?.prioritize(project) ?? false;
     },
     async addLocal(files, signal) {
       ready(signal);
@@ -590,12 +599,10 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       if (!globalThis.crypto?.subtle?.digest || typeof fetch !== "function" || typeof ReadableStream === "undefined") {
         throw new DownloadError("浏览器无法安全下载或校验文件。请在新版浏览器中打开工具。");
       }
-      // Freeze only the first-attempt order. Resizing never rebuilds it, and
-      // due retries still take priority. Keep rows in manifest order for ZIPs,
-      // checkpoints and progress, including when requests finish out of order.
-      const queue = changesOrder(rows, config, full)
-        ? rows.filter(row => !row.jar).sort((a, b) => pendingBytes(b, full) - pendingBytes(a, full))
-        : rows;
+      // Only this run's unassigned suffix can move. Keep rows in manifest
+      // order for progress, checkpoints and ZIPs, even with a single lane.
+      const queue = rows.filter(row => !row.jar);
+      if (changesOrder(queue, config, full)) queue.sort((a, b) => pendingBytes(b, full) - pendingBytes(a, full));
       fresh = false;
       busy = downloading = true;
       // Even a request supplied at batch creation only applies to the first run.
@@ -607,7 +614,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       let callbackFailed = false;
       let cursor = 0, last = -Infinity;
       let limit = connections, workers = 0;
-      let filling = false, reporting = false;
+      let filling = false, reporting = false, returningSlot = false;
       const jobs: Promise<void>[] = [];
       let retriesLeft = !full && retryInterrupted ? 4 : 0;
       const waiting: ReturnType<typeof delayedRetry>[] = [];
@@ -653,7 +660,6 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
         // Retire excess workers only between files, after verification. The
         // synchronous decrement lets exactly the new limit keep taking work.
         while (!batch.signal.aborted && !sourceBusy && workers <= limit) {
-          while (cursor < queue.length && queue[cursor]!.jar) cursor++;
           const next = waiting[0];
           if (!next?.ready && cursor >= queue.length) {
             if (!next) break;
@@ -663,7 +669,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           // Every worker rechecks the shared queue after waking. Only the
           // worker removing this row may issue its single automatic Range.
           const retry = next?.ready ? waiting.shift() : undefined;
-          const row = retry ? retry.row : queue[cursor]!;
+          // Reserve before reporting so nextProject never points at a file
+          // already shown as downloading, even in the admission callback.
+          const row = retry ? retry.row : queue[cursor++]!;
           row.status = "downloading";
           delete row.resumedBytes;
           delete row.restarted;
@@ -672,8 +680,17 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
             report(true);
             // A listener can downshift at admission, before fetch. Leave
             // this file next in line if its slot is no longer available.
-            if (batch.signal.aborted || workers > limit) { row.status = "queued"; break; }
-            cursor++;
+            if (batch.signal.aborted || workers > limit) {
+              row.status = "queued";
+              cursor--;
+              workers--;
+              // Correct the just-reported nextProject. Don't let an observer
+              // re-open this same slot in a synchronous resize loop.
+              returningSlot = true;
+              report(true);
+              returningSlot = false;
+              return;
+            }
           }
           try {
             const pending = receive(row, full, extendedWait, batch.signal, report, throttled);
@@ -707,8 +724,22 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
           delete row.timeout;
           if (!row.jar) { row.status = "queued"; delete row.error; delete row.fullRestarted; }
         }
+        const accepting = () => !batch.signal.aborted && !sourceBusy && workers > 0;
+        order = {
+          next: () => accepting() ? queue[cursor]?.mod.project : undefined,
+          prioritize(project) {
+            if (reporting || !accepting() || !id(project)) return false;
+            // Projects are unique. Retries (even those marked queued) and
+            // failed or in-flight requests all lie strictly before cursor.
+            const index = queue.findIndex(row => row.mod.project === project);
+            if (index <= cursor) return false;
+            queue.splice(cursor, 0, ...queue.splice(index, 1));
+            report(true);
+            return true;
+          },
+        };
         resize = n => {
-          if (batch.signal.aborted || sourceBusy || !workers) return false;
+          if (returningSlot || !accepting()) return false;
           limit = n;
           // A callback can resize before the current GET is issued. Let that
           // worker go first and never re-enter the listener on the same stack.
@@ -727,6 +758,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       } finally {
         batch.signal.removeEventListener("abort", stopRetries);
         signal.removeEventListener("abort", stop);
+        order = undefined;
         resize = undefined;
         running = undefined;
         busy = downloading = false;
