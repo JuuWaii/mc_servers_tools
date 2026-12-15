@@ -10,7 +10,7 @@ import { rangeKey } from '../../../backend/sources/range-transfer.mjs';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
 import { checkpointDescription, checkpointLibrary } from '../../../backend/sources/transfer-checkpoint.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
-import { fixture, waitFor, MiB, url, data, digest } from '../transfer-fixture.mjs';
+import { fixture, savedAfterPause, waitFor, MiB, url, data, digest } from '../transfer-fixture.mjs';
 
 const TTL = 24 * 3600_000;
 const total = 8 * MiB;
@@ -336,7 +336,10 @@ test('pause while a range write drains freezes the UI but preserves the complete
   });
   const stopped = assert.rejects(file.start(), { code: 'CANCELED' });
   try {
-    await waitFor(async () => paused && written > 0 && (await f.leftovers()).length === 2);
+    await waitFor(() => paused && written > 0);
+    const receipt = await savedAfterPause(f, file);
+    assert.ok(receipt.saved > receipt.frozen);
+    assert.equal(receipt.saved, written);
     assert.equal(file.view().bytes, paused.bytes);
     assert.equal(file.view().state, 'paused');
   } finally {

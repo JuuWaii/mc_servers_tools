@@ -7,7 +7,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
-import { observeRates, withActivePair, fixture, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
+import { observeRates, withActivePair, fixture, savedAfterPause, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
 
 test('real HTTP: a four-lane file shares one live cap fairly with a single stream, without restarting either', async t => {
   const f = await fixture(t, { size: data.length });
@@ -77,10 +77,10 @@ test('low-speed waits do not count as network idle; cancel, pause, shutdown and 
   await second;
   assert.ok(performance.now() - started < 500);
   a.control('pause');
-  await waitFor(async () => (await f.leftovers()).length === 2);
-  const saved = a.view().bytes;
+  const { frozen, saved } = await savedAfterPause(f, a);
   await sleep(120);
-  assert.equal(a.view().bytes, saved);
+  assert.equal(a.view().bytes, frozen);
+  assert.equal(a.view().pauseCheckpoint.bytes, saved);
   assert.equal(a.view().state, 'paused');
   f.center.closing = true;
   a.op.controller.abort();

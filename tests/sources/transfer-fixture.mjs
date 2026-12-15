@@ -25,6 +25,19 @@ async function waitFor(condition) {
   assert.fail('transfer did not reach the expected state');
 }
 
+// The progress bar freezes on click. An already issued write can still
+// complete before the ranges are flushed and the resume receipt is ready.
+export async function savedAfterPause(f, file) {
+  const frozen = file.view().bytes;
+  await waitFor(() => file.view().pauseCheckpoint?.state === 'saved');
+  const row = file.view();
+  assert.equal(row.state, 'paused');
+  assert.equal(row.bytes, frozen);
+  assert.ok(row.pauseCheckpoint.bytes >= frozen);
+  assert.equal((await f.leftovers()).length, 2);
+  return { frozen, saved: row.pauseCheckpoint.bytes };
+}
+
 // Real HTTP sockets on loopback only. Injection replaces the HTTPS transport,
 // not URL validation, range handling, the transfer queue or file I/O.
 async function fixture(t, { size = 8 * MiB + 7, policy = () => ({}), delay = 0, Center = TransferCenter, download = downloadWithRetries } = {}) {

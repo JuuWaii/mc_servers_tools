@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ProcessManager } from '../../../backend/runtime/process-manager.js';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
-import { observeRates, withActivePair, fixture, waitFor, data, MiB } from '../transfer-fixture.mjs';
+import { observeRates, withActivePair, fixture, savedAfterPause, waitFor, data, MiB } from '../transfer-fixture.mjs';
 
 // Real OS child handles with no JVM or game files. Use the same watcher as
 // ProcessManager.start, and a private process lifetime controlled via stdin.
@@ -168,18 +168,18 @@ test('switching while batch-paused keeps the same checkpoint and does not wake a
   await waitFor(() => file.view().bytes > 128 * 1024);
   const batch = action => f.center.controlQueue(f.center.list('owner'), action, 'owner');
   assert.equal(batch('pause'), 1);
-  await waitFor(async () => (await f.leftovers()).length === 2);
-  const previous = file.view().bytes;
+  const { frozen, saved } = await savedAfterPause(f, file);
   const requests = f.requests.length;
   const stop = await launch(t, games, f.root);
   await sleep(100);
   assert.equal(file.view().state, 'paused');
-  assert.equal(file.view().bytes, previous);
+  assert.equal(file.view().bytes, frozen);
+  assert.equal(file.view().pauseCheckpoint.bytes, saved);
   assert.equal(f.requests.length, requests);
   assert.equal(f.center.bandwidth.limitKiBps, 1);
   assert.equal(batch('resume'), 1);
-  await waitFor(() => file.view().bytes > previous);
-  assert.equal(file.view().resumedBytes, previous);
+  await waitFor(() => file.view().bytes > saved);
+  assert.equal(file.view().resumedBytes, saved);
   assert.ok(f.requests.slice(requests).every(r => r.start > 0 && r.guard === '"release1"'));
   await stop();
   assert.equal(f.center.bandwidth.limitKiBps, 1024);

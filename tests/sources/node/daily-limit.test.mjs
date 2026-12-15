@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
-import { fixture, observeRates, withActivePair, waitFor, data, MiB } from '../transfer-fixture.mjs';
+import { fixture, savedAfterPause, observeRates, withActivePair, waitFor, data, MiB } from '../transfer-fixture.mjs';
 
 const evening = { start: '18:00', end: '23:00', limitKiBps: 512 };
 const night = { start: '23:30', end: '06:15', limitKiBps: 256 };
@@ -231,12 +231,13 @@ test('crossing a boundary leaves paused files parked and applies the new cap to 
     await waitFor(() => file.view().bytes > 64 * 1024);
     const batch = action => f.center.controlQueue(f.center.list('owner'), action, 'owner');
     assert.equal(batch('pause'), 1);
-    await waitFor(async () => (await f.leftovers()).length === 2);
-    const saved = file.view().bytes;
+    const { frozen, saved } = await savedAfterPause(f, file);
     const previous = f.requests.length;
     t.mock.timers.setTime(local(18, 0));
     assert.equal(admin(f.center).limitReason, 'daily');
     assert.equal(file.view().state, 'paused');
+    assert.equal(file.view().bytes, frozen);
+    assert.equal(file.view().pauseCheckpoint.bytes, saved);
     assert.equal(f.requests.length, previous);
     assert.equal(batch('resume'), 1);
     await waitFor(() => file.view().bytes > saved);
