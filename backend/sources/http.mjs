@@ -622,7 +622,7 @@ export async function hashPrefix(fh, before, digests, signal) {
 // Check each network chunk before pacing it. Limit consumption at the stream
 // boundary so socket backpressure bounds buffering. A local wait must not
 // look like a network stall, even when one chunk takes minutes to deliver.
-export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume, onReceived }) {
+export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take, maxBytes, size, start = 0, earlyResume, onReceived, onUnspent }) {
   let timer;
   let stalled = false;
   let received = start;
@@ -685,7 +685,13 @@ export async function* fileBody(stream, { signal, idleTimeoutMs, deadline, take,
           clearTimeout(timer);
           timer = undefined;
           const waitStarted = performance.now();
-          count = await count;
+          try { count = await count; }
+          catch (error) {
+            // The body was counted, but an interrupted bandwidth request
+            // never acquired this slice. Its range owner may still need it.
+            if (signal?.aborted && error === signal.reason) onUnspent?.(chunk, offset);
+            throw error;
+          }
           if (deadline !== undefined) deadline += performance.now() - waitStarted;
           throwIfSourceAborted(signal);
         }
