@@ -164,16 +164,16 @@ export class ApiClient extends ConsoleClient {
     const path = `/instances/${encodeURIComponent(instanceId)}`;
     const result = await this.request<InstanceResponse>(path, { method: "GET", signal }, true);
     if (result.instance?.id === instanceId) {
-      const send = (suffix: "" | "/download" | "/kit", signal: AbortSignal, version?: string) =>
+      const send = (suffix: "" | "/download" | "/kit" | "/kit-mods", signal: AbortSignal, version?: string) =>
         this.fetchImpl(this.baseUrl + path + "/client-pack" + suffix, {
           method: "GET", cache: "no-store", redirect: "error", signal,
           headers: { ...this.authHeadersInternal(), ...(version ? { "If-Match": '"' + version + '"' } : {}) },
         });
       bindClientPack(result.instance,
         (download, signal, version) => send(download ? "/download" : "", signal, version),
-        (signal, version) => send("/kit", signal, version),
+        (signal, version, withMods) => send(withMods ? "/kit-mods" : "/kit", signal, version),
         (action, versions, signal, version) => {
-          const suffix = action === "plan" ? "" : action === "kit" ? "/kit" : "/download";
+          const suffix = action === "plan" ? "" : action === "pack" ? "/download" : "/" + action;
           return this.fetchImpl(this.baseUrl + path + "/client-pack/reference" + suffix, {
             method: "POST", cache: "no-store", redirect: "error", signal, body: JSON.stringify({ versions }),
             headers: { ...this.authHeadersInternal(), "Content-Type": "application/json",

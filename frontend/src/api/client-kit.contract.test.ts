@@ -54,6 +54,37 @@ afterEach(() => {
 });
 
 describe("player kit downloads", () => {
+  it("requests the two-page kit only with a checked manifest and sends references only on its dedicated endpoint", async () => {
+    const { instance, request } = await session();
+    await expect(saveClientKit(instance, signal(), undefined, undefined, undefined, true)).rejects.toThrow(/核对/);
+    expect(request).not.toHaveBeenCalled();
+    await saveClientKit(instance, signal(), version, undefined, undefined, true);
+    await saveClientKit(instance, signal(), version, undefined, ["AAbb0011"], true);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      endpoint + "/client-pack/kit-mods", endpoint + "/client-pack/reference/kit-mods",
+    ]);
+    const [, direct] = request.mock.calls[0]!, [, extra] = request.mock.calls[1]!;
+    expect(direct).toMatchObject({ method: "GET", redirect: "error", cache: "no-store" });
+    expect(direct?.body).toBeUndefined();
+    expect(extra).toMatchObject({ method: "POST", body: JSON.stringify({ versions: ["AAbb0011"] }) });
+    for (const init of [direct, extra]) expect(init?.headers).toMatchObject({
+      "If-Match": '"' + version + '"', Authorization: "Bearer synthetic",
+    });
+    expect(click.mock.results.map(t => t.value)).toEqual(Array(2).fill("BlockIsle-kit-mods-abcdef012345.zip"));
+  });
+
+  it("never silently substitutes the old kit when a download page cannot be supplied", async () => {
+    const { instance, request } = await session(async () => new Response("PRIVATE", { status: 503 }));
+    await expect(saveClientKit(instance, signal(), version, undefined, undefined, true)).rejects.toThrow(/取消勾选/);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(click).not.toHaveBeenCalled();
+    const postMessage = vi.fn(async () => ({ state: "saved" }));
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientKit: { postMessage } } });
+    await saveClientKit(instance, signal(), version, undefined, ["AAbb0011", "bbcc1223"], true);
+    expect(postMessage).toHaveBeenCalledWith({ instanceId: id, versionId: version, downloadPage: "mods", referenceVersions: "AAbb0011,bbcc1223" });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("binds the exact endpoint and validator to the originating session and exports only the short version", async () => {
     vi.useFakeTimers();
     const first = await session();

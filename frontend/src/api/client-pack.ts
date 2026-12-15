@@ -21,8 +21,9 @@ export interface ClientPlan {
 }
 
 type RequestPack = (download: boolean, signal: AbortSignal, version?: string) => Promise<Response>;
-type RequestKit = (signal: AbortSignal, version?: string) => Promise<Response>;
-type RequestReference = (action: "plan" | "pack" | "kit", versions: readonly string[], signal: AbortSignal, version?: string) => Promise<Response>;
+type RequestKit = (signal: AbortSignal, version?: string, withMods?: boolean) => Promise<Response>;
+type PackAction = "plan" | "pack" | "kit" | "kit-mods";
+type RequestReference = (action: PackAction, versions: readonly string[], signal: AbortSignal, version?: string) => Promise<Response>;
 class SaveError extends Error {}
 export class MissingModSource extends Error {}
 
@@ -48,22 +49,26 @@ export function bindClientPack(instance: InstanceDetail, pack: RequestPack, kit?
   requests.set(instance, { pack, kit, reference });
 }
 
-async function request(instance: InstanceDetail, action: "plan" | "pack" | "kit", signal: AbortSignal, version?: string, versions?: readonly string[]) {
+async function request(instance: InstanceDetail, action: PackAction, signal: AbortSignal, version?: string, versions?: readonly string[]) {
   const send = requests.get(instance);
   if (!send) throw new SaveError("请刷新实例详情，再检查客户端包。");
+  const kit = action === "kit" || action === "kit-mods";
   const response = versions !== undefined
     ? await send.reference?.(action, checkedVersions(versions), signal, version)
-    : action === "kit" ? await send.kit?.(signal, version) : await send.pack(action === "pack", signal, version);
+    : kit ? await send.kit?.(signal, version, action === "kit-mods") : await send.pack(action === "pack", signal, version);
   if (!response) throw new SaveError("请更新管理器并重新打开实例。");
   if (response.status === 200) return response;
-  if (action === "kit") {
+  if (kit) {
     // Do not pass arbitrary server diagnostics into the download UI.
     void response.body?.cancel().catch(() => {});
     if (response.status === 409 || response.status === 412) throw new SaveError("客户端包已变更或不完整，请重新检查清单。");
+    if (action === "kit-mods" && [404, 503].includes(response.status)) {
+      throw new SaveError("下载工具暂不可用。可以取消勾选「附带模组下载页」后再导出，或更新管理器。");
+    }
     if (response.status === 404) throw new SaveError("未找到玩家套件，请刷新实例或更新管理器。");
   }
   if (response.status === 401 || response.status === 403) throw new SaveError("请使用有权操作此实例的账号重新登录。");
-  if (action === "kit") throw new SaveError("无法获取玩家套件，请检查清单后重试。");
+  if (kit) throw new SaveError("无法获取玩家套件，请检查清单后重试。");
   throw await apiErrorFromResponse(response);
 }
 
@@ -82,7 +87,7 @@ export async function checkClientPack(instance: InstanceDetail, signal: AbortSig
 }
 
 interface SaveBridge {
-  postMessage(input: { instanceId: string; versionId?: string; referenceVersions?: string }): Promise<{ state: string; reason?: string }>;
+  postMessage(input: { instanceId: string; versionId?: string; referenceVersions?: string; downloadPage?: "mods" }): Promise<{ state: string; reason?: string }>;
 }
 type Desktop = Window & { webkit?: { messageHandlers?: {
   saveBackupArchive?: unknown;
@@ -92,9 +97,11 @@ type Desktop = Window & { webkit?: { messageHandlers?: {
 
 export type ClientSaveStage = "native" | "receiving" | "verifying";
 type StageListener = (stage: ClientSaveStage) => void;
+const kitFormat = { label: "玩家套件", bridge: "saveClientKit", prefix: "blockisle-kit-", local: "BlockIsle-kit-", ext: ".zip", max: 8 * 1024 * 1024 } as const;
 const formats = {
   pack: { label: "客户端包", bridge: "saveClientPack", prefix: "blockisle-", local: "BlockIsle-client-", ext: ".mrpack", max: 4 * 1024 * 1024 },
-  kit: { label: "玩家套件", bridge: "saveClientKit", prefix: "blockisle-kit-", local: "BlockIsle-kit-", ext: ".zip", max: 8 * 1024 * 1024 },
+  kit: kitFormat,
+  "kit-mods": { ...kitFormat, local: "BlockIsle-kit-mods-", downloadPage: "mods" },
 } as const;
 type Format = typeof formats[keyof typeof formats];
 const uncertain = "无法确认保存结果，请先检查所选文件夹，再决定是否重试。";
@@ -104,6 +111,7 @@ async function saveNative(bridge: SaveBridge, format: Format, instanceId: string
   let reply;
   try {
     reply = await bridge.postMessage({ instanceId, ...(version ? { versionId: version } : {}),
+      ...("downloadPage" in format ? { downloadPage: format.downloadPage } : {}),
       ...(versions ? { referenceVersions: versions.join(",") } : {}) });
   } catch {
     throw new SaveError(uncertain);
@@ -116,6 +124,9 @@ async function saveNative(bridge: SaveBridge, format: Format, instanceId: string
   if (reason.endsWith("DESTINATION_EXISTS")) throw new SaveError("已有同名文件，请换一个文件名。");
   if (reason.endsWith("SAVE_BUSY")) throw new SaveError("请先完成当前的桌面操作。");
   if (reason.endsWith("_SAVE_INSUFFICIENT_SPACE")) throw new SaveError("保存空间不足，请清理磁盘或选择其他位置。");
+  if ("downloadPage" in format && reason.endsWith("_UNAVAILABLE") && !reason.endsWith("DESTINATION_UNAVAILABLE")) {
+    throw new SaveError("暂时无法导出含下载页的套件。请重新检查清单，或取消勾选「附带模组下载页」后再试。");
+  }
   if (reason.endsWith("_TRANSFER_FAILED")) throw new SaveError(format.label + "传输失败，请检查网络后重试。");
   if (reason.endsWith("_EXTENSION")) throw new SaveError("请使用 " + format.ext + " 扩展名保存" + format.label + "。");
   if (reason === "FORBIDDEN") throw new SaveError("请使用有权操作此实例的账号重新登录。");
@@ -161,6 +172,7 @@ async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail,
     if (!version) throw new SaveError("请先核对补充来源。");
     checkedVersions(versions);
   }
+  if (kind === "kit-mods" && !version) throw new SaveError("请先核对客户端清单。");
   const format = formats[kind];
   const handlers = (window as Desktop).webkit?.messageHandlers;
   const bridge = handlers?.[format.bridge];
@@ -169,7 +181,7 @@ async function saveArchive(kind: keyof typeof formats, instance: InstanceDetail,
     signal.throwIfAborted();
     return saveNative(bridge, format, instance.id, version, versions);
   }
-  if (handlers && (kind === "kit" || handlers.saveBackupArchive || bridge)) {
+  if (handlers && (kind !== "pack" || handlers.saveBackupArchive || bridge)) {
     throw new SaveError("请更新桌面应用或在浏览器中下载。");
   }
 
@@ -224,9 +236,10 @@ export function saveClientPack(instance: InstanceDetail, signal: AbortSignal, ve
   return saveArchive("pack", instance, signal, version, onStage, versions);
 }
 
-export async function saveClientKit(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener, versions?: readonly string[]) {
+export async function saveClientKit(instance: InstanceDetail, signal: AbortSignal, version?: string, onStage?: StageListener,
+  versions?: readonly string[], withMods = false) {
   try {
-    return await saveArchive("kit", instance, signal, version, onStage, versions);
+    return await saveArchive(withMods ? "kit-mods" : "kit", instance, signal, version, onStage, versions);
   } catch (error) {
     if (error instanceof SaveError) throw error;
     if (signal.aborted) throw new DOMException("已取消下载。", "AbortError");

@@ -620,6 +620,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `/api/v1/instances/{id}/client-pack` | 读取生成计划。先判断 `ready`，不满足条件时展示 `code` 和 `message`。就绪时使用 `versionId` 关联稍后的下载。 |
 | `/api/v1/instances/{id}/client-pack/download` | 生成 ZIP 格式的 `.mrpack`，可传含双引号的 `If-Match` 锁定预览版本。成功附加 `ETag`、`Content-Disposition` 和 `X-BlockIsle-SHA256`，不缓存。条件失效或不能导出时返回冲突，重新检查后再下载。 |
 | `/api/v1/instances/{id}/client-pack/kit` | 仅在 `meta.capabilities.clientPackKit=true` 时使用，无查询参数。返回最多 8 MiB 的 [玩家套件](CLIENT_PACK.md#一次发给玩家所需的文件)。沿用清单的 `If-Match`、`ETag`，套件字节以独立的 `X-BlockIsle-SHA256` 和长度核对。离线工具无法安全读取时返回 503。 |
+| `/api/v1/instances/{id}/client-pack/kit-mods` | 仅在 `meta.capabilities.clientPackKitMods=true` 时使用。同样不带查询参数。核对清单后携带 `If-Match` 请求附加下载页的五文件 ZIP。响应头、文件名和 8 MiB 上限沿用普通套件，独立校验整个 ZIP。任一页面无法安全读取时返回 503。 |
 
 #### 识别未登记的模组
 
@@ -643,6 +644,7 @@ Finder 定位通过签发给当前 macOS 应用的私有 Unix 套接字处理。
 | `/api/v1/instances/{id}/client-pack/reference` | 预览。返回 200，结构同原 GET。成功时增加 `referenceMatches`，统计完整匹配的手工 JAR 数，含最终剔除的服务端专用文件。没有手工项时为 0。 |
 | `/api/v1/instances/{id}/client-pack/reference/download` | 下载核对后的 `.mrpack`。 |
 | `/api/v1/instances/{id}/client-pack/reference/kit` | 下载同一清单的四文件 ZIP 套件，另需 `clientPackKit=true`。 |
+| `/api/v1/instances/{id}/client-pack/reference/kit-mods` | 下载附带模组下载页的五文件 ZIP，另需 `clientPackKitMods=true`。沿用普通套件的清单条件和版本编号。 |
 
 每次提交相同的 `application/json` 对象，例如 `{"versions":["Ab12Cd34","Ef56Gh78"]}`。限 1 至 512 个不重复、区分大小写的 Modrinth 公开版本编号，每个编号为 8 位 ASCII 字母或数字。请求体最多 8 KiB，受后台更低的请求上限约束。禁止查询参数、其他字段和压缩正文。旧玩家包仅供操作端提取编号，不上传原包、地址、文件名、摘要或必需性标记。
 

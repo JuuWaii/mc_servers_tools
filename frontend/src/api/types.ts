@@ -187,6 +187,7 @@ export interface Capabilities {
   componentUpdates?: true;
   packReuse?: true;
   clientPackKit?: boolean;
+  clientPackKitMods?: boolean;
   clientPackReference?: boolean;
   clientPackDiscovery?: boolean;
   clientPackReferenceShare?: boolean;

@@ -51,6 +51,7 @@ private struct ArchiveExport {
     let instanceId: UUID
     let kind: Kind
     private(set) var reference: ClientVersionReference?
+    private(set) var includesModsTool = false
 
     init?(action: String, body: Any) {
         guard let ids = body as? [String: String],
@@ -62,9 +63,13 @@ private struct ArchiveExport {
                   let identifier = UUID(uuidString: backup) else { return nil }
             kind = .world(identifier)
         case "saveClientPack", "saveClientKit":
-            guard Set(ids.keys).isSubset(of: ["instanceId", "versionId", "referenceVersions"]) else { return nil }
+            guard Set(ids.keys).isSubset(of: ["instanceId", "versionId", "referenceVersions", "downloadPage"]) else { return nil }
             let version = ids["versionId"]
             if let version, !Self.isDigest(version) { return nil }
+            if let page = ids["downloadPage"] {
+                guard action == "saveClientKit", page == "mods", version != nil else { return nil }
+                includesModsTool = true
+            }
             if let value = ids["referenceVersions"] {
                 guard version != nil, let checked = ClientVersionReference(value) else { return nil }
                 reference = checked
@@ -93,6 +98,7 @@ private struct ArchiveExport {
         case .world(let id): return "\(root)/backups/\(id.uuidString.lowercased())/download"
         case .client:
             let route = root + "/client-pack" + (reference != nil ? "/reference" : "")
+            if includesModsTool { return route + "/kit-mods" }
             return route + (isKit ? "/kit" : "/download")
         }
     }
@@ -2272,7 +2278,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             panel.prompt = kit ? "保存套件" : "保存客户端包"
             panel.allowedContentTypes = kit ? [.zip] : [UTType(filenameExtension: "mrpack") ?? .data]
             // The sheet suggests a public version prefix, never an internal ID.
-            let name = kit ? "BlockIsle-kit" : "BlockIsle-client"
+            let name = archive.includesModsTool ? "BlockIsle-kit-mods" : (kit ? "BlockIsle-kit" : "BlockIsle-client")
             let suffix = version.map { "-\($0.prefix(12))" } ?? ""
             panel.nameFieldStringValue = name + suffix + (kit ? ".zip" : ".mrpack")
         case .world:

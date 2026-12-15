@@ -52,6 +52,24 @@ private enum Check {
         let ids = action == "saveBackupArchive" ? ["instanceId": instance, "backupId": backup] :
             ["instanceId": instance, "versionId": version]
         let archive = ArchiveExport(action: action, body: ids)!
+        if mode == "kit" {
+            let root = "/api/v1/instances/" + instance + "/client-pack"
+            precondition(!archive.includesModsTool && archive.endpoint == root + "/kit")
+            var selection = ids
+            selection["downloadPage"] = "mods"
+            precondition(ArchiveExport(action: "saveClientPack", body: selection) == nil)
+            let extended = ArchiveExport(action: action, body: selection)!
+            precondition(extended.includesModsTool && extended.endpoint == root + "/kit-mods")
+            precondition(extended.maxBytes == archive.maxBytes && extended.filename == archive.filename)
+            precondition(extended.etag == archive.etag)
+            selection["referenceVersions"] = "AAbb0011,Zz342199"
+            let referenced = ArchiveExport(action: action, body: selection)!
+            precondition(referenced.endpoint == root + "/reference/kit-mods")
+            selection["downloadPage"] = "other"
+            precondition(ArchiveExport(action: action, body: selection) == nil)
+            selection = ["instanceId": instance, "downloadPage": "mods"]
+            precondition(ArchiveExport(action: action, body: selection) == nil)
+        }
         let destination = try ExportDestination(path)
         let (replies, reply) = AsyncStream<[String: String]>.makeStream()
         let download = NativeArchiveDownload(request: request, archive: archive, destination: destination,

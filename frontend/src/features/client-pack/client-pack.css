@@ -30,6 +30,24 @@
 .client-pack__kit p { margin: 0; }
 .client-pack__kit strong { display: block; color: var(--pack-sea); }
 .client-pack__kit button { color: var(--pack-sea); }
+.client-pack__mods-option {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  margin-top: 4px;
+  gap: 7px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+.client-pack__mods-option input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--pack-sea);
+}
+.client-pack__mods-option input:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 @media (max-width: 720px) {
   .client-pack__kit { grid-template-columns: auto minmax(0, 1fr); }
   .client-pack__kit > svg { align-self: start; }

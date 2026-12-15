@@ -11,7 +11,7 @@ import "./client-pack.css";
 
 const ShareDialog = deferredPanel(() => import("./PackShareDialog").then(module => module.PackShareDialog));
 const ReferenceVersions = deferredPanel(() => import("./ReferenceVersions").then(module => module.ReferenceVersions));
-type Props = { instance: InstanceDetail; shareApi?: ApiClient; discoveryApi?: ApiClient; kit?: boolean; reference?: boolean; referenceShare?: boolean };
+type Props = { instance: InstanceDetail; shareApi?: ApiClient; discoveryApi?: ApiClient; kit?: boolean; kitMods?: boolean; reference?: boolean; referenceShare?: boolean };
 const loaders: Record<string, string> = { "fabric-loader": "Fabric", forge: "Forge", neoforge: "NeoForge" };
 const exclusionReasons = {
   modrinth: "Modrinth 明确标注不支持客户端",
@@ -96,14 +96,15 @@ function Inventory<T extends { version: string }>({ label, items, render }: {
 export function ClientPack(props: Props) {
   const { instance, reference, referenceShare } = props;
   const key = [instance.id, instance.mcVersion, instance.core.type, instance.core.version, instance.core.loader, instance.core.loaderVersion].join("/");
-  return <ClientTools key={key + String(!!reference) + String(!!referenceShare) + String(!!props.discoveryApi)} {...props} />;
+  return <ClientTools key={key + String(!!reference) + String(!!referenceShare) + String(!!props.discoveryApi) + String(!!props.kit && !!props.kitMods)} {...props} />;
 }
 
-function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referenceShare }: Props) {
+function ClientTools({ instance, shareApi, discoveryApi, kit, kitMods, reference, referenceShare }: Props) {
   const [sharing, setSharing] = useState<ApiClient>();
   useEffect(() => { setSharing(undefined); }, [shareApi]);
   const [plan, setPlan] = useState<ClientPlan>();
   const [adding, setAdding] = useState(false);
+  const [addDownloadPage, setAddDownloadPage] = useState(false);
   const [reviewed, setReviewed] = useState<readonly string[]>();
   const [busy, setBusy] = useState<Action>();
   const [stage, setStage] = useState<Stage>();
@@ -120,6 +121,7 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referen
   }, []);
   const plain = ["vanilla", "paper", "purpur", "folia"].includes(instance.core.type);
 
+  const offerDownloadPage = kit && kitMods && !plain;
   const canReference = reference && !plain;
   const canShare = !adding || (referenceShare === true && !!reviewed);
   const blocked = !!busy || (adding && !reviewed);
@@ -181,8 +183,9 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referen
         setReviewed(versions);
       }
       if (action === "download" || action === "kit") {
-        const save = action === "kit" ? saveClientKit : saveClientPack;
-        const result = await save(instance, signal, checked?.versionId, advance, versions);
+        const result = action === "kit"
+          ? await saveClientKit(instance, signal, checked?.versionId, advance, versions, offerDownloadPage && addDownloadPage)
+          : await saveClientPack(instance, signal, checked?.versionId, advance, versions);
         if (!signal.aborted) setNotice(result);
       }
     } catch (err) {
@@ -227,9 +230,27 @@ function ClientTools({ instance, shareApi, discoveryApi, kit, reference, referen
     </p>
     {kit && <div className="client-pack__kit">
       <IconArchive size={20} />
-      <p id="player-kit-note"><strong>发给初次加入的玩家</strong>
-        <span>把客户端包、安装说明、离线核对工具和校验值一起保存为 ZIP。解压后只导入 .mrpack。</span></p>
-      <button ref={kitButton} type="button" disabled={blocked} aria-describedby="player-kit-note" onClick={() => run("kit")}>
+      <div>
+        <p id="player-kit-note"><strong>发给初次加入的玩家</strong>
+          <span>把客户端包、安装说明、离线核对工具和校验值一起保存为 ZIP。解压后只导入 .mrpack。</span></p>
+        {offerDownloadPage && <>
+          <label className="client-pack__mods-option">
+            <input type="checkbox" checked={addDownloadPage} disabled={!!busy} aria-describedby="player-kit-mods-note"
+              onChange={event => {
+                setAddDownloadPage(event.target.checked);
+                setNotice("");
+                if (error?.action === "kit") setError(undefined);
+              }} />
+            附带模组下载页
+          </label>
+          <p id="player-kit-mods-note">{addDownloadPage
+            ? "解压后打开 BlockIsle-Mods.html，选择同包的 .mrpack。玩家确认后才从 Modrinth 下载。"
+            : "供已装好游戏和加载器的玩家补齐模组，ZIP 里不含模组文件。"}</p>
+        </>}
+      </div>
+      <button ref={kitButton} type="button" disabled={blocked}
+        aria-describedby={offerDownloadPage && addDownloadPage ? "player-kit-note player-kit-mods-note" : "player-kit-note"}
+        onClick={() => run("kit")}>
         导出玩家套件
       </button>
     </div>}

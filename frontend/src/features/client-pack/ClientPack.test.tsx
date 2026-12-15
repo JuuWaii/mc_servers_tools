@@ -23,12 +23,12 @@ const pack = (length = 40, digest = checksum, version = plan.versionId) => new R
   "content-disposition": 'attachment; filename="blockisle-' + id + '.mrpack"',
 } });
 
-async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>, detailData = instance, kit = false) {
+async function mount(fetchPack: (url: string, init?: RequestInit) => Promise<Response>, detailData = instance, kit = false, kitMods = false) {
   const api = new ApiClient({ tokenProvider: () => "temporary-session", fetchImpl: async (url, init) =>
     String(url).endsWith(id) ? json({ instance: detailData }) : fetchPack(String(url), init) });
   const detail = (await api.getInstance(id)).instance;
   expect(JSON.stringify(detail)).not.toContain("temporary-session");
-  return render(<ClientPack instance={detail} kit={kit} />);
+  return render(<ClientPack instance={detail} kit={kit} kitMods={kitMods} />);
 }
 
 function browser() {
@@ -58,12 +58,41 @@ describe("玩家客户端", () => {
     await mount(calls, instance, true);
     const kit = screen.getByRole("button", { name: "导出玩家套件" });
     expect(kit).toHaveAccessibleDescription(/离线核对工具/);
+    expect(screen.queryByRole("checkbox", { name: "附带模组下载页" })).toBeNull();
     fireEvent.click(kit);
     expect(await screen.findByRole("status")).toHaveTextContent("已保存");
     expect(calls).toHaveBeenCalledOnce();
     expect(postMessage).toHaveBeenCalledWith({ instanceId: id, versionId: plan.versionId });
     expect(old).not.toHaveBeenCalled();
     expect(click).not.toHaveBeenCalled();
+  });
+
+  it("下载页默认关闭，只有用户勾选后才随核对过的玩家套件保存", async () => {
+    const postMessage = vi.fn(async () => ({ state: "saved" }));
+    vi.stubGlobal("webkit", { messageHandlers: { saveClientKit: { postMessage } } });
+    const calls = vi.fn(async () => json(plan));
+    await mount(calls, instance, true, true);
+    const enable = screen.getByRole("checkbox", { name: "附带模组下载页" });
+    const save = screen.getByRole("button", { name: "导出玩家套件" });
+    expect(enable).not.toBeChecked();
+    fireEvent.click(enable);
+    expect(enable).toHaveAccessibleDescription(/BlockIsle-Mods.html.*Modrinth/);
+    fireEvent.click(save);
+    expect(enable).toBeDisabled();
+    expect(await screen.findByRole("status")).toHaveTextContent("已保存");
+    expect(postMessage).toHaveBeenLastCalledWith({ instanceId: id, versionId: plan.versionId, downloadPage: "mods" });
+    fireEvent.click(enable);
+    expect(save).not.toHaveAccessibleDescription(/BlockIsle-Mods/);
+    fireEvent.click(save);
+    expect(await screen.findByRole("status")).toHaveTextContent("已保存");
+    expect(postMessage).toHaveBeenLastCalledWith({ instanceId: id, versionId: plan.versionId });
+    expect(calls).toHaveBeenCalledOnce();
+  });
+
+  it("原版仅显示普通玩家套件", async () => {
+    await mount(async () => json(plan), { ...instance, core: { ...instance.core, type: "vanilla" } }, true, true);
+    expect(screen.getByRole("button", { name: "导出玩家套件" })).toBeEnabled();
+    expect(screen.queryByRole("checkbox", { name: "附带模组下载页" })).toBeNull();
   });
 
   it("中止核对后不再弹出原生的套件保存窗口", async () => {

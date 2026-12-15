@@ -329,6 +329,7 @@ export function InstancePage({
           {running && <MetricsPanel onStateMismatch={reload} key={`metrics-${instance.id}`} api={api} instance={instance} available={meta?.capabilities.metrics === true} />}
           {meta?.canOperateInstances && <div id={SECTION_TARGETS.client} tabIndex={-1}>
             <ClientPack key={instance.id} instance={instance} kit={meta.capabilities.clientPackKit === true}
+              kitMods={meta.capabilities.clientPackKitMods === true}
               reference={meta.capabilities.clientPackReference === true}
               discoveryApi={meta.capabilities.clientPackDiscovery === true && meta.localSession === true ? api : undefined}
               referenceShare={meta.capabilities.clientPackReferenceShare === true && meta.localSession === true}
