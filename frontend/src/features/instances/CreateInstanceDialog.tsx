@@ -4,6 +4,7 @@ import { ApiError } from "../../api/errors";
 import type { ConsoleClient } from "../../api/console-client";
 import type { CoreType, ManagedLoaderChoice } from "../../api/types";
 import { Button } from "../../components/primitives";
+import { choicesFor } from "./managedLoaderChoices";
 import { Dialog } from "../../components/dialog";
 
 const CORES = {
@@ -21,15 +22,6 @@ const priorChoices: ManagedLoaderChoice[] = [
   { source: "forge", gameVersion: "26.3", build: "66.1.8", javaMajor: 25 },
   { source: "neoforge", gameVersion: "26.3", build: "26.3.0.109", javaMajor: 25 },
 ];
-
-function choicesFor(core: CoreType, rows: ManagedLoaderChoice[]) {
-  if (!Array.isArray(rows)) return [];
-  return rows.filter(row => row?.source === core && typeof row.gameVersion === "string" &&
-    /^\d{1,4}(?:\.\d{1,4}){1,2}$/.test(row.gameVersion) && typeof row.build === "string" &&
-    /^\d{1,5}(?:\.\d{1,5}){1,4}$/.test(row.build) && Number.isInteger(row.javaMajor) &&
-    row.javaMajor > 0 && row.javaMajor < 100)
-    .filter((row, i, all) => all.findIndex(r => r.gameVersion === row.gameVersion) === i).slice(0, 8);
-}
 
 const CORE_OPTIONS = Object.entries(CORES);
 const MC_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;

@@ -268,7 +268,7 @@ export function InstancePage({
           <Button onClick={refresh} variant="ghost" title="重新读取详情（不会重启实例）">
             <IconRefresh size={14} /> 刷新
           </Button>
-          {meta?.canCloneInstance && !restoreBlocked && <CloneInstance key={instance.id} api={api} instance={instance} />}
+          {meta?.canCloneInstance && !restoreBlocked && <CloneInstance key={instance.id} api={api} instance={instance} core={meta.capabilities.core} />}
         </InstanceActions>
       </header>
 

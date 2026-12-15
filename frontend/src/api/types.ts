@@ -208,6 +208,7 @@ export interface Capabilities {
     install?: boolean;
     installerDownloadOnly?: boolean;
     managedLoaders?: ManagedLoaderChoice[];
+    managedLoaderClone?: boolean;
     foliaInstall?: boolean;
     replaceExisting?: boolean;
     eulaStartGate?: boolean;
