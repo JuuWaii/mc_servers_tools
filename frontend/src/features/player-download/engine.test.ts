@@ -831,6 +831,162 @@ describe("manual same-batch continuation", () => {
   });
 });
 
+describe("explicit one-run full GET", () => {
+  const options = { connections: 1, retryInterrupted: true } as const;
+  const oldTag = '"old-SECRET"';
+  const oldPrefix = {
+    project: mod(1).project, bytes: Uint8Array.from(jar(1).subarray(0, 4)),
+    tagHash: hash(Buffer.from(oldTag), "sha256"),
+  };
+  const headers = { "content-length": "9", etag: '"new"' };
+  const suffix = (start: number, etag: string) => reply(url(1), jar(1).subarray(start), {
+    status: 206, headers: { etag, "content-range": "bytes " + start + "-8/9", "content-length": String(9 - start) },
+  });
+
+  it("overwrites a bad prefix with one private GET, counts actual traffic and skips verified and local files", async () => {
+    const batch = createDownloadBatch([1, 2, 3].map(mod));
+    await batch.addLocal([new File([Uint8Array.from(jar(2))], "renamed.jar")], fresh());
+    const replacement = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(jar(1).subarray(0, 6)); // Longer than the original missing suffix.
+        c.enqueue(jar(1).subarray(6));
+        c.close();
+      },
+    });
+    get.mockResolvedValueOnce(reply(url(1), interrupted(Uint8Array.of(1, 2, 3, 4)), { headers: { etag: oldTag } }))
+      .mockResolvedValueOnce(reply(url(3), jar(3)))
+      .mockResolvedValueOnce(reply(url(1), replacement, { headers }));
+    expect(await batch.run(fresh())).toMatchObject({ transferredBytes: 13, receivedBytes: 22, verified: 2 });
+    const history: DownloadProgress[] = [];
+    const done = await batch.run(fresh(), p => history.push(p), options, "full");
+    expect(done).toMatchObject({ verified: 3, receivedBytes: 27, transferredBytes: 22 });
+    expect(done.items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9, fullRestarted: true });
+    expect(done.items[1]?.local).toBe(true);
+    expect(history[0]?.items[0]).toEqual({ mod: mod(1), status: "downloading", bytes: 4 });
+    expect(history.some(p => p.items[0]?.fullRestarted && p.receivedBytes === 24 && p.transferredBytes === 19)).toBe(true);
+    expect(history.every(p => p.receivedBytes >= 22 && !p.items[0]?.restarted)).toBe(true);
+    expect(JSON.stringify(history)).not.toMatch(/SECRET|cdn\.modrinth|renamed/);
+    expect(await batch.run(fresh(), undefined, undefined, "full")).toEqual(done);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(get.mock.calls[2]).toEqual([url(1), {
+      method: "GET", mode: "cors", credentials: "omit", referrer: "", referrerPolicy: "no-referrer",
+      redirect: "error", cache: "no-store", signal: expect.any(AbortSignal),
+    }]);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1, 2, 3));
+  });
+
+  it("retains the old bytes, tag and CRC until a valid first write even on a plausible 206 or an invalid 200", async () => {
+    const batch = createDownloadBatch([mod(1)], options);
+    await batch.restore([oldPrefix], fresh());
+    const redirected = reply(url(1), jar(1));
+    Object.defineProperty(redirected, "redirected", { value: true });
+    const refused = [
+      suffix(4, oldTag), redirected, reply(url(2), jar(1)), reply(url(1), null, { status: 403 }),
+      reply(url(1), jar(1), { headers: { "content-length": "8" } }),
+      reply(url(1), jar(1), { headers: { "content-range": "bytes 0-8/9" } }),
+      reply(url(1), jar(1), { headers: { "content-encoding": "gzip" } }),
+      reply(url(1), jar(1), { headers: { "content-type": "multipart/byteranges" } }),
+      reply(url(1), new ReadableStream({ start(c) { c.close(); } }), { headers }),
+      reply(url(1), new Uint8Array(10), { headers }),
+    ];
+    for (const response of refused) {
+      get.mockResolvedValueOnce(response);
+      const result = await batch.run(fresh(), undefined, undefined, "full");
+      expect(result.items[0]).toEqual({ mod: mod(1), bytes: 4, status: "failed", error: expect.any(String) });
+      expect(result.items[0]?.error).not.toMatch(/丢弃|SECRET/);
+    }
+    expect(get).toHaveBeenCalledTimes(refused.length);
+    expect(get.mock.calls.every(([, init]) => !init.headers)).toBe(true);
+    expect(batch.snapshot().transferredBytes).toBe(10);
+    const [saved] = await batch.savePieces(fresh());
+    expect(saved?.tagHash).toBe(oldPrefix.tagHash);
+    expect(await blobBytes(saved!.blob)).toEqual(Buffer.from(oldPrefix.bytes));
+    get.mockResolvedValueOnce(suffix(4, oldTag));
+    expect(await batch.run(fresh(), undefined, undefined, "resume")).toMatchObject({ verified: 1, transferredBytes: 15 });
+    expect(get.mock.calls.at(-1)?.[1].headers).toEqual({ Range: "bytes=4-" });
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+  });
+
+  it.each(["headers", "body", "pause"])("keeps progress when %s interrupts before the first replacement byte", async stage => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch([mod(1)], options);
+    await batch.restore([oldPrefix], fresh());
+    const controller = new AbortController();
+    if (stage === "headers") get.mockImplementationOnce(() => new Promise(() => {}));
+    else get.mockResolvedValueOnce(reply(url(1), new ReadableStream(), { headers }));
+    const run = batch.run(controller.signal, undefined, undefined, "full");
+    if (stage === "pause") {
+      await vi.advanceTimersByTimeAsync(10);
+      controller.abort();
+      await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    } else {
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect((await run).items[0]?.error).toMatch(stage === "headers" ? /等待下载源响应超时/ : /接收文件超时/);
+    }
+    expect(get).toHaveBeenCalledOnce();
+    expect(get.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(batch.snapshot()).toMatchObject({ receivedBytes: 4, transferredBytes: 0 });
+    expect(batch.snapshot().items[0]).not.toHaveProperty("fullRestarted");
+    expect((await batch.savePieces(fresh()))[0]?.tagHash).toBe(oldPrefix.tagHash);
+  });
+
+  it.each(["pause", "disconnect"])("commits only the new prefix on %s and returns to Range on the next manual run", async stage => {
+    const batch = createDownloadBatch([mod(1)], options);
+    await batch.restore([oldPrefix], fresh());
+    get.mockResolvedValueOnce(reply(url(1), interrupted(jar(1).subarray(0, 2)), { headers }));
+    const controller = new AbortController();
+    const run = batch.run(controller.signal, p => {
+      if (stage === "pause" && p.items[0]?.fullRestarted) controller.abort();
+    }, undefined, "full");
+    if (stage === "pause") await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    else await run;
+    expect(batch.snapshot().items[0]).toEqual({
+      mod: mod(1), bytes: 2, fullRestarted: true,
+      ...(stage === "pause" ? { status: "queued" } : { status: "failed", error: expect.any(String) }),
+    });
+    expect(get).toHaveBeenCalledOnce();
+    expect(get.mock.calls[0]?.[1].headers).toBeUndefined();
+    const [saved] = await batch.savePieces(fresh());
+    expect(saved?.tagHash).toBe(hash(Buffer.from(headers.etag), "sha256"));
+    expect(await blobBytes(saved!.blob)).toEqual(jar(1).subarray(0, 2));
+    await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+    get.mockResolvedValueOnce(suffix(2, headers.etag));
+    const done = await batch.run(fresh());
+    expect(get.mock.calls[1]?.[1].headers).toEqual({ Range: "bytes=2-" });
+    expect(done.items[0]).toEqual({ mod: mod(1), status: "verified", bytes: 9, resumedBytes: 2 });
+    expect(done.transferredBytes).toBe(9);
+    expect(await blobBytes(await batch.zip(fresh()))).toEqual(expected(1));
+  });
+
+  it.each([429, 503])("honors HTTP %i without opening another request or losing a checkpoint", async status => {
+    vi.useFakeTimers();
+    const batch = createDownloadBatch([mod(1), mod(2)], options);
+    await batch.restore([oldPrefix], fresh());
+    get.mockResolvedValueOnce(reply(url(1), null, { status, headers: { "retry-after": "20" } }));
+    const result = await batch.run(fresh(), undefined, undefined, "full");
+    expect(result).toMatchObject({ sourceBusy: status, retryAtMs: Date.now() + 20_000, transferredBytes: 0 });
+    expect(result.items.map(item => [item.status, item.bytes])).toEqual([["failed", 4], ["queued", 0]]);
+    expect((await batch.savePieces(fresh()))[0]?.tagHash).toBe(oldPrefix.tagHash);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(get).toHaveBeenCalledOnce();
+  });
+
+  it("discards a complete wrong digest and never retries even a fresh interrupted file in full mode", async () => {
+    const batch = createDownloadBatch([mod(1), mod(2)], options);
+    await batch.restore([oldPrefix], fresh());
+    get.mockResolvedValueOnce(reply(url(1), jar(2), { headers }))
+      .mockResolvedValueOnce(reply(url(2), interrupted(jar(2).subarray(0, 1))));
+    const result = await batch.run(fresh(), undefined, undefined, "full");
+    expect(result).toMatchObject({ failed: 2, verified: 0, transferredBytes: 10, receivedBytes: 1 });
+    expect(result.items[0]).toMatchObject({ bytes: 0, error: expect.stringMatching(/SHA-512/) });
+    expect(result.items[1]).toEqual({ mod: mod(2), status: "failed", bytes: 1, error: expect.any(String) });
+    expect(get.mock.calls.map(([, init]) => init.headers)).toEqual([undefined, undefined]);
+    expect((await batch.savePieces(fresh())).map(piece => piece.project)).toEqual([mod(2).project]);
+    await expect(batch.zip(fresh())).rejects.toThrow(DownloadError);
+  });
+});
+
 describe("bounded streaming and interruption", () => {
   it("rejects redirects, changed origins or paths, partial responses and dishonest lengths without reading error text", async () => {
     const secret = "private-file.jar?token=SECRET";
