@@ -29,6 +29,8 @@ import type {
   InstanceResponse,
   RuntimeListResponse,
   RuntimeReferences,
+  RuntimeSwitchRequest,
+  RuntimeSwitchResult,
   RuntimeRecord,
   RuntimeDeletePreview,
   RuntimeInstallInput,
@@ -881,6 +883,13 @@ export class ApiClient extends ConsoleClient {
 
   cancelRuntimeInstall(operationId: string): Promise<{ operation: OperationRecord }> {
     return this.request(`/operations/${encodeURIComponent(operationId)}/cancel`, { method: "POST" });
+  }
+
+  switchRuntimes(change: RuntimeSwitchRequest, signal?: AbortSignal): Promise<RuntimeSwitchResult> {
+    return this.request<RuntimeSwitchResult>("/runtimes/rebind", {
+      method: "POST", mode: "same-origin", cache: "no-store", redirect: "error",
+      signal, body: JSON.stringify(change),
+    });
   }
 
   runtimeReferences(runtimeId: string, signal?: AbortSignal): Promise<RuntimeReferences> {

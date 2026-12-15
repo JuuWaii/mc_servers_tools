@@ -264,6 +264,9 @@ arm64 应用输出为 `desktop/shell/.build/BlockIsle.app`。将 `MC001_PACKAGE_
 
 ## Java 运行时引用
 
+- [JavaSwitch](frontend/src/features/library/JavaSwitch.tsx) 只在列表返回 `canRebindMany` 且有合格候选时展示入口。不得以 `canManage` 推断本机权限。预览和确认各提交一次，禁止自动重试。确认结果不明时重新读绑定。
+- 批量操作见 [JavaService.rebindMany](backend/runtime/java-service.js) 和 [接口约定](docs/API.md#java-运行时)。使用原生运行时和已知兼容矩阵，禁止联网、执行新 Java 或改变当前进程。保留过期预览、并发提交、事务回滚和权限回归，见 [服务端测试](backend/tests/java-rebind-many.test.js) 与 [浏览器组件测试](frontend/src/features/library/JavaSwitch.test.tsx)。
+
 - [JavaReferences](frontend/src/features/library/JavaReferences.tsx)按需读取 `GET /runtimes/{id}/references`，入口依赖 `canViewReferences`。服务端在 [app.js](backend/server/app.js)检查全局 read 与 admin，[JavaRuntimeGc](backend/runtime/java-gc.js)按运行时 ID 或登记路径合并当前绑定与进程记录。回收判断仍走原预检。
 - [选择官方 Java](frontend/src/features/library/JavaLibraryDownload.tsx)仅依据运行时的 `major` 和服务端提供的 `preferredArchitecture` 预选。没有可用主版本时留空，不能从版本文本推断。禁止因预选自动下载、改绑、重启或回收。回归覆盖 `backend/tests/java-runtime-references.test.js` 和 `frontend/src/features/library/JavaReferences.test.tsx`。
 

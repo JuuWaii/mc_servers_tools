@@ -510,7 +510,8 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/runtimes` | read | 返回运行时的完整 build、架构、来源、校验、所有权、引用计数和回收状态。`refCount` 含当前及历史绑定，`activeRefCount` 仅含当前绑定。`canManage` 表示当前会话是否有管理员权限。支持查看引用且具备全局读取和管理权限时附带 `canViewReferences: true`。 |
+| GET | `/api/v1/runtimes` | read | 返回运行时的完整 build、架构、来源、校验、所有权、引用计数和回收状态。`refCount` 含当前及历史绑定，`activeRefCount` 仅含当前绑定。`canManage` 表示当前会话是否有管理员权限。支持查看引用且具备全局读取和管理权限时附带 `canViewReferences: true`。本机静态管理员可使用批量更换时附带 `canRebindMany: true`。 |
+| POST | `/api/v1/runtimes/rebind` | 本机静态全局 read + operate + admin | 预览和原子更换多个实例下次启动的 Java，见下文。 |
 | GET | `/api/v1/runtimes/{id}/references` | 全局 read + admin | 仅按需读取，返回 `{runtimeId,items:[{instanceId,name,mcVersion,configured,running}],total}`。见下文。 |
 | GET | `/api/v1/runtimes/library` | 不限实例范围的 admin | 列出可选 Java 主版本、macOS 架构、本机推荐架构及活动任务 ID。 |
 | POST | `/api/v1/runtimes/library/plan` | 不限实例范围的 admin | 提交 `{major,architecture}`，核对 Adoptium 对应主版本的当前发行包，返回 `{plan}`，包含构建号、文件名、字节数和 SHA-256。 |
@@ -526,6 +527,14 @@ HTTP 200 的 `items` 按请求顺序返回，每项含 `componentId` 和 `status
 | POST | `/api/v1/instances/{id}/java-binding/provision` | admin + 实例授权 | 提交 `{confirm:true,revision}` 获得 `runtime.provision` Operation。发现、校验并安装官方 Temurin 后绑定本实例，或复用同一已验证归档。绑定在下次启动生效。 |
 
 **Java 引用实例**　`configured` 表示当前未退役的绑定，`running` 表示后台登记的服务端进程引用了这份 Java，并不探测进程是否存活。二者都按登记 ID 或绑定路径匹配。每个未删除的实例只出现一次，按名称和实例 ID 排序，最多返回前 100 项。`total` 为截取前的实例总数。接口不接收查询参数或请求体，不返回路径、历史绑定和进程参数，也不决定能否回收。运行时 ID 中的加号可编码为 `%2B`。
+
+**批量更换 Java**
+
+向 `POST /api/v1/runtimes/rebind` 提交 JSON `{fromRuntimeId,toRuntimeId,instanceIds,confirm:false}` 预览。实例 ID 为 1 至 20 个不重复的值。只接受仍直接绑定来源的实例。目标须在另一安装位置，已登记、已验证、原生且与来源主版本一致。服务端需离线确认所有实例的游戏版本与加载器兼容性。
+
+返回 `{applied:false,planHash,fromRuntimeId,toRuntimeId,items:[{instanceId,name,mcVersion,running}]}`。顺序跟随请求，`running` 表示该实例有登记中的游戏进程。此处与引用列表的 `running` 含义不同。确认时沿用原顺序和两个 ID，将 `confirm` 改为 `true`，加入本次 `planHash`。哈希随会话、后端重启、实例绑定或目标文件变化而失效，不得作为身份凭据。成功响应的 `applied` 为 `true`。
+
+在同一数据库事务内重新检查并写入全部绑定与审计，提交后再发布事件。冲突返回 409 时需重新预览。收到不确定的网络结果时先读取现有绑定，禁止自动重发。不会启动 Java、切换当前游戏进程或回收旧安装。
 
 `GET /api/v1/instances/{id}/java-binding/provision` 的 `activeOperationId` 可找回当前配置任务。Java 配置任务通过 `GET /api/v1/operations/{id}` 查询，提交前可用 `POST /api/v1/operations/{id}/cancel` 取消。取消需要 `admin`、`operate` 与该实例的访问权限。实例目标版本或当前绑定变动后需要重新预检。
 

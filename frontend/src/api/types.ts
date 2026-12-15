@@ -317,9 +317,24 @@ export interface RuntimeReferences {
   total: number;
 }
 
+export type RuntimeSwitchRequest = {
+  fromRuntimeId: string;
+  toRuntimeId: string;
+  instanceIds: string[];
+} & ({ confirm: false } | { confirm: true; planHash: string });
+
+export interface RuntimeSwitchResult {
+  applied: boolean;
+  planHash: string;
+  fromRuntimeId: string;
+  toRuntimeId: string;
+  items: { instanceId: string; name: string; mcVersion: string; running: boolean }[];
+}
+
 export interface RuntimeListResponse {
   items: RuntimeRecord[];
   canViewReferences?: boolean;
+  canRebindMany?: boolean;
   canManage?: boolean;
   canDownload?: boolean;
 }

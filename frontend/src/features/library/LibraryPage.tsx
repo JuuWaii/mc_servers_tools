@@ -580,7 +580,9 @@ function RuntimeTable({
                   runtime.state ? RUNTIME_STATES[runtime.state] : "未提供"}
                 {runtime.pinnedByUser || runtime.pinned ? <span className="cell-sub">已锁定</span> : null}
                 {state.data?.canViewReferences && state.status === "success" &&
-                  <JavaReferences key={runtime.id} api={api} runtime={runtime} />}
+                  <JavaReferences key={runtime.id} api={api} runtime={runtime}
+                    switchOptions={state.data.canRebindMany === true ? items : undefined}
+                    reload={reload} onNotify={onNotify} />}
                 <span className="cell-sub">累计绑定 {runtime.refCount ?? "—"}{runtime.activeRefCount !== undefined ? ` · 当前 ${runtime.activeRefCount}` : ""}</span>
               </td>
               <td>

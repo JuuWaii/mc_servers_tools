@@ -22,3 +22,28 @@
 .runtime-uses li a { color: var(--color-accent); padding-block: 6px; text-underline-offset: 3px; }
 .runtime-uses input { min-width: 0; width: 100%; }
 .runtime-uses > .btn { justify-self: start; }
+
+.runtime-switch { display: grid; gap: 10px; overflow-wrap: anywhere; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.runtime-switch p, .runtime-switch small {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  line-height: 1.55;
+}
+.runtime-switch > label { display: grid; gap: 6px; min-width: 0; }
+.runtime-switch .field__input { width: 100%; min-width: 0; max-width: 100%; }
+.runtime-switch__target { padding: 12px; border-radius: var(--radius-sm); background: var(--color-accent-subtle); }
+.runtime-switch ul { margin: 0; padding: 0; list-style: none; }
+.runtime-switch li, .runtime-switch li label, .runtime-switch__tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+}
+.runtime-switch li { padding: 9px 0; border-top: 1px solid var(--color-divider); }
+.runtime-switch li label { cursor: pointer; width: 100%; }
+.runtime-switch li div, .runtime-switch li .runtime-switch__name { min-width: 0; flex: 1 1 130px; }
+.runtime-switch li span:not(.runtime-switch__name) { color: var(--color-accent); font-size: var(--text-sm); }
+.runtime-switch li input { width: 17px; height: 17px; accent-color: var(--color-accent); }
+.runtime-switch__tools strong { margin-right: auto; }
+.runtime-switch__tools button:disabled { opacity: .55; cursor: default; }

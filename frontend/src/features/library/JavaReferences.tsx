@@ -4,6 +4,7 @@ import type { RuntimeRecord, RuntimeReferences } from "../../api/types";
 import { routeToHash } from "../../app/router";
 import { Dialog } from "../../components/dialog";
 import { Button, Spinner } from "../../components/primitives";
+import { JavaSwitch, switchTargets } from "./JavaSwitch";
 import "./runtime-references.css";
 
 const instanceId = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -25,16 +26,25 @@ function valid(value: RuntimeReferences, id: string) {
   return true;
 }
 
-export function JavaReferences({ api, runtime }: { api: ApiClient; runtime: RuntimeRecord }) {
+type ReferencesProps = {
+  api: ApiClient;
+  runtime: RuntimeRecord;
+  switchOptions?: RuntimeRecord[];
+  reload: () => void;
+  onNotify: (message: string) => void;
+};
+
+export function JavaReferences(props: ReferencesProps) {
   const [open, setOpen] = useState(false);
   return <>
     <button type="button" className="linkish" onClick={() => setOpen(true)}
       aria-haspopup="dialog">查看引用实例</button>
-    {open && <ReferenceDialog api={api} runtime={runtime} close={() => setOpen(false)} />}
+    {open && <ReferenceDialog {...props} close={() => setOpen(false)} />}
   </>;
 }
 
-function ReferenceDialog({ api, runtime, close }: { api: ApiClient; runtime: RuntimeRecord; close: () => void }) {
+function ReferenceDialog({ api, runtime, switchOptions, reload, onNotify, close }: ReferencesProps & { close: () => void }) {
+  const [switching, setSwitching] = useState(false);
   const [data, setData] = useState<RuntimeReferences>();
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -54,14 +64,23 @@ function ReferenceDialog({ api, runtime, close }: { api: ApiClient; runtime: Run
     return () => controller.abort();
   }, [api, runtime.id, revision]);
 
+  const targets = data && switchOptions && data.items.some(item => item.configured)
+    ? switchTargets(runtime, switchOptions) : [];
+  const refresh = () => {
+    setSwitching(false);
+    setData(undefined);
+    setFailed(false);
+    setRevision(value => value + 1);
+  };
+  if (switching && data && targets.length) return <JavaSwitch
+    api={api} runtime={runtime} targets={targets} references={data} back={refresh} close={close}
+    finish={message => { close(); reload(); onNotify(message); }} />;
+
   return <Dialog open title="哪些实例在用这份 Java？" onClose={close}
     description={runtime.vendor + " " + runtime.version + " · " + runtime.arch}
     footer={<>
-      <Button variant="secondary" disabled={!data && !failed} onClick={() => {
-        setData(undefined);
-        setFailed(false);
-        setRevision(revision + 1);
-      }}>重新查看</Button>
+      {targets.length > 0 && <Button variant="secondary" onClick={() => setSwitching(true)}>更换下次启动的 Java</Button>}
+      <Button variant="secondary" disabled={!data && !failed} onClick={refresh}>重新查看</Button>
       <Button variant="ghost" onClick={close}>关闭</Button>
     </>}>
     {data ? <References data={data} close={close} /> : failed ?
