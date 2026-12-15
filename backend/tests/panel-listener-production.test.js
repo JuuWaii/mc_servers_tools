@@ -110,6 +110,7 @@ test('production default disabled: no panel listener, TLS or archive stack on co
     assert.match(stdout, /daemon-builtin node:sqlite\b/);
     assert.match(stdout, /daemon-builtin node:http\b/);
     assert.doesNotMatch(stdout, /daemon-builtin node:(tls|https|zlib)\b/);
+    assert.doesNotMatch(stdout, /daemon-optional /);
   } finally {
     await stopMain(entry);
     fs.rmSync(dir, { recursive: true, force: true });

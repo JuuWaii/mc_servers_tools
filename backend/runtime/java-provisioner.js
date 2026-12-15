@@ -1,4 +1,4 @@
-import { downloadWithRetries, DownloadBudget as JavaDownloadBudget, isTransientDownload as transient } from '../sources/verified-transfer.mjs';
+import { DownloadBudget as JavaDownloadBudget, isTransientDownload as transient } from '../sources/download-budget.mjs';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -274,6 +274,8 @@ export class JavaProvisioner {
   }
 
   async downloadAsset(asset, signal, progress, resumeSlot) {
+    const { downloadWithRetries } = await import('../sources/verified-transfer.mjs');
+    signal.throwIfAborted();
     for (const dir of [this.installer.root, path.dirname(this.downloadRoot), this.downloadRoot]) {
       await mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       if (!(await lstat(dir)).isDirectory()) throw ERRORS.PATH_ESCAPE();

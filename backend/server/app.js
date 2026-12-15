@@ -20,7 +20,6 @@ import { CORE_LIBRARY_OPERATION, JAVA_LIBRARY_OPERATION, JAVA_PROVISION_OPERATIO
 import { marketplaceRecoveryScope } from '../sources/marketplace-attempts.mjs';
 import { numberWaitingTransfers, prioritizeTransfer } from '../sources/operations.mjs';
 import { assertWatchTransport, canManageWatch, handleWatch, isLocalStaticAdmin, readGuestJson } from '../auth/watch-routes.js';
-import { createPanelCredentialRoutes } from '../auth/panel-credential-routes.js';
 import { playerActionCommand } from '../runtime/minecraft-player-roster.js';
 import { aiProviderConfigured } from '../ai/provider-settings.mjs';
 
@@ -69,7 +68,12 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   const { instances } = services;
   const staticIndex = path.join(staticDir, 'index.html');
   const hasAiRoutes = fs.existsSync(fileURLToPath(new URL('../ai/routes.mjs', import.meta.url)));
-  const hasStatic = fs.existsSync(staticIndex);
+  let staticRoot;
+  if (fs.existsSync(staticIndex)) {
+    try { staticRoot = fs.realpathSync.native(staticDir); }
+    catch { /* Optional build disappeared or is inaccessible. */ }
+  }
+  const hasStatic = staticRoot !== undefined;
   const kitChecker = hasStatic ? pinKitChecker(staticDir) : null;
   const authFailures = new Map();
   let coreVersions;
@@ -83,9 +87,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     return prepareClientPack ??= createClientPacks({ services, dataDir: config.dataDir });
   }
   const sse = { global: 0, perSession: new Map(), streams: new Map() };
-  const panelRoutes = createPanelCredentialRoutes({
-    config, tokenStore, services, maxBodyBytes: config.limits.maxBodyBytes,
-  });
+  const panelEnabled = config.panelCredentialsEnabled === true && config.remoteEnabled !== true && services.panelCredentials !== undefined;
+  const panelTlsOnly = config.panelTlsOnly === true;
+  let panelRoutes;
   // When the production TLS panel listener is configured, the plaintext HTTP
   // surface is local-admin mint/revoke ONLY. Redeem/me/panel reads are TLS-only;
   // there is no plaintext fallback and no normal-session fallback.
@@ -93,14 +97,6 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     '/api/v1/auth/panel-credential/mint',
     '/api/v1/auth/panel-credential/revoke',
   ]);
-  const panelHttpRoutes = config.panelTlsOnly === true
-    ? async (req, res, url, requestId) => {
-      if (!PANEL_HTTP_ADMIN_PATHS.has(url.pathname)) throw ERRORS.NOT_FOUND('未知资源');
-      if (panelRoutes === null) throw ERRORS.NOT_FOUND('未知资源');
-      return panelRoutes(req, res, url, requestId);
-    }
-    : panelRoutes;
-
   let activeRequests = 0;
   const server = createServer((req, res) => {
     if (services.isClosing?.()) {
@@ -208,7 +204,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     }
 
     if (hasStatic && (url.pathname === '/app' || url.pathname.startsWith('/app/'))) {
-      return serveStatic(req, res, url, staticDir);
+      return serveStatic(req, res, url, staticRoot);
     }
 
     if (!url.pathname.startsWith('/api/v1/')) throw ERRORS.NOT_FOUND('未知资源');
@@ -222,8 +218,15 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     // never fall back to, or be confused with, a regular scoped session.
     if (url.pathname === '/api/v1/auth/panel-credential' || url.pathname === '/api/v1/panel'
       || url.pathname.startsWith('/api/v1/auth/panel-credential/') || url.pathname.startsWith('/api/v1/panel/')) {
-      if (panelHttpRoutes === null) throw ERRORS.NOT_FOUND('未知资源');
-      const handled = await panelHttpRoutes(req, res, url, requestId);
+      if (!panelEnabled || (panelTlsOnly && !PANEL_HTTP_ADMIN_PATHS.has(url.pathname))) {
+        throw ERRORS.NOT_FOUND('未知资源');
+      }
+      if (panelRoutes === undefined) {
+        const { createPanelCredentialRoutes } = await import('../auth/panel-credential-routes.js');
+        panelRoutes ??= createPanelCredentialRoutes({ config, tokenStore, services, maxBodyBytes: limits.maxBodyBytes });
+      }
+      if (!panelRoutes) throw ERRORS.NOT_FOUND('未知资源');
+      const handled = await panelRoutes(req, res, url, requestId);
       if (handled) return;
       throw ERRORS.NOT_FOUND('未知资源');
     }
@@ -1862,6 +1865,17 @@ async function readJson(req, maxBytes, requireBody = false) {
   }
 }
 
+// Static assets already exist: unlike writable instance paths we never
+// need to walk missing ancestors. Recheck each selected file, including
+// a directory index or encoded sibling. Only the canonical root is shared.
+function staticEntry(file) {
+  try {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat || ((stat.isFile() || stat.isDirectory()) && fs.realpathSync.native(file) === file)) return stat;
+  } catch { /* Do not disclose the installation path. */ }
+  throw ERRORS.NOT_FOUND('静态资源不存在');
+}
+
 function serveStatic(req, res, url, staticDir) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw ERRORS.METHOD_NOT_ALLOWED();
   // Only literal targets get guest policies. URL parsing, decoding and
@@ -1882,34 +1896,44 @@ function serveStatic(req, res, url, staticDir) {
     throw ERRORS.NOT_FOUND('静态资源不存在');
   }
   if (!relative || relative === '/') relative = '/index.html';
-  let file;
-  try {
-    file = resolveInside(staticDir, relative.replace(/^\/+/, ''));
-  } catch {
+  const local = relative.replace(/^\/+/, '');
+  let file = path.resolve(staticDir, local);
+  if (!local || local.includes('\u0000') || (file !== staticDir && !file.startsWith(staticDir + path.sep))) {
     throw ERRORS.PATH_ESCAPE({ path: relative });
   }
   const key = path.relative(staticDir, file).split(path.sep).join('/');
   if (/^(?:encoded|player-mods\.html)(?:\/|$)/iu.test(key) || /\.gz$/i.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
+  let stat = staticEntry(file);
   const playerTool = key === PLAYER_TOOL;
   const checker = key === OFFLINE_CHECKER;
   // Never serve another spelling of a protected document under the SPA
   // policy, nor fall through to a directory index in a partial build.
   if (!guestPolicy && !playerTool && !checker) {
     if (/^(?:blockisle-(?:mods|check)|player-receive)\.html(?:\/|$)/iu.test(key)) throw ERRORS.NOT_FOUND('静态资源不存在');
-    if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
-    if (!fs.existsSync(file)) {
+    if (stat?.isDirectory()) {
+      file = path.join(file, 'index.html');
+      stat = staticEntry(file);
+    }
+    if (!stat) {
       // Don't turn an asset or a second layer of URL escaping into the SPA.
       if (path.extname(relative) || /%[a-f0-9]{2}/i.test(relative)) throw ERRORS.NOT_FOUND('静态资源不存在');
       file = path.join(staticDir, 'index.html');
+      stat = staticEntry(file);
     }
   }
+  if (!stat?.isFile()) throw ERRORS.NOT_FOUND('静态资源不存在');
   const ext = path.extname(file).toLowerCase();
   const immutable = ext !== '.html' && (key.startsWith('assets/') || /-[A-Za-z0-9_-]{8,}\./.test(path.basename(file)));
   if (/^assets\/[\w.-]+\.(?:js|css)$/.test(key) && (ext === '.js' || ext === '.css')) {
     res.setHeader('vary', 'Accept-Encoding, Origin');
-    const compressed = resolveInside(staticDir, 'encoded/' + key + '.gz');
-    const available = fs.statSync(compressed, { throwIfNoEntry: false })?.isFile() === true;
-    const encoding = staticEncoding(req.headers['accept-encoding'], available);
+    const compressed = path.join(staticDir, 'encoded', key + '.gz');
+    const accept = req.headers['accept-encoding'];
+    let encoding = staticEncoding(accept, true);
+    if (encoding === 'gzip') {
+      const encoded = staticEntry(compressed);
+      if (encoded?.isFile()) stat = encoded;
+      else encoding = staticEncoding(accept, false);
+    }
     if (encoding === null) {
       res.writeHead(406, { 'cache-control': 'no-store', 'content-length': 0 });
       return res.end();
@@ -1922,8 +1946,7 @@ function serveStatic(req, res, url, staticDir) {
   // The player tool runs in an opaque origin. Its bundled meta CSP
   // pins the script and style hashes and excludes all other sources.
   const html = ext === '.html';
-  const stat = html ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.statSync(file);
-  if (html && (!stat?.isFile() || !stat.size || stat.nlink !== 1)) throw ERRORS.NOT_FOUND('静态资源不存在');
+  if (html && (!stat.size || stat.nlink !== 1)) throw ERRORS.NOT_FOUND('静态资源不存在');
   res.writeHead(200, {
     'content-type': MIME[ext] ?? 'application/octet-stream',
     // Keep the online CSP intact. This document runs only as a local file.
@@ -1936,8 +1959,13 @@ function serveStatic(req, res, url, staticDir) {
     // Preserve Origin on same-origin browser POSTs while suppressing cross-origin referrers.
     ...(html && { 'referrer-policy': playerTool ? 'no-referrer' : 'same-origin' }),
   });
-  if (req.method === 'HEAD') return res.end();
-  const stream = fs.createReadStream(file, html ? { flags: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW } : undefined);
+  if (req.method === 'HEAD' || stat.size === 0) return res.end();
+  // Use the negotiated representation's exact length: skip a final 64 KiB
+  // EOF probe and never stream bytes beyond the advertised Content-Length.
+  const stream = fs.createReadStream(file, {
+    flags: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+    end: stat.size - 1,
+  });
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);

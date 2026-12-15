@@ -7,7 +7,6 @@ import { ApiError, ERRORS } from '../core/errors.js';
 import { durableWrite } from './operations.js';
 import { buildStartupEligibility } from './startup-eligibility.js';
 import { assertRestoreStartable } from '../storage/restore-recovery.js';
-import { stageClone } from './clone-files.js';
 import { installedLoaderSpec } from './managed-loader-spec.js';
 import { assertManagedLoaderJava } from './managed-loader-launch.js';
 import { assertNativeJavaBinding, nativeJavaArch } from './java.js';
@@ -196,6 +195,7 @@ async function execute(services, job, ctx) {
   const { dataDir } = instanceService;
   const db = instances.db;
   try {
+    const { stageClone } = await import('./clone-files.js');
     return await instanceLocks.withLock(sourceId, { purpose: 'storage-write', operationId: opId, signal: ctx.signal },
       async ({ ownerToken }) => {
         const snapshot = sourceFor(services, sourceId, copyWorld);

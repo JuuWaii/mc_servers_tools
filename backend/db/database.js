@@ -33,6 +33,7 @@ export function applyMigrations(db, migrationsDir) {
     .filter((f) => /^\d+.*\.sql$/.test(f))
     .sort();
   const applied = new Set(db.prepare('SELECT version FROM schema_migrations').all().map((r) => r.version));
+  let record;
   for (const file of files) {
     const version = Number.parseInt(file, 10);
     if (!Number.isInteger(version)) throw new Error(`bad migration filename: ${file}`);
@@ -41,7 +42,8 @@ export function applyMigrations(db, migrationsDir) {
     db.exec('BEGIN');
     try {
       db.exec(sql);
-      db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)').run(version, Date.now());
+      record ??= db.prepare('INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)');
+      record.run(version, Date.now());
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');

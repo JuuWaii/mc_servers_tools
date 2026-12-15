@@ -25,7 +25,6 @@ import {
   beginGenerationSpawn, cancelGenerationSpawn, generationLaunchCandidate, hasUnresolvedGenerationLaunch, markGenerationReady,
   recordGenerationExit, recordGenerationSpawn, recoverGenerationLaunch, reserveGenerationLaunch,
 } from './generation-launch.js';
-import { assertComponentJournalClear } from '../components/crash-journal.mjs';
 import {
   FOLIA_SHUTDOWN, FoliaShutdownConfirmation, SaveConfirmation,
   hasFoliaShutdownReceipt, isSaveReady, saveFormatFor,
@@ -282,6 +281,7 @@ function checkStartMigration(db, instanceId) {
 /** Effective loopback/world contract checked immediately before spawn. */
 async function assertComponentJournalStartable(dataDir, instanceId) {
   try {
+    const { assertComponentJournalClear } = await import('../components/crash-journal.mjs');
     await assertComponentJournalClear({ dataDir, instanceId });
   } catch (error) {
     const code = error?.code === 'COMPONENT_JOURNAL_INCOMPLETE'
