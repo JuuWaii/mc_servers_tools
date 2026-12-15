@@ -31,6 +31,8 @@
 
 ## 主要修改路径
 
+- [实时连接](docs/API.md#sse-客户端)的实例事件与单实例终端日志各有一条流。订阅代码在 [SseClient](frontend/src/api/sse.ts)，重连保留当前会话的事件编号和后台标识。服务端发送 `stream.reset` 时先发可重放起点的前一个编号，允许为 0。覆盖后台重启、空缓冲、编号重叠、断线重放和权限过滤的测试见 [sse-cursor.test.js](backend/tests/sse-cursor.test.js) 和 [sse-recovery.test.ts](frontend/src/api/sse-recovery.test.ts)。
+
 - [启动内存](backend/runtime/instance-memory.js) 的 `capacity` 是只读快照，未绑定 Java 可为 `null`，旧后台可缺字段。[实例内存面板](frontend/src/features/instances/InstanceMemoryPanel.tsx) 分开展示已保存设置与草稿。修改估算公式时覆盖手动堆、自动最低需求、取整、同机其他实例预留和 1 MiB 边界。保留启动前再次采样，禁止把预览当作内存预留。参见 [HTTP 用例](backend/tests/instance-memory-http.test.js)。
 
 - [队列顺序](backend/sources/operations.mjs)只在当前可见、可调度的任务之间变动。新增下载类型时同时测试不可见任务的位置、取消、排队暂停和恢复。[整合包进度](tests/sources/node/pack-progress.test.mjs)分文件与整包两层，两者共用写入量，不能相加。新建在线包先在私有目录准备内容，校验完成才进入[实例提交阶段](backend/imports/commit.mjs)。修改边界时请跑[中断、归档替换和回滚测试](tests/sources/node/deferred-pack.test.mjs)。

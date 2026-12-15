@@ -233,7 +233,9 @@ event: instance.state
 data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs":0}
 ```
 
-- `seq` 全局单调、从 1 起；断线重连带 `Last-Event-ID`，服务端从环缓冲重放；超出缓冲发 `event: stream.reset`（含 `firstSeq`），客户端重新拉取快照。
+- 一次后台运行中的全局事件编号 `seq` 从 1 递增。携带 `Last-Event-ID` 重连时，服务端只重放严格晚于该编号、符合订阅和访问权限的事件。全局事件的历史已被覆盖时，会先收到 `stream.reset`。
+- 实例日志和全局事件响应都提供 `X-BlockIsle-Event-Epoch`。该随机标识随后台重启更换。新版客户端在重连时用同名请求头回传与上一次编号配对的标识。如果标识已变化，或者请求编号高于当前缓冲的最新编号，服务端先发送 `stream.reset`，再从本轮缓冲起点重放。旧客户端可省略标识，此时纯数字编号无法区分重启前后重叠的序号。
+- `stream.reset` 的 `firstSeq` 和 `data.firstSeq` 都是缓冲中最早可重放的编号。该消息的 `id` 与 `seq` 为 `firstSeq - 1`，包括初始空缓冲的 `0`。收到重置后立刻断线也能从第一条继续。
 - 事件类型：`instance.state`、`instance.metrics`、`log.line`、`operation.progress`、`storage.snapshot.progress`、`storage.restore.progress`、`runtime.install.progress`、`audit.entry`（admin）。
 - 实例日志流使用 `GET /api/v1/instances/{id}/logs/stream?fromSeq=0`。`log.line` 的 `id` 和外层 `seq` 都是实例日志序号，日志行在载荷的 `data` 字段。重连优先使用 `Last-Event-ID`。慢客户端暂停写入，并在连接可写时从实例日志环重放。若部分日志已被环覆盖，先发送 `stream.dropped`，其中 `dropped` 为该连接跳过的行数。
 - 环形缓冲大小可配置，`GET /api/v1/meta` 返回 `logBuffer{size,dropped}`，前端可见丢弃。
@@ -865,7 +867,8 @@ Vite dev server 代理 `target=http://127.0.0.1:31000`，并在代理层注入 `
 ### SSE 客户端
 
 - 必须用 `fetch` + `ReadableStream`，`Authorization: Bearer`；**禁止 EventSource/URL token**。
-- 重连携带 `Last-Event-ID: <lastSeq>`；收到 `stream.reset{firstSeq}` 后重拉 `GET /instances`、`GET /meta` 与打开中的详情，再按新 seq 续订阅。
+- 有主题过滤能力时，方屿主界面订阅 `/api/v1/events?topics=instance`，旧后台仍用全局事件地址。收到 `stream.reset` 或 `stream.dropped` 时同步实例列表和当前打开的详情。终端单独订阅当前实例的日志。日志重置会清空本地旧行、暂停快照和待显示的批次，并重新读取历史。日志缺口通过 `stream.dropped` 计数。
+- 事件流和日志流各自维护重连计时器与编号。收到任意非空数据块（包括心跳）都能延续连接。静默 60 秒后中止本次读取并重连。手动重连会取消等待，继续使用当前会话的编号和后台标识。
 - `topics` 用逗号前缀过滤（`instance,log,operation,storage,java`）。
 
 ### 静态托管 `/app`
