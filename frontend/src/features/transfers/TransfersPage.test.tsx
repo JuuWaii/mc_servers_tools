@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import { ApiError, NetworkError } from "../../api/errors";
+import { diskVerification } from "./FileProgress";
 import { SpeedTrend } from "./SpeedTrend";
 import { TransfersPage } from "./TransfersPage";
 import type { Transfer, TransferList } from "./types";
@@ -27,6 +28,70 @@ function client(items: Transfer[]) {
   };
 }
 const show = (mock: ReturnType<typeof client>) => render(<TransfersPage api={mock as unknown as ApiClient} />);
+
+function checking(checkedBytes: number): Transfer {
+  const total = 128 * 1024 ** 2;
+  return transfer({ state: "verifying", connections: 0, speed: 0, eta: null, bytes: total, total, pausable: false,
+    verification: { checkedBytes, totalBytes: total } });
+}
+
+it("reports actual disk reads in place of 100% transfer progress, including the final comparison and a failed checksum", async () => {
+  const first = checking(32 * 1024 ** 2);
+  const api = client([first]);
+  show(api);
+  const label = "paper.jar · 文件校验进度";
+  const meter = await screen.findByRole("progressbar", { name: label });
+  const area = within(meter.closest("article")!);
+  expect(area.getByText("正在校验")).toBeVisible();
+  expect(area.getByText("已下载 128.0 MiB")).toBeVisible();
+  expect(area.getByText("校验 25%")).toBeVisible();
+  expect(meter).toHaveAttribute("aria-valuetext", "已读取 32.0 MiB / 128.0 MiB");
+  expect(meter).toHaveAttribute("value", String(32 * 1024 ** 2));
+  expect(area.queryByText(/100%|已完成|MiB\/s|约剩/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([checking(128 * 1024 ** 2)]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(await screen.findByText("已读完，正在比对摘要")).toBeVisible();
+  expect(screen.getByRole("progressbar", { name: label })).toHaveAttribute("aria-valuetext", "已读完，正在比对摘要");
+  expect(area.queryByText(/校验 100%|已完成/)).toBeNull();
+  api.getTransfers.mockResolvedValue(response([{ ...first, state: "failed", errorCode: "HASH_MISMATCH" }]));
+  await act(async () => fireEvent.click(button("刷新")));
+  expect(await screen.findByText(/文件校验未通过/)).toBeVisible();
+  expect(screen.queryByRole("progressbar", { name: label })).toBeNull();
+  expect(screen.queryByText(/已读完|校验 25%/)).toBeNull();
+});
+
+it("keeps transfers visible when a timestamp is missing or beyond the date range", async () => {
+  const api = client([
+    { ...checking(0), createdAtMs: undefined } as unknown as Transfer,
+    transfer({ id: "other", label: "server.jar", state: "failed", updatedAtMs: Number.MAX_SAFE_INTEGER }),
+    transfer({ id: "valid", label: "valid.jar" }),
+  ]);
+  const { container } = show(api);
+  expect(await screen.findByText("校验 0%")).toBeVisible();
+  expect(screen.getByText("server.jar")).toBeVisible();
+  expect(container.querySelectorAll("article.transfer-row time")).toHaveLength(1);
+  expect(container.querySelector("time")).toHaveAttribute("datetime", new Date(100000).toISOString());
+});
+
+it("does not fabricate disk progress for older backends, other phases, groups or inconsistent counters", async () => {
+  const item = checking(0);
+  const totalBytes = item.total!;
+  expect(diskVerification(item)).toEqual({ checkedBytes: 0, totalBytes });
+  for (const change of [
+    { verification: undefined }, { verification: null }, { state: "paused" }, { state: "cancelled" },
+    { state: "downloading" }, { state: "succeeded" }, { state: "failed" }, { bytes: 1 },
+    { total: 1 }, { pack: {} }, { libraries: {} }, { parallelProgress: [{}] },
+    { total: 0, bytes: 0, verification: { totalBytes: 0, checkedBytes: 0 } },
+    ...[-1, 0.2, NaN, Infinity, totalBytes + 1, "1"].map(checkedBytes => ({ verification: { totalBytes, checkedBytes } })),
+  ]) expect(diskVerification({ ...item, ...change } as Transfer)).toBeUndefined();
+  const api = client([{ ...item, verification: undefined }]);
+  show(api);
+  expect(await screen.findByText("正在校验")).toBeVisible();
+  expect(screen.queryByRole("progressbar", { name: /文件校验进度/ })).toBeNull();
+  expect(screen.queryByText(/已读取 |正在比对摘要/)).toBeNull();
+  expect(screen.getByRole("progressbar", { name: "等待校验结果" })).not.toHaveAttribute("value");
+  expect(screen.queryByText(/100%/)).toBeNull();
+});
 
 const sharing = { canConfigure: true, canControlQueue: true, limitKiBps: 4096, effectiveLimitKiBps: 2048 };
 const fileA = transfer({ id: "jobA", label: "paper.jar", bandwidthPreference: { revision: 14, preferred: false } });

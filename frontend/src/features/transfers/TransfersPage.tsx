@@ -15,7 +15,7 @@ import { rate } from "./transferLimit";
 import { parallelCount, ParallelFiles, progressRows } from "./ParallelFiles";
 import { BandwidthShare } from "./BandwidthShare";
 import { LiveConnections } from "./LiveConnections";
-import { FileProgress } from "./FileProgress";
+import { diskVerification, FileProgress } from "./FileProgress";
 import { speedSummary } from "./speedSamples";
 import { SpeedTrend } from "./SpeedTrend";
 import { QueueControls, TransferSettings } from "./TransferControls";
@@ -156,6 +156,20 @@ function GroupMeter({ pack, done, rate, libraries }: {
   </div>;
 }
 
+function VerificationMeter({ title, checkedBytes, totalBytes }: { title: string } & NonNullable<Transfer["verification"]>) {
+  const complete = checkedBytes === totalBytes;
+  const progress = complete ? "已读完，正在比对摘要" : "已读取 " + size(checkedBytes) + " / " + size(totalBytes);
+  const percent = Math.min(99, Math.floor(checkedBytes / totalBytes * 100));
+  return <>
+    <progress aria-label={title + " · 文件校验进度"} aria-valuetext={progress}
+      max={totalBytes} value={checkedBytes} />
+    <div className="transfer-line">
+      <span title={checkedBytes + " / " + totalBytes + " B"}>{progress}</span>
+      {!complete && <span>校验 {percent}%</span>}
+    </div>
+  </>;
+}
+
 type RowProps = { item: Transfer; api: ApiClient; reload: () => void; position?: number;
   prioritize?: () => void; moving?: string | null; adjust?: () => void };
 
@@ -180,7 +194,12 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
   const rate = timing(item, pack);
   const title = transferTitle(item);
   const timestamp = done ? item.updatedAtMs : item.createdAtMs;
+  // A missing or out-of-range timestamp must not break every transfer row.
+  const instant = Number.isSafeInteger(timestamp) ? new Date(timestamp) : null;
   const resumed = done && resumedAt(item);
+  const reading = diskVerification(item);
+  const awaitingResult = !reading && item.state === "verifying" && !files && !item.pack && !item.libraries &&
+    !item.parallelProgress?.length && !!total && item.bytes === total && Number.isSafeInteger(total);
   const fileMeter = !done && (active || paused || item.state === "retrying" || item.state === "verifying") && total &&
     <FileProgress item={item} label={files ? "当前文件进度" : title + "文件进度"} total={total} size={size} />;
   const message = advice(item);
@@ -228,17 +247,22 @@ function TransferRow({ item, api, reload, position, prioritize, moving, adjust }
       <h3>{libraries && liveFiles ? "加载器依赖" : item.label || title}</h3>
       {hint && <span className="mono">{hint}</span>}
       <span>{context}{item.label ? " · " + title : ""}</span>
-      <time dateTime={new Date(timestamp).toISOString()}>{done ? "结束于 " : ""}{when.format(timestamp)}</time>
+      {instant && Number.isFinite(instant.getTime()) &&
+        <time dateTime={instant.toISOString()}>{done ? "结束于 " : ""}{when.format(instant)}</time>}
     </div>
     <div className="transfer-meter">
       <div className="transfer-line">
         <strong>{position ? "排队第 " + position : status(item, pack)}</strong>
         {files && <span>{libraries ? "已核对依赖 " : pack ? "已完成文件 " : "文件 "}{files.completed} / {files.total}</span>}
-        {!pack && attempt}
-        <LiveConnections item={item} adjust={adjust} />
+        {reading ? <span>已下载 {size(reading.totalBytes)}</span> : awaitingResult ? <span>文件大小 {size(item.bytes)}</span> : <>
+          {!pack && attempt}
+          <LiveConnections item={item} adjust={adjust} />
+        </>}
       </div>
-      {pack ? <GroupMeter pack={pack} done={done} rate={rate} libraries={libraries} /> : fileMeter}
-      {liveFiles ? <ParallelFiles rows={liveFiles} libraries={libraries} size={size} /> : <>
+      {reading ? <VerificationMeter title={item.label || title || "下载任务"} {...reading} /> :
+        awaitingResult ? <progress aria-label="等待校验结果" /> :
+        pack ? <GroupMeter pack={pack} done={done} rate={rate} libraries={libraries} /> : fileMeter}
+      {reading || awaitingResult ? null : liveFiles ? <ParallelFiles rows={liveFiles} libraries={libraries} size={size} /> : <>
         <div className="transfer-line">
           {(total || item.bytes > 0) && <span>
             {files && (done || (libraries && !active && !paused) ? "最近文件 " : parallel ? "其中一个文件 " : "当前文件 ")}{size(item.bytes)}{total && " / " + size(total)}{percent !== null && " · " + percent + "%"}

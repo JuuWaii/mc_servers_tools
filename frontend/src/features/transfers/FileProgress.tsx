@@ -22,6 +22,17 @@ function useWrites(item: Transfer, parts: ReturnType<typeof readSegments>, open:
   return change;
 }
 
+// This is a second pass over a completed range download. Do not derive
+// integrity progress from transfer counters or carry it across poll snapshots.
+export function diskVerification(item: Transfer) {
+  const read = item.verification;
+  if (item.state !== "verifying" || !read || item.pack || item.libraries || item.parallelProgress?.length ||
+    item.total !== item.bytes || read.totalBytes !== item.total ||
+    !Number.isSafeInteger(read.totalBytes) || read.totalBytes <= 0 ||
+    !Number.isSafeInteger(read.checkedBytes) || read.checkedBytes < 0 || read.checkedBytes > read.totalBytes) return;
+  return { checkedBytes: read.checkedBytes, totalBytes: read.totalBytes };
+}
+
 export function FileProgress({ item, label, total, size }: {
   item: Transfer;
   label: string;

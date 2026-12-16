@@ -48,6 +48,8 @@ export interface Transfer {
   bytes: number;
   total: number | null;
   queuePosition?: number;
+  /** Final on-disk digest pass only. A full count doesn't imply a verified file. */
+  verification?: { checkedBytes: number; totalBytes: number };
   /** Optional samples, ordered by offset. Not resumable handles or URLs. */
   segments?: { size: number; bytes: number; active: boolean }[];
   /** In-flight files only. index is one-based within this list, not a path or a media ID. */
