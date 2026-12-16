@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import test from "node:test";
 
+import { catalogDetails } from "../../../backend/sources/catalog-feedback.mjs";
 import { findMarketplaceProjects, importMarketplacePack, reviewMarketplacePack } from "../../../backend/sources/marketplace.mjs";
 import { resolveComponent } from "../../../backend/sources/providers/modrinth.mjs";
 
@@ -219,11 +220,16 @@ test("version verification remains four-wide, isolates individual failures and s
       },
     } });
     if (interrupt) {
-      await assert.rejects(request, { code: "MARKETPLACE_RELEASES_UNAVAILABLE" });
+      await assert.rejects(request, error => {
+        assert.equal(error.code, "MARKETPLACE_RELEASES_UNAVAILABLE");
+        assert.equal(catalogDetails(error), undefined);
+        return true;
+      });
       assert.equal(seen.length, 4);
     } else {
       const result = await request;
       assert.equal(result.incomplete, true);
+      assert.deepEqual(result.verificationIssue, { source: "modrinth", step: "versions", reason: "invalid" });
       assert.equal(seen.length, hits.length);
       assert.deepEqual(result.results.map(hit => hit.id), hits.map(hit => hit.project_id).filter(id => id !== "Project3"));
       assert.doesNotMatch(JSON.stringify(result), /private|bad metadata/);
@@ -232,6 +238,135 @@ test("version verification remains four-wide, isolates individual failures and s
     assert.equal(active, 0);
     assert.equal(new Set(seen).size, seen.length);
   }
+});
+
+function waves(reply, signal) {
+  const hits = Array.from({ length: 9 }, (_, n) => ({ project_id: "Project" + n, project_type: "mod", server_side: "required" }));
+  const url = new URL("http://127.0.0.1/?kind=mod&instanceId=" + ID + "&verifyRelease=1");
+  const seen = [];
+  const result = findMarketplaceProjects({ url, session: scoped, services: target(), opts: {
+    resolver, signal, requestImpl: async raw => {
+      const { pathname } = new URL(raw);
+      if (pathname.endsWith("/search")) return jsonResponse({ hits, total_hits: 27 });
+      const project = pathname.split("/")[3];
+      seen.push(project);
+      return reply(Number(project.at(-1))) ?? jsonResponse([release(1, {}, project)]);
+    },
+  } });
+  return { result, seen };
+}
+
+function refusal(status, wait) {
+  return { status, headers: wait === undefined ? {} : { "retry-after": wait },
+    stream: Readable.from(["private-ticket https://private.example/"]) };
+}
+
+test("the second wave stops admission, drains slow peers and keeps verified rows in search order", async () => {
+  const slow = Promise.withResolvers();
+  const wave = Promise.withResolvers();
+  const { result, seen } = waves(n => {
+    if (n === 4) return slow.promise;
+    if (n === 5) return refusal(429, "12");
+    if (n === 6) return refusal(503, "77");
+    if (n === 7) wave.resolve();
+  });
+  await wave.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  slow.resolve(jsonResponse([release(1, {}, "Project4")]));
+  const page = await result;
+  assert.equal(seen.length, 8);
+  assert.equal(page.totalHits, 27);
+  assert.equal(page.nextOffset, 20);
+  assert.equal(page.incomplete, true);
+  assert.deepEqual(page.results.map(row => row.id), ["Project0", "Project1", "Project2", "Project3", "Project4", "Project7"]);
+  assert.deepEqual(page.verificationIssue, { source: "modrinth", step: "versions", reason: "http",
+    upstreamStatus: 503, retryAfterMs: 77000 });
+  assert.doesNotMatch(JSON.stringify(page), /private|https|Project5|Project6|Project8/);
+});
+
+test("a 429 without a wait keeps the default over shorter hints without inventing a header", async () => {
+  for (const waits of [[refusal(429), refusal(503, "9")], [refusal(429, "42"), refusal(429, "invalid")]]) {
+    const { result, seen } = waves(n => waits[n] ?? jsonResponse([]));
+    const page = await result;
+    assert.equal(seen.length, 4);
+    assert.deepEqual(page.results, []);
+    assert.equal(page.incomplete, true);
+    assert.deepEqual(page.verificationIssue, { source: "modrinth", step: "versions", reason: "http", upstreamStatus: 429 });
+  }
+});
+
+test("only real 429 or 503 with a verified delay stops later batches; no match is a completed check", async () => {
+  for (const [response, issue, count] of [
+    [() => refusal(429, "5"), { reason: "http", upstreamStatus: 429, retryAfterMs: 5000 }, 4],
+    [() => refusal(503, "8"), { reason: "http", upstreamStatus: 503, retryAfterMs: 8000 }, 4],
+    [() => refusal(503, "0"), { reason: "http", upstreamStatus: 503 }, 4],
+    [() => refusal(503), { reason: "http", upstreamStatus: 503 }, 9],
+    [() => refusal(503, "1, 7"), { reason: "http", upstreamStatus: 503 }, 9],
+    [() => refusal(500, "8"), { reason: "http", upstreamStatus: 500 }, 9],
+    [() => { throw Object.assign(new Error("private-ticket"), { code: "HTTP_ERROR", detail: { status: 429 } }); },
+      { reason: "network" }, 9],
+    [() => jsonResponse([]), null, 9],
+  ]) {
+    const { result, seen } = waves(n => n === 0 ? response() : jsonResponse([]));
+    const page = await result;
+    assert.equal(seen.length, count);
+    assert.deepEqual(page.results, []);
+    assert.equal(page.incomplete, Boolean(issue));
+    if (issue) assert.deepEqual(page.verificationIssue, { source: "modrinth", step: "versions", ...issue });
+    else assert.ok(!("verificationIssue" in page));
+    assert.doesNotMatch(JSON.stringify(page), /private|https/);
+  }
+});
+
+test("unrequested rows do not mask total failure; a longer explicit wait beats the default", async () => {
+  const { result, seen } = waves(n => n === 2 ? refusal(503, "95") : refusal(429));
+  await assert.rejects(result, error => {
+    assert.equal(error.status, 502);
+    assert.equal(error.code, "MARKETPLACE_RELEASES_UNAVAILABLE");
+    assert.deepEqual(catalogDetails(error), { source: "modrinth", step: "versions", reason: "http",
+      upstreamStatus: 503, retryAfterMs: 95000 });
+    assert.doesNotMatch(error.message, /private|https/);
+    return true;
+  });
+  assert.equal(seen.length, 4);
+});
+
+test("an empty page is complete, but an invalid project ID is neither a verified non-match nor a request", async () => {
+  const url = new URL("http://127.0.0.1/?kind=mod&instanceId=" + ID + "&verifyRelease=1");
+  const hits = [], seen = [];
+  const search = () => findMarketplaceProjects({ url, session: scoped, services: target(), opts: {
+    resolver, requestImpl: async raw => {
+      const { pathname } = new URL(raw);
+      if (pathname.endsWith("/search")) return jsonResponse({ hits, total_hits: hits.length });
+      seen.push(pathname);
+      return jsonResponse([]);
+    },
+  } });
+  const empty = await search();
+  assert.deepEqual(empty.results, []);
+  assert.equal(empty.incomplete, false);
+  assert.ok(!("verificationIssue" in empty));
+  hits.push({ project_id: "private-ticket/path" }, { project_id: PROJECT });
+  const partial = await search();
+  assert.deepEqual(seen, ["/v2/project/" + PROJECT + "/version"]);
+  assert.deepEqual(partial.results, []);
+  assert.equal(partial.incomplete, true);
+  assert.deepEqual(partial.verificationIssue, { source: "modrinth", step: "search", reason: "invalid" });
+  assert.doesNotMatch(JSON.stringify(partial), /private-ticket/);
+});
+
+test("cancelling a later wave preserves earlier results without reporting cancellation as a source failure", async () => {
+  const abort = new AbortController();
+  const { result, seen } = waves(n => {
+    if (n === 7) abort.abort(new Error("private-ticket"));
+    if (n >= 4) return new Promise(resolve => setImmediate(() => resolve(jsonResponse([]))));
+  }, abort.signal);
+  const page = await result;
+  assert.equal(seen.length, 8);
+  assert.equal(page.incomplete, true);
+  assert.deepEqual(page.results.map(row => row.id), ["Project0", "Project1", "Project2", "Project3"]);
+  assert.ok(!("verificationIssue" in page));
+  assert.doesNotMatch(JSON.stringify(page), /private|https/);
 });
 
 test("damaged, ambiguous, mismatched or mixed replies never supply a fallback version", async () => {

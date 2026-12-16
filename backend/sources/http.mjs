@@ -501,7 +501,11 @@ export class MetadataHttpError extends SourcePolicyError {
     super("HTTP_ERROR", "HTTP " + status, { status });
     if (status === 429 || status === 503) {
       const wait = retryAfter(headers, stream);
-      if (Number.isSafeInteger(wait) && wait > 0) this.retryAfterMs = wait;
+      // A valid, explicit zero on 503 can stop batch admission without
+      // advertising a positive cooldown. Absent or malformed headers cannot.
+      if (Number.isSafeInteger(wait) && (wait > 0 || (status === 503 && headerValue(headers, 'retry-after') != null))) {
+        this.retryAfterMs = wait;
+      }
     }
   }
 }

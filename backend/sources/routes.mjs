@@ -532,7 +532,18 @@ export async function handle({ req, res, url, session, parts, services, config, 
       }
       requireScope(session, "read");
       if (req.method === "GET" && tail.length === 1) {
-        send(res, 200, await findMarketplaceProjects({ url, session, services }));
+        if (res.destroyed) return true;
+        const controller = new AbortController();
+        const disconnect = () => controller.abort();
+        res.once?.("close", disconnect);
+        try {
+          const opts = services.marketplaceModrinthOptions;
+          const signal = opts?.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+          const page = await findMarketplaceProjects({ url, session, services, opts: { ...opts, signal } });
+          if (!controller.signal.aborted) send(res, 200, page);
+        } catch (error) {
+          if (!controller.signal.aborted) throw error;
+        } finally { res.off?.("close", disconnect); }
         return true;
       }
       if (req.method === "POST" && tail.length === 2 && tail[1] === "pack-plan") {

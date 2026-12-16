@@ -388,7 +388,7 @@ function fabricComponent(f) {
     core: { type: 'fabric' }, isolation: { rootDir: '/private/synthetic' } }) };
   const body = { source: 'modrinth', kind: 'mod', projectIdOrSlug: 'Project1', versionId: 'Version1' };
   const plan = (options = {}) => f.request({ path: '/api/v1/instances/' + id + '/components/plan', body, ...options });
-  const search = () => f.request({ method: 'GET', path: '/api/v1/sources/marketplace?kind=mod&verifyRelease=1&instanceId=' +
+  const search = signal => f.request({ method: 'GET', signal, path: '/api/v1/sources/marketplace?kind=mod&verifyRelease=1&instanceId=' +
     id + '&q=private-ticket' });
   return { plan, search };
 }
@@ -462,6 +462,53 @@ test('a malformed legacy Modrinth descriptor keeps the route code but not the fi
     assert.deepEqual(data.error.details, { source: 'modrinth', step: 'versions', reason: 'invalid' });
     assert.doesNotMatch(JSON.stringify(data), /private|Project1|Version1|filename|TypeError|Cannot read/);
   }
+});
+
+function searchHits(res) {
+  const hits = Array.from({ length: 9 }, (_, i) => ({ project_id: 'Project' + i, server_side: 'required' }));
+  res.end(JSON.stringify({ hits, total_hits: hits.length }));
+}
+
+test('marketplace returns only verified matches and a safe partial diagnostic on upstream cooldown', async t => {
+  const f = await setup(t);
+  const { search } = fabricComponent(f);
+  f.respond = (req, res) => {
+    if (req.url.startsWith('/v2/search?')) return searchHits(res);
+    if (req.url.includes('Project1')) return res.writeHead(503, { 'retry-after': '71' }).end('private-ticket');
+    if (req.url.includes('Project2')) return res.writeHead(429).end('private-ticket');
+    if (req.url.includes('Project3')) return res.end('[]');
+    res.end(JSON.stringify([{ id: 'Version0', loaders: ['fabric'], game_versions: ['1.21.4'],
+      files: [{ filename: 'private-ticket.jar', hashes: { sha1: 'a'.repeat(40), sha512: 'b'.repeat(128) } }] }]));
+  };
+  const { status, data } = await search();
+  assert.equal(status, 200);
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(data.results.map(row => row.id), ['Project0']);
+  assert.equal(data.incomplete, true);
+  assert.deepEqual(data.verificationIssue, { source: 'modrinth', step: 'versions', reason: 'http',
+    upstreamStatus: 503, retryAfterMs: 71000 });
+  assert.doesNotMatch(JSON.stringify(data), /private-ticket|\.jar|https?:|Project[1-8]/);
+});
+
+test('disconnecting a marketplace client releases the active wave without starting another', { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const { search } = fabricComponent(f);
+  const started = Promise.withResolvers(), closed = Promise.withResolvers();
+  let active = 0;
+  f.respond = (req, res) => {
+    if (req.url.startsWith('/v2/search?')) return searchHits(res);
+    res.once('close', () => { if (!--active) closed.resolve(); });
+    res.write('[');
+    if (++active === 4) started.resolve();
+  };
+  const abort = new AbortController();
+  const pending = search(abort.signal);
+  await started.promise;
+  abort.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await closed.promise;
+  assert.equal(active, 0);
+  assert.equal(f.calls.length, 5);
 });
 
 test('Modrinth search and failed release checks keep separate evidence, even for multiple upstream replies', async t => {
