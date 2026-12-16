@@ -349,6 +349,20 @@
 .pd-sequence .pd-batch > p { margin: 0; }
 .pd-sequence .pd-batch > .pd-actions { justify-content: flex-start; }
 .pd-sequence .pd-actions:empty { display: none; }
+.pd-checkpoint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 14px 16px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-md);
+  font-size: 14px;
+}
+.pd-checkpoint > div { flex: 1 1 18rem; min-width: 0; }
+.pd-checkpoint p { margin: 4px 0 0; }
+.pd-checkpoint > button { flex: 1 0 auto; }
 .pd-file-list, .pd-failed-files {
   display: grid;
   gap: 10px;

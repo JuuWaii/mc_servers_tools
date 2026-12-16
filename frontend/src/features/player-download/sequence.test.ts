@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { storedArchive } from "../../../../backend/runtime/client-pack/archive.js";
 import { readLocalFile } from "../client-pack/compare";
 import type { ExpectedMod } from "../client-pack/verify";
+import { readCheckpoint } from "./checkpoint";
 import { MAX_BATCH_BYTES } from "./engine";
 import { createSequence, type Sequence } from "./sequence";
 
@@ -188,6 +189,71 @@ describe("continuous assembly with pre-checked local copies", () => {
     }
     expect(get).not.toHaveBeenCalled();
     expect(file.prompt).not.toHaveBeenCalled();
+  });
+});
+
+describe("saving current progress without committing an open ZIP", () => {
+  const split = () => [[mod(1)], [{ ...mod(2), size: 8 * 1024 ** 2 }], [mod(3)]];
+  const interrupt = () => get.mockResolvedValueOnce(ok(1))
+    .mockResolvedValueOnce(reply(url(2), interrupted(jar(2).subarray(0, 3)), { headers: { ETag: '"private-entity"' } }));
+
+  it("reopens exactly the current sparse plan, locks competing choices and never auto-starts a request", async () => {
+    const out = picker(), items = split();
+    interrupt();
+    const run = createSequence(items, version, "file", defaults);
+    expect(await run.checkpoint()).toBeUndefined();
+    const pending = run.start();
+    await wait(run);
+    const save = run.checkpoint();
+    expect(run.choose("keep")).toBe(false);
+    expect(run.choose("resume")).toBe(false);
+    expect(await run.checkpoint()).toBeUndefined();
+    const progress = (await save)!;
+    expect(progress.name).toMatch(/-batch-2\.biresume$/);
+    const bytes = await blobBytes(progress.blob);
+    expect(bytes.includes(Buffer.from("private-entity"))).toBe(false);
+    expect(bytes.readUInt16LE(8)).toBe(3);
+    const opened = await readCheckpoint(new File([progress.blob], progress.name), {
+      versionId: version, mods: items.flat(), dependencies: {},
+    }, fresh());
+    expect(opened.groups).toEqual(items);
+    expect(opened.index).toBe(1);
+    expect(opened.pieces).toEqual([{ project: "Project2", bytes: Uint8Array.from(jar(2).subarray(0, 3)),
+      tagHash: hash(Buffer.from('"private-entity"'), "sha256") }]);
+    expect(out.close).not.toHaveBeenCalled();
+    expect(run.choose("keep")).toBe(true);
+    await pending;
+    expect(await run.checkpoint()).toBeUndefined();
+    expect(await out.result()).toEqual(expected(1));
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the staged archive available if this grouping cannot be encoded", async () => {
+    const out = picker();
+    interrupt();
+    const run = createSequence(groups(), version, "file", defaults);
+    const done = run.start();
+    await wait(run);
+    await expect(run.checkpoint()).rejects.toMatchObject({ code: "FORMAT" });
+    expect(run.choose("keep")).toBe(true);
+    await done;
+    expect(await out.result()).toEqual(expected(1));
+  });
+
+  it("aborts a pending checkpoint along with its writer when leaving", async () => {
+    const out = picker();
+    interrupt();
+    const run = createSequence(split(), version, "file", defaults);
+    const done = run.start();
+    await wait(run);
+    const inFlight = run.checkpoint();
+    run.cancel();
+    await expect(inFlight).rejects.toMatchObject({ name: "AbortError" });
+    await done;
+    expect(run.snapshot().status).toBe("cancelled");
+    expect(out.abort).toHaveBeenCalledOnce();
+    expect(out.close).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -4,6 +4,7 @@ import {
   createDownloadBatch, DownloadError, MAX_BATCH_BYTES, mergeTargets,
   type DownloadBatch, type DownloadOptions, type DownloadProgress,
 } from "./engine";
+import { writeCheckpoint } from "./checkpoint";
 import { downloadZip, writeZipFile } from "./mergeSave";
 import { storedZip } from "./zip";
 
@@ -95,6 +96,7 @@ export function createSequence(
   let rescue: Blob | undefined;
   let closed = false;
   let pauseAfterWrite = false;
+  let checkpointing = false;
 
   function publish(status: Status, current?: DownloadProgress, problem?: string, recheck = false, canPauseWrite = false) {
     if (closed) return;
@@ -250,8 +252,23 @@ export function createSequence(
     }
   }
 
+  // A checkpoint records the original selection and only this batch's
+  // bodies. The ZIP writer still owns all preceding groups. Neither a failed
+  // export nor a cancelled browser download may release that staging file.
+  async function checkpoint() {
+    if (closed || signal.aborted || checkpointing || !batch || !decide || view.status !== "paused" ||
+        !view.current?.items.some(item => item.bytes && item.status !== "verified")) return;
+    checkpointing = true;
+    try {
+      const pieces = await batch.savePieces(signal);
+      const blob = await writeCheckpoint(version, groups, index, pieces, signal);
+      active(signal);
+      return { blob, name: filename + "-batch-" + (index + 1) + ".biresume" };
+    } finally { checkpointing = false; }
+  }
+
   function choose(action: Exclude<Decision, "cancel">, next?: DownloadOptions) {
-    if (closed || view.status !== "paused" || !decide || !["resume", "full", "keep"].includes(action)) return false;
+    if (closed || checkpointing || view.status !== "paused" || !decide || !["resume", "full", "keep"].includes(action)) return false;
     if (action === "keep") {
       if (!view.verified) return false;
     } else {
@@ -274,7 +291,7 @@ export function createSequence(
   }
 
   return {
-    start, choose, cancel, localPlanned: local.size, networkBytes,
+    start, choose, cancel, checkpoint, localPlanned: local.size, networkBytes,
     snapshot: () => view,
     subscribe(listener: () => void) {
       if (!closed) listeners.add(listener);

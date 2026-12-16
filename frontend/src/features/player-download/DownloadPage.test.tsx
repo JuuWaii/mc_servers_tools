@@ -676,6 +676,53 @@ it("requires a specific continuous gesture and asks for one browser save after e
   expect(get).toHaveBeenCalledTimes(2);
 });
 
+const pausedSecondBatch = async () => {
+  const { bytes, last } = largeLocalRow();
+  const original = pack([row(1), last]);
+  await load(original);
+  split();
+  setOutput("browser");
+  let read = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(Uint8Array.from(bytes.subarray(0, 127))); },
+    pull() { read = true; },
+  });
+  get.mockResolvedValueOnce(response(1)).mockResolvedValueOnce(Object.defineProperties(
+    new Response(body), { url: { value: source(2) }, type: { value: "cors" } }));
+  press("连续下载 2 批");
+  await waitFor(() => expect(read).toBe(true));
+  press("暂停连续下载");
+  await screen.findByRole("button", { name: "保存本批进度" });
+  return { bytes, original };
+};
+
+it("offers a separate current checkpoint and an earlier ZIP without starting another transfer", async () => {
+  await pausedSecondBatch();
+  expect(screen.getByText(/前面的批次请另外/)).toBeVisible();
+  save.mockImplementationOnce(() => { throw new Error("private path"); });
+  press("保存本批进度");
+  await screen.findByText(/未能保存本批进度/);
+  expect(clicked).toEqual([]);
+  expect(screen.queryByText(/private path/)).toBeNull();
+  press("保存本批进度");
+  await screen.findByText(/已请求保存 .biresume/);
+  expect(button("重新保存本批进度")).toBeEnabled();
+  expect(clicked[0]).toMatch(/-batch-2\.biresume$/);
+  expect(save.mock.calls[1]![0].size).toBe(52 + 112 * 2 + 32 + 127);
+  expect(button("继续下载余下批次")).toBeEnabled();
+  press("提前保存 1 个模组");
+  press("确认提前结束");
+  await screen.findByText("可以保存 ZIP 了");
+  press("保存合并的 ZIP");
+  expect(clicked[1]).toMatch(/-partial\.zip$/);
+  const zip = await readLocalFile(save.mock.calls[2]![0], new AbortController().signal);
+  expect(Buffer.from(zip)).toEqual(storedArchive([[row(1).path, Buffer.from("1")]]));
+  press("返回选择");
+  input("选择下载进度文件", new File([save.mock.calls[1]![0]], "my.biresume"));
+  expect(await screen.findByText(/已从本机读取/)).toHaveTextContent("127 B");
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
 it("can stop after a verified batch and publish only the selected partial ZIP", async () => {
   await load(twoBatches());
   split();
