@@ -200,6 +200,7 @@
   color: var(--pack-sea);
 }
 .pack-discovery__body strong { font-size: var(--text-sm); }
+.pack-discovery__algorithm { white-space: nowrap; }
 .pack-discovery__body :is(p, details) { margin: 3px 0 0; font-size: var(--text-sm); }
 @media (max-width: 520px) {
   .pack-discovery { padding: 10px; }
