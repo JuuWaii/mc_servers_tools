@@ -7,6 +7,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TransferCenter, transferFor } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
+import { observeBudget } from './bandwidth-probe.mjs';
 import { observeRates, withActivePair, fixture, savedAfterPause, waitFor, data, digest, MiB } from '../transfer-fixture.mjs';
 
 test('real HTTP: a four-lane file shares one live cap fairly with a single stream, without restarting either', async t => {
@@ -182,58 +183,6 @@ test('preferences are partial, durable, strictly numeric and safe to load from 0
   assert.equal(corrupted.limitKiBps, 0);
 });
 
-// A sender can be ahead or behind the receiver because of TCP buffering.
-// Measure actual grants and how often at least one lane is waiting for the
-// limiter, independently of the source/write path. No per-chunk history.
-function observeBudget(limiter, a, b) {
-  const take = limiter.take.bind(limiter);
-  let bytes = 0, grants = 0, pending = 0, waitingSince = 0, waited = 0;
-  // Replay grants at the fixed test rate to estimate how much refill hit
-  // the 75 ms ceiling. Attribute it to the state at the gap, not a guessed
-  // cause: pending takes, outstanding writes, or neither (e.g. socket wait).
-  const bytesPerMs = limiter.limitKiBps * 1024 / 1000;
-  const spill = { queued: 0, writing: 0, idle: 0 };
-  let creditMs = 0, last = performance.now();
-  function account() {
-    const now = performance.now();
-    creditMs += now - last;
-    last = now;
-    if (creditMs > 75) {
-      const state = pending ? 'queued' : bytes > a.bytes + b.bytes ? 'writing' : 'idle';
-      spill[state] += creditMs - 75;
-      creditMs = 75;
-    }
-  }
-  for (const task of [a, b]) {
-    const measure = task.measure.bind(task);
-    task.measure = (...args) => {
-      account();
-      return measure(...args);
-    };
-  }
-  const record = n => {
-    creditMs -= n / bytesPerMs;
-    bytes += n;
-    grants++;
-    return n;
-  };
-  limiter.take = (...args) => {
-    account();
-    const n = take(...args);
-    if (typeof n === 'number') return record(n);
-    if (!pending++) waitingSince = performance.now();
-    const done = () => {
-      account();
-      if (!--pending) waited += performance.now() - waitingSince;
-    };
-    return n.then(count => { done(); return record(count); }, error => { done(); throw error; });
-  };
-  return () => {
-    account();
-    return { bytes, grants, waited: waited + (pending ? performance.now() - waitingSince : 0), spill: { ...spill } };
-  };
-}
-
 test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', async t => {
   const f = await fixture(t, { size: 32 * MiB });
   await f.center.configure({ limitKiBps: 8192, parallelism: 4 });
@@ -265,7 +214,11 @@ test('real HTTP: both four-connection transfers consume one 8 MiB/s budget', asy
     estimatedSpillMs: Object.fromEntries(Object.keys(after.spill).map(k => [k, Math.round(after.spill[k] - before.spill[k])])),
     cpuPct: Math.round((usage.user + usage.system) / (stop - start) / 10),
     busyPct: Math.round(performance.eventLoopUtilization(loop).utilization * 100),
-    loopP99Ms: Math.round(delay.percentile(99) / 1e6), loopMaxMs: Math.round(delay.max / 1e6) }));
+    loopP99Ms: Math.round(delay.percentile(99) / 1e6), loopMaxMs: Math.round(delay.max / 1e6),
+    loopSamples: delay.count, overrunMs: Math.round(stop - start - 4900),
+    budgetElapsedMs: Math.round(after.at - before.at), grantedBytes: after.bytes - before.bytes,
+    creditMs: [before.creditMs, after.creditMs].map(Math.round),
+    longBudgetGaps: after.gaps }));
   await f.center.configure({ limitKiBps: 0 });
   for (const result of await both) assert.equal(result.hashes.sha256, f.sha256);
   assert.ok(total > 6.4 && total < 8.5);
