@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { commitImport } from "../imports/commit.mjs";
 import { inspectMrpack } from "../imports/mrpack.mjs";
 import { catalogDetails, catalogFailure, invalidCatalog } from "./catalog-feedback.mjs";
+import { MetadataHttpError } from "./http.mjs";
 import { downloadArtifact } from "./download.mjs";
 import { runOperation } from "./operations.mjs";
 import { requireMarketplaceAttempts } from "./marketplace-attempts.mjs";
@@ -92,37 +93,48 @@ function verifiedHit({ projectType = "mod", projectStatus, ...hit }, versions, k
     versionsTruncated: releases.length > VERSION_LIMIT };
 }
 
+// Compare the actual catalog replies using the UI's default for a bare 429.
+// Never report that default as an upstream Retry-After. A negative value
+// means there is no instruction to stop, distinct from an explicit zero.
+function cooldownMs(error) {
+  if (!(error instanceof MetadataHttpError)) return -1;
+  if (error.detail.status === 429) return error.retryAfterMs ?? 60_000;
+  return error.detail.status === 503 ? error.retryAfterMs ?? -1 : -1;
+}
+
 async function matchedJarVersions(hits, kind, loaders, gameVersion, opts) {
   const matches = [];
-  let failures = 0;
+  let checkedCount = 0;
   let failure;
   // A project's search facets can come from different releases. Verify an
   // individual server JAR before offering it in the instance install dialog.
   for (let start = 0; start < hits.length; start += 4) {
+    if (opts.signal.aborted || cooldownMs(failure) >= 0) break;
     const entries = hits.slice(start, start + 4);
-    if (opts.signal.aborted) { failures += hits.length - start; break; }
     const batch = await Promise.allSettled(entries.map(async hit => {
-      if (typeof hit.id !== "string" || !PROJECT_ID.test(hit.id)) return null;
+      if (typeof hit.id !== "string" || !PROJECT_ID.test(hit.id)) {
+        throw invalidCatalog("modrinth", "search", "MARKETPLACE_RELEASES_INVALID");
+      }
       const versions = await getVersions(hit.id, { loaders, gameVersions: [gameVersion], opts });
       if (!Array.isArray(versions)) throw invalidCatalog("modrinth", "versions", "MARKETPLACE_RELEASES_INVALID");
       return verifiedHit(hit, versions, kind, loaders, gameVersion);
     }));
     for (const checked of batch) {
       if (checked.status === "rejected") {
-        failures++;
-        // Report one actual failure. Prefer the longest explicit cooldown,
-        // without combining an HTTP status and wait from different requests.
-        const details = catalogDetails(checked.reason);
-        const previous = catalogDetails(failure);
-        if (!previous || (details?.retryAfterMs ?? 0) > (previous.retryAfterMs ?? 0) ||
-            (!previous.retryAfterMs && details?.upstreamStatus === 429)) failure = checked.reason;
-      } else if (checked.value) matches.push(checked.value);
+        // Drain this wave, selecting one whole report, never mixing replies.
+        if (!catalogDetails(failure) || cooldownMs(checked.reason) > cooldownMs(failure)) failure = checked.reason;
+      } else {
+        // A valid listing with no compatible JAR is still a completed check.
+        checkedCount++;
+        if (checked.value) matches.push(checked.value);
+      }
     }
   }
-  if (hits.length > 0 && failures === hits.length) {
+  if (hits.length > 0 && !checkedCount) {
     throw catalogFailure(new MarketplaceError(502, "MARKETPLACE_RELEASES_UNAVAILABLE", "暂时无法核对发行文件，请重试搜索"), failure);
   }
-  return { results: matches, incomplete: failures > 0 };
+  const verificationIssue = catalogDetails(failure);
+  return { results: matches, incomplete: checkedCount < hits.length, ...(verificationIssue && { verificationIssue }) };
 }
 
 export async function findMarketplaceProjects({ url, session, services, opts = services?.marketplaceModrinthOptions }) {
@@ -159,9 +171,9 @@ export async function findMarketplaceProjects({ url, session, services, opts = s
     query, filters, limit: LIMIT, offset, opts: upstreamOptions, includeProjectMetadata: verifyRelease,
   });
   if (!verifyRelease) return { ...response, results: hits, totalHits, incompatibility: null };
-  const { results, incomplete } = await matchedJarVersions(hits.slice(0, LIMIT), kind, loaders, gameVersion, upstreamOptions);
+  const verified = await matchedJarVersions(hits.slice(0, LIMIT), kind, loaders, gameVersion, upstreamOptions);
   const nextOffset = offset + LIMIT <= 1000 && offset + LIMIT < totalHits ? offset + LIMIT : null;
-  return { ...response, results, totalHits, nextOffset, incomplete, incompatibility: null };
+  return { ...response, ...verified, totalHits, nextOffset, incompatibility: null };
 }
 
 async function resolvePack({ projectId, versionId, gameVersion, loader, opts }) {
