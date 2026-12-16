@@ -4,7 +4,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { ApiError, ERRORS } from '../../core/errors.js';
 import { isLocalStaticAdmin, readGuestJson } from '../../auth/watch-routes.js';
-import { pinnedHttpsRequest, retryAfter } from '../../sources/http.mjs';
+import { isCertificateFailure, metadataTransportReason, pinnedHttpsRequest, retryAfter, SourcePolicyError } from '../../sources/http.mjs';
 import { inventory } from './inventory.js';
 import { PackIssue, publicFile } from './modrinth.js';
 import { issues } from './service.js';
@@ -16,8 +16,33 @@ const TTL = 5 * 60_000;
 const expired = entry => Date.now() >= entry.until || performance.now() >= entry.deadline;
 const id = value => typeof value === 'string' && /^[A-Za-z0-9]{8}$/.test(value);
 const stale = () => ERRORS.CONFLICT('预览已失效或文件已变化，请重新预览并确认。', { code: 'CHANGED' });
-const limited = () => ERRORS.RATE_LIMITED('识别请求过于频繁，请稍后重新预览。');
-const network = () => new ApiError('NETWORK', '暂时无法核对 Modrinth 公开文件，请稍后重新预览。', { status: 502 });
+
+// Only pass through diagnostics constructed here, never transport exceptions,
+// response text or a status inferred from the local API's 502.
+class DiscoveryFailure extends ApiError {}
+function failure(reason, { action = 'lookup', upstreamStatus, wait } = {}) {
+  const details = { source: 'modrinth', step: 'files', action, reason };
+  if (upstreamStatus !== undefined) details.upstreamStatus = upstreamStatus;
+  if (wait !== undefined) {
+    // Never round down or advertise a shorter fallback for an impractically
+    // large Retry-After. Enforcement uses the original monotonic deadline.
+    const retryAfterMs = Math.ceil(wait);
+    if (Number.isSafeInteger(retryAfterMs)) details.retryAfterMs = retryAfterMs;
+    return new DiscoveryFailure('RATE_LIMITED', '识别请求过于频繁，请稍后重新预览。', { status: 429, details });
+  }
+  return new DiscoveryFailure('NETWORK', '暂时无法核对 Modrinth 公开文件，请稍后重新预览。', { status: 502, details });
+}
+
+function transportReason(error, deadline) {
+  if (deadline.aborted) return 'timeout';
+  if (isCertificateFailure(error)) return 'tls';
+  if (error instanceof SourcePolicyError) {
+    if (error.code === 'DNS_FAILED') return 'dns';
+    if (error.code === 'TIMEOUT' || metadataTransportReason(error) === 'timeout') return 'timeout';
+    if (['PRIVATE_ADDRESS', 'NO_ALLOWLIST', 'URL_NOT_ALLOWED'].includes(error.code)) return 'policy';
+  }
+  return 'network';
+}
 
 function parseRequest(text) {
   const value = JSON.parse(text);
@@ -63,33 +88,36 @@ async function readBatch(hashes, { signal, recheck, budget, coolDown }) {
     });
     stream = response.stream;
     const { headers, status } = response;
-    if (status === 429 || status === 503) {
-      coolDown(retryAfter(headers, stream));
-      throw limited();
+    if (status !== 200) {
+      if (!Number.isInteger(status) || status < 100 || status > 599) throw failure('invalid');
+      const wait = status === 429 || status === 503 ? coolDown(retryAfter(headers, stream)) : undefined;
+      throw failure('http', { upstreamStatus: status, wait });
     }
     const maxBytes = Math.min(4 * MiB, budget.left);
     const declared = headers['content-length'];
-    if (status !== 200 || !/^application\/json(?:\s*;|$)/i.test(headers['content-type'] ?? '') ||
+    if (!/^application\/json(?:\s*;|$)/i.test(headers['content-type'] ?? '') ||
         (headers['content-encoding'] ?? 'identity') !== 'identity' ||
-        maxBytes <= 0 || Number(declared) > maxBytes) throw network();
+        maxBytes <= 0 || Number(declared) > maxBytes) throw failure('invalid');
     const chunks = [];
     let size = 0;
     for await (const chunk of stream) {
       deadline.throwIfAborted();
       size += chunk.length;
-      if (size > maxBytes || chunks.length >= 8192) throw network();
+      if (size > maxBytes || chunks.length >= 8192) throw failure('invalid');
       chunks.push(chunk);
     }
-    if (!stream.complete || (declared != null && Number(declared) !== size)) throw network();
+    if (!stream.complete || (declared != null && Number(declared) !== size)) throw failure('invalid');
     budget.left -= size;
-    const rows = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)));
+    let rows;
+    try { rows = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
+    catch { throw failure('invalid'); }
     if (!rows || typeof rows !== 'object' || Array.isArray(rows) ||
-        Object.keys(rows).some(hash => !hashes.includes(hash))) throw network();
+        Object.keys(rows).some(hash => !hashes.includes(hash))) throw failure('invalid');
     return rows;
   } catch (error) {
     if (rejected) throw rejected;
-    if (error instanceof ApiError && error.code === 'RATE_LIMITED') throw error;
-    throw network();
+    if (error instanceof DiscoveryFailure) throw error;
+    throw failure(transportReason(error, deadline));
   } finally { stream?.destroy(); }
 }
 
@@ -101,7 +129,7 @@ async function identify(items, options) {
   const budget = { left: 16 * MiB };
   for (let i = 0; i < hashes.length; i += BATCH) {
     const batch = hashes.slice(i, i + BATCH);
-    if (budget.left <= 0) throw network();
+    if (budget.left <= 0) throw failure('invalid');
     options.signal.throwIfAborted();
     options.authorize();
     const rows = await readBatch(batch, { ...options, budget });
@@ -144,27 +172,35 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
   let retryAt = 0;
   const coolDown = wait => {
     const delay = Number.isFinite(wait) ? Math.max(60_000, wait) : 60_000;
-    retryAt = Math.max(retryAt, performance.now() + delay);
+    const now = performance.now();
+    const remaining = Math.max(delay, retryAt - now);
+    retryAt = Math.max(retryAt, now + delay);
+    return remaining;
   };
   function charge(action) {
     const now = performance.now();
     const times = recent[action];
     while (times.length && times[0] <= now - 60_000) times.shift();
-    if (times.length >= (action === 'preview' ? 24 : 4) || (action === 'lookup' && now < retryAt)) throw limited();
+    const quotaWait = times.length >= (action === 'preview' ? 24 : 4) ? times[0] - (now - 60_000) : 0;
+    const wait = Math.max(quotaWait, action === 'lookup' ? retryAt - now : 0);
+    if (wait > 0) throw failure('local', { action, wait });
     times.push(now);
   }
 
   return async (req, res, instanceId, session) => {
     const abort = new AbortController();
     const disconnect = () => abort.abort();
-    let signal = abort.signal;
+    let signal = abort.signal, action;
     const { sessionId, actor } = session;
-    const authorize = () => {
+    const checkIdentity = () => {
       const current = tokenStore.verify(req.headers.authorization);
       if (abort.signal.aborted || req.aborted || req.socket.destroyed || res.destroyed || !listening() ||
           services.isClosing?.() || instances !== services.instances || !current || current.sessionId !== sessionId ||
           current.actor !== actor || !isLocalStaticAdmin(req, current, tokenStore)) throw ERRORS.FORBIDDEN();
-      if (signal.aborted) throw network();
+    };
+    const authorize = () => {
+      checkIdentity();
+      if (signal.aborted) throw failure('timeout', { action });
     };
     res.once('close', disconnect);
     let monitor;
@@ -173,6 +209,7 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
       if (req.rawHeaders.length > 128 || ['trailer', 'cookie', 'proxy-authorization', 'content-encoding', 'range']
         .some(key => req.headers[key] !== undefined)) throw ERRORS.BAD_REQUEST();
       const body = await readGuestJson(req, Math.min(config.limits.maxBodyBytes ?? 512, 512), parseRequest);
+      action = body.action;
       authorize();
       if (req.rawTrailers?.length) throw ERRORS.BAD_REQUEST();
       const instance = instances.get(instanceId);
@@ -180,7 +217,7 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
       const owner = createHmac('sha256', secret).update(JSON.stringify([instanceId, sessionId, actor])).digest();
       const discovery = await withSlot(instanceId, async () => {
         for (const [key, entry] of challenges) if (expired(entry)) challenges.delete(key);
-        const preview = body.action === 'preview';
+        const preview = action === 'preview';
         let prior;
         if (!preview) {
           prior = challenges.get(body.snapshot);
@@ -189,7 +226,7 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
           // a fresh local preview and explicit consent.
           challenges.delete(body.snapshot);
         }
-        charge(body.action);
+        charge(action);
         signal = AbortSignal.any([abort.signal, AbortSignal.timeout(45_000)]);
         monitor = setInterval(() => {
           if (signal.aborted) return;
@@ -203,7 +240,8 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
           await state.recheck();
           authorize();
           if (prior && expired(prior)) throw stale();
-          if (prior && performance.now() < retryAt) throw limited();
+          const wait = retryAt - performance.now();
+          if (prior && wait > 0) throw failure('local', { wait });
         };
         await recheck();
         if (preview) {
@@ -224,8 +262,10 @@ export function createDiscovery({ services, config, tokenStore, withSlot, listen
       return discovery;
     } catch (error) {
       if (abort.signal.aborted) throw ERRORS.FORBIDDEN();
+      // A response can fail between the periodic session checks.
+      if (error instanceof DiscoveryFailure || signal.aborted) checkIdentity();
       if (error instanceof ApiError) throw error;
-      if (signal.aborted) throw network();
+      if (signal.aborted) throw failure('timeout', { action });
       const code = error instanceof PackIssue && Object.hasOwn(issues, error.message) ? error.message : 'UNVERIFIED';
       throw ERRORS.CONFLICT(issues[code], { code });
     } finally {
