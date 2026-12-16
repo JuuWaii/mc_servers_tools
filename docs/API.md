@@ -43,15 +43,17 @@
 
 ### 官方目录读取错误
 
-读取核心版本、备选构建、加载器、安装器或 Java 发行信息时，保留接口原来的错误码与 HTTP 状态。能确定原因时，`error.details` 附带以下信息。
+读取核心、备选构建、加载器、安装器、Java 发行信息或 Modrinth 官方组件目录时，保留接口原来的错误码与 HTTP 状态。能确定原因时，`error.details` 附带以下信息。
 
 | 字段 | 取值 |
 | --- | --- |
-| `source` | `mojang`、`paper`、`folia`、`purpur`、`forge`、`neoforge`、`fabric`、`adoptium` |
-| `step` | `versions`、`version`、`builds`、`build`、`loaders`、`installers`、`releases`、`checksum` |
+| `source` | `mojang`、`paper`、`folia`、`purpur`、`forge`、`neoforge`、`fabric`、`adoptium`、`modrinth` |
+| `step` | `search`、`project`、`versions`、`version`、`builds`、`build`、`loaders`、`installers`、`releases`、`checksum` |
 | `reason` | `timeout`、`dns`、`tls`、`network`、`policy`、`invalid`、`http` |
 | `upstreamStatus` | 仅 `reason=http` 提供，值来自实际收到的上游响应。不要用本机的错误状态补值。 |
 | `retryAfterMs` | 可选。上游 429 或 503 指定的等待时间，单位为毫秒。等待结束后允许用户手动重读。 |
+
+Modrinth 使用 `search`（搜索结果）、`project`（项目资料）和 `versions`（版本清单）。选择指定版本时也要读取版本清单。前置组件计划正常返回但受阻时，已确认的来源信息位于 `plan.blockers[].details`。市场只查到部分结果时保留 `incomplete`，不要把部分成功显示为无匹配结果。自定义来源不能冒充内置来源。提示只用于重读目录和重新核对计划，不能作为自动提交安装的依据。
 
 例如，接口返回 502，详情为 `{"source":"neoforge","step":"versions","reason":"dns"}`，说明请求停在解析域名这一步。客户端遇到旧版后台或未知字段组合时应沿用通用错误处理。即使能识别来源，也只能由用户手动发起[单源检查](DOWNLOADS.md#检查下载源)，且只能使用该接口明确支持的标识。
 
