@@ -1,6 +1,6 @@
 {
   "name": "mc001-backend",
-  "version": "1.33.0",
+  "version": "1.34.0",
   "private": true,
   "type": "module",
   "description": "BlockIsle · Minecraft Java server manager for macOS",
