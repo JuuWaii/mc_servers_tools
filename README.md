@@ -79,7 +79,7 @@
 
 | 想做什么 | 在哪里操作 |
 | --- | --- |
-| 管理多台服务器 | 在「实例概览」筛选状态。按 [⌘K](docs/USER_GUIDE.md#从搜索直达某台服务器) 输入 `实例名 客户端` 或 `端口 日志` 可直接跳转。想测试新模组？[克隆实例](docs/INSTANCE_CLONE.md)可为已安装的受管 Forge 和 NeoForge 创建独立的新世界。也可[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
+| 管理多台服务器 | 在「实例概览」[按版本、端口和状态筛选](docs/USER_GUIDE.md#在实例概览筛选多台服务器)。按 [⌘K](docs/USER_GUIDE.md#从搜索直达某台服务器) 输入 `实例名 客户端` 或 `端口 日志` 可直接跳转。想测试新模组？[克隆实例](docs/INSTANCE_CLONE.md)可为已安装的受管 Forge 和 NeoForge 创建独立的新世界。也可[更改端口](docs/INSTANCE_PORT_CHANGE.md)或[估算开服内存](docs/USER_GUIDE.md#估算开服内存)。 |
 | 一起开几台服 | 在「实例概览 → [内存预演](docs/USER_GUIDE.md#多服内存预演)」排好开服顺序，看看哪台还差多少内存，比较均衡分配建议。 |
 | 下载 Java、服务端和整合包 | 在[下载中心](docs/DOWNLOADS.md)调整顺序、[分段续传](docs/DOWNLOADS.md#哪些文件会分段)。[四连接](docs/DOWNLOADS.md#加快整合包的首次导入)可并行下载小模组和加载器依赖，开服后或[每天固定时段](docs/DOWNLOADS.md#每天定时限速)可自动限速。文件收齐后，还能查看[磁盘校验进度](docs/DOWNLOADS.md#文件下完后还在校验)。 |
 | 两个文件同时在下，急用其中一个 | 已限速时，在「下载中心 → [优先分配带宽](docs/DOWNLOADS.md#让急用的文件先下完)」点正在下载的 Java 或核心。两个文件会按约 3 比 1 分配带宽，另一个仍可继续。 |

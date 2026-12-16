@@ -19,7 +19,7 @@ import type { InstanceFocus, TabId } from "./router";
 import { useTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
-import { InstancesPage } from "../features/instances/InstancesPage";
+import { InstancesPage, type FleetView } from "../features/instances/InstancesPage";
 import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, anticipate, FeatureClient, usePageCode } from "./pages";
 import type { AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { CommandPalette } from "../features/settings/CommandPalette";
@@ -235,6 +235,7 @@ function AppShell({
   const [createOpen, setCreateOpen] = useState(false);
   const [keptCreation, setKeptCreation] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
+  const fleetView = useRef<FleetView | null>(null);
   // Keep only the ordered IDs when navigating to an individual memory
   // setting. A session change remounts this shell, clearing the selection.
   const [previewIds, setPreviewIds] = useState<string[] | null>(null);
@@ -361,6 +362,7 @@ function AppShell({
               meta={meta}
               api={api}
               instances={instancesState}
+              returnView={fleetView}
               preview={{ ids: previewIds, select: setPreviewIds }}
               reload={instancesReload}
               canCreate={canCreate}
