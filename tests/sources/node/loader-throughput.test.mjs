@@ -83,6 +83,9 @@ async function replay(t, profile) {
         p.bytes <= total && p.bytes >= (all[i - 1]?.bytes ?? 0) && p.libraryCount === result.length));
       const last = job.history.at(-1);
       assert.deepEqual([last.libraryIndex, last.done], [result.length, total]);
+      assert.deepEqual([last.libraryVerified, last.libraryReused], [result.length, pass ? result.length : 0]);
+      assert.ok(job.history.every((p, i, all) => p.libraryVerified >= (all[i - 1]?.libraryVerified ?? 0) &&
+        p.libraryVerified <= result.length && p.libraryReused === (pass ? p.libraryVerified : 0)));
       for (const [i, entry] of result.entries()) {
         const file = join(job.work, entry.path);
         const copy = await lstat(file);
@@ -144,6 +147,8 @@ test('warm plans need no permit, mixed plans fetch only missing entries even wit
     assert.equal(f.stats.peak, 1);
     assert.equal(mixed.history.at(-1).done, 18000);
     assert.equal(mixed.view().receivedBytes, 9000);
+    assert.equal(mixed.history.at(-1).libraryVerified, 4);
+    assert.equal(mixed.history.at(-1).libraryReused, 2);
     assert.deepEqual(mixed.view().libraries, { completed: 4, total: 4, verifiedBytes: 18000, receivedBytes: 18000,
       totalBytes: 18000, reusedFiles: 2, reusedBytes: 9000 });
     assert.equal(mixed.view().libraryRate, undefined);
@@ -185,6 +190,8 @@ test('cache gaps keep original library indices across contention, pause and seri
   assert.deepEqual(job.view().parallelProgress.map(p => p.index), [1, 5]);
   assert.equal(job.history.at(-1).libraryIndex, 1);
   assert.equal(job.view().libraries.completed, 4);
+  assert.equal(job.history.at(-1).libraryVerified, 4);
+  assert.equal(job.history.at(-1).libraryReused, 3);
   job.control('pause');
   await waitFor(() => f.stats.active === 0);
   await freeSlots(f.center);
@@ -198,6 +205,8 @@ test('cache gaps keep original library indices across contention, pause and seri
   assert.deepEqual(job.view().libraries, { total: 6, completed: 6, verifiedBytes: 98304,
     totalBytes: 98304, receivedBytes: 98304, reusedFiles: 3, reusedBytes: 49152 });
   assert.equal(job.history.at(-1).libraryIndex, 6);
+  assert.equal(job.history.at(-1).libraryVerified, 6);
+  assert.equal(job.history.at(-1).libraryReused, 3);
   for (const [index, entry] of f.entries.entries()) {
     const copy = join(job.work, entry.path);
     assert.deepEqual(await readFile(copy), f.bodies[index]);
@@ -219,6 +228,9 @@ test('a single missing library before cache hits keeps the cooldown, attempt and
   assert.equal(job.view().libraries.reusedBytes, 28000);
   assert.equal(job.history.at(-1).libraryIndex, 4);
   assert.equal(job.history.at(-1).done, 40000);
+  assert.ok(job.history.some(p => p.done === p.total && p.libraryVerified === 3 && p.libraryReused === 3));
+  assert.equal(job.history.at(-1).libraryVerified, 4);
+  assert.equal(job.history.at(-1).libraryReused, 3);
   assert.equal(job.history.at(-1).attempt, 2);
 });
 
@@ -229,6 +241,7 @@ test('corrupt cache entries between missing dependencies fail verification befor
   await assert.rejects(job.done, { code: 'HASH_MISMATCH' });
   assert.equal(f.events.length, 0);
   assert.equal(job.view().libraries.completed, 0);
+  assert.ok(job.history.every(p => !p.libraryVerified && !p.libraryReused));
   await freeSlots(f.center);
 });
 

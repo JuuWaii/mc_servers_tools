@@ -56,8 +56,19 @@ function taskFields(json) {
   try { return JSON.parse(json) ?? {}; } catch { return {}; }
 }
 
+// An index can move backwards when a parallel lane finishes. Only expose
+// measured counts from this stage, never file names or arbitrary metadata.
+function taskLibraries(row, fields) {
+  if (row.kind !== LOADER_INSTALL || row.state !== 'running' || fields.phase !== 'downloading') return;
+  const { libraryCount: total, libraryVerified: completed, libraryReused: reused } = fields;
+  if ([total, completed, reused].every(Number.isSafeInteger) &&
+      total > 0 && completed <= total && reused >= 0 && reused <= completed) return { completed, total, reused };
+}
+
 function instanceTask(row) {
-  const { phase, done, total, bytes } = taskFields(row.progress_json);
+  const fields = taskFields(row.progress_json);
+  const { phase, done, total, bytes } = fields;
+  const libraries = taskLibraries(row, fields);
   const { code } = taskFields(row.error_json);
   return {
     id: row.id,
@@ -66,6 +77,7 @@ function instanceTask(row) {
     state: row.state,
     phase: typeof phase === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(phase) ? phase : null,
     progress: Number.isFinite(done) && Number.isFinite(total) && done >= 0 && total > 0 ? { done, total } : null,
+    ...(libraries && { libraries }),
     ...(INSTANCE_TASK_TRANSFER_PHASES.has(phase) && Number.isSafeInteger(bytes) && bytes >= 0 ? {
       transfer: { bytes, totalBytes: Number.isSafeInteger(total) && total > 0 ? total : null },
     } : {}),

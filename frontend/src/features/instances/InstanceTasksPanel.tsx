@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
-import { installerFailure, installerStage } from "../core/installerFeedback";
+import { installerFailure, installerStage, libraryCountLabel } from "../core/installerFeedback";
 import type { InstanceTask, InstanceTaskState } from "../../api/instance-tasks";
 import { useVisibleRead } from "../../app/useVisibleRead";
 import { Button, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
@@ -72,7 +72,15 @@ function isPending(task: InstanceTask | null) {
   return task?.state === "queued" || task?.state === "running";
 }
 
+function librarySummary(task: InstanceTask) {
+  return task.kind === "core.installer.install" && task.state === "running" && task.phase === "downloading"
+    ? libraryCountLabel(task.libraries) : null;
+}
+
 function taskPhase(task: InstanceTask) {
+  if (task.kind === "core.installer.install" && task.phase === "downloading") {
+    return librarySummary(task) ? "正在准备启动依赖" : "正在准备服务端文件";
+  }
   const stage = installerStage(task.kind, task.phase);
   if (stage) return stage;
   return task.phase && Object.hasOwn(PHASES, task.phase) ? PHASES[task.phase] : "正在处理";
@@ -81,11 +89,14 @@ function taskPhase(task: InstanceTask) {
 function taskProgress(task: InstanceTask) {
   if (task.state !== "running") return null;
   const { progress, transfer, phase, kind } = task;
+  const libraries = librarySummary(task);
   if (transfer && (phase === "download" || phase === "downloading" || phase === "pack-download")) {
-    return transfer.totalBytes === null
+    const bytes = transfer.totalBytes === null
       ? formatBytes(transfer.bytes)
       : [formatBytes(transfer.bytes), formatBytes(transfer.totalBytes)].join(" / ");
+    return libraries ? libraries + " · " + bytes : bytes;
   }
+  if (libraries) return libraries;
   // Operation progress is merged by the API. Only label file counts for
   // phases that write their own counts, since later phases may inherit them.
   const countedFiles = (phase === "hash" && kind === "storage.snapshot.create") ||

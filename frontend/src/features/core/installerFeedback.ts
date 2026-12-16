@@ -16,6 +16,14 @@ export function installerStage(kind: string, phase?: string | null) {
   return phase && Object.hasOwn(installerStages, phase) ? installerStages[phase] : "正在准备官方安装器";
 }
 
+export function libraryCountLabel(counts?: { completed?: number; total?: number; reused?: number }) {
+  const { completed, total, reused } = counts ?? {};
+  if (completed == null || total == null || reused == null ||
+      ![completed, total, reused].every(Number.isSafeInteger) ||
+      total <= 0 || completed > total || reused < 0 || reused > completed) return null;
+  return `已校验 ${completed} / ${total} 项` + (reused > 0 ? ` · 复用缓存 ${reused} 项` : "");
+}
+
 const failures: Record<string, string> = {
   INSTALLER_DEPENDENCY_DOWNLOAD_FAILED: "安装器未能下载依赖。请检查网络和依赖源可用性，稍后再确认安装。",
   INSTALLER_NETWORK_FAILED: "安装器连接依赖源失败。请检查网络、域名解析和代理，恢复后再确认安装。",

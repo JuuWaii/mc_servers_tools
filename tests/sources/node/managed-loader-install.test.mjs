@@ -699,10 +699,13 @@ test('a later failure retains verified libraries across confirmation and never r
   await destEmpty();
   assert.deepEqual(await readFile(dependency(options, a)), a);
   assert.equal(calls.includes('execute'), false);
-  await assert.rejects(installManagedLoader({ ...options, runInstaller: async args => {
+  const mixed = [];
+  await assert.rejects(installManagedLoader({ ...options, progress: p => mixed.push(p), runInstaller: async args => {
     await options.runInstaller(args);
     throw new Error('simulated installer interruption');
   } }), /interruption/);
+  const beforeRetry = mixed.filter(p => p.libraryIndex).at(-1);
+  assert.deepEqual([beforeRetry.libraryVerified, beforeRetry.libraryReused], [2, 1]);
   await destEmpty();
   assert.equal(calls.filter(c => c === 'execute').length, 1);
   const progress = [];
@@ -717,7 +720,9 @@ test('a later failure retains verified libraries across confirmation and never r
   const last = progress.filter(p => p.libraryIndex).at(-1);
   assert.deepEqual([last.phase, last.libraryIndex, last.libraryCount, last.done, last.total],
     ['downloading', 2, 2, a.length + b.length, a.length + b.length]);
-  assert.equal(progress.find(p => p.phase === 'installing').libraryCount, 0);
+  assert.deepEqual([last.libraryVerified, last.libraryReused], [2, 2]);
+  const installing = progress.find(p => p.phase === 'installing');
+  assert.deepEqual([installing.libraryCount, installing.libraryVerified, installing.libraryReused], [0, 0, 0]);
 });
 
 test('same-origin redirects, changed bytes, unsafe cache nodes and modified work copies cannot reach publication', async t => {

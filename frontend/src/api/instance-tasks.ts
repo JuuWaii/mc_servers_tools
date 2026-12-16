@@ -8,6 +8,7 @@ export interface InstanceTask {
   phase: string | null;
   progress: { done: number; total: number } | null;
   transfer?: { bytes: number; totalBytes: number | null };
+  libraries?: { completed: number; total: number; reused: number };
   errorCode: string | null;
   createdAtMs: number;
   updatedAtMs: number;

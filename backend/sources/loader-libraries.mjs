@@ -109,6 +109,8 @@ async function stageLibraries(options, entries) {
   const task = transferFor(signal);
   task?.beginLibraries(entries);
   let done = 0;
+  let libraryVerified = 0;
+  let libraryReused = 0;
   let furthest = 0;
   let last;
   const report = (index, bytes, attempt = 1) => {
@@ -118,9 +120,12 @@ async function stageLibraries(options, entries) {
     const current = done + (window?.received ?? bytes);
     const libraryIndex = (window?.index ?? index) + 1;
     attempt = window?.attempt ?? attempt;
-    // Both lanes can announce the same combined offset. Avoid redundant DB writes.
-    if (last?.done === current && last.libraryIndex === libraryIndex && last.attempt === attempt) return;
-    last = { phase: 'downloading', done: current, bytes: current, total, attempt, libraryIndex, libraryCount: entries.length };
+    // The same byte offset can precede and follow a successful private
+    // copy. Only coalesce when the verified count also stayed the same.
+    if (last?.done === current && last.libraryIndex === libraryIndex && last.attempt === attempt &&
+        last.libraryVerified === libraryVerified) return;
+    last = { phase: 'downloading', done: current, bytes: current, total, attempt,
+      libraryIndex, libraryCount: entries.length, libraryVerified, libraryReused };
     progress?.(last);
   };
   const visit = async (index, lane) => {
@@ -163,10 +168,11 @@ async function stageLibraries(options, entries) {
     check(copied.size === entry.size && copied.sha256 === entry.sha256);
     task?.verifyLibrary(entry.size, reused, lane);
     done += entry.size;
-    if (lane || last?.done !== done) report(furthest, 0);
-    // A single outstanding GET can finish before the last manifest index
-    // when trailing entries were served locally. Preserve its attempt count.
-    else if (done === total && last.libraryIndex !== entries.length) report(furthest, 0, last.attempt);
+    libraryVerified++;
+    if (reused) libraryReused++;
+    // A single outstanding GET may follow trailing cache hits. Keep its
+    // attempt when verification alone changed, including on the final copy.
+    report(furthest, 0, !lane && last?.done === done ? last.attempt : 1);
   };
   for (let i = 0; i < entries.length;) {
     let end = i;

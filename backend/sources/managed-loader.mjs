@@ -381,7 +381,8 @@ export async function installManagedLoader({
     });
     // Progress is merged by OperationService. Clear completed download counts
     // before entering stages whose remaining work is not measurable.
-    const stage = phase => progress?.({ phase, done: 0, total: 0, bytes: 0, attempt: 0, libraryIndex: 0, libraryCount: 0 });
+    const stage = phase => progress?.({ phase, done: 0, total: 0, bytes: 0, attempt: 0,
+      libraryIndex: 0, libraryCount: 0, libraryVerified: 0, libraryReused: 0 });
     stage('verifying-installer');
     if (!downloaded.verified || downloaded.sha256 !== spec.installerSha256 ||
         downloaded.size !== spec.installerSize || downloaded.finalUrl !== spec.installerUrl) {

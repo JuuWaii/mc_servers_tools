@@ -82,6 +82,50 @@ function portHasNoListener(port) {
   return probe.status === 1 && !probe.stdout.trim() && !probe.stderr.trim();
 }
 
+// Even on a warm install the complete dependency stage may fit between
+// two polls. Observe the same scoped progress stream as the console.
+async function observeCopies(apiPort, token, signal) {
+  const stream = await fetch('http://127.0.0.1:' + apiPort + '/api/v1/events?topics=operation.progress', {
+    headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream' }, redirect: 'error', signal,
+  });
+  assert.equal(stream.status, 200);
+  const snapshots = new Map();
+  let failure;
+  const reading = (async () => {
+    let buffer = '';
+    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+      const frames = (buffer + chunk).split('\n\n');
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const line = frame.split('\n').find(row => row.startsWith('data: '));
+        if (!line) continue;
+        const { instanceId, data } = JSON.parse(line.slice(6));
+        if (data?.kind !== 'core.installer.install' || !data.progress) continue;
+        const { phase, libraryCount, libraryVerified, libraryReused } = data.progress;
+        if (!libraryCount && phase !== 'installing') continue;
+        const key = data.operationId;
+        const previous = snapshots.get(key);
+        if (phase === 'installing') {
+          assert.deepEqual([libraryCount, libraryVerified, libraryReused], [0, 0, 0]);
+          if (previous) previous.reset = true;
+          continue;
+        }
+        assert.equal(phase, 'downloading');
+        assert.ok([libraryCount, libraryVerified, libraryReused].every(Number.isSafeInteger));
+        assert.ok(libraryVerified >= (previous?.verified ?? 0) && libraryVerified <= libraryCount);
+        assert.ok(libraryReused >= (previous?.reused ?? 0) && libraryReused <= libraryVerified);
+        snapshots.set(key, { instanceId, total: libraryCount, verified: libraryVerified, reused: libraryReused });
+      }
+    }
+  })().catch(error => { if (!signal.aborted) failure = error; });
+  return { reading, summary(id, instanceId, total, reused) {
+    if (failure) throw failure;
+    const row = snapshots.get(id);
+    assert.deepEqual(row, { instanceId, total, verified: total, reused, reset: true });
+    return { verified: row.verified, reused: row.reused, reset: row.reset };
+  } };
+}
+
 async function acceptance(source) {
   const gameVersion = process.env.MC001_LOADER_GAME_VERSION ?? '26.3';
   const spec = managedLoaderSpec(source, gameVersion);
@@ -104,6 +148,8 @@ async function acceptance(source) {
   let gamePid;
   let stopped = false;
   let owned = true;
+  const watching = new AbortController();
+  let copies;
 
   async function request(route, method = 'GET', input, status = 200) {
     const response = await fetch('http://127.0.0.1:' + apiPort + '/api/v1' + route, {
@@ -200,6 +246,7 @@ async function acceptance(source) {
     const started = performance.now();
     info.prefetch = { warm, stages: [], peakConnections: 0, bytesObserved: 0, resumedBytes: 0 };
     info.phase = 'prepare official loader installation';
+    copies = await observeCopies(apiPort, token, watching.signal);
     const accepted = (await request(prefix + '/core', 'POST', input, 202)).operation;
     let pendingPhase = null;
     let stagedServer;
@@ -255,6 +302,7 @@ async function acceptance(source) {
       return op.state === 'succeeded' ? op : null;
     }, 1_200_000); // ten minutes for the installer, separate allowance for the managed GETs
     libraryStats.installMs = Math.round(performance.now() - started);
+    libraryStats.initialCounts = copies.summary(accepted.id, game.id, libraries.length, 0);
     assert.equal(terminal.kind, 'core.installer.install');
     const manifestFile = path.join(root, MANAGED_LOADER_MANIFEST);
     const manifest = JSON.parse(fs.readFileSync(manifestFile));
@@ -310,6 +358,7 @@ async function acceptance(source) {
         return current.state === 'succeeded';
       }, 1_200_000);
       libraryStats.secondMs = Math.round(performance.now() - start);
+      libraryStats.repeatCounts = copies.summary(receipt.id, fresh.id, libraries.length, external.length);
       const againRoot = fixture.inspect(fresh.id).root;
       const againFile = path.join(againRoot, MANAGED_LOADER_MANIFEST);
       const againManifest = JSON.parse(fs.readFileSync(againFile));
@@ -481,6 +530,8 @@ async function acceptance(source) {
       } catch { /* retain the original error */ }
     }
   } finally {
+    watching.abort();
+    await copies?.reading;
     if (gamePid && prefix && !stopped) {
       try { stopped = (await request(prefix + '/actions', 'POST', { action: 'stop', timeoutMs: 60_000 })).result.stopped; }
       catch { /* The owning daemon also stops its child on termination. */ }

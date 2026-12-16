@@ -29,3 +29,25 @@ it("never invents a denominator, byte count, attempt or file index on sparse or 
   expect(screen.queryByRole("progressbar")).toBeNull();
   expect(screen.getByRole("status")).not.toHaveTextContent(/100%|104 B/);
 });
+
+it("counts verified copies even if an earlier manifest entry is still on the wire", () => {
+  const progress = { phase: "downloading", libraryIndex: 1, libraryCount: 6, libraryVerified: 4,
+    libraryReused: 3, attempt: 2, total: 100, bytes: 80 };
+  const { rerender } = render(view(progress));
+  expect(screen.getByRole("status")).toHaveTextContent("已校验 4 / 6 项 · 复用缓存 3 项");
+  expect(screen.getByRole("status")).toHaveTextContent("第 1 项 · 第 2 次尝试");
+  expect(screen.getByRole("status")).toHaveTextContent("80% · 80 B / 100 B");
+  rerender(view({ ...progress, bytes: 100 }));
+  expect(screen.getByText(/正在校验剩余文件/)).toBeVisible();
+  expect(screen.getByRole("status")).not.toHaveTextContent(/100%|完成/);
+  expect(screen.getByLabelText("启动依赖已处理字节")).toHaveValue(100);
+  rerender(view({ ...progress, bytes: 100, libraryVerified: 6, attempt: 1 }));
+  expect(screen.getByRole("status")).toHaveTextContent("已校验 6 / 6 项 · 复用缓存 3 项");
+  expect(screen.getByRole("status")).toHaveTextContent("100% · 100 B / 100 B");
+  expect(screen.queryByText(/剩余文件/)).toBeNull();
+  rerender(view({ ...progress, libraryReused: 8 }));
+  expect(screen.getByRole("status")).toHaveTextContent("第 1 / 6 项");
+  expect(screen.getByRole("status")).not.toHaveTextContent(/已校验|复用缓存/);
+  rerender(view({ ...progress, phase: "installing" }));
+  expect(screen.getByRole("status")).not.toHaveTextContent(/校验|缓存|字节|%|项/);
+});

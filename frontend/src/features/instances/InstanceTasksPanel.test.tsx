@@ -130,3 +130,23 @@ it.each([
   const detail = panel(failure);
   expect(await detail.findByText(new RegExp(hint))).toBeVisible();
 });
+
+it("tells loader dependencies apart from vanilla and never treats a file index as completion", () => {
+  const pending = task({ kind: "core.installer.install", state: "running", phase: "downloading",
+    libraries: { completed: 3, total: 12, reused: 2 }, transfer: { bytes: 600, totalBytes: 900 } });
+  const view = render(<TaskSummary task={pending} />);
+  expect(view.container).toHaveTextContent("正在准备启动依赖 · 已校验 3 / 12 项 · 复用缓存 2 项 · 600 B / 900 B");
+  expect(view.container).not.toHaveTextContent(/Mojang/);
+  view.rerender(<TaskSummary task={{ ...pending, libraries: { completed: 0, total: 12, reused: 0 } }} />);
+  expect(view.container).toHaveTextContent("已校验 0 / 12 项");
+  expect(view.container).not.toHaveTextContent("复用缓存");
+  for (const libraries of [undefined, { completed: 1, total: 12, reused: 2 }, { completed: 13, total: 12, reused: 1 }]) {
+    view.rerender(<TaskSummary task={{ ...pending, libraries }} />);
+    expect(view.container).toHaveTextContent("正在准备服务端文件 · 600 B / 900 B");
+    expect(view.container).not.toHaveTextContent(/缓存|已校验|Mojang/);
+  }
+  view.rerender(<TaskSummary task={{ ...pending, phase: "installing" }} />);
+  expect(view.container).not.toHaveTextContent(/缓存|已校验|900 B/);
+  view.rerender(<TaskSummary task={{ ...pending, kind: "runtime.install" }} />);
+  expect(view.container).not.toHaveTextContent(/缓存|已校验|启动依赖/);
+});

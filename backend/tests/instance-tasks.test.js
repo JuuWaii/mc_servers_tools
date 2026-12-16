@@ -79,4 +79,27 @@ test('instance task HTTP scopes both keys and paginates real persisted operation
   assert.equal((await request(scoped, unrelated)).status, 403);
   assert.equal((await request(`${b.id}/operations`)).status, 403);
   assert.equal((await request(`${b.id}/operations/${failed.id}`, unrelated)).status, 404);
+
+  const loader = operations.create({ kind: 'core.installer.install', instanceId: a.id });
+  const patch = db.prepare('UPDATE operation SET state=?,progress_json=? WHERE id=?');
+  const fields = { phase: 'downloading', done: 900, total: 1200, bytes: 900, libraryIndex: 1,
+    libraryVerified: 5, libraryReused: 3, libraryCount: 8, private: 'credential' };
+  patch.run('running', JSON.stringify(fields), loader.id);
+  const detail = await request(`${scoped}/${loader.id}`);
+  assert.deepEqual(detail.body.operation.libraries, { completed: 5, total: 8, reused: 3 });
+  assert.deepEqual(detail.body.operation.transfer, { bytes: 900, totalBytes: 1200 });
+  assert.doesNotMatch(JSON.stringify(detail.body), /libraryIndex|private|credential/);
+  const list = await request(`${scoped}?state=running`);
+  assert.deepEqual(list.body.items.find(entry => entry.id === loader.id), detail.body.operation);
+  assert.equal((await request(`${scoped}/${loader.id}`, unrelated)).status, 403);
+  for (const change of [{ libraryVerified: -1 }, { libraryVerified: 9 }, { libraryCount: 0 }, { libraryVerified: 3.5 },
+    { libraryReused: 6 }, { libraryReused: -1 }, { libraryCount: '8' }, { libraryReused: undefined },
+    { phase: 'installing' }, { phase: 'download' }]) {
+    patch.run('running', JSON.stringify({ ...fields, ...change }), loader.id);
+    assert.equal((await request(`${scoped}/${loader.id}`)).body.operation.libraries, undefined);
+  }
+  patch.run('failed', JSON.stringify(fields), loader.id);
+  assert.equal((await request(`${scoped}/${loader.id}`)).body.operation.libraries, undefined);
+  patch.run('running', JSON.stringify(fields), older.id);
+  assert.equal((await request(`${scoped}/${older.id}`)).body.operation.libraries, undefined);
 });
