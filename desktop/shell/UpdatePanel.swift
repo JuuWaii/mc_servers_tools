@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 @MainActor
 final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     enum Stage: Equatable {
+        case introduction
         case loading
         case available(MacRelease)
         case failed(UpdateFailure)
@@ -16,6 +17,8 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     }
 
     let installed: AppReleaseVersion?
+    let repair: MacInstallationIssue?
+    var canLookUp: Bool { installed != nil && MacChip.detected != nil && repair != .unknownChip }
     let transfer = InstallerTransfer()
     @Published private(set) var stage = Stage.loading
     @Published private(set) var check = Check.idle
@@ -27,7 +30,8 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
     private var task: Task<Void, Never>?
     private var selection: NSOpenPanel?
 
-    override init() {
+    init(repair: MacInstallationIssue? = nil) {
+        self.repair = repair
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         installed = version.flatMap(AppReleaseVersion.init)
         super.init()
@@ -43,14 +47,15 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
         let panel = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable],
                              backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
-        panel.title = "方屿更新"
+        panel.title = repair == nil ? "方屿更新" : "方屿安装助手"
         panel.collectionBehavior = [.moveToActiveSpace]
         panel.delegate = self
         panel.contentView = NSHostingView(rootView: UpdateView(model: self, transfer: transfer))
         panel.center()
         window = panel
+        if repair != nil { stage = .introduction }
         panel.makeKeyAndOrderFront(nil)
-        refresh()
+        if repair == nil { refresh() }
     }
 
     func prepareToQuit() -> Task<Void, Never>? {
@@ -76,7 +81,7 @@ final class UpdatePanel: NSObject, NSWindowDelegate, ObservableObject {
         browserUnavailable = false
         check = .idle
         stage = .loading
-        guard installed != nil else { stage = .failed(.invalid); return }
+        guard canLookUp else { stage = .failed(.invalid); return }
         task = Task { [weak self] in
             let result: Stage
             do { result = .available(try await MacUpdateFeed.shared.current()) }
@@ -189,13 +194,53 @@ private struct UpdateView: View {
     }
     private var title: String {
         switch model.stage {
-        case .loading: return "正在检查更新…"
-        case .failed: return "暂时无法确认新版本"
+        case .introduction: return model.repair?.title ?? "方屿安装助手"
+        case .loading: return model.repair == nil ? "正在检查更新…" : "正在查找安装包…"
+        case .failed: return model.repair == nil ? "暂时无法确认新版本" : "暂时无法确认安装包"
         case let .available(item):
+            if model.repair != nil, canDownload { return "适用的安装包 \(item.version)" }
             if newer { return "发现新版本 \(item.version)" }
             if model.installed == item.version { return "已是最新版本" }
             return "本机版本高于最新正式版"
         }
+    }
+
+    private var subtitle: String {
+        let version = model.installed?.description ?? "未知版本"
+        if model.stage == .introduction, model.repair == .translated {
+            return "当前安装   ·   方屿 \(version)   ·   Intel 版 x86_64"
+        }
+        guard let chip = MacChip.detected else { return "方屿 \(version)" }
+        return "方屿 \(version)   ·   \(chip.title)   ·   \(chip.rawValue)"
+    }
+
+    @ViewBuilder private func introduction(_ issue: MacInstallationIssue) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(issue.guidance).font(.body)
+            if let chip = MacChip.detected {
+                HStack(spacing: 12) {
+                    Image(systemName: "cpu").font(.title).foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("适合这台 Mac 的安装包").font(.caption).foregroundStyle(.secondary)
+                        Text("方屿   ·   \(chip.title)   ·   \(chip.rawValue)").font(.headline)
+                    }
+                    Spacer()
+                    Text("DMG").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.08)))
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                Label("安装助手不会连接或停止已运行的服务器。", systemImage: "server.rack")
+                Label("更换应用前，请先停服、备份世界并退出方屿。", systemImage: "externaldrive")
+            }
+            Divider()
+            Text(model.canLookUp
+                 ? "点「查找安装包」会连接 GitHub，显示版本和校验值。下载和安装都由你决定。"
+                 : "请在 GitHub 发行页手动核对芯片和版本。安装助手不会自动下载。")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     var body: some View {
@@ -206,7 +251,7 @@ private struct UpdateView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title).font(.system(size: 20, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.9)
-                    Text("方屿 \(model.installed?.description ?? "未知版本")   ·   \(MacChip.native.title)")
+                    Text(subtitle)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -356,7 +401,13 @@ private struct UpdateView: View {
                     .disabled(transfer.phase.active)
             }
             Spacer()
-            if let item = release {
+            if model.stage == .introduction {
+                Button("退出") { NSApp.terminate(nil) }
+                if model.canLookUp {
+                    Button("查找安装包") { model.refresh() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if let item = release {
                 if !transfer.phase.active {
                     Button("校验本地 DMG…") { model.chooseFile(for: item) }
                         .disabled(model.check == .reading)
@@ -376,7 +427,7 @@ private struct UpdateView: View {
                             Button("另存…") { model.chooseFolder(for: item) }
                             Button("在访达中显示") { model.reveal(item) }.buttonStyle(.borderedProminent)
                         case .idle:
-                            Button(newer ? "下载并校验…" : "重新下载并校验…") { model.chooseFolder(for: item) }
+                            Button(newer || model.repair != nil ? "下载并校验…" : "重新下载并校验…") { model.chooseFolder(for: item) }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(transfer.phase.active)
                         }
@@ -508,8 +559,10 @@ private struct UpdateView: View {
             Label("无法打开默认浏览器。请在 GitHub 搜索 JuuWaii/mc_servers_tools，进入 Releases。", systemImage: "exclamationmark.triangle")
         } else {
             switch model.stage {
+            case .introduction:
+                if let issue = model.repair { introduction(issue) }
             case .loading:
-                Text("仅在你点选检查更新时访问 GitHub。不会上传实例信息，也不会自动安装。")
+                Text("正在读取 GitHub 正式版信息。不会上传实例信息，也不会自动安装。")
                     .foregroundStyle(.secondary)
             case let .failed(issue):
                 Label(issue.explanation, systemImage: "exclamationmark.triangle")

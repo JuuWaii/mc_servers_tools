@@ -1583,6 +1583,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             watchdogItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(smokeWatchdogMs) / 1000.0, execute: item)
         }
+        defer { preparedRuntime = nil }
         if attachExistingDaemon() { return }
         startDaemon()
         guard let spawnedPid = daemon?.processIdentifier else {
@@ -1811,22 +1812,26 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         return unavailable
     }
 
-    // Read Mach-O CPU slices with Core Foundation, without starting Node or
-    // requiring developer tools. App and helper must match this Mac natively.
+    // A damaged release or translated app opens only the installer panel.
+    // Check before acquiring the lock, connecting to an existing daemon or
+    // opening a web view. Source launches and smoke keep their explicit paths.
+    private var preparedRuntime: (verified: (String, String), node: MacRuntimeFile, receipt: MacRuntimeFile)?
+
+    func prepareBundledLaunch() -> MacInstallationIssue? {
+        preparedRuntime = nil
+        guard !isSmoke, Bundle.main.bundleIdentifier == "com.mc001.console.shell" else { return nil }
+        if let issue = MacInstallationIssue.inspect(bundlePath: Bundle.main.bundlePath) { return issue }
+        guard let node = MacRuntimeFile(bundledNodePath), let receipt = MacRuntimeFile(bundledNodeHashPath),
+              let verified = resolveNode(), verified.0 == bundledNodePath,
+              node == MacRuntimeFile(bundledNodePath), receipt == MacRuntimeFile(bundledNodeHashPath)
+        else { return .integrity }
+        preparedRuntime = (verified, node, receipt)
+        return nil
+    }
+
     private func isNative(_ path: String) -> Bool {
-        guard let cpus = CFBundleCopyExecutableArchitecturesForURL(URL(fileURLWithPath: path) as CFURL) as? [NSNumber] else {
-            return false
-        }
-        #if arch(arm64)
-        return cpus.contains(NSNumber(value: CPU_TYPE_ARM64))
-        #elseif arch(x86_64)
-        var translated: Int32 = 0
-        var size = MemoryLayout.size(ofValue: translated)
-        if sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 && translated == 1 { return false }
-        return cpus.contains(NSNumber(value: CPU_TYPE_X86_64))
-        #else
-        return false
-        #endif
+        guard let chip = MacChip.detected, chip == .executable else { return false }
+        return chip.canRun(path)
     }
 
     private func checkNativeRuntime(_ nodePath: String) -> Bool {
@@ -1876,7 +1881,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     }
 
     private func startDaemon() {
-        guard let (nodePath, nodeHash) = resolveNode() else {
+        guard let (nodePath, nodeHash) = preparedRuntime?.verified ?? resolveNode() else {
             finish(code: 8)
             return
         }
@@ -1921,6 +1926,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         process.environment = minimalEnv
         process.standardOutput = logHandle
         process.standardError = logHandle
+        if let preparedRuntime, preparedRuntime.node != MacRuntimeFile(nodePath) ||
+            preparedRuntime.receipt != MacRuntimeFile(bundledNodeHashPath) {
+            emit(["stage": "node-verify", "ok": false, "reason": "runtime changed during startup"])
+            finish(code: 8)
+            return
+        }
         do {
             try process.run()
             daemon = process
@@ -3837,19 +3848,32 @@ func authInjectionJS(token: String, port: Int) -> String {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
     @MainActor private var updates: UpdatePanel?
+    @MainActor private var installerOnly = false
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let issue = shell.prepareBundledLaunch() {
+            installerOnly = true
+            updates = UpdatePanel(repair: issue)
+            buildMenu()
+            updates?.show()
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         shell.applicationDidFinishLaunching(notification)
         buildMenu()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        shell.restoreMainWindow(sender)
+        if installerOnly { updates?.show() }
+        else { shell.restoreMainWindow(sender) }
         return false
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        installerOnly
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         shell.finishTransferBeforeQuitting(installer: updates?.prepareToQuit())
     }
 
-    private func buildMenu() {
+    @MainActor private func buildMenu() {
         let mainMenu = NSMenu()
         func group(_ title: String) -> NSMenu {
             let item = NSMenuItem()
@@ -3860,15 +3884,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let app = group("方屿 BlockIsle")
         app.addItem(withTitle: "关于方屿 BlockIsle", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
+        app.addItem(withTitle: installerOnly ? "显示安装助手" : "检查更新…",
+                    action: #selector(checkForUpdates), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏方屿", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = app.addItem(withTitle: "隐藏其他应用", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "退出界面（服务继续运行）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        app.addItem(withTitle: "停止服务并退出", action: #selector(stopServiceAndQuit), keyEquivalent: "").target = self
+        app.addItem(withTitle: installerOnly ? "退出安装助手" : "退出界面（服务继续运行）",
+                    action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        if !installerOnly {
+            app.addItem(withTitle: "停止服务并退出", action: #selector(stopServiceAndQuit), keyEquivalent: "").target = self
+        }
 
         let edit = group("编辑")
         edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
@@ -3878,25 +3906,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        mainMenu.addItem(shell.makeInstanceMenu())
+        if !installerOnly { mainMenu.addItem(shell.makeInstanceMenu()) }
 
         let window = group("窗口")
-        let startup = NSMenu(title: "启动时打开")
-        for view in LaunchView.allCases {
-            let row = startup.addItem(withTitle: view.title, action: #selector(Shell.chooseLaunchView(_:)), keyEquivalent: "")
-            row.tag = view.rawValue
-            row.target = shell
+        if !installerOnly {
+            let startup = NSMenu(title: "启动时打开")
+            for view in LaunchView.allCases {
+                let row = startup.addItem(withTitle: view.title, action: #selector(Shell.chooseLaunchView(_:)), keyEquivalent: "")
+                row.tag = view.rawValue
+                row.target = shell
+            }
+            window.addItem(withTitle: startup.title, action: nil, keyEquivalent: "").submenu = startup
+            let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
+            glance.target = shell
+            window.addItem(withTitle: "收起到菜单栏…", action: #selector(Shell.foldIntoMenu(_:)), keyEquivalent: "").target = shell
+            let idle = window.addItem(withTitle: "关闭空闲实例列表 30 秒后收起到菜单栏", action: #selector(Shell.toggleIdleRelease(_:)), keyEquivalent: "")
+            idle.target = shell
+            idle.toolTip = "下次关闭默认实例列表后释放页面。最小化、其他页面和未保存的编辑会保留，后台服务继续运行。"
+            window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
+            window.addItem(withTitle: "在菜单栏显示下载速度", action: #selector(Shell.toggleDownloadRate), keyEquivalent: "").target = shell
+            window.addItem(.separator())
         }
-        window.addItem(withTitle: startup.title, action: nil, keyEquivalent: "").submenu = startup
-        let glance = window.addItem(withTitle: "切换到轻量看板…", action: #selector(Shell.toggleGlance(_:)), keyEquivalent: "")
-        glance.target = shell
-        window.addItem(withTitle: "收起到菜单栏…", action: #selector(Shell.foldIntoMenu(_:)), keyEquivalent: "").target = shell
-        let idle = window.addItem(withTitle: "关闭空闲实例列表 30 秒后收起到菜单栏", action: #selector(Shell.toggleIdleRelease(_:)), keyEquivalent: "")
-        idle.target = shell
-        idle.toolTip = "下次关闭默认实例列表后释放页面。最小化、其他页面和未保存的编辑会保留，后台服务继续运行。"
-        window.addItem(withTitle: "在菜单栏显示方屿", action: #selector(Shell.toggleStatusMenu(_:)), keyEquivalent: "").target = shell
-        window.addItem(withTitle: "在菜单栏显示下载速度", action: #selector(Shell.toggleDownloadRate), keyEquivalent: "").target = shell
-        window.addItem(.separator())
         window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -3920,7 +3950,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updates?.show()
     }
 
-    @objc private func stopServiceAndQuit() {
+    @MainActor @objc private func stopServiceAndQuit() {
+        guard !installerOnly else { return }
         shell.requestStopAndQuit()
     }
 }

@@ -92,7 +92,65 @@ private func mustFail(_ error: UpdateFailure, _ block: () async throws -> Void) 
 
 @main
 struct UpdateTests {
+    private static func inspectBundle() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("BlockIslePackage-" + UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        func issue() -> MacInstallationIssue? {
+            MacInstallationIssue.inspect(bundlePath: root.path, host: .executable, executable: .executable)
+        }
+        func file(_ relative: String) throws -> URL {
+            let url = root.appendingPathComponent("Contents/" + relative)
+            try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return url
+        }
+        let node = try file("Resources/runtime/node")
+        let helper = try file("MacOS/mc001-generation-rename")
+        let backend = try file("Resources/backend/server/main.js")
+        let frontend = try file("Resources/frontend/dist/index.html")
+        let executable = Bundle.main.executableURL!
+        precondition(issue() == .runtime)
+        try files.createSymbolicLink(at: node, withDestinationURL: executable)
+        precondition(issue() == .runtime)
+        try files.removeItem(at: node)
+        try files.copyItem(at: executable, to: node)
+        precondition(issue() == .helper)
+        try Data("not an executable".utf8).write(to: helper)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        precondition(issue() == .helper)
+        try files.removeItem(at: helper)
+        try files.copyItem(at: executable, to: helper)
+        precondition(issue() == .resources)
+        try Data("source".utf8).write(to: backend)
+        try Data().write(to: frontend)
+        precondition(issue() == .resources)
+        try Data("index".utf8).write(to: frontend)
+        precondition(issue() == nil)
+        let identity = MacRuntimeFile(frontend.path)
+        precondition(identity != nil && identity == MacRuntimeFile(frontend.path))
+        try Data("index".utf8).write(to: frontend, options: .atomic)
+        precondition(identity != MacRuntimeFile(frontend.path))
+        let newer = MacRuntimeFile(frontend.path)
+        try Data("updated".utf8).write(to: frontend)
+        precondition(newer != MacRuntimeFile(frontend.path))
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: helper.path)
+        precondition(issue() == .helper)
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: node.path)
+        precondition(issue() == .runtime)
+    }
+
     static func main() async throws {
+        // The update target follows the machine, not the architecture of a
+        // process opened under Rosetta. Ambiguous host probes must fail closed.
+        precondition(MacChip.hardware(for: .apple, translated: nil, failure: EIO) == .apple)
+        precondition(MacChip.hardware(for: .intel, translated: 0) == .intel)
+        precondition(MacChip.hardware(for: .intel, translated: 1) == .apple)
+        precondition(MacChip.hardware(for: .intel, translated: nil, failure: ENOENT) == .intel)
+        precondition(MacChip.hardware(for: .intel, translated: nil, failure: EIO) == nil)
+        precondition(MacChip.hardware(for: .intel, translated: 42) == nil)
+        precondition(MacInstallationIssue.inspect(bundlePath: "", host: .apple, executable: .intel) == .translated)
+        precondition(MacInstallationIssue.inspect(bundlePath: "", host: nil, executable: .intel) == .unknownChip)
+        try inspectBundle()
         let args = Array(CommandLine.arguments.dropFirst())
         if args.first == "--live" || args.first == "--checksums" {
             let release: MacRelease

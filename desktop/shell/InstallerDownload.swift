@@ -224,7 +224,7 @@ private final class InstallerFolder {
         let name = "BlockIsle-\(release.version)-macos-\(MacChip.native.rawValue).dmg"
         let page = MacRelease.project + "/releases/tag/v\(release.version)"
         let source = MacRelease.project + "/releases/download/v\(release.version)/" + name
-        guard release.fileName == name, release.downloadURL.absoluteString == source,
+        guard MacChip.detected != nil, release.fileName == name, release.downloadURL.absoluteString == source,
               release.detailsURL.absoluteString == page, release.size.map(sizeLimit.contains) ?? true,
               release.sha256.utf8.count == 64,
               release.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {

@@ -29,7 +29,7 @@ enum MacChip: String, Sendable {
     case apple = "arm64"
     case intel = "x86_64"
 
-    static var native: Self {
+    static var executable: Self {
         #if arch(arm64)
         .apple
         #elseif arch(x86_64)
@@ -39,7 +39,116 @@ enum MacChip: String, Sendable {
         #endif
     }
 
+    // Apple's sysctl.proc_translated describes this process. An Intel binary
+    // running in Rosetta needs the arm64 installer even for the same version.
+    static func hardware(for executable: Self, translated: Int32?, failure: Int32 = 0) -> Self? {
+        guard executable == .intel else { return .apple }
+        if let translated {
+            switch translated {
+            case 0: return .intel
+            case 1: return .apple
+            default: return nil
+            }
+        }
+        return failure == ENOENT ? .intel : nil
+    }
+
+    static let detected: Self? = {
+        guard executable == .intel else { return .apple }
+        var translated: Int32 = 0
+        var size = MemoryLayout.size(ofValue: translated)
+        if sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) != 0 {
+            return hardware(for: executable, translated: nil, failure: errno)
+        }
+        guard size == MemoryLayout.size(ofValue: translated) else { return nil }
+        return hardware(for: executable, translated: translated)
+    }()
+
+    // An unidentified host is restricted to the release page by the UI.
+    static var native: Self { detected ?? executable }
+
+    func canRun(_ path: String) -> Bool {
+        var file = stat()
+        guard lstat(path, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG,
+              file.st_size > 0, access(path, X_OK) == 0,
+              let cpus = CFBundleCopyExecutableArchitecturesForURL(URL(fileURLWithPath: path) as CFURL)
+                as? [NSNumber] else { return false }
+        return cpus.contains(NSNumber(value: self == .apple ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64))
+    }
+
     var title: String { self == .apple ? "Apple 芯片" : "Intel 处理器" }
+}
+
+// Startup checks can precede the single-instance and daemon checks. Remember
+// both files and refuse to use the earlier digest after a change or replacement.
+struct MacRuntimeFile: Equatable {
+    private let device: dev_t
+    private let inode: ino_t
+    private let length: off_t
+    private let modifiedSeconds: time_t
+    private let modifiedNanos: Int
+    private let changedSeconds: time_t
+    private let changedNanos: Int
+
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size > 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        length = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
+
+// Local-only startup diagnosis. It never reads the server data directory,
+// runs a helper or contacts GitHub. The ordinary runtime hash check still
+// decides whether the console can launch.
+enum MacInstallationIssue: Equatable {
+    case unknownChip, translated, runtime, helper, resources, integrity
+
+    static func inspect(bundlePath: String, host: MacChip? = MacChip.detected,
+                        executable: MacChip = .executable) -> Self? {
+        guard let host else { return .unknownChip }
+        guard host == executable else { return .translated }
+        let contents = bundlePath + "/Contents"
+        let resources = contents + "/Resources"
+        guard host.canRun(resources + "/runtime/node") else { return .runtime }
+        guard host.canRun(contents + "/MacOS/mc001-generation-rename") else { return .helper }
+        for relative in ["/backend/server/main.js", "/frontend/dist/index.html"] {
+            let path = resources + relative
+            var info = stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size > 0,
+                  access(path, R_OK) == 0 else { return .resources }
+        }
+        return nil
+    }
+
+    var title: String {
+        switch self {
+        case .unknownChip: return "无法确定这台 Mac 的芯片"
+        case .translated: return "这台 Mac 需要 Apple 芯片版"
+        case .runtime: return "后台运行组件缺失或不兼容"
+        case .helper: return "文件管理组件缺失或不兼容"
+        case .resources: return "应用文件不完整"
+        case .integrity: return "后台运行组件未通过校验"
+        }
+    }
+
+    var guidance: String {
+        switch self {
+        case .unknownChip:
+            return "打开苹果菜单中的「关于本机」。Apple 芯片请选择 arm64，Intel 处理器请选择 x86_64。"
+        case .translated:
+            return "你打开的是 Intel 版。请下载 arm64 安装包，替换「应用程序」里的方屿。"
+        case .integrity:
+            return "方屿无法核对自带运行组件的 SHA-256。请重新下载并替换完整的应用。"
+        case .runtime, .helper, .resources:
+            return "请重新下载与这台 Mac 匹配的安装包，替换「应用程序」里的方屿。"
+        }
+    }
 }
 
 enum UpdateFailure: Error, Equatable {
