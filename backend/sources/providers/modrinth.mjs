@@ -1,12 +1,13 @@
 import { SOURCE_CATALOG, USER_AGENT, allowedHostsFor } from "../catalog.mjs";
-import { DEFAULT_MAX_BYTES, fetchJson } from "../http.mjs";
+import { DEFAULT_MAX_BYTES } from "../http.mjs";
+import { catalogFailure, catalogJson, invalidCatalog } from "../catalog-feedback.mjs";
 import { publicFile } from "../../runtime/client-pack/modrinth.js";
 
 const API = SOURCE_CATALOG.modrinth.endpoints.api;
 const HOSTS = [...allowedHostsFor(["modrinth"])];
 
-async function getJson(url, opts = {}) {
-  return fetchJson(url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
+async function getJson(step, url, opts = {}) {
+  return catalogJson("modrinth", step, url, { allowedHosts: HOSTS, maxBytes: 8 * 1024 * 1024, ...opts });
 }
 
 function facetsFor({ projectType, gameVersion, loader }) {
@@ -34,9 +35,12 @@ export async function searchProjects({
   params.set("offset", String(Math.max(offset, 0)));
   const facets = filters ?? facetsFor({ projectType, gameVersion, loader });
   if (facets.length) params.set("facets", JSON.stringify(facets));
-  const { json } = await getJson(`${API}/search?${params}`, opts);
+  const { json } = await getJson("search", `${API}/search?${params}`, opts);
+  if (!Array.isArray(json?.hits) || json.hits.some(hit => !hit || typeof hit !== "object" || Array.isArray(hit))) {
+    throw invalidCatalog("modrinth", "search", "SOURCE_ERROR");
+  }
   return {
-    hits: (json.hits || []).map((h) => ({
+    hits: json.hits.map((h) => ({
       id: h.project_id,
       slug: h.slug,
       title: h.title,
@@ -56,7 +60,7 @@ export async function searchProjects({
 }
 
 export async function getProject(idOrSlug, opts = {}) {
-  const { json } = await getJson(`${API}/project/${encodeURIComponent(idOrSlug)}`, opts);
+  const { json } = await getJson("project", `${API}/project/${encodeURIComponent(idOrSlug)}`, opts);
   return json;
 }
 
@@ -66,6 +70,7 @@ export async function getVersions(idOrSlug, { loaders, gameVersions, opts = {} }
   if (gameVersions?.length) params.set("game_versions", JSON.stringify(gameVersions));
   const qs = params.toString();
   const { json } = await getJson(
+    "versions",
     `${API}/project/${encodeURIComponent(idOrSlug)}/version${qs ? `?${qs}` : ""}`,
     opts
   );
@@ -229,16 +234,16 @@ export async function resolveComponent({
     throw err;
   }
   const project = await getProject(projectIdOrSlug, opts);
+  if (typeof project?.id !== "string" || !project.id) {
+    throw invalidCatalog("modrinth", "project", "VERSION_NOT_FOUND");
+  }
   const versions = await getVersions(projectIdOrSlug, {
     loaders,
     gameVersions: gameVersion ? [gameVersion] : undefined,
     opts,
   });
-  if (!Array.isArray(versions) || versions.length === 0) {
-    const err = new Error(`no Modrinth version for ${projectIdOrSlug} (${gameVersion || "any"}/${loader || "any"})`);
-    err.code = "VERSION_NOT_FOUND";
-    throw err;
-  }
+  if (!Array.isArray(versions)) throw invalidCatalog("modrinth", "versions", "VERSION_NOT_FOUND");
+  if (!versions.length) throw Object.assign(new Error("没有匹配的 Modrinth 版本。"), { code: "VERSION_NOT_FOUND" });
   const serverJar = side === "server" && fileExtension === ".jar" && (kind ?? project?.project_type) !== "datapack";
   if (serverJar && (project?.status !== undefined || !abbreviatedVersions(versions))) {
     if (publicId(projectIdOrSlug) && projectIdOrSlug !== project?.id && projectIdOrSlug !== project?.slug) {
@@ -249,15 +254,18 @@ export async function resolveComponent({
     if (!selected) throw Object.assign(new Error("没有可核实的兼容服务端版本，请重新选择。"), { code: "VERSION_NOT_FOUND" });
     return selected.resolved;
   }
-  const version = versionId
-    ? versions.find((v) => v.id === versionId)
-    : fileExtension ? versions.find((v) => chooseFile(v, { side, fileExtension })) : versions[0];
-  if (!version) {
-    const err = new Error(`Modrinth version not found: ${versionId}`);
-    err.code = "VERSION_NOT_FOUND";
-    throw err;
+  // Older abbreviated listings and packs use the legacy descriptor. A
+  // malformed row must not expose a native exception or upstream filename.
+  try {
+    const version = versionId
+      ? versions.find((v) => v.id === versionId)
+      : fileExtension ? versions.find((v) => chooseFile(v, { side, fileExtension })) : versions[0];
+    if (!version) throw Object.assign(new Error("未找到所选 Modrinth 版本。"), { code: "VERSION_NOT_FOUND" });
+    return describeComponent(project, version, { side, fileExtension, gameVersion });
+  } catch (error) {
+    if (error.code === "VERSION_NOT_FOUND") throw error;
+    throw catalogFailure(error, error, "modrinth", "versions");
   }
-  return describeComponent(project, version, { side, fileExtension, gameVersion });
 }
 
 // Plans, update checks and downloads must select the very same file,
@@ -268,14 +276,10 @@ export function describeComponent(project, version, { side = "server", fileExten
   }
   const file = chooseFile(version, { side, fileExtension, requireUnique });
   if (!file) {
-    const err = new Error(`no ${side} file in Modrinth version ${version.id}`);
-    err.code = "ARTIFACT_MISSING";
-    throw err;
+    throw Object.assign(new Error("缺少可用的 Modrinth 发行文件。"), { code: "ARTIFACT_MISSING" });
   }
   if (!file.hashes?.sha1 || !file.hashes?.sha512) {
-    const err = new Error(`Modrinth file lacks sha1/sha512: ${file.filename}`);
-    err.code = "HASH_MISSING";
-    throw err;
+    throw Object.assign(new Error("Modrinth 发行文件缺少校验信息。"), { code: "HASH_MISSING" });
   }
   const warnings = [];
   const fileEnv = {

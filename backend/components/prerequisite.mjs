@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ApiError } from '../core/errors.js';
 import { isUuid } from '../core/ids.js';
 import { fileChecks } from '../runtime/client-pack/inventory.js';
+import { catalogFailure } from '../sources/catalog-feedback.mjs';
 import { getProject, getVersions } from '../sources/providers/modrinth.mjs';
 import { describeVerifiedComponent, loadersFor, publication } from './updates.mjs';
 
@@ -138,7 +139,8 @@ export async function resolvePrerequisite(body, instance, dataDir, opts) {
   let project, versions;
   try {
     project = await getProject(projectId, official);
-    if (project?.id !== projectId || project.status !== 'approved' ||
+    if (!validId(project?.id)) throw catalogFailure(stale(), null, 'modrinth', 'project');
+    if (project.id !== projectId || project.status !== 'approved' ||
         !['required', 'optional'].includes(project.server_side)) throw stale();
     // Only imported jars require release hashes outside this loader/game.
     // Use the same bounded official listing and filter locally in that case.
@@ -148,9 +150,9 @@ export async function resolvePrerequisite(body, instance, dataDir, opts) {
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ApiError) throw error;
-    throw conflict('COMPONENT_METADATA_UNAVAILABLE', '暂时无法获取前置的官方版本信息，请稍后重试。');
+    throw catalogFailure(conflict('COMPONENT_METADATA_UNAVAILABLE', '暂时无法获取前置的官方版本信息，请稍后重试。'), error);
   }
-  if (!Array.isArray(versions)) throw stale();
+  if (!Array.isArray(versions)) throw catalogFailure(stale(), null, 'modrinth', 'versions');
   const evidence = identify(project, versions, hasImports);
   let version, resolved;
   try {

@@ -381,6 +381,120 @@ function corePreview(f, source = 'neoforge', as = 'admin') {
   } });
 }
 
+function fabricComponent(f) {
+  const id = 'b005af67-cf62-4969-a104-098c667806fb';
+  f.services.instances.get = id => ({ id });
+  f.services.instanceService = { getOrThrow: id => ({ id, mcVersion: '1.21.4', state: 'stopped',
+    core: { type: 'fabric' }, isolation: { rootDir: '/private/synthetic' } }) };
+  const body = { source: 'modrinth', kind: 'mod', projectIdOrSlug: 'Project1', versionId: 'Version1' };
+  const plan = (options = {}) => f.request({ path: '/api/v1/instances/' + id + '/components/plan', body, ...options });
+  const search = () => f.request({ method: 'GET', path: '/api/v1/sources/marketplace?kind=mod&verifyRelease=1&instanceId=' +
+    id + '&q=private-ticket' });
+  return { plan, search };
+}
+
+test('Modrinth pinned component plan identifies project transport failures without inventing upstream HTTP', async t => {
+  const f = await setup(t);
+  const { plan } = fabricComponent(f);
+  assert.equal((await plan({ as: 'noOperate' })).status, 403);
+  assert.equal((await plan({ as: 'limited' })).status, 403);
+  assert.equal(f.queries.length, 0);
+  for (const [transport, reason, code, attempts] of [
+    ['ENOTFOUND', 'dns', 'DNS_FAILED', 0],
+    ['CERT_HAS_EXPIRED', 'tls', 'NETWORK_ERROR', 1],
+    ['ETIMEDOUT', 'timeout', 'NETWORK_ERROR', 3],
+    ['ECONNRESET', 'network', 'NETWORK_ERROR', 3],
+  ]) {
+    f.resolve = async () => {
+      if (transport === 'ENOTFOUND') throw Object.assign(new Error('private-ticket'), { code: transport });
+      return addresses;
+    };
+    f.transportError = transport;
+    const before = f.calls.length;
+    const result = await plan();
+    assert.equal(result.status, 500);
+    const { error } = result.data;
+    assert.equal(error.code, code);
+    assert.deepEqual(error.details, { source: 'modrinth', step: 'project', reason });
+    assert.match(error.message, /Modrinth.*项目资料/);
+    assert.doesNotMatch(JSON.stringify(result), /private|Project1|Version1|https?:|\.com|\.jar|上游返回|502/);
+    assert.equal(f.calls.length - before, attempts);
+  }
+  assert.ok(f.calls.every(c => c.hostname === 'api.modrinth.com' && c.path === '/v2/project/Project1'));
+  assert.equal(f.operations.runs.size, 0);
+});
+
+test('Modrinth version list carries only verified status and wait through the component plan', async t => {
+  const f = await setup(t);
+  const { plan } = fabricComponent(f);
+  for (const [status, wait, retryAfterMs] of [[429, '21', 21000], [503, ['1', '3']], [502, '15'], [429, 'private-ticket']]) {
+    f.respond = (req, res) => req.url === '/v2/project/Project1' ? res.end('{"id":"Project1"}')
+      : res.writeHead(status, { 'retry-after': wait }).end('private-ticket /private/path');
+    const before = f.calls.length;
+    const result = await plan();
+    assert.equal(result.status, 500);
+    const { error } = result.data;
+    assert.equal(error.code, 'HTTP_ERROR');
+    assert.deepEqual(error.details, { source: 'modrinth', step: 'versions', reason: 'http',
+      upstreamStatus: status, ...(retryAfterMs && { retryAfterMs }) });
+    assert.match(error.message, /Modrinth.*版本目录.*上游返回 HTTP/);
+    if (retryAfterMs) assert.match(error.message, /21 秒/);
+    assert.doesNotMatch(JSON.stringify(result), /private|Project1|Version1|https?:|\.com/);
+    assert.equal(f.calls.length - before, 2);
+    assert.match(f.calls.at(-1).path, /^\/v2\/project\/Project1\/version\?/);
+  }
+  f.respond = (_, res) => res.writeHead(302, { location: 'https://untrusted.invalid/private-ticket' }).end();
+  const blocked = await plan();
+  assert.deepEqual(blocked.data.error.details, { source: 'modrinth', step: 'project', reason: 'policy' });
+  assert.doesNotMatch(JSON.stringify(blocked), /private|untrusted/);
+  assert.ok(!f.queries.includes('untrusted.invalid'));
+});
+
+test('a malformed legacy Modrinth descriptor keeps the route code but not the filename or parser error', async t => {
+  const f = await setup(t);
+  const { plan } = fabricComponent(f);
+  for (const [file, code] of [[{ filename: 'private-ticket.jar' }, 'HASH_MISSING'], [null, 'COMPONENT_ERROR']]) {
+    f.respond = (req, res) => res.end(JSON.stringify(req.url === '/v2/project/Project1'
+      ? { id: 'Project1', project_type: 'mod' } : [{ id: 'Version1', files: [file] }]));
+    const { status, data } = await plan();
+    assert.equal(status, 500);
+    assert.equal(data.error.code, code);
+    assert.deepEqual(data.error.details, { source: 'modrinth', step: 'versions', reason: 'invalid' });
+    assert.doesNotMatch(JSON.stringify(data), /private|Project1|Version1|filename|TypeError|Cannot read/);
+  }
+});
+
+test('Modrinth search and failed release checks keep separate evidence, even for multiple upstream replies', async t => {
+  const f = await setup(t);
+  const { search } = fabricComponent(f);
+  f.respond = (_, res) => res.writeHead(429, { 'retry-after': '12' }).end('private-ticket');
+  const error = feedback(await search(), 'HTTP_ERROR', { source: 'modrinth', step: 'search',
+    reason: 'http', upstreamStatus: 429, retryAfterMs: 12000 });
+  assert.deepEqual(error.detail, { status: 429 });
+  assert.match(error.message, /Modrinth.*搜索结果/);
+  f.respond = (req, res) => {
+    if (req.url.startsWith('/v2/search?')) return res.end(JSON.stringify({ hits: [
+      { project_id: 'Project1' }, { project_id: 'Project2' }, { project_id: 'Project3' },
+    ], total_hits: 3 }));
+    if (req.url.includes('Project1')) return res.end('private-ticket');
+    if (req.url.includes('Project2')) return res.writeHead(503, { 'retry-after': '19' }).end();
+    return res.writeHead(429, { 'retry-after': '6' }).end();
+  };
+  feedback(await search(), 'MARKETPLACE_RELEASES_UNAVAILABLE', { source: 'modrinth', step: 'versions',
+    reason: 'http', upstreamStatus: 503, retryAfterMs: 19000 });
+  assert.equal(f.calls.length, 5);
+  f.respond = (_, res) => res.end('{"hits":"private-ticket"}');
+  feedback(await search(), 'SOURCE_ERROR', { source: 'modrinth', step: 'search', reason: 'invalid' });
+
+  // A user catalog may have the same name and even the same host.
+  f.services.instances.db = f.db;
+  f.respond = (_, res) => res.writeHead(429, { 'retry-after': '12' }).end('private-ticket');
+  const custom = await f.request({ path: '/api/v1/sources/custom', body: { name: 'Modrinth', kinds: ['mod'],
+    manifestUrl: 'https://api.modrinth.com/private-ticket', trustConfirmed: true } });
+  assert.equal(custom.data.error.code, 'CUSTOM_SOURCE_MANIFEST_FETCH_FAILED');
+  assert.doesNotMatch(JSON.stringify(custom), /details|private|modrinth/i);
+});
+
 function feedback({ status, data }, code, expected) {
   assert.equal(status, 502);
   assert.equal(data.error.code, code);
