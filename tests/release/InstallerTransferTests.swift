@@ -245,23 +245,32 @@ struct TransferTests {
         precondition(!InstallerTransfer.allowsParallel(small))
         precondition(InstallerTransfer.allowsParallel(large))
         precondition(!InstallerTransfer.allowsParallel(release(withSize: false)))
-        // Only Continue in the same panel and mode can see a previous task's buffer.
-        for step in ["continue", "close", "closing", "quit", "single", "rate", "version", "folder", "discard"] {
+        // Only Continue and a network Retry in the same panel and mode can
+        // share a buffer. InstallerDownload controls what may enter it.
+        for step in ["continue", "close", "closing", "quit", "single", "rate", "version", "folder", "discard",
+                     "retry", "refused", "corrupt", "retry-close", "retry-rate"] {
+            let failure: InstallerDownload.Failure? = step.hasPrefix("retry") ? .network :
+                step == "refused" ? .limited : step == "corrupt" ? .mismatch : nil
             let observed = TransferModes()
             let controller = InstallerTransfer(receive: { _, _, request, progress, _ in
                 await observed.append(request)
                 request.reportTraffic(0, 0)
                 request.reportCarry(mib)
                 progress(mib, 8 * mib)
+                if let failure, await observed.values.count == 1 { throw failure }
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }, discard: { _, _ in })
             controller.start(large, in: here, parallel: true)
             try await wait { controller.reading.carried == mib && controller.reading.bytes == mib }
-            if step == "quit" { await controller.prepareToQuit()?.value }
-            else if step == "closing" { controller.closePanel() }
-            else { controller.pause() }
-            try await wait { controller.phase == .paused }
-            if step == "close" { controller.closePanel() }
+            if let failure {
+                try await wait { controller.phase == .failed(failure) }
+            } else {
+                if step == "quit" { await controller.prepareToQuit()?.value }
+                else if step == "closing" { controller.closePanel() }
+                else { controller.pause() }
+                try await wait { controller.phase == .paused }
+            }
+            if step == "close" || step == "retry-close" { controller.closePanel() }
             if step == "discard" {
                 controller.discardPartial(large)
                 try await wait { controller.phase == .idle }
@@ -271,11 +280,11 @@ struct TransferTests {
             } else if step == "folder" {
                 controller.start(large, in: here.appendingPathComponent("other"), parallel: true)
             } else {
-                controller.retry(large, parallel: step != "single", rate: step == "rate" ? .two : .unlimited)
+                controller.retry(large, parallel: step != "single", rate: step.hasSuffix("rate") ? .two : .unlimited)
             }
             try await wait { controller.reading.carried == mib }
             let buffers = await observed.buffers
-            precondition(buffers.count == 2 && (buffers[0] === buffers[1]) == (step == "continue"), step)
+            precondition(buffers.count == 2 && (buffers[0] === buffers[1]) == (step == "continue" || step == "retry"), step)
             await controller.prepareToQuit()?.value
         }
 

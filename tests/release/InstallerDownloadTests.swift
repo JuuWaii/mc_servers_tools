@@ -738,8 +738,8 @@ private func parallelPolicyTests() async throws {
     precondition(remaining.isEmpty)
 }
 
-// A completed out-of-order response belongs only to this one Start. An
-// explicit pause or an incomplete peer must still retain just the prefix.
+// Without a panel buffer, a completed out-of-order response belongs to
+// one Start only. Only the contiguous prefix belongs on disk.
 private func retainedSegmentTests() async throws {
     for mode in ["rejoin", "new-path", "ignored", "changed", "busy", "damaged", "stop"] {
         let file = try target(), log = Progress(image.count), retries = ReconnectLog()
@@ -819,6 +819,65 @@ private func retainedSegmentTests() async throws {
             try await verified(file, release: large)
         }
         precondition(retries.values == [Int64(cut)] && MockGitHub.idle)
+    }
+}
+
+// The last retry can fail after the missing prefix has advanced. Only an
+// exhausted transient error may retain the completed response for Retry.
+private func exhaustedSegmentTests() async throws {
+    for refused in [false, true] {
+        let file = try target(), log = Progress(image.count), retries = ReconnectLog()
+        let a = PendingAsset(), b = PendingAsset(), buffer = InstallerDownload.PauseBuffer()
+        let saved = cut * 2
+        func checkGap(_ server: MockGitHub, _ start: Int) {
+            precondition(server.request.value(forHTTPHeaderField: "Range") == "bytes=\(start)-\(segment - 1)")
+            precondition(server.request.value(forHTTPHeaderField: "If-Range") == tag)
+        }
+        func gap(_ server: MockGitHub, _ start: Int, _ end: Int) {
+            checkGap(server, start)
+            server.reply(206, fields: ["Content-Type": "application/octet-stream", "ETag": tag,
+                "Content-Length": String(segment - start),
+                "Content-Range": "bytes \(start)-\(segment - 1)/\(image.count)"], data: image[start..<end])
+        }
+        MockGitHub.script([
+            redirect(), a.hold, b.hold,
+            { retries.checkDelay(1); redirect(asset + "?sig=retry1")($0) },
+            { gap($0, cut, saved) }, // short 206, checkpoint the new part of the prefix
+            { retries.checkDelay(2); redirect(asset + "?sig=retry2")($0) },
+            { server in
+                checkGap(server, saved)
+                if refused { server.reply(503) } else { server.fail(.timedOut) }
+            },
+        ])
+        let job = Task {
+            try await download(file, release: large, log: log, parallel: true, pauseBuffer: buffer) {
+                retries.record(file, $0, $1, $2, payload: image)
+            }
+        }
+        let first = try await a.request(0)
+        first.slice(0, count: cut - 1, hang: true)
+        let second = try await b.request(segment)
+        second.slice(segment)
+        try await log.waitForTraffic(cut - 1 + segment, buffered: segment)
+        first.client!.urlProtocol(first, didLoad: image[(cut - 1)..<cut])
+        try await log.waitForTraffic(cut + segment, buffered: segment)
+        first.fail(.networkConnectionLost)
+        await expect(.network) { try await job.value }
+        precondition(MockGitHub.idle && retries.values == [Int64(cut), Int64(saved)])
+        log.checkTraffic(saved + segment)
+        try checkSavedImage(file, saved)
+        if refused {
+            precondition(buffer.byteCount == 0)
+            try await InstallerDownload.discard(large, at: file)
+            continue
+        }
+        precondition(buffer.byteCount == segment && log.values.last == Int64(saved))
+        let next = Progress(image.count)
+        MockGitHub.script([redirect(asset + "?sig=manual"), { gap($0, saved, segment) }, { $0.remaining(2 * segment) }])
+        try await download(file, release: large, log: next, parallel: true, pauseBuffer: buffer)
+        next.checkTraffic(image.count - saved - segment)
+        precondition(MockGitHub.idle && buffer.byteCount == 0 && next.carries == [Int64(segment), 0])
+        try await verified(file, release: large)
     }
 }
 
@@ -1425,6 +1484,7 @@ private struct InstallerTests {
             case "paced": try await pacedTests()
             case "parallel-policy": try await parallelPolicyTests()
             case "pause-buffer": try await pausedSegmentTests()
+            case "exhausted-buffer": try await exhaustedSegmentTests()
             case "retained-end": try await retainedEndTests()
             case "retained-segment": try await retainedSegmentTests()
             case "parallel-recovery": try await parallelRecoveryTests()

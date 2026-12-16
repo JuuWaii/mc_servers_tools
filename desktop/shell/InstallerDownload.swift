@@ -127,6 +127,7 @@ enum InstallerDownload {
         // Release the lock before the panel can immediately retry or discard.
         defer { part.releaseFile() }
         try part.restore()
+        var exhausted = false
         do {
             if let carried = pauseBuffer?.take(for: part), parallel, rate == .unlimited {
                 traffic.restore(carried)
@@ -153,7 +154,13 @@ enum InstallerDownload {
                         allowParallel = false
                         continue
                     case .interrupted:
-                        guard retries < delays.count else { throw Failure.network }
+                        guard retries < delays.count else {
+                            // Only a drained, transient interruption may hand a
+                            // completed segment to a later manual Retry. HTTP
+                            // refusals, invalid ranges and disk errors cannot.
+                            exhausted = true
+                            throw Failure.network
+                        }
                         let saved = try part.checkpointForReconnect()
                         try Task.checkCancellation()
                         let delay = delays[retries]
@@ -187,9 +194,9 @@ enum InstallerDownload {
                     try part.remove()
                 } else {
                     try part.checkpoint()
-                    if Task.isCancelled {
+                    if Task.isCancelled || exhausted {
                         try part.reportSavedProgress(progress)
-                        if error is CancellationError, let ahead = traffic.ahead {
+                        if (error is CancellationError || exhausted), let ahead = traffic.ahead {
                             pauseBuffer?.keep(ahead, for: part)
                         }
                     }

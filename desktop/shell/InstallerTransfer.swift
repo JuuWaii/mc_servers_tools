@@ -173,6 +173,10 @@ final class InstallerTransfer: ObservableObject {
         case idle, running, pausing, paused, discarding, saved
         case failed(InstallerDownload.Failure)
 
+        // The downloader puts a segment here only after an explicit pause or
+        // two unsuccessful automatic reconnects, once the prefix is durable.
+        var mayResumeSegment: Bool { self == .paused || self == .failed(.network) }
+
         var active: Bool {
             switch self {
             case .running, .pausing, .discarding: return true
@@ -189,7 +193,7 @@ final class InstallerTransfer: ObservableObject {
     private var task: Task<Void, Never>?
     private var session: UUID?
     private var pauseBuffer = InstallerDownload.PauseBuffer()
-    var pausedBytes: Int64 { phase == .paused ? pauseBuffer.byteCount : 0 }
+    var pausedBytes: Int64 { phase.mayResumeSegment ? pauseBuffer.byteCount : 0 }
     private let receive: Receive
     private let discard: Discard
 
@@ -221,7 +225,7 @@ final class InstallerTransfer: ObservableObject {
         let tryParallel = parallel && Self.allowsParallel(item)
         let file = folder.appendingPathComponent(item.fileName, isDirectory: false)
         let id = UUID()
-        if phase != .paused || !matches(item) || target != file || !tryParallel || rate != .unlimited {
+        if !phase.mayResumeSegment || !matches(item) || target != file || !tryParallel || rate != .unlimited {
             pauseBuffer = InstallerDownload.PauseBuffer()
         }
         release = item
@@ -329,7 +333,7 @@ final class InstallerTransfer: ObservableObject {
         task = nil
         session = nil
         if reading.reconnect != nil { reading.endReconnect() }
-        if next != .paused { pauseBuffer = InstallerDownload.PauseBuffer() }
+        if !next.mayResumeSegment { pauseBuffer = InstallerDownload.PauseBuffer() }
         if next == .idle {
             target = nil
             release = nil
