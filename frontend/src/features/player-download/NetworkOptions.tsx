@@ -16,9 +16,10 @@ type Props = NetworkControl & {
   batchSize?: number;
   reordered?: boolean;
   dualEligible?: boolean;
+  continuous?: boolean;
 };
 
-export function NetworkOptions({ options, change, disabled, live, batchSize = 0, reordered, dualEligible }: Props) {
+export function NetworkOptions({ options, change, disabled, live, batchSize = 0, reordered, dualEligible, continuous }: Props) {
   const name = useId();
   const hint = name + "-hint";
   const order = name + "-order";
@@ -62,6 +63,7 @@ export function NetworkOptions({ options, change, disabled, live, batchSize = 0,
     </div>
     {!live && dualEligible && options.dual && <small id={dualHint}>
       {options.connections === 1 ? "当前只有一条连接。选择同时下载 2 个或 4 个后才能分段。"
+        : continuous ? "有空闲连接时，尝试将至少 4 MiB 的文件分成两段。暂停后两段进度只保留在本页。"
         : "有空闲连接时，尝试将至少 4 MiB 的文件分成两段。暂停后可保存两段进度。如果前后都还没下完，继续时也能双路补齐。"}
     </small>}
     {canQueue && options.largeFirst && <small id={order}>

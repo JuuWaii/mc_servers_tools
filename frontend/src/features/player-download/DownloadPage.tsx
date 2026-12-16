@@ -11,6 +11,8 @@ import { ChooseMods } from "./ChooseMods";
 import { useSourceWait } from "./sourceWait";
 import { defaultOptions } from "./NetworkOptions";
 import { BatchView } from "./BatchView";
+import { createSequence, type Sequence } from "./sequence";
+import { SequencePanel } from "./SequencePanel";
 import { MergePanel } from "./MergePanel";
 import "./player-download.css";
 
@@ -18,6 +20,8 @@ type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boole
 
 export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const [manifest, setManifest] = useState<PlayerManifest | undefined>(initialManifest);
+  const [sequence, setSequence] = useState<Sequence>();
+  const running = useRef<Sequence | null>(null);
   const [job, setJob] = useState<Run>();
   const [merging, setMerging] = useState<ExpectedMod[]>();
   // These are local choices. A checkpoint or a different pack cannot opt in.
@@ -34,7 +38,14 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const title = useRef<HTMLHeadingElement>(null);
   const secure = typeof globalThis.crypto?.subtle?.digest === "function";
 
+  function endSequence() {
+    running.current?.dispose();
+    running.current = null;
+    setSequence(undefined);
+  }
+
   function clear() {
+    endSequence();
     reader.current?.abort();
     reader.current = null;
     batch.current?.dispose();
@@ -58,6 +69,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     window.addEventListener("drop", block);
     return () => {
       reader.current?.abort();
+      running.current?.dispose();
       batch.current?.dispose();
       window.removeEventListener("pagehide", clear);
       window.removeEventListener("dragover", block);
@@ -65,15 +77,15 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     };
   }, []);
   useLayoutEffect(() => {
-    if (revision || job || merging) title.current?.focus();
-  }, [revision, job, merging]);
+    if (revision || job || merging || sequence) title.current?.focus();
+  }, [revision, job, merging, sequence]);
 
   useLayoutEffect(() => {
-    if (!job && !merging) onBatchChange?.(false);
-  }, [onBatchChange, job, merging]);
+    if (!job && !merging && !sequence) onBatchChange?.(false);
+  }, [onBatchChange, job, merging, sequence]);
 
   async function choose(file: File | null) {
-    if (initialManifest || reader.current || !secure || batch.current || merging) return;
+    if (initialManifest || running.current || reader.current || !secure || batch.current || merging) return;
     if (!file) { setError("请一次选择一份方屿客户端包或玩家套件。"); return; }
     const current = new AbortController();
     reader.current = current;
@@ -94,7 +106,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   }
 
   async function restore(file: File) {
-    if (!manifest || !secure || reader.current || batch.current) return;
+    if (!manifest || !secure || running.current || reader.current || batch.current || merging) return;
     const current = reader.current = new AbortController();
     setRestoring(true);
     setBusy(true);
@@ -116,8 +128,22 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     }
   }
 
-  // Each batch starts from a real click. React rerenders, Strict Mode and
-  // selection changes cannot start downloads. The next batch is opt-in.
+  // Only this button authorizes subsequent batches. Keep the file-picker
+  // gesture synchronous and independent of React's effect replay.
+  function continuous(groups: ExpectedMod[][], output: "file" | "browser") {
+    if (!manifest || !secure || reader.current || running.current || batch.current || merging || busy || cooldown.waiting) return;
+    try {
+      const next = createSequence(groups, manifest.versionId, output, options);
+      running.current = next;
+      setError("");
+      setSequence(next);
+      void next.start();
+    } catch (e) {
+      setError(e instanceof DownloadError ? e.message : "无法开始连续下载，请选择逐批保存。");
+    }
+  }
+
+  // The ordinary flow still requires an explicit click for each batch.
   function start(groups: ExpectedMod[][], index = 0, jars?: readonly File[], assembly?: Run["assembly"]) {
     // Only this group's candidates go back through the bounded local JAR
     // reader. It verifies length and digest again before accepting a copy.
@@ -125,7 +151,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       const file = assembly.get(project);
       return file ? [file] : [];
     }) : jars;
-    if ((localFiles === undefined && cooldown.waiting) || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
+    if (running.current || merging || (localFiles === undefined && cooldown.waiting) || reader.current || !manifest || !groups[index]?.length || (batch.current && (!index || job?.index !== index - 1))) return;
     try {
       const next = startBatch(groups[index]!, options, localFiles);
       batch.current?.dispose();
@@ -138,12 +164,12 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   }
 
   function merge(selection: ExpectedMod[]) {
-    if (reader.current || !secure || busy || merging || !selection.length) return;
+    if (reader.current || running.current || !secure || busy || merging || !selection.length) return;
     setError("");
     setMerging(selection);
   }
 
-  const drop = useFileDrop(!initialManifest && secure && !busy && !job && !merging, source => void choose(droppedPack(source)));
+  const drop = useFileDrop(!initialManifest && secure && !busy && !job && !merging && !sequence, source => void choose(droppedPack(source)));
   const select = () => picker.current?.click();
   return <main className="pd" aria-labelledby="pd-title">
     <div className="pd-frame">
@@ -154,12 +180,12 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       <div className="pd-sheet">
         <div className="pd-intro">
           <div>
-            <h1 id="pd-title" ref={title} tabIndex={-1}>{merging ? "合并模组 ZIP" : job ? "下载与校验" : "下载玩家模组"}</h1>
+            <h1 id="pd-title" ref={title} tabIndex={-1}>{sequence ? "连续下载" : merging ? "合并模组 ZIP" : job ? "下载与校验" : "下载玩家模组"}</h1>
             <p>{manifest ? describe(manifest) : "用服主发来的客户端包，下载适合这台服务器的模组。"}</p>
           </div>
           {manifest ? <div className="pd-actions">
             <small className="pd-code"><IconCheck size={16} /> {manifest.versionId.slice(0, 12)}</small>
-            {!job && !merging && !initialManifest && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
+            {!job && !sequence && !merging && !initialManifest && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
           </div> : <WorldArt />}
         </div>
         {!secure && <p role="alert">当前浏览器无法校验文件。请使用受信任的 HTTPS 地址、本机地址或在新版浏览器打开下载的工具。</p>}
@@ -184,8 +210,10 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
         </section> : <>
           {merging && <MergePanel targets={merging} fromBatch={!!job} version={manifest.versionId} onBatchChange={onBatchChange}
             back={() => setMerging(undefined)} />}
-          <div hidden={!!job || !!merging}>
-            <ChooseMods key={revision} merge={merge} network={job || merging ? undefined : network} manifest={manifest} busy={busy || !!job || !!merging} select={initialManifest ? undefined : select}
+          {sequence && <SequencePanel sequence={sequence} network={network} back={endSequence} onBatchChange={onBatchChange} />}
+          <div hidden={!!job || !!merging || !!sequence}>
+            <ChooseMods key={revision} merge={merge} continuous={continuous} network={job || merging || sequence ? undefined : network}
+              manifest={manifest} busy={busy || !!job || !!merging || !!sequence} select={initialManifest ? undefined : select}
               restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars, assembly) => start(groups, 0, jars, assembly)} />
           </div>
           {job && <div hidden={!!merging} className="pd-run">

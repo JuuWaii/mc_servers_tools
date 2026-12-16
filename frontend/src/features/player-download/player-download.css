@@ -342,3 +342,25 @@
 @media (max-width: 480px) {
   .pd-merge .pd-actions button, .pd-merge-link button { width: 100%; }
 }
+
+.pd-sequence { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.pd-sequence .pd-batch > p { margin: 0; }
+.pd-sequence .pd-batch > .pd-actions { justify-content: flex-start; }
+.pd-sequence .pd-actions:empty { display: none; }
+.pd-file-list, .pd-failed-files {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  list-style: none;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.pd-file-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
+.pd-failed-files { max-height: 255px; overflow: auto; }
+.pd-failed-files li { border-top: 1px solid var(--color-divider); padding-block: 9px; }
+.pd-failed-files p { margin: 6px 0 0; }
+.pd-batch-target select { min-width: 0; max-width: 100%; }
+@media (max-width: 480px) {
+  .pd-sequence .pd-actions button { width: 100%; }
+}

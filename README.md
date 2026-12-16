@@ -40,7 +40,7 @@
 | 我想做什么 | 保存到电脑 | 需要联网吗 |
 | --- | --- | --- |
 | 进服报错，看看缺了什么，或[找出旧包留下的模组](docs/CLIENT_PACK.md#找出旧包留下的模组) | [离线核对工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.21.0/BlockIsle-Check.html) | 全程离线，只读你选择的文件 |
-| [复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，或[合并各批 ZIP](docs/CLIENT_PACK.md#合并各批-zip) | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.21.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
+| [连续下载为一个 ZIP](docs/CLIENT_PACK.md#连续下载为一个-zip)、[复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，或[合并各批 ZIP](docs/CLIENT_PACK.md#合并各批-zip) | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.21.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
 
 两个网页都接受方屿导出的 `.mrpack` 或玩家套件 ZIP。打开前可对照[该版发行说明](https://github.com/JuuWaii/mc_servers_tools/releases/tag/v1.21.0)核实各自的 SHA-256。
 
@@ -167,7 +167,9 @@
 
 **朋友不清楚缺了哪个模组？** 请对方在核对工具中展开「向服主反馈」，发送摘要文字或 TXT。服主在「玩家客户端 → 查看清单 → [查看玩家反馈](docs/CLIENT_PACK.md#服主查看玩家反馈)」打开摘要，可以看到对应模组和处理建议。双方各自在本机核对，无需互传游戏文件。
 
-**要关掉浏览器？** 暂停后点「保存下载进度」，同时留下原来的客户端包。下次先打开同一份清单，选择「打开下载进度」，再选中保存的 `.biresume` 文件。工具会先核对数据，点「继续下载」才联网。
+**只想下载一份 ZIP？** 有多批模组时，把「保存方式」改成[连续下载到一个 ZIP](docs/CLIENT_PACK.md#连续下载为一个-zip)。开始后会按顺序处理各批。中途暂停，也可以提前保存已校验的模组。
+
+**要关掉浏览器？** 用默认的「每批单独保存」时，暂停后点「保存下载进度」，同时留下原来的客户端包。下次先打开同一份清单，选择「打开下载进度」，再选中保存的 `.biresume` 文件。工具会先核对数据，点「继续下载」才联网。
 
 [下载缺少的模组](docs/CLIENT_PACK.md#只下载缺少的模组)时，工具只向 Modrinth 请求你选择的文件，核对大小和 SHA-512 后打成 ZIP。确认游戏版本和加载器一致，再把 ZIP 里的模组放进对应实例。也可以[自己从版本页下载并核对](docs/CLIENT_PACK.md#补齐缺少的模组)。
 

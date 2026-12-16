@@ -493,6 +493,121 @@ it("invalidates a pending save on pagehide and prevents a late picker from writi
   expect(get).not.toHaveBeenCalled();
 });
 
+const setOutput = (value: "browser" | "file" | "separate") =>
+  fireEvent.change(screen.getByRole("combobox", { name: "保存方式" }), { target: { value } });
+const split = () => fireEvent.change(screen.getByRole("combobox", { name: "每批目标" }), { target: { value: "8" } });
+const twoBatches = () => pack([row(1), row(2, "required", 8 * 1024 ** 2)]);
+
+it("requires a specific continuous gesture and asks for one browser save after every group passes", async () => {
+  const bytes = Buffer.alloc(8 * 1024 ** 2, 9);
+  const last = row(2, "required", bytes.length);
+  last.hashes.sha1 = createHash("sha1").update(bytes).digest("hex");
+  last.hashes.sha512 = createHash("sha512").update(bytes).digest("hex");
+  await load(pack([row(1), last, row(3, "optional")]));
+  split();
+  expect(button("下载第 1 批")).toBeEnabled();
+  setOutput("browser");
+  expect(button("连续下载 2 批")).toBeEnabled();
+  press("包含可选");
+  expect(button("下载第 1 批")).toBeEnabled();
+  expect(screen.getByRole("combobox", { name: "保存方式" })).toHaveValue("separate");
+  press("只选必需");
+  setOutput("browser");
+  expect(get).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(response(1)).mockResolvedValueOnce(Object.defineProperties(
+    new Response(Uint8Array.from(bytes)), { url: { value: source(2) }, type: { value: "cors" } }));
+  press("连续下载 2 批");
+  expect(screen.getByRole("heading", { name: "连续下载" })).toHaveFocus();
+  await screen.findByText("可以保存 ZIP 了", {}, { timeout: 4000 });
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(1), source(2)]);
+  expect(clicked).toHaveLength(0);
+  press("返回选择");
+  expect(button("不保存并返回")).toBeEnabled();
+  press("留在本页");
+  press("保存合并的 ZIP");
+  expect(clicked).toHaveLength(1);
+  const data = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(data).equals(storedArchive([[row(1).path, Buffer.from("1")], [last.path, bytes]]))).toBe(true);
+  press("返回选择");
+  expect(screen.getByLabelText("public-3.jar")).not.toBeChecked();
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it("can stop after a verified batch and publish only the selected partial ZIP", async () => {
+  await load(twoBatches());
+  split();
+  setOutput("browser");
+  get.mockResolvedValueOnce(response(1)).mockImplementationOnce(() => new Promise<Response>(() => {}));
+  press("连续下载 2 批");
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  press("暂停连续下载");
+  fireEvent.click(await screen.findByRole("button", { name: "提前保存 1 个模组" }));
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(save).not.toHaveBeenCalled();
+  press("确认提前结束");
+  await screen.findByText(/这份 ZIP 只含 1 个已校验的模组/);
+  press("保存合并的 ZIP");
+  expect(clicked[0]).toMatch(/-partial\.zip$/);
+  const result = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(result)).toEqual(storedArchive([[row(1).path, Buffer.from("1")]]));
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a source wait across cancellation, including the original per-batch button", async () => {
+  await load(twoBatches());
+  split();
+  setOutput("browser");
+  get.mockResolvedValueOnce(Object.defineProperties(
+    new Response(null, { status: 429, headers: { "retry-after": "120" } }),
+    { url: { value: source(1) }, type: { value: "cors" } }));
+  press("连续下载 2 批");
+  expect(await screen.findByRole("button", { name: "继续下载余下批次" })).toBeDisabled();
+  press("放弃本次下载");
+  press("留在本页");
+  press("放弃本次下载");
+  press("确认放弃下载");
+  fireEvent.click(await screen.findByRole("button", { name: "返回选择" }));
+  expect(button("连续下载 2 批")).toBeDisabled();
+  setOutput("separate");
+  expect(button("下载第 1 批")).toBeDisabled();
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
+it("avoids opening a destination when unsupported and never fetches if the direct picker is cancelled", async () => {
+  vi.stubGlobal("isSecureContext", true);
+  const picker = vi.fn().mockRejectedValue(new DOMException("private", "AbortError"));
+  vi.stubGlobal("showSaveFilePicker", picker);
+  await load(pack([row(1), row(2, "required", MAX_BATCH_BYTES)]));
+  expect(screen.queryByRole("option", { name: /浏览器保存/ })).toBeNull();
+  setOutput("file");
+  press("选择位置并下载 2 批");
+  expect(picker).toHaveBeenCalledOnce();
+  await screen.findByText("已取消");
+  expect(get).not.toHaveBeenCalled();
+  expect(clicked).toHaveLength(0);
+});
+
+it("keeps pagehide and return from silently granting permission to future groups", async () => {
+  let signal: AbortSignal | null | undefined;
+  get.mockImplementation((_url, options) => {
+    signal = options.signal;
+    return new Promise<Response>(() => {});
+  });
+  await load(twoBatches());
+  split();
+  setOutput("browser");
+  press("连续下载 2 批");
+  await waitFor(() => expect(signal).toBeDefined());
+  const leave = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(true);
+  await act(async () => { window.dispatchEvent(new Event("pagehide")); });
+  expect(signal?.aborted).toBe(true);
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("选择 .mrpack 或 ZIP")).toBeVisible();
+  expect(save).not.toHaveBeenCalled();
+});
+
 it("checks the last ZIP selection again only on request and exports separate batches offline", async () => {
   const bytes = Buffer.alloc(8 * 1024 ** 2, 4);
   const large = row(2, "required", bytes.byteLength);
