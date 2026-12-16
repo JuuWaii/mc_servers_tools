@@ -1,13 +1,14 @@
 import { ApiError } from '../core/errors.js';
-import { fetchJson, fetchText, isCertificateFailure, MetadataHttpError, SourcePolicyError } from './http.mjs';
+import { fetchJson, fetchText, isCertificateFailure, MetadataHttpError, metadataTransportReason, SourcePolicyError } from './http.mjs';
 
 // Only the built-in readers below opt in. Never infer a provider from a host,
 // requested version, redirect, exception text or a custom source identifier.
 const names = {
   mojang: 'Mojang', paper: 'PaperMC', folia: 'PaperMC 的 Folia', purpur: 'Purpur',
-  forge: 'Forge', neoforge: 'NeoForge', fabric: 'Fabric', adoptium: 'Adoptium',
+  forge: 'Forge', neoforge: 'NeoForge', fabric: 'Fabric', adoptium: 'Adoptium', modrinth: 'Modrinth',
 };
 const steps = {
+  search: '搜索结果', project: '项目资料',
   versions: '版本目录', version: '版本详情', builds: '构建列表', build: '构建详情',
   loaders: '加载器列表', installers: '安装器列表', releases: 'Java 发行包信息', checksum: '校验文件',
 };
@@ -32,6 +33,7 @@ function describe(cause, source, step) {
   if (isCertificateFailure(cause)) reason = 'tls';
   else if (cause?.code === 'TIMEOUT') reason = 'timeout';
   else if (cause?.code === 'DNS_FAILED') reason = 'dns';
+  else if (cause?.code === 'NETWORK_ERROR' && metadataTransportReason(cause) === 'timeout') reason = 'timeout';
   else if (['NETWORK_ERROR', 'HTTP_ERROR'].includes(cause?.code)) reason = 'network';
   else if (['PRIVATE_ADDRESS', 'PRIVATE_ADDRESS_BLOCKED', 'NO_ALLOWLIST', 'URL_NOT_ALLOWED', 'REDIRECT_BLOCKED'].includes(cause?.code)) reason = 'policy';
   return { source, step, reason };

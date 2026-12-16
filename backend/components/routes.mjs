@@ -9,6 +9,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { handlePluginSettingsTranslation, PluginSettingsTranslationError } from "../ai/plugin-settings-translation.mjs";
 import { downloadArtifact } from "../sources/download.mjs";
 import { hashFile } from "../sources/cache.mjs";
+import { catalogDetails, catalogFailure } from "../sources/catalog-feedback.mjs";
 import { runOperation, OperationQueueError } from "../sources/operations.mjs";
 import { MarketplaceAttemptError, requireMarketplaceAttempts } from "../sources/marketplace-attempts.mjs";
 import { pluginLoadersFor, resolveComponent as resolveModrinth } from "../sources/providers/modrinth.mjs";
@@ -204,10 +205,10 @@ async function prepareModrinthInstall(body, instance, instanceRoot, { allowBlock
     opts,
   }).catch(error => {
     if (error.code !== "VERSION_NOT_FOUND") throw error;
-    if (body.versionId != null) {
-      throw new HttpError(409, "MARKETPLACE_PLAN_STALE", "无法核实所选项目、版本或兼容文件，请重新选择版本。");
-    }
-    throw new HttpError(409, "COMPONENT_RELEASE_NOT_FOUND", "没有可核实的兼容服务端版本，请核对游戏版本和加载器。");
+    const blocked = body.versionId != null
+      ? new HttpError(409, "MARKETPLACE_PLAN_STALE", "无法核实所选项目、版本或兼容文件，请重新选择版本。")
+      : new HttpError(409, "COMPONENT_RELEASE_NOT_FOUND", "没有可核实的兼容服务端版本，请核对游戏版本和加载器。");
+    throw catalogFailure(blocked, error);
   });
   const kind = resolved.kind;
   if (!kind) {
@@ -459,7 +460,7 @@ async function handlePlan(req, res, session, services, config, instance, authori
         plan: {
           source: "modrinth", installable: false,
           ...(body.newProjectOnly ? { newProjectOnly: true } : {}),
-          blockers: e.detail?.blockers ?? [{ code: e.code, message: e.message }],
+          blockers: e.detail?.blockers ?? [{ code: e.code, message: e.message, details: catalogDetails(e) }],
           warnings: e.detail?.warnings ?? [], dependencies: e.detail?.dependencies ?? null,
           autoInstall: false,
         },
@@ -941,7 +942,7 @@ export async function handle({ req, res, url, session, parts, services, config, 
       return true;
     }
     if (e instanceof HttpError || e instanceof MarketplaceAttemptError) {
-      send(res, e.status, { ok: false, meta: false, error: { code: e.code, message: e.message, detail: e.detail } });
+      send(res, e.status, { ok: false, meta: false, error: { code: e.code, message: e.message, detail: e.detail, details: catalogDetails(e) } });
       return true;
     }
     if (e instanceof ComponentError) {
@@ -973,7 +974,7 @@ export async function handle({ req, res, url, session, parts, services, config, 
       return true;
     }
     send(res, e.code === "INSTANCE_NOT_FOUND" ? 404 : 500, {
-      ok: false, meta: false, error: { code: e.code || "COMPONENT_ERROR", message: e.message },
+      ok: false, meta: false, error: { code: e.code || "COMPONENT_ERROR", message: e.message, details: catalogDetails(e) },
     });
     return true;
   }

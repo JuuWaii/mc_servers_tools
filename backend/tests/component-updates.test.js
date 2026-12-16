@@ -218,6 +218,55 @@ for (const core of ['paper', 'fabric']) {
   });
 }
 
+test('a failed pinned Fabric preview can be explicitly retried without switching versions or installing', async t => {
+  const f = await fixture(t, 'fabric');
+  const { current } = f.project(pid);
+  const required = prerequisite(f, current);
+  const { newProjectOnly, ...ordinary } = required;
+  const failure = (status, text) => ({ status, headers: { 'retry-after': '9' },
+    stream: Readable.from([Buffer.from(text)]) });
+  const checkPrivate = body => assert.doesNotMatch(JSON.stringify(body),
+    /private|https?:|\.com|\.jar|aBc12345|TypeError|undefined|null is not/i);
+  for (const body of [ordinary, required]) {
+    const attempt = () => f.request('/plan', body);
+    f.control.hook = url => url.includes('/version?') ? failure(429, 'private-ticket') : null;
+    const limit = await attempt();
+    assert.equal(limit.status, body.newProjectOnly ? 200 : 500);
+    const problem = body.newProjectOnly ? limit.body.plan.blockers[0] : limit.body.error;
+    assert.equal(problem.code, body.newProjectOnly ? 'COMPONENT_METADATA_UNAVAILABLE' : 'HTTP_ERROR');
+    assert.deepEqual(problem.details, { source: 'modrinth', step: 'versions', reason: 'http',
+      upstreamStatus: 429, retryAfterMs: 9000 });
+    checkPrivate(limit.body);
+
+    f.control.hook = () => failure(200, 'not-json /private/path');
+    const invalid = await attempt();
+    const issue = body.newProjectOnly ? invalid.body.plan.blockers[0] : invalid.body.error;
+    assert.deepEqual(issue.details, { source: 'modrinth', step: 'project', reason: 'invalid' });
+    assert.equal(issue.code, body.newProjectOnly ? 'COMPONENT_METADATA_UNAVAILABLE' : 'BAD_JSON');
+    checkPrivate(invalid.body);
+
+    f.control.hook = url => url.includes('/version?') ? failure(200, '{"details":"private-ticket"}') : null;
+    const malformed = await attempt();
+    assert.equal(malformed.status, 200);
+    assert.equal(malformed.body.plan.installable, false);
+    const [stale] = malformed.body.plan.blockers;
+    assert.equal(stale.code, 'MARKETPLACE_PLAN_STALE');
+    assert.deepEqual(stale.details, { source: 'modrinth', step: 'versions', reason: 'invalid' });
+    checkPrivate(malformed.body);
+
+    f.control.hook = null;
+    const { plan } = (await attempt()).body;
+    assert.equal(plan.installable, true);
+    assert.equal(plan.version.id, current.id);
+    assert.equal(plan.file.sha512, current.files[0].hashes.sha512);
+    assert.equal(f.calls.length, 7);
+    assert.ok(f.calls.every(c => new URL(c.url).hostname === 'api.modrinth.com'));
+    f.calls.length = 0;
+  }
+  assert.equal(f.operations.runs.size, 0);
+  assert.deepEqual(await listComponents(f.root), {});
+});
+
 test('preview-only plans label the channel and never substitute a disappeared, ambiguous or changed selection', async t => {
   const f = await fixture(t);
   const { current, next, versions } = f.project(pid);
@@ -235,6 +284,7 @@ test('preview-only plans label the channel and never substitute a disappeared, a
     const blocked = (await f.request('/plan', pinned)).body.plan;
     assert.equal(blocked.installable, false);
     assert.equal(blocked.blockers[0].code, 'MARKETPLACE_PLAN_STALE');
+    assert.ok(!('details' in blocked.blockers[0]));
     assert.equal((await f.settled(await submit(), 'failed')).error.code, 'MARKETPLACE_PLAN_STALE');
   }
   versions.splice(1, Infinity, next);

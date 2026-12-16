@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { commitImport } from "../imports/commit.mjs";
 import { inspectMrpack } from "../imports/mrpack.mjs";
+import { catalogDetails, catalogFailure, invalidCatalog } from "./catalog-feedback.mjs";
 import { downloadArtifact } from "./download.mjs";
 import { runOperation } from "./operations.mjs";
 import { requireMarketplaceAttempts } from "./marketplace-attempts.mjs";
@@ -94,25 +95,32 @@ function verifiedHit({ projectType = "mod", projectStatus, ...hit }, versions, k
 async function matchedJarVersions(hits, kind, loaders, gameVersion, opts) {
   const matches = [];
   let failures = 0;
-  let firstError;
+  let failure;
   // A project's search facets can come from different releases. Verify an
   // individual server JAR before offering it in the instance install dialog.
   for (let start = 0; start < hits.length; start += 4) {
     const entries = hits.slice(start, start + 4);
-    if (opts.signal.aborted) { failures += hits.length - start; firstError ??= opts.signal.reason; break; }
+    if (opts.signal.aborted) { failures += hits.length - start; break; }
     const batch = await Promise.allSettled(entries.map(async hit => {
       if (typeof hit.id !== "string" || !PROJECT_ID.test(hit.id)) return null;
       const versions = await getVersions(hit.id, { loaders, gameVersions: [gameVersion], opts });
-      if (!Array.isArray(versions)) fail(502, "MARKETPLACE_RELEASES_INVALID", "发布方的版本数据无法读取");
+      if (!Array.isArray(versions)) throw invalidCatalog("modrinth", "versions", "MARKETPLACE_RELEASES_INVALID");
       return verifiedHit(hit, versions, kind, loaders, gameVersion);
     }));
     for (const checked of batch) {
-      if (checked.status === "rejected") { failures++; firstError ??= checked.reason; }
-      else if (checked.value) matches.push(checked.value);
+      if (checked.status === "rejected") {
+        failures++;
+        // Report one actual failure. Prefer the longest explicit cooldown,
+        // without combining an HTTP status and wait from different requests.
+        const details = catalogDetails(checked.reason);
+        const previous = catalogDetails(failure);
+        if (!previous || (details?.retryAfterMs ?? 0) > (previous.retryAfterMs ?? 0) ||
+            (!previous.retryAfterMs && details?.upstreamStatus === 429)) failure = checked.reason;
+      } else if (checked.value) matches.push(checked.value);
     }
   }
   if (hits.length > 0 && failures === hits.length) {
-    fail(502, "MARKETPLACE_RELEASES_UNAVAILABLE", firstError?.code === "RATE_LIMIT" ? "来源暂时限流，请稍后重试" : "暂时无法核对发行文件，请重试搜索");
+    throw catalogFailure(new MarketplaceError(502, "MARKETPLACE_RELEASES_UNAVAILABLE", "暂时无法核对发行文件，请重试搜索"), failure);
   }
   return { results: matches, incomplete: failures > 0 };
 }
