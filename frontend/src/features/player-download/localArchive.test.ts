@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error The production exporter has no TypeScript declarations.
 import { storedArchive } from "../../../../backend/runtime/client-pack/archive.js";
 import { readLocalFile } from "../client-pack/compare";
+import { matchArchives } from "./matchArchives";
 import { createDownloadBatch, DownloadError, MAX_BATCH_BYTES } from "./engine";
 
 const signal = () => new AbortController().signal;
@@ -63,6 +64,80 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   expect(get).not.toHaveBeenCalled();
+});
+
+describe("checking archives before the player chooses what to download", () => {
+  it("matches a partial ZIP and across archives, using the current manifest and skipping old versions", async () => {
+    const other = { ...expected(Buffer.from("more")), project: "Project2", version: "Version2", title: "b.jar" };
+    const next = "mods/Project2-Version2.jar";
+    const first = file(storedArchive([[name, Buffer.from("old!")], [next, Buffer.from("more")]]));
+    const second = file(stored(name, "mods/Project2-Version3.jar"));
+    const progress = vi.fn();
+    const result = await matchArchives([expected(), other], [first, second], signal(), progress);
+    expect(result).toMatchObject({ bytes: 8, archives: 2 });
+    expect([...result.copies.keys()].sort()).toEqual(["Project1", "Project2"]);
+    const jars = [...result.copies.values()];
+    expect(jars.map(f => f.name)).toEqual(["Project2-Version2.jar", "Project1-Version1.jar"]);
+    expect(progress.mock.calls).toEqual([["directory", 1, 2], ["directory", 2, 2],
+      ["jar", 1, 3], ["jar", 2, 3], ["jar", 3, 3]]);
+    const batch = createDownloadBatch([expected(), other]);
+    expect(await batch.addLocal(jars, signal())).toMatchObject({ added: 2, bytes: 8 });
+    const data = await readLocalFile(await batch.zip(signal()), signal());
+    expect(Buffer.from(data)).toEqual(storedArchive([[name, bytes], [next, Buffer.from("more")]]));
+  });
+
+  it("does not need the whole ZIP, skips unrelated bodies and reads only the first matching copy", async () => {
+    const a = virtualZip([...Array(7).fill(MAX_BATCH_BYTES), bytes.length], 7);
+    const b = virtualZip([bytes.length], 0);
+    const combined = await matchArchives([expected()], [a.source, b.source], signal());
+    expect(a.reads).toHaveLength(1);
+    expect(b.reads).toHaveLength(0);
+    expect(combined.copies.get("Project1")?.size).toBe(bytes.length);
+    expect(combined.bytes).toBe(bytes.length);
+  });
+
+  it("rejects a damaged directory, excessive aggregate size or bad format before reading a single body", async () => {
+    const first = virtualZip([bytes.length], 0);
+    const huge = virtualZip(Array(8).fill(MAX_BATCH_BYTES));
+    for (const bad of [file(Buffer.from("player kit")), huge.source, virtualZip([MAX_BATCH_BYTES + 1]).source]) {
+      await expect(matchArchives([expected()], [first.source, bad], signal())).rejects.toThrow(/方屿下载工具/);
+    }
+    expect(first.reads).toEqual([]);
+    const entry = file(canonical);
+    for (const invalid of [[entry, entry], Array.from({ length: 9 }, () => file(canonical)),
+      [new File(["x"], "a.jar")], []]) {
+      await expect(matchArchives([expected()], invalid, signal())).rejects.toThrow(/1 至 8/);
+    }
+  });
+
+  it("distinguishes an old build from damage, and does not expose private paths", async () => {
+    const wrong = await matchArchives([expected(Buffer.from("else"))], [file(canonical)], signal());
+    expect(wrong.copies.size).toBe(0);
+    expect(wrong.bytes).toBe(0);
+    const damaged = Buffer.from(canonical);
+    damaged[local] = 0;
+    await expect(matchArchives([expected()], [file(damaged)], signal())).rejects.toThrow(/内容损坏/);
+    const unreadable = file(canonical);
+    vi.spyOn(unreadable, "slice").mockImplementation(() => { throw new Error("PRIVATE-LOCAL-PATH"); });
+    await expect(matchArchives([expected()], [unreadable], signal())).rejects.toThrow(/^请选方屿下载工具/);
+  });
+
+  it("captures the selection before reading, rejects ambiguous manifests and aborts without returning a partial map", async () => {
+    const selection = [file(canonical)], mod = expected();
+    const checking = matchArchives([mod], selection, signal());
+    mod.sha512 = "f".repeat(128);
+    selection.length = 0;
+    expect((await checking).copies.size).toBe(1);
+    await expect(matchArchives([expected(), expected()], [file(canonical)], signal())).rejects.toThrow(/重复/);
+    for (const step of ["directory", "jar"]) {
+      const abort = new AbortController();
+      const a = virtualZip([bytes.length], 0);
+      await expect(matchArchives([expected()], [a.source], abort.signal, current => {
+        if (step === current) abort.abort();
+      })).rejects.toMatchObject({ name: "AbortError" });
+      expect(a.reads).toEqual([]);
+    }
+  });
 });
 
 describe("strict stored mod ZIP layout", () => {

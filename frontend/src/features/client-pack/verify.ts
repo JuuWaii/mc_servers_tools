@@ -54,7 +54,7 @@ function requireCrypto() {
 
 // A single digest can only identify one project. Equal filenames and equal
 // sizes are fine: neither is evidence of identity.
-function indexMods(mods: ExpectedMod[]) {
+export function indexMods(mods: readonly ExpectedMod[]) {
   if (!Array.isArray(mods) || mods.length > MAX_MODS) throw new CheckError(INVALID);
   const projects = new Set<string>(), versions = new Set<string>();
   const byHash = new Map<string, ModMatch>();
