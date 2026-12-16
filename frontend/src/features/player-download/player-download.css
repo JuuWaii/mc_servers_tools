@@ -254,6 +254,31 @@
 .pd-progress-help { font-size: 14px; }
 .pd-progress-help summary { cursor: pointer; color: var(--color-accent); }
 .pd-progress-help[open] summary { margin-bottom: 6px; }
+.pd-rejoin {
+  border: 1px solid var(--color-divider);
+  background: var(--color-surface);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+}
+.pd-rejoin > summary { font-weight: 600; }
+.pd-rejoin[open] > summary { margin-bottom: 12px; }
+.pd-rejoin-body, .pd-rejoin-prior { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.pd-rejoin-body { overflow-wrap: anywhere; }
+.pd-rejoin .pd-actions { justify-content: flex-start; }
+.pd-rejoin-prior { padding-block: 12px; border-block: 1px solid var(--color-divider); }
+.pd-rejoin-list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
+.pd-rejoin-list:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.pd-rejoin-list li {
+  display: grid;
+  grid-template-columns: 4.4em minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding-block: 5px;
+  border-bottom: 1px solid var(--color-divider);
+}
+.pd-rejoin-list li > :first-child { font-size: 13px; font-weight: 600; }
+.pd-rejoin-list li small { font-size: 12px; font-variant-numeric: tabular-nums; }
+.pd-rejoin-body .pd-saved { display: inline-flex; align-items: center; gap: 4px; }
 .pd-full-help button { margin-top: 9px; }
 .pd-total, .pd-rate, .pd-kept { font-variant-numeric: tabular-nums; }
 .pd-rate {
@@ -362,7 +387,10 @@
 }
 .pd-checkpoint > div { flex: 1 1 18rem; min-width: 0; }
 .pd-checkpoint p { margin: 4px 0 0; }
-.pd-checkpoint > button { flex: 1 0 auto; }
+.pd-checkpoint > button { flex: 0 0 auto; }
+@media (max-width: 480px) {
+  .pd-checkpoint > button, .pd-rejoin .pd-actions > button { width: 100%; }
+}
 .pd-file-list, .pd-failed-files {
   display: grid;
   gap: 10px;

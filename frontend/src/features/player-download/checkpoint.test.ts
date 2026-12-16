@@ -79,7 +79,7 @@ describe("portable local progress", () => {
       expect(bytes.includes(secret)).toBe(false);
     }
     const result = await readCheckpoint(saved(blob, "renamed.BIRESUME"), plan, fresh());
-    expect(result).toEqual({ groups, index: 0, pieces: [
+    expect(result).toEqual({ groups, index: 0, seal: bytes.subarray(row(2), start(2)).toString("hex"), pieces: [
       { project: id(1), bytes: Uint8Array.from(Buffer.from(content(1))), tagHash: null },
       { project: id(3), bytes: Uint8Array.from(Buffer.from("jar")), tagHash: tag },
     ] });

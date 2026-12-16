@@ -23,7 +23,7 @@ function useSpeed(sequence: Sequence, active: boolean) {
     const measure = createMeter(sequence.snapshot().transferred);
     const timer = window.setInterval(() => {
       const { transferred, received, localBytes } = sequence.snapshot();
-      setReading(measure(transferred, Math.max(0, sequence.networkBytes - (received - localBytes))));
+      setReading(measure(transferred, Math.max(0, sequence.planned - (received - localBytes))));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [active, sequence]);
@@ -31,7 +31,7 @@ function useSpeed(sequence: Sequence, active: boolean) {
 }
 
 const labels = {
-  ready: "准备组包", checking: "正在重新核对本机模组", choosing: "请选择一个新 ZIP 文件", receiving: "正在下载",
+  ready: "准备组包", restoring: "正在重新核对进度文件", checking: "正在重新核对本机模组", choosing: "请选择一个新 ZIP 文件", receiving: "正在下载",
   stopping: "正在暂停", paused: "已暂停", writing: "正在写入本批", closing: "正在完成保存",
   saved: "已保存 ZIP", download: "可以保存 ZIP 了", cancelled: "已取消", failed: "保存未完成",
 };
@@ -133,7 +133,7 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
           {(!busy || error !== busySource) && <p>{error}</p>}
         </li>)}
       </ul>}
-      {paused && !errors.length && !view.problem && <p role="status">
+      {paused && !hasPartial && !errors.length && !view.problem && <p role="status">
         {again ? "本机核对已暂停。已验证的文件仍在本页。"
           : current && current.verified === current.items.length && index + 1 < groups
             ? "本批已暂存，还没有开始下一批。"
@@ -147,11 +147,13 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
         {status === "saved" || downloaded ? "先备份游戏实例，检查 mods 文件夹中的重复版本。" : "请在关闭页面前保存。"}</p>}
       {downloaded && <p className="pd-saved" role="status">已请求浏览器保存，请到下载列表确认。</p>}
       {problem && <p role="alert">{problem}</p>}
-      {paused && hasPartial && <aside className="pd-checkpoint">
-        <div><strong>要关掉浏览器？</strong>
-        <p>进度文件只带走第 {index + 1} 批已收到的数据。{index > 0 && "前面的批次请另外点「提前保存」并保留 ZIP。"}
-          下次打开原清单，选择「打开下载进度」。</p>
-        {current === checkpoint && <p className="pd-saved" role="status">已请求保存 .biresume，请在下载列表里确认。</p>}</div>
+      {paused && current && hasPartial && <aside className="pd-checkpoint">
+        <div>
+          <strong>下次再继续</strong>
+          <p>本批进度包含第 {index + 1} 批收到的 {size(current.receivedBytes)} 数据。{index > 0 && "前面的批次请另外点「提前保存」并保留 ZIP。"}
+            下次用原清单打开进度文件。</p>
+          {current === checkpoint && <p className="pd-saved" role="status">已请求保存 .biresume，请在下载列表里确认。</p>}
+        </div>
         {!confirm && <button type="button" disabled={exporting} onClick={saveProgress}>
           <IconDownload size={17} />{current === checkpoint ? "重新保存本批进度" : "保存本批进度"}
         </button>}
@@ -160,6 +162,7 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
       {!confirm && !exporting && <div className="pd-actions">
         {receiving && <button type="button" onClick={sequence.pause}>暂停连续下载</button>}
         {view.canPauseWrite && <button type="button" onClick={sequence.pause}>写完本批后暂停</button>}
+        {status === "restoring" && <button type="button" onClick={sequence.cancel}>取消恢复</button>}
         {status === "checking" && <button type="button" onClick={sequence.pause}>暂停核对</button>}
         {paused && <>
           <button type="button" className="pd-primary" disabled={waiting && !offline} onClick={() => sequence.choose("resume")}>

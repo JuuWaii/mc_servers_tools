@@ -5,6 +5,9 @@ import { validTail } from "./dual";
 import { BATCH_TARGETS, type BatchTarget, planBatches } from "./selection";
 
 export type SavedPiece = { project: string; blob: Blob; tagHash: string | null; tailBytes?: number };
+// A local reference for a second, bounded read when its batch is reached.
+// The seal pins the plan and every body digest, never a filesystem path.
+export type CheckpointRef = Readonly<{ file: File; seal: string; index: number; received: number }>;
 export type RestoredPiece = { project: string; bytes: Uint8Array<ArrayBuffer>; tagHash: string | null; tailBytes?: number };
 
 const messages = {
@@ -173,7 +176,7 @@ export async function writeCheckpoint(
 
 export async function readCheckpoint(
   file: File, manifest: PlayerManifest, signal: AbortSignal,
-): Promise<{ groups: ExpectedMod[][]; index: number; pieces: RestoredPiece[] }> {
+): Promise<{ groups: ExpectedMod[][]; index: number; pieces: RestoredPiece[]; seal: string }> {
   return checked(signal, async () => {
     const size = file.size;
     check(/\.biresume$/i.test(file.name) && Number.isSafeInteger(size) && size > HEADER + ROW + SEAL &&
@@ -198,7 +201,8 @@ export async function readCheckpoint(
     const table = new Uint8Array(start);
     table.set(header);
     table.set(await readBytes(file, HEADER, start - HEADER, signal), HEADER);
-    check(await digestHex("SHA-256", table.subarray(0, -SEAL), signal) === hex(table.subarray(-SEAL)), "INTEGRITY");
+    const seal = hex(table.subarray(-SEAL));
+    check(await digestHex("SHA-256", table.subarray(0, -SEAL), signal) === seal, "INTEGRITY");
     check(hex(header.subarray(20)) === versionId, "MANIFEST");
 
     const records = new DataView(table.buffer);
@@ -238,6 +242,6 @@ export async function readCheckpoint(
       pieces.push({ project: entry.project, bytes, tagHash: entry.tagHash,
         ...(entry.tailBytes > 0 && { tailBytes: entry.tailBytes }) });
     }
-    return { groups, index, pieces };
+    return { groups, index, pieces, seal };
   });
 }

@@ -128,13 +128,19 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     }
   }
 
-  // Only this button authorizes subsequent batches. Keep the file-picker
+  // Only a continuous action authorizes subsequent batches. Keep the file-picker
   // gesture synchronous and independent of React's effect replay.
-  function continuous(groups: ExpectedMod[][], output: "file" | "browser", copies?: Run["assembly"]) {
-    if (!manifest || !secure || reader.current || running.current || batch.current || merging || busy) return;
+  function continuous(groups: ExpectedMod[][], output: "file" | "browser", copies?: Run["assembly"], from?: Run) {
+    if (!manifest || !secure || reader.current || running.current || merging || busy) return;
+    if (from ? (from.batch !== batch.current || !from.continuation || from.continuation.initial !== from.batch.get()) : batch.current) return;
     try {
-      const next = createSequence(groups, manifest.versionId, output, options, copies);
+      const next = createSequence(groups, manifest.versionId, output, options, copies, from?.continuation?.reference);
       if (cooldown.waiting && next.networkBytes > 0) return;
+      if (from) {
+        from.batch.dispose();
+        batch.current = null;
+        setJob(undefined);
+      }
       running.current = next;
       setError("");
       setSequence(next);
@@ -218,7 +224,9 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
               restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars, assembly) => start(groups, 0, jars, assembly)} />
           </div>
           {job && <div hidden={!!merging} className="pd-run">
-            <BatchView key={job.index} network={network} run={job} onMerge={() => merge(job.groups.flat())} onBatchChange={merging ? undefined : onBatchChange} version={manifest.versionId} onBack={() => {
+            <BatchView key={job.index} network={network} run={job}
+            onContinue={(output, copies) => continuous(job.groups, output, copies, job)}
+            onMerge={() => merge(job.groups.flat())} onBatchChange={merging ? undefined : onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");

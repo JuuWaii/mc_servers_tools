@@ -6,6 +6,7 @@ import { useFileDrop } from "../client-pack/fileDrop";
 import { LocalJars } from "./LocalJars";
 import { canPair, extendedSeconds, MAX_LOCAL_ARCHIVES, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
 import type { Run } from "./session";
+import { ResumeArchive, type ContinueArchive } from "./ResumeArchive";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
 
@@ -16,6 +17,7 @@ interface Props {
   onBack: () => void;
   onMerge: () => void;
   onNext: (jars?: readonly File[]) => void;
+  onContinue: ContinueArchive;
   onBatchChange?: (pending: boolean) => void;
 }
 
@@ -78,7 +80,7 @@ const FileRow = memo(function FileRow({
   </li>;
 });
 
-export function BatchView({ network, run: { batch, groups, index, assembly }, version, onBack, onNext, onMerge, onBatchChange }: Props) {
+export function BatchView({ network, run: { batch, groups, index, assembly, continuation }, version, onBack, onNext, onContinue, onMerge, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
   const complete = verified === items.length;
@@ -296,6 +298,8 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
       {justRestored && !savedProgress && <p className="pd-saved" role="status">
         已从本机读取 {size(batch.restored)}。{!complete && "请核对本批文件，再点「继续下载」。"}
       </p>}
+      {continuation?.initial === view && !intent && <ResumeArchive groups={groups} index={index}
+        current={view} waiting={cooling} begin={onContinue} />}
       {!active && !justRestored && !savedProgress && kept > 0 && <p className="pd-kept">已保留 {size(kept)} 未完成数据。下载源不支持续传时将重新下载。</p>}
       {!active && items.some(item => item.tailBytes) && <p className="pd-kept">已保留后段数据。继续下载时会跳过已有部分。保存进度后，请用支持双段进度的新版工具打开。</p>}
       {phase === "stopped" && !justRestored && !savedProgress && !kept && !complete && <p>没有可续传的片段。继续时会跳过已验证的文件，其余从头下载。</p>}

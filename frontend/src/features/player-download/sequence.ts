@@ -4,11 +4,11 @@ import {
   createDownloadBatch, DownloadError, MAX_BATCH_BYTES, mergeTargets,
   type DownloadBatch, type DownloadOptions, type DownloadProgress,
 } from "./engine";
-import { writeCheckpoint } from "./checkpoint";
+import { CheckpointError, readCheckpoint, writeCheckpoint, type CheckpointRef } from "./checkpoint";
 import { downloadZip, writeZipFile } from "./mergeSave";
 import { storedZip } from "./zip";
 
-type Status = "ready" | "choosing" | "checking" | "receiving" | "stopping" | "paused" | "writing" |
+type Status = "ready" | "choosing" | "restoring" | "checking" | "receiving" | "stopping" | "paused" | "writing" |
   "closing" | "saved" | "download" | "cancelled" | "failed";
 type Decision = "resume" | "full" | "keep" | "cancel";
 export interface SequenceView {
@@ -59,7 +59,7 @@ function capture(input: readonly (readonly ExpectedMod[])[]) {
 // No persisted manifest, checkpoint or automatic retry can enter this mode.
 export function createSequence(
   selection: readonly (readonly ExpectedMod[])[], version: string, output: "file" | "browser", initial: DownloadOptions,
-  copies?: ReadonlyMap<string, File>,
+  copies?: ReadonlyMap<string, File>, progress?: CheckpointRef,
 ) {
   if (!/^[a-f0-9]{64}$/.test(version) || (output !== "file" && output !== "browser")) {
     throw new DownloadError("请重新打开原始清单。");
@@ -80,6 +80,20 @@ export function createSequence(
     }
     local.set(mod.project, file);
     networkBytes -= mod.size;
+  }
+  const planned = networkBytes;
+  const saved = progress && { ...progress };
+  if (saved) {
+    // The only permitted remote requests belong to the saved batch and
+    // those after it. A missing earlier JAR is never an implicit GET.
+    const prior = groups.slice(0, saved.index).flat();
+    if (!(saved.file instanceof File) || !Number.isSafeInteger(saved.index) || !groups[saved.index] ||
+        !/^[a-f0-9]{64}$/.test(saved.seal) || !Number.isSafeInteger(saved.received) || saved.received < 1 ||
+        saved.received > groups[saved.index]!.reduce((n, m) => n + m.size, 0) ||
+        prior.length !== local.size || prior.some(mod => !local.has(mod.project))) {
+      throw new DownloadError("请先核对进度文件和此前各批的模组 ZIP。");
+    }
+    networkBytes -= saved.received;
   }
   const filename = "BlockIsle-mods-" + version.slice(0, 12);
   const life = new AbortController();
@@ -184,11 +198,29 @@ export function createSequence(
     }
   }
 
+  async function restore(current: DownloadBatch, reference: CheckpointRef) {
+    publish("restoring");
+    // Do not retain a second in-memory batch while processing earlier ZIPs.
+    // Read the selected file again, and bind it to the exact consented plan.
+    const result = await readCheckpoint(reference.file, { versionId: version, mods: groups.flat(), dependencies: {} }, signal);
+    active(signal);
+    if (result.seal !== reference.seal || result.index !== index || result.groups.length !== groups.length ||
+        result.groups.some((group, i) => group.length !== groups[i]!.length ||
+          group.some((mod, j) => mod.project !== groups[i]![j]!.project))) {
+      throw new DownloadError("进度文件与刚才核对的内容不同。请重新打开原进度文件。");
+    }
+    await current.restore(result.pieces, signal);
+    active(signal);
+    if (current.snapshot().receivedBytes !== reference.received) throw new DownloadError("本批数据已变化，请重新打开进度文件。");
+  }
+
   async function assemble(append: (part: Blob) => Promise<void>) {
     const zip = storedZip();
     for (index = 0; index < groups.length; index++) {
       active(signal);
       const current = batch = createDownloadBatch(groups[index]!);
+      if (saved?.index === index) await restore(current, saved);
+      active(signal);
       let proceed = await prepare(current) &&
         (current.snapshot().verified === groups[index]!.length || await fill(current));
       active(signal);
@@ -244,7 +276,7 @@ export function createSequence(
         rescue = await batch.zip(signal).catch(() => undefined);
       }
       if (signal.aborted) publish("cancelled");
-      else publish("failed", undefined, error instanceof DownloadError ? error.message : "未能生成 ZIP，请改为逐批保存。");
+      else publish("failed", undefined, error instanceof DownloadError || error instanceof CheckpointError ? error.message : "未能生成 ZIP，请改为逐批保存。");
     } finally {
       batch?.dispose();
       batch = undefined;
@@ -291,7 +323,7 @@ export function createSequence(
   }
 
   return {
-    start, choose, cancel, checkpoint, localPlanned: local.size, networkBytes,
+    start, choose, cancel, checkpoint, localPlanned: local.size, networkBytes, planned,
     snapshot: () => view,
     subscribe(listener: () => void) {
       if (!closed) listeners.add(listener);

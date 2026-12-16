@@ -723,6 +723,59 @@ it("offers a separate current checkpoint and an earlier ZIP without starting ano
   expect(get).toHaveBeenCalledTimes(2);
 });
 
+const savedSplit = async () => {
+  const { bytes } = await pausedSecondBatch();
+  press("保存本批进度");
+  await screen.findByText(/已请求保存 .biresume/);
+  press("提前保存 1 个模组");
+  press("确认提前结束");
+  await screen.findByText("可以保存 ZIP 了");
+  press("保存合并的 ZIP");
+  const previous = new File([save.mock.calls[1]![0]], "old.zip");
+  press("返回选择");
+  input("选择下载进度文件", new File([save.mock.calls[0]![0]], "my.biresume"));
+  fireEvent.click(await screen.findByText("续传到一个 ZIP（共 2 批）"));
+  return { bytes, previous };
+};
+
+it("joins an earlier ZIP and a restored range only after a separate continuous action", async () => {
+  const { bytes, previous } = await savedSplit();
+  expect(button("续传并合并为 ZIP")).toBeDisabled();
+  expect(screen.getByText(/还需联网获取 1 个文件/)).toHaveTextContent("8.0 MiB");
+  const wrong = new File([Uint8Array.from(storedArchive([[row(3).path, Buffer.from("3")]]))], "unrelated.zip");
+  input("选择此前各批的 ZIP", wrong);
+  expect(await screen.findByText(/还缺 1 个/)).toHaveTextContent("public-1.jar");
+  expect(button("续传并合并为 ZIP")).toBeDisabled();
+  input("选择此前各批的 ZIP", previous);
+  await screen.findByText("已匹配前 1 批");
+  input("选择此前各批的 ZIP", new File(["x"], "damaged.zip"));
+  await screen.findByText(/仍使用上次核对过的文件/);
+  expect(get).toHaveBeenCalledTimes(2);
+  get.mockResolvedValueOnce(Object.defineProperties(new Response(Uint8Array.from(bytes.subarray(127)), {
+    status: 206, headers: { "content-range": "bytes 127-" + (bytes.length - 1) + "/" + bytes.length },
+  }), { url: { value: source(2) }, type: { value: "cors" } }));
+  press("续传并合并为 ZIP");
+  await screen.findByText("可以保存 ZIP 了", {}, { timeout: 5000 });
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(1), source(2), source(2)]);
+  expect(new Headers(get.mock.calls[2]![1].headers).get("Range")).toBe("bytes=127-");
+  press("保存合并的 ZIP");
+  const zip = await readLocalFile(save.mock.calls[2]![0], new AbortController().signal);
+  expect(Buffer.from(zip).equals(storedArchive([[row(1).path, Buffer.from("1")], [row(2).path, bytes]]))).toBe(true);
+});
+
+it("cannot switch back to the originally restored selection after changing the live batch", async () => {
+  const { previous } = await savedSplit();
+  input("选择此前各批的 ZIP", previous);
+  await screen.findByText("已匹配前 1 批");
+  expect(button("续传并合并为 ZIP")).toBeEnabled();
+  get.mockImplementationOnce(() => new Promise<Response>(() => {}));
+  press("继续下载");
+  expect(screen.queryByText("续传到一个 ZIP（共 2 批）")).toBeNull();
+  press("暂停下载");
+  await screen.findByRole("heading", { name: "第 2 / 2 批 · 已暂停" });
+  expect(screen.queryByText("续传到一个 ZIP（共 2 批）")).toBeNull();
+});
+
 it("can stop after a verified batch and publish only the selected partial ZIP", async () => {
   await load(twoBatches());
   split();

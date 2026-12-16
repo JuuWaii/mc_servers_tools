@@ -1,4 +1,4 @@
-import { CheckpointError, readCheckpoint, writeCheckpoint } from "./checkpoint";
+import { CheckpointError, readCheckpoint, writeCheckpoint, type CheckpointRef } from "./checkpoint";
 import { createDownloadBatch, DownloadError, willReorderDownloads, type DownloadBatch, type DownloadOptions, type DownloadProgress } from "./engine";
 import { createMeter, pending, type Reading } from "./meter";
 import { active } from "../client-pack/compare";
@@ -26,12 +26,14 @@ export function startBatch(files: ExpectedMod[], options: DownloadOptions, local
 }
 
 export async function openProgress(file: File, manifest: PlayerManifest, signal: AbortSignal): Promise<Run> {
-  const { groups, index, pieces } = await readCheckpoint(file, manifest, signal);
+  const { groups, index, pieces, seal } = await readCheckpoint(file, manifest, signal);
   const batch = createDownloadBatch(groups[index]!);
   try {
     await batch.restore(pieces, signal);
     active(signal);
-    return { groups, index, batch: session(batch, "restored") };
+    const restored = session(batch, "restored");
+    const reference = Object.freeze({ file, index, seal, received: restored.restored });
+    return { groups, index, batch: restored, continuation: { reference, initial: restored.get() } };
   } catch (error) {
     batch.dispose();
     throw error;
@@ -184,4 +186,7 @@ export type Run = {
   groups: ExpectedMod[][];
   // Local to this page only. Never included in a checkpoint or ZIP.
   assembly?: ReadonlyMap<string, File>;
+  // Offered only for this exact, unmodified restored view. A normal resume,
+  // a local match or any other batch action invalidates the hand-off.
+  continuation?: { reference: CheckpointRef; initial: SessionView };
 };

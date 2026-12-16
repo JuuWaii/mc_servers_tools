@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { storedArchive } from "../../../../backend/runtime/client-pack/archive.js";
 import { readLocalFile } from "../client-pack/compare";
 import type { ExpectedMod } from "../client-pack/verify";
-import { readCheckpoint } from "./checkpoint";
+import { readCheckpoint, writeCheckpoint } from "./checkpoint";
 import { MAX_BATCH_BYTES } from "./engine";
 import { createSequence, type Sequence } from "./sequence";
 
@@ -254,6 +254,59 @@ describe("saving current progress without committing an open ZIP", () => {
     expect(out.abort).toHaveBeenCalledOnce();
     expect(out.close).not.toHaveBeenCalled();
     expect(get).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("rejoining a prior archive to a saved batch", () => {
+  async function seed() {
+    const items = [[mod(1)], [{ ...mod(2), size: 8 * 1024 ** 2 }], [mod(3)]];
+    const blob = await writeCheckpoint(version, items, 1, [{
+      project: "Project2", blob: new Blob([Uint8Array.of(1, 2, 3)]), tagHash: null,
+    }], fresh());
+    const file = new File([blob], "part.biresume");
+    const { seal } = await readCheckpoint(file, { versionId: version, dependencies: {}, mods: items.flat() }, fresh());
+    return { items, point: { file, seal, received: 3, index: 1 } };
+  }
+
+  it("refuses an incomplete or widened local set before asking for a filename or a CDN", async () => {
+    const out = picker();
+    const { items, point } = await seed();
+    for (const copies of [undefined, existing(3), existing(1, 3)]) {
+      expect(() => createSequence(items, version, "file", defaults, copies, point)).toThrow(/此前各批/);
+    }
+    const plan = createSequence(items, version, "file", defaults, existing(1), point);
+    expect(plan.networkBytes).toBe(items[1]![0]!.size + mod(3).size - 3);
+    expect(out.prompt).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each(["moved", "changed", "count", "truncated", "corrupt"] as const)(
+    "won't silently re-download a %s checkpoint", async change => {
+      const { items, point } = await seed();
+      const out = picker();
+      if (change === "moved") items.pop();
+      if (change === "changed") point.seal = "0".repeat(64);
+      if (change === "count") point.received++;
+      if (change === "truncated") point.file = new File([point.file.slice(0, -1)], "cut.biresume");
+      if (change === "corrupt") point.file = new File([point.file.slice(0, -1), "x"], "bad.biresume");
+      const run = createSequence(items, version, "file", defaults, existing(1), point);
+      await run.start();
+      expect(run.snapshot().status).toBe("failed");
+      expect(out.abort).toHaveBeenCalledOnce();
+      expect(out.close).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels during local restoration without issuing a GET or committing the temporary file", async () => {
+    const { items, point } = await seed();
+    const out = picker();
+    const run = createSequence(items, version, "file", defaults, existing(1), point);
+    run.subscribe(() => { if (run.snapshot().status === "restoring") run.cancel(); });
+    await run.start();
+    expect(run.snapshot().status).toBe("cancelled");
+    expect(out.abort).toHaveBeenCalledOnce();
+    expect(get).not.toHaveBeenCalled();
   });
 });
 
