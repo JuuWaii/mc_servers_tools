@@ -753,6 +753,7 @@ export class TransferCenter {
     const task = new Task(this, op);
     tasks.set(task.signal, task);
     this.#recent.set(op.id, task);
+    this.#scheduleSample(150);
   }
 
   takeHistoryReceipt(op) {
@@ -771,6 +772,55 @@ export class TransferCenter {
     for (const [id, task] of [...this.#recent].reverse()) {
       if (terminal.has(task.op.state) && ++count > 50) this.#recent.delete(id);
     }
+  }
+
+  // One clock for all consoles, only while both an observer and a live
+  // transfer exist. No measurements on the byte-write path. The server
+  // filters these internal IDs per session before aggregating any numbers.
+  #observers = new Set();
+  #sampleTimer;
+
+  observeDownloads(listener) {
+    this.#observers.add(listener);
+    this.#sampleDownloads([listener]);
+    return () => {
+      this.#observers.delete(listener);
+      if (!this.#observers.size) {
+        clearTimeout(this.#sampleTimer);
+        this.#sampleTimer = undefined;
+      }
+    };
+  }
+
+  #scheduleSample(delay) {
+    if (!this.#observers.size || this.#sampleTimer) return;
+    this.#sampleTimer = setTimeout(() => {
+      this.#sampleTimer = undefined;
+      this.#sampleDownloads(this.#observers);
+    }, delay);
+    this.#sampleTimer.unref?.();
+  }
+
+  #sampleDownloads(listeners) {
+    let live = false;
+    let rows = [];
+    try {
+      for (const task of this.#recent.values()) {
+        if (terminal.has(task.op.state)) continue;
+        // A component can become visible after local preparation.
+        live = true;
+        if (!task.visible) continue;
+        const { id, instanceId } = task.op;
+        rows.push({ id, instanceId, sample: task.view(true) });
+      }
+    } catch {
+      // Never publish a partial total or let a monitor stop a transfer.
+      rows = null;
+    }
+    for (const listener of listeners) {
+      try { listener(rows); } catch { /* an observer cannot affect its peers */ }
+    }
+    if (live) this.#scheduleSample(1000);
   }
 
   *liveDownloads() {

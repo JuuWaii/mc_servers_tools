@@ -970,3 +970,47 @@ test('single-file reconnect requires the current lease, live permissions and exa
   assert.equal((await post('java','owner')).status, 200);
   assert.deepEqual(calls, ['first','library','java'].map(id => ({ id, revision: 888 })));
 });
+
+test('activity sampling shares a single clock and stops on idle or last disconnect', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const center = new TransferCenter('/unused');
+  const op = { controller: new AbortController(), kind: 'components.install', instanceId: 'server',
+    state: 'running', id: 'changing', progress: { phase: 'download' } };
+  const snapshots = [];
+  const leave = center.observeDownloads(rows => snapshots.push(rows));
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(snapshots, [[]]);
+  center.register(op);
+  const task = transferFor(op.controller.signal);
+  const view = t.mock.method(task, 'view');
+  t.mock.timers.tick(150);
+  assert.deepEqual(snapshots.at(-1), []); // local preparation, no file
+  task.hasFile = true;
+  task.status = 'downloading';
+  task.measure(400, 1000);
+  const peer = t.mock.fn();
+  const leavePeer = center.observeDownloads(peer);
+  const broken = center.observeDownloads(() => { throw Error('observer unavailable'); });
+  const before = view.mock.callCount();
+  t.mock.timers.tick(1000);
+  assert.equal(view.mock.callCount(), before + 1);
+  assert.deepEqual(view.mock.calls.at(-1).arguments, [true]);
+  assert.equal(peer.mock.calls.at(-1).arguments[0], snapshots.at(-1));
+  assert.equal(snapshots.at(-1)[0].sample.bytes, 400);
+  op.state = 'succeeded';
+  center.finish(op);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(snapshots.at(-1), []);
+  const calls = peer.mock.callCount();
+  t.mock.timers.tick(60_000);
+  assert.equal(peer.mock.callCount(), calls);
+  center.register({ ...op, state: 'running', kind: 'core.install', id: 'new', controller: new AbortController() });
+  t.mock.timers.tick(150);
+  assert.equal(peer.mock.callCount(), calls + 1);
+  leave();
+  leave();
+  leavePeer();
+  broken();
+  t.mock.timers.tick(1000);
+  assert.equal(peer.mock.callCount(), calls + 1);
+});

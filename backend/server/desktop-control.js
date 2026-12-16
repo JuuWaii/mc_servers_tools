@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { projectWatchItem } from '../auth/watch.js';
+import { summarizeDownloads } from './download-summary.js';
 import { isUuid } from '../core/ids.js';
 
 const LIMIT = 1024;
@@ -13,69 +14,13 @@ const SNAPSHOTS = new Map([
   ['desktop.navigation', 'DESKTOP_NAVIGATION_UNAVAILABLE'],
 ]);
 
-function downloadProgress(task) {
-  // A group with unknown length cannot be represented by its current file.
-  // The outer archive is a separate file before the index has been inspected.
-  const pack = task.pack !== undefined || task.packRate != null || task.files != null ||
-    (task.kind === 'import.commit' && task.phase !== 'pack-download');
-  const libraries = task.libraries !== undefined || task.libraryRate != null || task.phase === 'loader-libraries';
-  if (pack && libraries) return;
-  const scope = pack ? 'pack' : libraries ? 'libraries' : 'file';
-  const group = scope === 'file' ? null : task[scope];
-  if (!group && (pack || libraries || task.parallelProgress != null)) return;
-  // bytes/total already cover the whole file, including all range workers.
-  const receivedBytes = group ? group.receivedBytes : task.bytes;
-  const totalBytes = group ? group.totalBytes : task.total;
-  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0 ||
-      !Number.isSafeInteger(receivedBytes) || receivedBytes < 0 || receivedBytes > totalBytes) return;
-  if (group?.verifiedBytes !== undefined && (!Number.isSafeInteger(group.verifiedBytes) ||
-      group.verifiedBytes < 0 || group.verifiedBytes > receivedBytes)) return;
-  return { scope, receivedBytes, totalBytes };
-}
-
-// Aggregate the in-memory view only. A partial sum would understate the
-// actual rate when any transfer is still gathering its first samples.
 function downloadSummary(transfers) {
   if (!transfers) return;
   // Keep list-only providers compatible. Never retry a failed snapshot.
   const live = typeof transfers.liveDownloads === 'function';
   const tasks = live ? transfers.liveDownloads() : transfers.list();
   if (!live && !Array.isArray(tasks)) return;
-  let active = 0, waiting = 0, paused = 0, processing = 0;
-  let rate = 0;
-  let single;
-  for (const task of tasks) {
-    switch (task.state) {
-      case 'downloading': {
-        active++;
-        single = active === 1 ? task : undefined;
-        if (rate === null) break;
-        const { meter, speed } = task.packRate ?? task.libraryRate ?? task;
-        if ((meter !== 'active' && !(meter === 'stalled' && speed === 0)) ||
-            !Number.isSafeInteger(speed) || speed < 0 || !Number.isSafeInteger(rate + speed)) {
-          rate = null;
-        } else {
-          rate += speed;
-        }
-        break;
-      }
-      case 'waiting':
-      case 'queued':
-        waiting++;
-        break;
-      case 'paused':
-        paused++;
-        break;
-      case 'preparing':
-      case 'retrying':
-      case 'verifying':
-      case 'processing':
-        processing++;
-        break;
-    }
-  }
-  const progress = single && downloadProgress(single);
-  return { active, waiting, paused, processing, bytesPerSecond: active ? rate : null, ...(progress && { progress }) };
+  return summarizeDownloads(tasks);
 }
 
 // The enclosing socket has already checked its private key. Check the live

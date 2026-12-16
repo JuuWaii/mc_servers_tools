@@ -2,6 +2,7 @@
 // Loopback only. Host/Origin checks, body limits, security headers, auth
 // failure rate limiting, per-session instance ACL and bounded SSE are baseline.
 import { createHash } from 'node:crypto';
+import { summarizeDownloads } from './download-summary.js';
 import { staticEncoding } from './static-encoding.js';
 import { pinKitChecker, pinKitDownloader, checkKitBuild, kitModsAvailable, kitCheckerBytes } from './kit-checker.js';
 import fs from 'node:fs';
@@ -1183,6 +1184,22 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
     throw ERRORS.NOT_FOUND('未知资源');
   }
 
+  // Keep the REST list and the connection-local activity indicator on
+  // the same permissions, including session-owned marketplace operations.
+  function visibleTransfer(task, actor) {
+    if (task.instanceId == null) {
+      if (!tokenStore.hasScope(actor, 'admin') || actor.instanceIds !== null) return null;
+    } else if (actor.instanceIds && !actor.instanceIds.includes(task.instanceId)) return null;
+    try { services.marketplaceAttempts?.assertOperationAccess(actor, task.id); }
+    catch (error) {
+      if (error.code === 'OPERATION_NOT_FOUND') return null;
+      throw error;
+    }
+    const instance = task.instanceId ? services.instances.get(task.instanceId) : null;
+    if (task.instanceId && (!instance || instance.deletedAtMs)) return null;
+    return { ...task, instanceName: instance?.name ?? null };
+  }
+
   async function handleTransfers(req, res, session, parts, requestId) {
     requireScope(session, 'read');
     const center = services.operations.transfers;
@@ -1423,19 +1440,6 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       recheckSettings();
       const daily = Object.hasOwn(input, 'dailyLimit');
       return sendJson(res, 200, center.preferences(daily || Object.hasOwn(input, 'gameLimitKiBps'), daily), requestId);
-    }
-    function visibleTransfer(task, actor) {
-      if (task.instanceId === null) {
-        if (!tokenStore.hasScope(actor, 'admin') || actor.instanceIds !== null) return null;
-      } else if (actor.instanceIds && !actor.instanceIds.includes(task.instanceId)) return null;
-      try { services.marketplaceAttempts?.assertOperationAccess(actor, task.id); }
-      catch (error) {
-        if (error.code === 'OPERATION_NOT_FOUND') return null;
-        throw error;
-      }
-      const instance = task.instanceId ? services.instances.get(task.instanceId) : null;
-      if (task.instanceId && (!instance || instance.deletedAtMs)) return null;
-      return { ...task, instanceName: instance?.name ?? null };
     }
     function canReconnect(item) {
       // The engine owns the live, exact 206 lease. Do not extend its offer
@@ -1912,7 +1916,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
   function streamEvents(req, res, url, session) {
     requireScope(session, 'read');
     reserveSse(session);
-    const state = { heartbeat: null, unsubscribe: null };
+    const state = { heartbeat: null, unsubscribe: null, stopDownloads: null };
     let stream;
     let flush = null;
     try {
@@ -1922,6 +1926,7 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         cleanup: () => {
           clearInterval(state.heartbeat);
           state.unsubscribe?.();
+          state.stopDownloads?.();
           if (flush !== null) res.off('drain', flush);
         },
       });
@@ -1944,17 +1949,50 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
       const pending = [];
       let dropped = 0;
 
+      // This is a current reading, never an event to put in the replay
+      // buffer. A slow reader retains just the latest unsent value. Writing
+      // without an id leaves the durable instance cursor untouched.
+      let sentSummary;
+      let nextSummary;
+      function flushSummary() {
+        if (blocked || nextSummary === undefined || !res.writable || stream.closed) return;
+        const data = nextSummary;
+        nextSummary = undefined;
+        if (sentSummary === data) return;
+        sentSummary = data;
+        blocked = !res.write(`event: downloads.summary\ndata: ${data}\n\n`);
+      }
+      function sample(rows) {
+        if (stream.closed || !res.writable) return;
+        let summary = null;
+        try {
+          if (rows) {
+            const visibleRows = [];
+            for (const row of rows) {
+              if (visibleTransfer(row, session)) visibleRows.push(row.sample);
+            }
+            if (visibleRows.length) summary = summarizeDownloads(visibleRows);
+          }
+        } catch {
+          // An unverified permission or unavailable database clears the
+          // previous reading. Never infer a total from just part of a list.
+        }
+        nextSummary = JSON.stringify(summary);
+        flushSummary();
+      }
+
       flush = () => {
         blocked = false;
         while (pending.length > 0 && !blocked) {
           const event = pending.shift();
           blocked = !writeEvent(res, event);
         }
-        if (dropped > 0) {
+        if (dropped > 0 && !blocked) {
           const n = dropped;
           dropped = 0;
-          res.write(`event: stream.dropped\ndata: ${JSON.stringify({ dropped: n })}\n\n`);
+          blocked = !res.write(`event: stream.dropped\ndata: ${JSON.stringify({ dropped: n })}\n\n`);
         }
+        flushSummary();
       };
       const send = (event) => {
         if (blocked) {
@@ -1980,6 +2018,9 @@ export function createApp({ config, bus, services, tokenStore, logger = console,
         lastSent = event.seq;
         send(event);
       });
+      if (topics?.includes('downloads.summary') && typeof services.operations?.transfers?.observeDownloads === 'function') {
+        state.stopDownloads = services.operations.transfers.observeDownloads(sample);
+      }
       state.heartbeat = setInterval(() => {
         if (!blocked) blocked = !res.write(': ping\n\n');
       }, config.limits.heartbeatMs);
@@ -2059,7 +2100,8 @@ function metaBody(config, hasStatic, hasAiRoutes, services) {
     limits: { maxBodyBytes: config.limits.maxBodyBytes, requestTimeoutMs: config.limits.requestTimeoutMs },
     capabilities: {
       instances: { create: true, list: true, get: true },
-      events: { sse: true, replay: true, topics: true },
+      events: { sse: true, replay: true, topics: true,
+        ...(typeof services.operations?.transfers?.observeDownloads === 'function' && { downloadSummary: true }) },
       actions: { start: true, stop: true, stopTracking: true, restart: Boolean(services.processManager?.restart), save: Boolean(services.scheduler), kill: true },
       instanceTasks: Boolean(services.operations?.listForInstance),
       startupEligibility: true,

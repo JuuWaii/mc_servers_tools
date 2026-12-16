@@ -10,7 +10,7 @@ const events = '/api/v1/events?topics=instance';
 const logs = '/api/v1/instances/mine/logs/stream';
 const authorization = 'Bearer synthetic';
 
-async function fixture(t) {
+async function fixture(t, extra = {}, access = {}) {
   const bus = new EventBus({ bufferSize: 4 });
   const buffer = new LogBuffer({ capacity: 3 });
   const { server } = createApp({
@@ -22,9 +22,9 @@ async function fixture(t) {
       },
     },
     bus,
-    services: { instances: { get: id => ({ id }) }, processManager: { logBuffer: () => buffer } },
+    services: { instances: { get: id => ({ id }) }, processManager: { logBuffer: () => buffer }, ...extra },
     tokenStore: {
-      verify: header => header === authorization ? { sessionId: 'reader', scopes: ['read'], instanceIds: ['mine'] } : null,
+      verify: header => header === authorization ? { sessionId: 'reader', scopes: ['read'], instanceIds: ['mine'], ...access } : null,
       hasScope: (session, scope) => session.scopes.includes(scope),
     },
   });
@@ -70,6 +70,10 @@ async function fixture(t) {
     return text.split('\n\n').filter(frame => frame && !frame.startsWith(':')).map(frame => {
       const payload = JSON.parse(frame.match(/^data: (.+)$/m)[1]);
       const event = frame.match(/^event: (.+)$/m)[1];
+      if (event === 'downloads.summary') {
+        assert.doesNotMatch(frame, /^id:/m);
+        return { downloads: payload };
+      }
       if (event === 'stream.dropped') return { dropped: payload.dropped };
       assert.equal(payload.topic, event);
       assert.equal(frame.match(/^id: (.+)$/m)[1], String(payload.seq));
@@ -170,4 +174,91 @@ test('log SSE resumes after backpressure on reset without repeating it or losing
     for (let i = 0; i < 5; i++) line();
     res.emit('drain');
   }), [{ reset: 0 }, { dropped: 2 }, 3, 4, 5]);
+});
+
+const summaryPath = events + ',downloads.summary';
+
+function sample(id, instanceId, bytes = 200) {
+  return { id, instanceId, sample: { state: 'downloading', bytes, total: 800, speed: 128, meter: 'active',
+    id, filename: 'sensitive-name', url: 'sensitive-url' } };
+}
+
+const oneLive = { active: 1, waiting: 0, paused: 0, processing: 0, bytesPerSecond: 128,
+  progress: { scope: 'file', receivedBytes: 200, totalBytes: 800 } };
+
+test('only explicit summary subscribers see counts, scoped exactly like the transfer list', async t => {
+  let subscriptions = 0;
+  let stops = 0;
+  let changed;
+  const visible = sample('wanted', 'mine');
+  const hidden = [sample('private', 'mine'), sample('global', null), sample('other', 'theirs')];
+  const ctx = await fixture(t, {
+    marketplaceAttempts: { assertOperationAccess(_session, id) {
+      if (id === 'private') throw Object.assign(Error('unrelated'), { code: 'OPERATION_NOT_FOUND' });
+      if (id === 'unknown') throw Error('read failed');
+    } },
+    operations: { transfers: { observeDownloads(handler) {
+      subscriptions++;
+      changed = handler;
+      handler([...hidden, visible]);
+      return () => { stops++; };
+    } } },
+  });
+  for (const path of [events, '/api/v1/events', '/api/v1/events?topics=downloads']) {
+    assert.deepEqual(await ctx.read(path), []);
+  }
+  assert.equal(subscriptions, 0);
+  ctx.publish();
+  assert.deepEqual(await ctx.read(summaryPath, 1, () => {
+    changed([visible]); // Removing tasks outside this scope makes no change.
+    changed([visible, sample('unknown', 'mine')]);
+    changed(hidden);
+    ctx.publish();
+    changed([visible]);
+    changed([visible, { ...sample('second', 'mine'), sample: { state: 'downloading', meter: 'starting' } }]);
+  }), [{ downloads: oneLive }, { downloads: null }, 2, { downloads: oneLive },
+    { downloads: { active: 2, waiting: 0, paused: 0, processing: 0, bytesPerSecond: null } }]);
+  assert.equal(stops, 1);
+  // Only the instance event can advance or be replayed from the cursor.
+  assert.deepEqual(await ctx.read(summaryPath, 1), [2, { downloads: oneLive }]);
+  assert.equal(stops, 2);
+});
+
+test('global read access does not grant global download access, and deleted instances are excluded', async t => {
+  const rows = [sample('wanted', 'mine'), sample('gone', 'deleted'), sample('global', null)];
+  const services = {
+    instances: { get: id => ({ id, deletedAtMs: id === 'deleted' ? 1 : null }) },
+    operations: { transfers: { observeDownloads(fn) { fn(rows); return () => {}; } } },
+  };
+  for (const [admin, ids, active] of [[true, null, 2], [false, null, 1], [true, ['mine'], 1]]) {
+    const { read } = await fixture(t, services, { instanceIds: ids, scopes: admin ? ['read', 'admin'] : ['read'] });
+    const frames = await read(summaryPath);
+    assert.deepEqual(frames, [{ downloads: active === 1 ? oneLive :
+      { active: 2, waiting: 0, paused: 0, processing: 0, bytesPerSecond: 256 } }]);
+  }
+});
+
+test('a blocked stream coalesces updates after replayable events without queuing stale download readings', async t => {
+  let update;
+  const { server, read, publish } = await fixture(t, {
+    operations: { transfers: { observeDownloads(handler) {
+      update = bytes => handler([sample('wanted', 'mine', bytes)]);
+      update(200);
+      return () => {};
+    } } },
+  });
+  server.prependListener('request', (_req, res) => {
+    const write = res.write.bind(res);
+    let block = true;
+    res.write = (chunk, ...args) => {
+      const ok = write(chunk, ...args);
+      if (block && chunk.includes('event: downloads.summary')) { block = false; return false; }
+      return ok;
+    };
+  });
+  assert.deepEqual(await read(summaryPath, 0, res => {
+    publish();
+    for (let i = 201; i <= 800; i++) update(i);
+    res.emit('drain');
+  }), [{ downloads: oneLive }, 1, { downloads: { ...oneLive, progress: { ...oneLive.progress, receivedBytes: 800 } } }]);
 });
