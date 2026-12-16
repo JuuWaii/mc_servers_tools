@@ -31,6 +31,14 @@ const clicked: string[] = [];
 const button = (name: string) => screen.getByRole("button", { name });
 const press = (name: string) => fireEvent.click(button(name));
 const input = (name: string, ...files: File[]) => fireEvent.change(screen.getByLabelText(name), { target: { files } });
+// Model the picker gesture before its change event. The chooser mounts
+// after asynchronous manifest parsing, while StrictMode can still be
+// replaying effects when the first DOM query resolves.
+const chooseLocalJars = async (...files: File[]) => {
+  expect(button("选择 JAR")).toBeEnabled();
+  await act(async () => { press("选择 JAR"); });
+  input("核对已有的 JAR", ...files);
+};
 const load = async (file = pack()) => {
   render(<StrictMode><DownloadPage /></StrictMode>);
   input("选择方屿清单", file);
@@ -59,11 +67,7 @@ it("only the explicit download button starts a transfer; matching is local and i
   await load();
   expect(screen.getByLabelText("public-1.jar")).toBeChecked();
   expect(screen.getByLabelText("public-2.jar")).not.toBeChecked();
-  // Exercise the mounted picker after StrictMode's initial effect replay.
-  // Reading the file and hashing it use separate host queues on macOS.
-  expect(button("选择 JAR")).toBeEnabled();
-  await act(async () => { press("选择 JAR"); });
-  input("核对已有的 JAR", new File(["1"], "local-name.jar"));
+  await chooseLocalJars(new File(["1"], "local-name.jar"));
   expect(button("取消核对")).toBeEnabled();
   expect(get).not.toHaveBeenCalled();
   await screen.findByText("已匹配 1 / 2 个模组", {}, { timeout: 3000 });
@@ -92,13 +96,12 @@ it("only the explicit download button starts a transfer; matching is local and i
   expect(get).toHaveBeenCalledTimes(1);
 });
 
-const matchingFiles = "核对已有的 JAR";
 const assembled = (n: number) => new File([String(n)], "private-local.jar");
 
 it("prepares a new instance from first local copies even with duplicate names and fetches only the confirmed remainder", async () => {
   await load(pack([row(3), row(1), row(4, "optional"), row(2)]));
   const first = assembled(1), spare = assembled(1);
-  input(matchingFiles, first, assembled(2), spare, assembled(4), assembled(5));
+  await chooseLocalJars(first, assembled(2), spare, assembled(4), assembled(5));
   await screen.findByText("已匹配 3 / 4 个模组");
   expect(button("只补缺")).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByText("已选 1 个 · 1 B")).toBeVisible();
@@ -124,8 +127,8 @@ it("prepares a new instance from first local copies even with duplicate names an
 it("honours an explicit subset, including optional files, and never reads a deselected match again", async () => {
   await load(pack([row(1), row(2, "optional"), row(3)]));
   const unpicked = assembled(1);
-  input(matchingFiles, unpicked, assembled(2), assembled(3));
-  await screen.findByText("已匹配 3 / 3 个模组", {}, { timeout: 4_000 });
+  await chooseLocalJars(unpicked, assembled(2), assembled(3));
+  await screen.findByText("已匹配 3 / 3 个模组");
   const read = vi.fn(async () => { throw new Error("not selected"); });
   Object.defineProperty(unpicked, "arrayBuffer", { value: read });
   press("为新实例组包");
@@ -148,7 +151,7 @@ it("honours an explicit subset, including optional files, and never reads a dese
 it("revalidates changed JARs on a new local pass and leaves the download choice to the player", async () => {
   await load(pack([row(1), row(2)]));
   const changed = assembled(2);
-  input(matchingFiles, assembled(1), changed);
+  await chooseLocalJars(assembled(1), changed);
   await screen.findByText("已匹配 2 / 2 个模组");
   Object.defineProperty(changed, "arrayBuffer", { value: async () => Uint8Array.of(88).buffer });
   press("为新实例组包");
@@ -164,7 +167,7 @@ it("revalidates changed JARs on a new local pass and leaves the download choice 
 
 it("clears previous file references and resets the mode on inspection, forgetting or changing the manifest", async () => {
   await load(pack([row(1), row(2), row(3)]));
-  input(matchingFiles, assembled(1), assembled(2));
+  await chooseLocalJars(assembled(1), assembled(2));
   await screen.findByText("已匹配 2 / 3 个模组");
   press("为新实例组包");
   fireEvent.click(screen.getByLabelText("public-3.jar"));
@@ -172,7 +175,7 @@ it("clears previous file references and resets the mode on inspection, forgettin
   expect(button("下载并校验")).toBeDisabled();
   press("为新实例组包");
   expect(screen.getByLabelText("public-3.jar")).not.toBeChecked();
-  input(matchingFiles, assembled(3));
+  await chooseLocalJars(assembled(3));
   await screen.findByText("已匹配 1 / 3 个模组");
   expect(button("只补缺")).toHaveAttribute("aria-pressed", "true");
   press("为新实例组包");
@@ -180,7 +183,7 @@ it("clears previous file references and resets the mode on inspection, forgettin
   press("清除核对");
   expect(screen.queryByText("为新实例组包")).toBeNull();
   expect(screen.getByText("已选 3 个 · 3 B")).toBeVisible();
-  input(matchingFiles, assembled(3));
+  await chooseLocalJars(assembled(3));
   await screen.findByText("已匹配 1 / 3 个模组");
   press("为新实例组包");
   input("选择方屿清单", pack([row(3)]));
@@ -191,7 +194,7 @@ it("clears previous file references and resets the mode on inspection, forgettin
 
 it("prepares every batch locally including one with no matches, skipping only on confirmation", async () => {
   await load(pack([row(1), row(2, "required", MAX_BATCH_BYTES), row(3)]));
-  input(matchingFiles, assembled(1), assembled(3));
+  await chooseLocalJars(assembled(1), assembled(3));
   await screen.findByText("已匹配 2 / 3 个模组");
   press("为新实例组包");
   press("准备第 1 批");
