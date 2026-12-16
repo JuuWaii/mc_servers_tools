@@ -7,7 +7,8 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { canPickMerge } from "./mergeSave";
 import { LocalJars } from "./LocalJars";
-import { MAX_BATCH_BYTES, MAX_JOINED_BYTES, MIN_DUAL_BYTES } from "./engine";
+import { MAX_BATCH_BYTES, MAX_JOINED_BYTES, MAX_LOCAL_ARCHIVES, MIN_DUAL_BYTES } from "./engine";
+import { matchArchives } from "./matchArchives";
 import { BATCH_TARGETS, type BatchTarget, choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
@@ -40,6 +41,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
   const active = useRef<AbortController | null>(null);
   const folder = useRef<HTMLInputElement>(null);
   const files = useRef<HTMLInputElement>(null);
+  const archives = useRef<HTMLInputElement>(null);
+  const [archiveMatch, setArchiveMatch] = useState<{ count: number; bytes: number }>();
   const supportsFolder = "webkitdirectory" in document.createElement("input");
   const disabled = busy || !!checking;
   const [target, setTarget] = useState<BatchTarget>(128);
@@ -90,6 +93,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
 
   function forget() {
     setCopies(new Map());
+    setArchiveMatch(undefined);
     setChecked(false);
     setAssemble(false);
     setShowMatched(true);
@@ -99,7 +103,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     setProblem("");
   }
 
-  async function inspect(get: (signal: AbortSignal) => File[] | Promise<File[]>) {
+  async function inspect(get: (signal: AbortSignal) => File[] | Promise<File[]>, archive = false) {
     if (active.current || disabled) return;
     const current = new AbortController();
     active.current = current;
@@ -108,12 +112,24 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     setProblem("");
     try {
       const local = await get(signal);
-      const candidates = new Map<string, File>();
-      const result = await checkPlayerMods(manifest, local, signal, (i, n) => {
-        if (!signal.aborted) setChecking("正在核对 " + i + " / " + n);
-      }, undefined, (project, file) => candidates.set(project, file));
+      let candidates: Map<string, File>;
+      let summary: { count: number; bytes: number } | undefined;
+      if (archive) {
+        const result = await matchArchives(mods, local, signal, (step, i, n) => {
+          setChecking((step === "directory" ? "读取 ZIP 目录 " : "核对包内模组 ") + i + " / " + n);
+        });
+        candidates = result.copies;
+        summary = { count: result.archives, bytes: result.bytes };
+      } else {
+        const matches = new Map<string, File>();
+        const result = await checkPlayerMods(manifest, local, signal, (i, n) => {
+          if (!signal.aborted) setChecking("正在核对 " + i + " / " + n);
+        }, undefined, (project, file) => matches.set(project, file));
+        if (result.unreadable.length) throw new CheckError("部分文件无法读取，暂未更改选择。请检查读取权限后重新核对。");
+        candidates = matches;
+      }
       if (signal.aborted) return;
-      if (result.unreadable.length) throw new CheckError("部分文件无法读取，暂未更改选择。请检查读取权限后重新核对。");
+      setArchiveMatch(summary);
       const found = new Set(candidates.keys());
       setCopies(candidates);
       setAssemble(false);
@@ -128,7 +144,23 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
       if (current === active.current) { setChecking(""); active.current = null; }
     }
   }
-  const drop = useFileDrop(!disabled, dt => void inspect(signal => droppedMods(dt, signal)));
+  function inspectZip(list: FileList, transfer?: DataTransfer) {
+    void inspect(() => {
+      if (list.length > MAX_LOCAL_ARCHIVES) throw new CheckError("请一次选择 1 至 8 份方屿模组 ZIP。");
+      if (transfer?.items?.length) {
+        const items = Array.from(transfer.items).filter(item => item.kind === "file");
+        if (items.length !== list.length || items.some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+          throw new CheckError("请单独拖入模组 ZIP，不要混选文件夹。");
+        }
+      }
+      return Array.from(list);
+    }, true);
+  }
+  const drop = useFileDrop(!disabled, dt => {
+    if (dt.files.length <= 1024 && Array.from(dt.files).some(file => /\.zip$/i.test(file.name))) {
+      inspectZip(dt.files, dt);
+    } else void inspect(signal => droppedMods(dt, signal));
+  });
 
   return <>
     <div className="pd-resume">
@@ -149,10 +181,12 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
     <section className="pd-existing" {...drop}>
       <div>
         <h2>{checked ? "已匹配 " + matched.size + " / " + mods.length + " 个模组" : "已有模组？可以先排除相同的文件"}</h2>
-        <p>{checked ? "重新核对会重置选择。文件只在本页使用。" :
-          <>可选。拖入游戏的 <code>mods</code> 文件夹或 JAR，核对后只勾选缺少的必需项。</>}</p>
+        <p>{checked ? <>
+          {archiveMatch && <>{archiveMatch.count} 份模组 ZIP · 可复用 {size(archiveMatch.bytes)}。</>}
+          重新核对会重置选择。文件只在本页使用。
+        </> : <>拖入 <code>mods</code> 文件夹、JAR，或方屿保存的模组 ZIP（最多 8 份）。默认只勾选缺少的必需项。</>}</p>
       </div>
-      <div className="pd-actions">
+      <div className="pd-actions pd-source-pickers">
         {supportsFolder && <>
           <input ref={folder} aria-label="核对 mods 文件夹" type="file" multiple {...{ webkitdirectory: "" }} hidden
             onChange={e => {
@@ -169,6 +203,13 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
             e.currentTarget.value = "";
           }} />
         <button type="button" disabled={disabled} onClick={() => files.current?.click()}>选择 JAR</button>
+        <input ref={archives} aria-label="核对已有的模组 ZIP" type="file" multiple accept=".zip" hidden
+          onChange={e => {
+            const list = e.currentTarget.files;
+            if (list?.length) inspectZip(list);
+            e.currentTarget.value = "";
+          }} />
+        <button type="button" disabled={disabled} onClick={() => archives.current?.click()}>选择 ZIP</button>
       </div>
       {checking && <div className="pd-actions"><span role="status">{checking}</span>
         <button type="button" onClick={() => active.current?.abort()}>取消核对</button></div>}
@@ -177,7 +218,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         {matched.size > 0 ? <div role="group" aria-label="使用已匹配的模组" className="pd-purpose">
           <button type="button" disabled={disabled} aria-pressed={!assemble} onClick={() => changeMode(false)}>只补缺</button>
           <button type="button" disabled={disabled} aria-pressed={assemble} onClick={() => changeMode(true)}>为新实例组包</button>
-        </div> : <span role="status">漏选本机文件也会显示为缺少。</span>}
+        </div> : <span role="status">{archiveMatch ? "没找到相同版本的模组，请核对清单和 ZIP。" : "漏选本机文件也会显示为缺少。"}</span>}
         <div className="pd-actions">
           {!!matched.size && <button type="button" disabled={disabled} onClick={() => {
             setShowMatched(!showMatched);
@@ -188,6 +229,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
       </div>}
       {checked && !!matched.size && <p role="status">{assemble
         ? "把勾选的模组另存到 ZIP，不改动原文件。请为新实例单独安装游戏和加载器。"
+        : archiveMatch ? "只下载缺少的模组。想要完整的 ZIP，请选「为新实例组包」。"
         : "默认跳过匹配项。漏选的文件也会显示为缺少。"}</p>}
     </section>
     <section className="pd-choose" aria-labelledby="pd-choose">

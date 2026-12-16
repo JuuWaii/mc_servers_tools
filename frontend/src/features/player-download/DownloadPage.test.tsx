@@ -409,6 +409,80 @@ const savedMods = (...ids: number[]) => new File([Uint8Array.from(
   storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))]))
 )], "my-private-previous-partial.ZIP");
 
+const choosePrevious = async (...archives: File[]) => {
+  expect(button("选择 ZIP")).toBeEnabled();
+  await act(async () => { press("选择 ZIP"); });
+  input("核对已有的模组 ZIP", ...archives);
+};
+
+it("can use an early ZIP to skip matching mods, or rebuild a complete instance with one confirmed download", async () => {
+  await load(pack([row(1), row(2), row(3), row(4, "optional")]));
+  await choosePrevious(savedMods(1, 4), savedMods(1, 3));
+  await screen.findByText("已匹配 3 / 4 个模组");
+  expect(screen.getByText(/2 份模组 ZIP · 可复用 3 B/)).toBeVisible();
+  expect(screen.getByText("已选 1 个 · 1 B")).toBeVisible();
+  expect(screen.queryByText(/my-private/)).toBeNull();
+  press("为新实例组包");
+  expect(screen.getByLabelText("public-4.jar")).not.toBeChecked();
+  press("准备模组包");
+  await screen.findByRole("button", { name: "下载剩余 1 个" });
+  expect(get).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(response(2));
+  press("下载剩余 1 个");
+  await screen.findByText("全部通过校验");
+  press("保存 3 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  const data = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(data)).toEqual(storedArchive([1, 2, 3].map(i => [row(i).path, Buffer.from(String(i))])));
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(2)]);
+});
+
+it("takes a ZIP drop and keeps the last successful match if the replacement is invalid, mixed or cancelled", async () => {
+  await load(pack([row(1), row(2)]));
+  const dropOn = button("选择 ZIP").closest("section")!;
+  await act(async () => { fireEvent.drop(dropOn, { dataTransfer: { types: ["Files"], files: [savedMods(1)] } }); });
+  await screen.findByText("已匹配 1 / 2 个模组");
+  press("为新实例组包");
+  await choosePrevious(savedMods(2), new File(["x"], "PRIVATE.zip"));
+  await screen.findByText(/请选方屿下载工具保存的模组 ZIP/);
+  expect(button("为新实例组包")).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByText(/PRIVATE/)).toBeNull();
+  fireEvent.drop(dropOn, { dataTransfer: { types: ["Files"], files: [savedMods(2), assembled(1)] } });
+  await screen.findByText(/请一次选择 1 至 8 份不同/);
+  expect(screen.getByText("已匹配 1 / 2 个模组")).toBeVisible();
+  const slow = savedMods(2);
+  const slice = slow.slice.bind(slow);
+  vi.spyOn(slow, "slice").mockImplementation((...args) => {
+    const part = slice(...args);
+    return Object.defineProperty(part, "arrayBuffer", { value: () => new Promise(() => {}) });
+  });
+  await choosePrevious(slow);
+  await screen.findByRole("button", { name: "取消核对" });
+  press("取消核对");
+  await waitFor(() => expect(button("选择 ZIP")).toBeEnabled());
+  expect(screen.getByText(/1 份模组 ZIP · 可复用 1 B/)).toBeVisible();
+  expect(button("为新实例组包")).toHaveAttribute("aria-pressed", "true");
+  expect(get).not.toHaveBeenCalled();
+  press("清除核对");
+  expect(screen.queryByText(/份模组 ZIP · 可复用/)).toBeNull();
+});
+
+it("allows a fully matched ZIP to be rebuilt without asking the CDN and clears counts on a JAR selection", async () => {
+  await load(pack([row(1), row(2)]));
+  await choosePrevious(savedMods(1, 2));
+  await screen.findByText("已匹配 2 / 2 个模组");
+  press("为新实例组包");
+  press("准备模组包");
+  await screen.findByRole("button", { name: "保存 2 个模组 ZIP" });
+  press("保存 2 个模组 ZIP");
+  await waitFor(() => expect(clicked).toHaveLength(1));
+  press("返回选择");
+  await chooseLocalJars(assembled(1));
+  await screen.findByText("已匹配 1 / 2 个模组");
+  expect(screen.queryByText(/份模组 ZIP · 可复用/)).toBeNull();
+  expect(get).not.toHaveBeenCalled();
+});
+
 it("combines only selected versions offline and keeps the optional selection on return", async () => {
   await load(pack([row(1), row(2), row(3, "optional")]));
   press("合并各批 ZIP");

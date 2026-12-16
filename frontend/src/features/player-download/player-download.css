@@ -309,6 +309,8 @@
   .pd-search, .pd-order > .pd-order-buttons, .pd-order-buttons button, .pd-local button { width: 100%; }
   .pd-search input { flex: 1; font-size: 16px; }
   .pd button { padding-inline: 10px; }
+  .pd-source-pickers { gap: 5px; }
+  .pd .pd-source-pickers button { padding-inline: 5px; font-size: 14px; min-height: 40px; }
 }
 @media (forced-colors: active) {
   .pd button { border-color: ButtonText; }
