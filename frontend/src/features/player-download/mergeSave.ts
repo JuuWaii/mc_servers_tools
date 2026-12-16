@@ -11,7 +11,10 @@ interface SaveWindow extends Window {
 }
 
 export function canPickMerge() {
+  // The hosted tool's sandbox still exposes a picker that throws on use.
+  // A locally opened file may also have an opaque origin, but can prompt.
   return window.isSecureContext && window.top === window &&
+    (window.location.protocol === "file:" || (window.origin !== "null" && window.origin === window.location.origin)) &&
     typeof (window as SaveWindow).showSaveFilePicker === "function";
 }
 

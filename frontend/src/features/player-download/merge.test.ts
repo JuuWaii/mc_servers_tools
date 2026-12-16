@@ -75,7 +75,7 @@ describe("离线合并玩家模组 ZIP", () => {
     const data = zip(2);
     data[30 + name(2).length] = 1;
     const plan = await prepareMerge(mods(), [source(1), file(data)], signal());
-    await expect(plan.blob(signal())).rejects.toThrow(/校验失败/);
+    await expect(plan.blob(signal())).rejects.toThrow(/m-2\.jar 无法读取或校验失败/);
     for (const path of ["../secret.jar", "mods/../ject1-Version1.jar", "mods/Project1-Version2.JAR"]) {
       const invalid = file(storedArchive([[path, bytes(1)]]));
       await expect(prepareMerge(mods(), [source(1, 2), invalid], signal())).rejects.toThrow(/按批保存/);
@@ -134,6 +134,15 @@ function sink() {
 }
 
 describe("合并文件的提交与取消", () => {
+  it("does not offer the exposed but inaccessible picker on the sandboxed host", async () => {
+    const s = sink();
+    vi.stubGlobal("origin", "null");
+    const plan = await prepareMerge(mods(), inputs(), signal());
+    await expect(saveMerge(plan, version, s.options)).rejects.toThrow(/不支持选择保存位置/);
+    expect(s.picker).not.toHaveBeenCalled();
+    expect(s.options.committing).not.toHaveBeenCalled();
+  });
+
   it("only closes the chosen destination after the final directory and a second empty check", async () => {
     const s = sink();
     const plan = await prepareMerge(mods(), inputs(), signal());

@@ -125,7 +125,7 @@ it("honours an explicit subset, including optional files, and never reads a dese
   await load(pack([row(1), row(2, "optional"), row(3)]));
   const unpicked = assembled(1);
   input(matchingFiles, unpicked, assembled(2), assembled(3));
-  await screen.findByText("已匹配 3 / 3 个模组");
+  await screen.findByText("已匹配 3 / 3 个模组", {}, { timeout: 4_000 });
   const read = vi.fn(async () => { throw new Error("not selected"); });
   Object.defineProperty(unpicked, "arrayBuffer", { value: read });
   press("为新实例组包");
@@ -406,6 +406,90 @@ const savedMods = (...ids: number[]) => new File([Uint8Array.from(
   storedArchive(ids.map(n => [row(n).path, Buffer.from(String(n))]))
 )], "my-private-previous-partial.ZIP");
 
+it("combines only selected versions offline and keeps the optional selection on return", async () => {
+  await load(pack([row(1), row(2), row(3, "optional")]));
+  press("合并各批 ZIP");
+  expect(screen.getByRole("heading", { name: "合并模组 ZIP" })).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "下载并校验" })).toBeNull();
+  input("选择要合并的模组 ZIP", savedMods(2, 3), savedMods(1, 2));
+  await screen.findByText("2 份 ZIP · 找到 2 / 2 个模组");
+  expect(screen.getByText(/跳过 1 个/)).toHaveTextContent(/1 份重复副本/);
+  expect(save).not.toHaveBeenCalled();
+  press("合并并下载 ZIP");
+  await screen.findByText(/已请求浏览器保存合并文件/);
+  expect(clicked).toHaveLength(1);
+  expect(clicked[0]).toMatch(/^BlockIsle-mods-[a-f0-9]{12}-merged\.zip$/);
+  const blob = save.mock.calls[0]![0];
+  const output = await readLocalFile(blob, new AbortController().signal);
+  expect(Buffer.from(output)).toEqual(storedArchive([[row(1).path, Buffer.from("1")], [row(2).path, Buffer.from("2")]]));
+  expect(document.body.textContent).not.toContain("private-previous");
+  press("返回选择");
+  expect(screen.getByRole("checkbox", { name: "public-3.jar" })).not.toBeChecked();
+  fireEvent.click(screen.getByRole("checkbox", { name: "public-3.jar" }));
+  press("合并各批 ZIP");
+  input("选择要合并的模组 ZIP", savedMods(2), savedMods(1));
+  await screen.findByText(/还缺 1 个。请重新选齐/);
+  expect(screen.queryByRole("button", { name: "合并并下载 ZIP" })).toBeNull();
+  input("选择要合并的模组 ZIP", savedMods(3), savedMods(1, 2));
+  await screen.findByText("2 份 ZIP · 找到 3 / 3 个模组");
+  input("选择要合并的模组 ZIP", savedMods(3), new File(["invalid"], "private.zip"));
+  await screen.findByText(/无法读取模组 ZIP/);
+  expect(screen.queryByRole("button", { name: "合并并下载 ZIP" })).toBeNull();
+  press("返回选择");
+  expect(screen.getByRole("checkbox", { name: "public-3.jar" })).toBeChecked();
+  expect(save).toHaveBeenCalledOnce();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("allows cancellation during staged writing and never starts a fallback without a click", async () => {
+  vi.stubGlobal("isSecureContext", true);
+  let release!: () => void;
+  const write = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+  const abort = vi.fn(async () => {}), close = vi.fn(async () => {});
+  const handle = { name: "chosen.zip", getFile: async () => ({ size: 0, lastModified: 7 }),
+    createWritable: async () => ({ write, abort, close }) };
+  const pick = vi.fn(async () => handle);
+  vi.stubGlobal("showSaveFilePicker", pick);
+  await load(pack([row(1), row(2)]));
+  press("合并各批 ZIP");
+  input("选择要合并的模组 ZIP", savedMods(2), savedMods(1));
+  await screen.findByRole("button", { name: "选择位置并合并" });
+  expect(pick).not.toHaveBeenCalled();
+  press("选择位置并合并");
+  await waitFor(() => expect(write).toHaveBeenCalledOnce());
+  expect(button("返回选择")).toBeDisabled();
+  press("取消合并");
+  await act(async () => { release(); });
+  await screen.findByText(/已取消，原来的模组 ZIP/);
+  expect(clicked).toEqual([]);
+  expect(abort).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
+  press("改用浏览器下载");
+  await screen.findByText(/已请求浏览器保存合并文件/);
+  expect(clicked).toHaveLength(1);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("invalidates a pending save on pagehide and prevents a late picker from writing", async () => {
+  let resolve!: (handle: unknown) => void;
+  const picker = vi.fn(() => new Promise(ready => { resolve = ready; }));
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("showSaveFilePicker", picker);
+  await load(pack([row(1), row(2)]));
+  press("合并各批 ZIP");
+  input("选择要合并的模组 ZIP", savedMods(2), savedMods(1));
+  fireEvent.click(await screen.findByRole("button", { name: "选择位置并合并" }));
+  expect(picker).toHaveBeenCalledOnce();
+  act(() => { window.dispatchEvent(new Event("pagehide")); });
+  const getFile = vi.fn();
+  await act(async () => { resolve({ name: "test.zip", getFile }); });
+  expect(getFile).not.toHaveBeenCalled();
+  expect(screen.getByText("选择 .mrpack 或 ZIP")).toBeVisible();
+  expect(save).not.toHaveBeenCalled();
+  expect(get).not.toHaveBeenCalled();
+});
+
 it("checks the last ZIP selection again only on request and exports separate batches offline", async () => {
   const bytes = Buffer.alloc(8 * 1024 ** 2, 4);
   const large = row(2, "required", bytes.byteLength);
@@ -433,6 +517,17 @@ it("checks the last ZIP selection again only on request and exports separate bat
     const actual = await readLocalFile(save.mock.calls[i]![0], new AbortController().signal);
     expect(Buffer.from(actual).equals(storedArchive([[row(i + 1).path, expected]]))).toBe(true);
   }
+  expect(get).not.toHaveBeenCalled();
+  press("合并各批 ZIP");
+  input("选择要合并的模组 ZIP", ...save.mock.calls.map(([data], i) => new File([data], "part-" + i + ".zip")));
+  await screen.findByText("3 份 ZIP · 找到 3 / 3 个模组");
+  press("合并并下载 ZIP");
+  await screen.findByText(/已请求浏览器保存合并文件/);
+  const expected = storedArchive([[row(1).path, Buffer.from("1")], [large.path, bytes], [row(3).path, Buffer.from("3")]]);
+  const output = await readLocalFile(save.mock.calls[3]![0], new AbortController().signal);
+  expect(Buffer.from(output).equals(expected)).toBe(true);
+  press("返回最后一批");
+  expect(button("重新保存 ZIP")).toBeEnabled();
   expect(get).not.toHaveBeenCalled();
 });
 

@@ -45,7 +45,11 @@ export async function prepareMerge(mods: readonly ExpectedMod[], files: readonly
   async function checked(mod: ExpectedMod, signal: AbortSignal) {
     for (const { file, entry } of byProject.get(mod.project)!.matches) {
       active(signal);
-      const result = await localJar(file, entry.size, signal, entry);
+      const result = await localJar(file, entry.size, signal, entry).catch(error => {
+        active(signal);
+        if (typeof globalThis.crypto?.subtle?.digest !== "function") throw error;
+        throw new DownloadError(mod.title + " 无法读取或校验失败。请重新获取该模组所在的那一批。");
+      });
       active(signal);
       if (result.hash === mod.sha512) {
         return { project: mod.project, version: mod.version, crc: result.crc, blob: new Blob([result.data]) };

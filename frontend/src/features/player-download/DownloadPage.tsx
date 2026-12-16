@@ -11,6 +11,7 @@ import { ChooseMods } from "./ChooseMods";
 import { useSourceWait } from "./sourceWait";
 import { defaultOptions } from "./NetworkOptions";
 import { BatchView } from "./BatchView";
+import { MergePanel } from "./MergePanel";
 import "./player-download.css";
 
 type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boolean) => void };
@@ -18,6 +19,7 @@ type Props = { initialManifest?: PlayerManifest; onBatchChange?: (pending: boole
 export function DownloadPage({ initialManifest, onBatchChange }: Props) {
   const [manifest, setManifest] = useState<PlayerManifest | undefined>(initialManifest);
   const [job, setJob] = useState<Run>();
+  const [merging, setMerging] = useState<ExpectedMod[]>();
   // These are local choices. A checkpoint or a different pack cannot opt in.
   const [options, change] = useState(defaultOptions);
   const cooldown = useSourceWait();
@@ -41,6 +43,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     setBusy(false);
     setRestoring(false);
     setJob(undefined);
+    setMerging(undefined);
     setManifest(undefined);
     change(defaultOptions);
     setRevision(current => current + 1);
@@ -62,15 +65,15 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     };
   }, []);
   useLayoutEffect(() => {
-    if (revision || job) title.current?.focus();
-  }, [revision, job]);
+    if (revision || job || merging) title.current?.focus();
+  }, [revision, job, merging]);
 
   useLayoutEffect(() => {
-    if (!job) onBatchChange?.(false);
-  }, [onBatchChange, job]);
+    if (!job && !merging) onBatchChange?.(false);
+  }, [onBatchChange, job, merging]);
 
   async function choose(file: File | null) {
-    if (initialManifest || reader.current || !secure || batch.current) return;
+    if (initialManifest || reader.current || !secure || batch.current || merging) return;
     if (!file) { setError("请一次选择一份方屿客户端包或玩家套件。"); return; }
     const current = new AbortController();
     reader.current = current;
@@ -134,7 +137,13 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
     }
   }
 
-  const drop = useFileDrop(!initialManifest && secure && !busy && !job, source => void choose(droppedPack(source)));
+  function merge(selection: ExpectedMod[]) {
+    if (reader.current || !secure || busy || merging || !selection.length) return;
+    setError("");
+    setMerging(selection);
+  }
+
+  const drop = useFileDrop(!initialManifest && secure && !busy && !job && !merging, source => void choose(droppedPack(source)));
   const select = () => picker.current?.click();
   return <main className="pd" aria-labelledby="pd-title">
     <div className="pd-frame">
@@ -145,17 +154,17 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       <div className="pd-sheet">
         <div className="pd-intro">
           <div>
-            <h1 id="pd-title" ref={title} tabIndex={-1}>{job ? "下载与校验" : "下载玩家模组"}</h1>
+            <h1 id="pd-title" ref={title} tabIndex={-1}>{merging ? "合并模组 ZIP" : job ? "下载与校验" : "下载玩家模组"}</h1>
             <p>{manifest ? describe(manifest) : "用服主发来的客户端包，下载适合这台服务器的模组。"}</p>
           </div>
           {manifest ? <div className="pd-actions">
             <small className="pd-code"><IconCheck size={16} /> {manifest.versionId.slice(0, 12)}</small>
-            {!job && !initialManifest && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
+            {!job && !merging && !initialManifest && <button type="button" className="pd-quiet" onClick={clear}>清除</button>}
           </div> : <WorldArt />}
         </div>
         {!secure && <p role="alert">当前浏览器无法校验文件。请使用受信任的 HTTPS 地址、本机地址或在新版浏览器打开下载的工具。</p>}
         {error && <p role="alert">{error}{manifest && !job && " 原先的清单已保留。"}</p>}
-        {!initialManifest && <input ref={picker} type="file" hidden disabled={!secure || !!job || busy} aria-label="选择方屿清单" accept=".mrpack,.zip"
+        {!initialManifest && <input ref={picker} type="file" hidden disabled={!secure || !!job || !!merging || busy} aria-label="选择方屿清单" accept=".mrpack,.zip"
           onChange={event => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = "";
@@ -173,16 +182,19 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
           <p>请在启动器里核对游戏和加载器版本。插件通常只需要装在服务端。</p>
           {!initialManifest && <button type="button" onClick={select} disabled={busy}>换一个包</button>}
         </section> : <>
-          <div hidden={!!job}>
-            <ChooseMods key={revision} network={job ? undefined : network} manifest={manifest} busy={busy || !!job} select={initialManifest ? undefined : select}
+          {merging && <MergePanel targets={merging} fromBatch={!!job} version={manifest.versionId} onBatchChange={onBatchChange}
+            back={() => setMerging(undefined)} />}
+          <div hidden={!!job || !!merging}>
+            <ChooseMods key={revision} merge={merge} network={job || merging ? undefined : network} manifest={manifest} busy={busy || !!job || !!merging} select={initialManifest ? undefined : select}
               restoring={restoring} restore={file => void restore(file)} cancelRead={() => reader.current?.abort()} start={(groups, jars, assembly) => start(groups, 0, jars, assembly)} />
           </div>
-          {job && <BatchView key={job.index} network={network} run={job} onBatchChange={onBatchChange} version={manifest.versionId} onBack={() => {
+          {job && <div hidden={!!merging} className="pd-run">
+            <BatchView key={job.index} network={network} run={job} onMerge={() => merge(job.groups.flat())} onBatchChange={merging ? undefined : onBatchChange} version={manifest.versionId} onBack={() => {
             job.batch.dispose();
             batch.current = null;
             setError("");
             setJob(undefined);
-          }} onNext={jars => start(job.groups, job.index + 1, jars, job.assembly)} />}
+          }} onNext={jars => start(job.groups, job.index + 1, jars, job.assembly)} /></div>}
         </>}
       </div>
       <footer>

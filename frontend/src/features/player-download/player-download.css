@@ -314,3 +314,31 @@
   .pd button { border-color: ButtonText; }
   .pd button:disabled { opacity: 1; border-color: GrayText; }
 }
+
+.pd-run:not([hidden]) { display: contents; }
+
+.pd-merge-link {
+  display: flex;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  border-top: 1px solid var(--color-divider);
+  padding-top: 14px;
+}
+.pd-merge-link p { margin: 0; font-size: 14px; }
+.pd-merge { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.pd-merge .pd-split { align-items: flex-start; flex-wrap: wrap; }
+.pd-merge > .pd-split > div { flex: 1 1 352px; min-width: 0; }
+.pd-merge .pd-drop { padding-block: clamp(18px, 3vw, 32px); }
+.pd-merge .pd-drop > svg { color: var(--color-accent); margin: 0 auto 10px; }
+.pd-merge .pd-drop p { margin-bottom: 14px; }
+.pd-merge-review { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.pd-merge-review .pd-actions { flex-wrap: wrap; }
+.pd-merge-review p { margin: 0; }
+.pd-merge-review ul { margin: 8px 0; padding-inline-start: 24px; }
+.pd-merge-review details ul { max-height: 215px; overflow: auto; }
+.pd-merge-review summary { cursor: pointer; }
+@media (max-width: 480px) {
+  .pd-merge .pd-actions button, .pd-merge-link button { width: 100%; }
+}

@@ -40,7 +40,7 @@
 | 我想做什么 | 保存到电脑 | 需要联网吗 |
 | --- | --- | --- |
 | 进服报错，看看缺了什么，或[找出旧包留下的模组](docs/CLIENT_PACK.md#找出旧包留下的模组) | [离线核对工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.17.0/BlockIsle-Check.html) | 全程离线，只读你选择的文件 |
-| [复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，补齐缺少的模组 | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.17.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
+| [复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，或[合并各批 ZIP](docs/CLIENT_PACK.md#合并各批-zip) | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.17.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
 
 两个网页都接受方屿导出的 `.mrpack` 或玩家套件 ZIP。打开前可对照[该版发行说明](https://github.com/JuuWaii/mc_servers_tools/releases/tag/v1.17.0)核实各自的 SHA-256。
 

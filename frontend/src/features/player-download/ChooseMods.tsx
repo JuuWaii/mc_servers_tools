@@ -6,7 +6,7 @@ import { droppedMods, pickedFolder } from "../player-check/folder";
 import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { LocalJars } from "./LocalJars";
-import { MAX_BATCH_BYTES, MIN_DUAL_BYTES } from "./engine";
+import { MAX_BATCH_BYTES, MAX_JOINED_BYTES, MIN_DUAL_BYTES } from "./engine";
 import { BATCH_TARGETS, type BatchTarget, choose, FILES_PER_PAGE as PAGE, planBatches, size } from "./selection";
 
 interface Props {
@@ -17,10 +17,11 @@ interface Props {
   restoring: boolean;
   restore: (file: File) => void;
   cancelRead: () => void;
+  merge: (selection: ExpectedMod[]) => void;
   start: (groups: ExpectedMod[][], jars?: File[], assembly?: ReadonlyMap<string, File>) => void;
 }
 
-export function ChooseMods({ manifest, network, busy, select, restoring, restore, cancelRead, start }: Props) {
+export function ChooseMods({ manifest, network, busy, select, restoring, restore, cancelRead, merge, start }: Props) {
   const progress = useRef<HTMLInputElement>(null);
   const { mods } = manifest;
   const [copies, setCopies] = useState<ReadonlyMap<string, File>>(new Map());
@@ -273,5 +274,11 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         </>}
       </div>
     </section>
+    {mods.length > 1 && <div className="pd-merge-link">
+      <p>已经分批下载好了？{selected.size < 2 ? "请勾选至少 2 个模组。" : plan.total > MAX_JOINED_BYTES
+        ? "合并上限为 1 GiB，请减少勾选。" : "可以把勾选的模组合成一份 ZIP。"}</p>
+      <button type="button" disabled={disabled || selected.size < 2 || plan.total > MAX_JOINED_BYTES}
+        onClick={() => merge(plan.groups.flat())}><IconArchive size={17} />合并各批 ZIP</button>
+    </div>}
   </>;
 }

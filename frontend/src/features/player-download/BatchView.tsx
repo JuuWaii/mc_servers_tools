@@ -4,7 +4,7 @@ import { NetworkOptions, type NetworkControl } from "./NetworkOptions";
 import { VersionLink } from "./VersionLink";
 import { useFileDrop } from "../client-pack/fileDrop";
 import { LocalJars } from "./LocalJars";
-import { canPair, extendedSeconds, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
+import { canPair, extendedSeconds, MAX_LOCAL_ARCHIVES, MIN_DUAL_BYTES, type DownloadItem } from "./engine";
 import type { Run } from "./session";
 import { FILES_PER_PAGE as PAGE, size } from "./selection";
 import { duration, percentage } from "./meter";
@@ -14,6 +14,7 @@ interface Props {
   network: NetworkControl;
   version: string;
   onBack: () => void;
+  onMerge: () => void;
   onNext: (jars?: readonly File[]) => void;
   onBatchChange?: (pending: boolean) => void;
 }
@@ -77,7 +78,7 @@ const FileRow = memo(function FileRow({
   </li>;
 });
 
-export function BatchView({ network, run: { batch, groups, index, assembly }, version, onBack, onNext, onBatchChange }: Props) {
+export function BatchView({ network, run: { batch, groups, index, assembly }, version, onBack, onNext, onMerge, onBatchChange }: Props) {
   const view = useSyncExternalStore(batch.subscribe, batch.get);
   const { phase, items, verified, failed, receivedBytes, totalBytes, localResult, retryAtMs } = view;
   const complete = verified === items.length;
@@ -311,6 +312,11 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
           !complete ? "这份 ZIP 只包含已验证的文件，补齐后请重新保存。" :
           <>将 ZIP 解压到对应游戏实例，检查 <code>mods</code> 中是否有重复版本。</>}
       </p>}
+      {grouped && groups.length <= MAX_LOCAL_ARCHIVES && !nextGroup && complete && saved === verified && !pending &&
+        <div className="pd-merge-link">
+          <p>已保存各批文件？在本机合并后，只用解压一次。</p>
+          <button type="button" onClick={onMerge}><IconArchive size={17} />合并各批 ZIP</button>
+        </div>}
     </section>
     <div className="pd-split">
       <h2>文件详情</h2>
