@@ -146,7 +146,7 @@ export class PackWindow {
 
   // At most four live promises and a single completion notification. Repeated
   // Promise.race on a stalled peer would retain a handler for every later mod.
-  async run(files, start, end, visit) {
+  async run(files, start, end, visit, indices) {
     const { parent, active } = this;
     const { center, signal } = parent;
     const retry = [];
@@ -155,9 +155,12 @@ export class PackWindow {
     // ones instead of leaving the last large files for one or two lanes.
     // Keep the very first request and ties stable. Publication and progress
     // always use the original manifest index, including on interruption.
-    const order = modOrder(files, start, end, parent);
-    let cursor = start;
-    const position = i => order?.[i - start] ?? i;
+    // Loader batches can omit already verified cache hits. Only the cursor
+    // is dense; retries, digest checks and progress keep manifest indices.
+    const order = indices ?? modOrder(files, start, end, parent);
+    const count = order?.length ?? end - start;
+    let cursor = 0;
+    const position = i => order ? order[i] : start + i;
     let failure;
     let round;
     let notBefore;
@@ -195,7 +198,7 @@ export class PackWindow {
       };
       void work();
     };
-    while (active.size || retry.length || cursor < end || parent.pause) {
+    while (active.size || retry.length || cursor < count || parent.pause) {
       if (!active.size) {
         if (failure) throw failure;
         throwIfSourceAborted(signal);
@@ -203,7 +206,7 @@ export class PackWindow {
           await parent.waitWhilePaused();
           continue;
         }
-        if (!retry.length && cursor >= end) break;
+        if (!retry.length && cursor >= count) break;
         parent.status = 'queued';
         parent.round = new AbortController();
         round = AbortSignal.any([signal, parent.round.signal]);
@@ -242,8 +245,9 @@ export class PackWindow {
       // pool's ownership, even when a middle file finishes first. A displaced
       // file can only restart as primary; matching hashes wait for cache fill.
       while (active.size && active.size < center.parallelism && !round.aborted && !parent.smallFilesLimited) {
+        if (!retry.length && cursor >= count) break;
         const next = retry[0] ?? position(cursor);
-        if (next >= end || deferred.has(next)) break;
+        if (deferred.has(next)) break;
         const live = [...active];
         if (live.some(file => !file.held || file.fallback || file.status === 'retrying' ||
             cacheDigest(files[file.index]) === cacheDigest(files[next]))) break;

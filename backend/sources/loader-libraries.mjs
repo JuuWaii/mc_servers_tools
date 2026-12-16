@@ -164,24 +164,34 @@ async function stageLibraries(options, entries) {
     task?.verifyLibrary(entry.size, reused, lane);
     done += entry.size;
     if (lane || last?.done !== done) report(furthest, 0);
+    // A single outstanding GET can finish before the last manifest index
+    // when trailing entries were served locally. Preserve its attempt count.
+    else if (done === total && last.libraryIndex !== entries.length) report(furthest, 0, last.attempt);
   };
   for (let i = 0; i < entries.length;) {
     let end = i;
+    const missing = [];
     if (task?.op.kind === 'core.installer.install' && task.center.parallelism > 1 && !task.smallFilesLimited) {
-      // Cache hits and bundled inputs need no network permits. Presence is
-      // only a scheduling hint. Each visit still validates the actual winner.
+      // Stage cache hits without a network permit. They must not split one
+      // small-file window into serial runs on either side of each hit.
+      // Presence is only a hint: visit still rechecks and verifies each copy.
       while (end < entries.length) {
         signal.throwIfAborted();
         const entry = entries[end];
-        if (entry.bundled || entry.size >= MIN_RANGE_BYTES || await present(join(cache, entry.sha256))) break;
+        if (entry.bundled || entry.size >= MIN_RANGE_BYTES) break;
+        if (await present(join(cache, entry.sha256))) await visit(end);
+        else missing.push(end);
         end++;
       }
     }
-    if (end - i >= 2) {
-      report(i, 0);
-      await task.runSmallFiles(entries, i, end, visit);
-      i = end;
-    } else await visit(i++);
+    if (end === i) { await visit(i++); continue; }
+    if (missing.length >= 2 && task.center.parallelism > 1 && !task.smallFilesLimited) {
+      report(missing[0], 0);
+      await task.runSmallFiles(entries, i, end, visit, missing);
+    } else {
+      for (const index of missing) await visit(index);
+    }
+    i = end;
   }
   return entries;
 }
