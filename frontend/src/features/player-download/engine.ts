@@ -1,7 +1,7 @@
-import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compare";
+import { active, digestHex, MAX_MODS } from "../client-pack/compare";
 import type { RestoredPiece, SavedPiece } from "./checkpoint";
 import type { ExpectedMod } from "../client-pack/verify";
-import { readLocalDirectory, type LocalEntry } from "./localArchive";
+import { localJar, readLocalDirectory, type LocalEntry } from "./localArchive";
 import {
   AttemptError, DownloadError, RangeRejected, busySource, checkResponse, extendedSeconds, interruptible, network, requestFile,
   resumableTag, type Throttled, wrongRange, wrongSize,
@@ -11,7 +11,8 @@ import { jarZip, updateCrc, type StoredJar } from "./zip";
 
 export const MAX_BATCH_BYTES = 128 * 1024 ** 2;
 const MAX_LOCAL_READ = 2 * MAX_BATCH_BYTES;
-const MAX_LOCAL_ARCHIVES = 8;
+export const MAX_LOCAL_ARCHIVES = 8;
+export const MAX_JOINED_BYTES = MAX_BATCH_BYTES * MAX_LOCAL_ARCHIVES;
 const readLimit = "一次最多核对 256 MiB 本地文件。请分次选择。";
 type ReportArchive = (index: number, total: number) => void;
 export { DownloadError, extendedSeconds } from "./cdn";
@@ -98,7 +99,7 @@ export function modrinthVersionPage({ project, version }: Pick<ExpectedMod, "pro
 
 // Snapshot the six fields of readPlayerManifest before the first GET. title is
 // the already decoded CDN leaf. Never resolve a URL or path from the caller.
-function plan(mods: readonly ExpectedMod[]): Row[] {
+function plan(mods: readonly ExpectedMod[], merging = false): Row[] {
   if (!Array.isArray(mods) || !mods.length || mods.length > MAX_MODS) throw new DownloadError(invalid);
   const projects = new Set<string>(), versions = new Set<string>();
   const hashes = new Set<string>(), paths = new Set<string>();
@@ -116,7 +117,8 @@ function plan(mods: readonly ExpectedMod[]): Row[] {
     const path = (project + "-" + version).toLowerCase();
     if (url.length > 1024 || new URL(url).href !== url || paths.has(path) ||
         projects.has(project) || versions.has(version) || hashes.has(sha512)) throw new DownloadError(invalid);
-    if (size > MAX_BATCH_BYTES - total) throw new DownloadError(tooLarge);
+    if (size > MAX_BATCH_BYTES || (!merging && size > MAX_BATCH_BYTES - total)) throw new DownloadError(tooLarge);
+    if (merging && size > MAX_JOINED_BYTES - total) throw new DownloadError("合并后的模组合计最多 1 GiB。请减少勾选数量。");
     total += size;
     paths.add(path);
     projects.add(project);
@@ -393,37 +395,10 @@ async function keepPieces(rows: Row[], signal: AbortSignal) {
   return pieces;
 }
 
-// Copy into private storage before hashing. Neither the selected File nor
-// its name is retained by the ZIP, even if the file on disk changes later.
-async function localJar(file: File, size: number, signal: AbortSignal, entry?: LocalEntry) {
-  if (typeof globalThis.crypto?.subtle?.digest !== "function") {
-    throw new DownloadError("浏览器无法安全校验文件。请在新版浏览器中打开工具。");
-  }
-  try {
-    const data = new Uint8Array(size);
-    const offset = entry?.offset ?? 0;
-    let crc = 0;
-    const block = 1024 ** 2;
-    for (let pos = 0; pos < size; pos += block) {
-      active(signal);
-      const end = Math.min(size, pos + block);
-      const part = !entry && size <= block ? file : file.slice(offset + pos, offset + end);
-      if (part.size !== end - pos) throw new Error();
-      const bytes = await readLocalFile(part, signal);
-      active(signal);
-      if (bytes.byteLength !== end - pos) throw new Error();
-      data.set(new Uint8Array(bytes), pos);
-      crc = updateCrc(crc, data.subarray(pos, end));
-    }
-    if (entry && crc !== entry.crc) throw new Error();
-    const hash = await digestHex("SHA-512", data, signal);
-    active(signal);
-    return { data, crc, hash };
-  } catch {
-    active(signal);
-    if (entry) throw new DownloadError("模组 ZIP 中的文件无法读取或校验失败。请重新保存模组 ZIP，或单独选择 JAR 文件。");
-    throw new DownloadError("无法读取或校验所选 JAR。请检查文件是否可用，再重新选择。");
-  }
+// The larger aggregate limit only applies to a serial local export.
+// A download, restored progress or ordinary ZIP still uses the batch cap.
+export function mergeTargets(mods: readonly ExpectedMod[]) {
+  return plan(mods, true).map(row => row.mod);
 }
 
 function verifiedLocal({ mod, url, transferred }: Row, { crc, data }: Awaited<ReturnType<typeof localJar>>): Row {

@@ -20,12 +20,14 @@ export function updateCrc(previous: number, chunk: Uint8Array) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function jarZip(verified: readonly StoredJar[]): Blob {
-  const parts: BlobPart[] = [], directory: BlobPart[] = [];
+// Build one local record at a time. Keep just the compact ZIP directory
+// until the last verified JAR, so a large merge can write sequentially.
+export function storedZip() {
+  const directory: BlobPart[] = [];
   const encoder = new TextEncoder();
   const paths = new Set<string>();
   let offset = 0, centralSize = 0;
-  for (const { project, version, crc, blob } of verified) {
+  function entry({ project, version, crc, blob }: StoredJar) {
     const path = "mods/" + project + "-" + version + ".jar";
     if (!/^mods\/[a-zA-Z0-9]{8}-[a-zA-Z0-9]{8}\.jar$/.test(path) || paths.has(path.toLowerCase())) {
       throw new Error("模组路径无效或重复。");
@@ -45,16 +47,28 @@ export function jarZip(verified: readonly StoredJar[]): Blob {
     central.setUint16(4, 20, true);
     new Uint8Array(central.buffer).set(new Uint8Array(local.buffer, 4), 6);
     central.setUint32(42, offset, true);
-    parts.push(local.buffer, name, blob);
+    if (offset + local.byteLength + name.length + blob.size > 0xffffffff || paths.size > 0xffff) {
+      throw new Error("超过 ZIP32 大小限制。");
+    }
     directory.push(central.buffer, name);
     offset += local.byteLength + name.length + blob.size;
     centralSize += central.byteLength + name.length;
+    return new Blob([local.buffer, name, blob]);
   }
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, verified.length, true);
-  end.setUint16(10, verified.length, true);
-  end.setUint32(12, centralSize, true);
-  end.setUint32(16, offset, true);
-  return new Blob([...parts, ...directory, end.buffer], { type: "application/zip" });
+  function finish() {
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, paths.size, true);
+    end.setUint16(10, paths.size, true);
+    end.setUint32(12, centralSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...directory, end.buffer]);
+  }
+  return { entry, finish };
+}
+
+export function jarZip(verified: readonly StoredJar[]): Blob {
+  const zip = storedZip();
+  const entries = verified.map(jar => zip.entry(jar));
+  return new Blob([...entries, zip.finish()], { type: "application/zip" });
 }

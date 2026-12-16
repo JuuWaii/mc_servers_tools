@@ -1,4 +1,6 @@
-import { active, MAX_MODS, readLocalFile } from "../client-pack/compare";
+import { active, digestHex, MAX_MODS, readLocalFile } from "../client-pack/compare";
+import { DownloadError } from "./cdn";
+import { updateCrc } from "./zip";
 
 // Only jarZip's fixed ZIP32 layout. Read the directory once (at most 36 KiB)
 // and compare every local header before exposing any candidate body offsets.
@@ -68,4 +70,37 @@ export async function readLocalDirectory(file: File, maxBytes: number, signal: A
   }
   check(cursor === start);
   return entries;
+}
+
+// Copy into private storage before hashing. Neither the selected File nor
+// its name is retained by the ZIP, even if the file on disk changes later.
+export async function localJar(file: File, size: number, signal: AbortSignal, entry?: LocalEntry) {
+  if (typeof globalThis.crypto?.subtle?.digest !== "function") {
+    throw new DownloadError("浏览器无法安全校验文件。请在新版浏览器中打开工具。");
+  }
+  try {
+    const data = new Uint8Array(size);
+    const offset = entry?.offset ?? 0;
+    let crc = 0;
+    const block = 1024 ** 2;
+    for (let pos = 0; pos < size; pos += block) {
+      active(signal);
+      const end = Math.min(size, pos + block);
+      const part = !entry && size <= block ? file : file.slice(offset + pos, offset + end);
+      if (part.size !== end - pos) throw new Error();
+      const bytes = await readLocalFile(part, signal);
+      active(signal);
+      if (bytes.byteLength !== end - pos) throw new Error();
+      data.set(new Uint8Array(bytes), pos);
+      crc = updateCrc(crc, data.subarray(pos, end));
+    }
+    if (entry && crc !== entry.crc) throw new Error();
+    const hash = await digestHex("SHA-512", data, signal);
+    active(signal);
+    return { data, crc, hash };
+  } catch {
+    active(signal);
+    if (entry) throw new DownloadError("模组 ZIP 中的文件无法读取或校验失败。请重新保存模组 ZIP，或单独选择 JAR 文件。");
+    throw new DownloadError("无法读取或校验所选 JAR。请检查文件是否可用，再重新选择。");
+  }
 }
