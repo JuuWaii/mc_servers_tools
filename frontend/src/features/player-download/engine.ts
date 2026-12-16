@@ -75,11 +75,13 @@ export interface DownloadBatch {
   savePieces(signal: AbortSignal): Promise<SavedPiece[]>;
   /** Explicit user action only. Overrides last for this run, which skips verified files. */
   run(signal: AbortSignal, onProgress?: (progress: DownloadProgress) => void, options?: DownloadOptions,
-    mode?: "resume" | "full"): Promise<DownloadProgress>;
+    mode?: "resume" | "full", retryLimit?: number): Promise<DownloadProgress>;
   /** Resize this run only. Never starts a run or changes its retry policy. */
   setConnections(n: DownloadOptions["connections"]): boolean;
   /** Move a waiting file to the front without opening or interrupting a GET. */
   prioritize(project: string): boolean;
+  /** Pass immutable verified records to a private, ordered ZIP writer. */
+  appendVerified(signal: AbortSignal, append: (jar: Readonly<StoredJar>) => Promise<void>): Promise<void>;
   zip(signal: AbortSignal): Promise<Blob>;
   dispose(): void;
 }
@@ -665,7 +667,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
         return pieces;
       } finally { busy = false; }
     },
-    async run(signal, onProgress, options, mode = "resume") {
+    async run(signal, onProgress, options, mode = "resume", retryLimit = 4) {
       ready(signal);
       const full = mode === "full";
       const config = options === undefined ? defaults : settings(options);
@@ -691,7 +693,9 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       let limit = connections, workers = 0;
       let filling = false, reporting = false, returningSlot = false;
       const jobs: Promise<void>[] = [];
-      let retriesLeft = !full && retryInterrupted ? 4 : 0;
+      // Consecutive batches share at most four automatic retries per click.
+      let retriesLeft = !full && retryInterrupted && Number.isSafeInteger(retryLimit)
+        ? Math.min(4, Math.max(0, retryLimit)) : 0;
       const waiting: ReturnType<typeof delayedRetry>[] = [];
       function stopRetries() {
         retriesLeft = 0;
@@ -856,6 +860,19 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
         running = undefined;
         busy = downloading = false;
       }
+    },
+    async appendVerified(signal, append) {
+      ready(signal);
+      busy = true;
+      try {
+        for (const { jar } of rows) {
+          if (!jar) continue;
+          active(signal);
+          await append(Object.freeze({ ...jar }));
+          active(signal);
+          if (disposed) throw new DOMException("已取消。", "AbortError");
+        }
+      } finally { busy = false; }
     },
     async zip(signal) {
       ready(signal);

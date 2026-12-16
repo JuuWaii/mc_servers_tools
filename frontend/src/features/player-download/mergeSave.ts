@@ -26,7 +26,7 @@ async function emptyTarget(handle: FileSystemFileHandle, expected?: number) {
   return lastModified;
 }
 
-function download(blob: Blob, filename: string) {
+export function downloadZip(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   try {
@@ -40,31 +40,18 @@ function download(blob: Blob, filename: string) {
   }
 }
 
-type SaveOptions = {
-  signal: AbortSignal;
-  browser: boolean;
-  report: MergeReport;
-  committing: () => void;
-};
-
-// A directory listing never grants permission to write. Only the button
-// that invokes this function opens a picker or starts a browser download.
-export async function saveMerge(plan: MergePlan, version: string, { signal, browser, report, committing }: SaveOptions) {
-  if (!/^[a-f0-9]{64}$/.test(version) || plan.missing.length) throw new DownloadError("请先核对清单和各批模组。");
-  const filename = "BlockIsle-mods-" + version.slice(0, 12) + "-merged.zip";
+// The same empty-file checks and commit boundary apply to offline merging
+// and to an explicitly authorized sequence of downloads. The body writer
+// cannot obtain the OS handle or close the destination itself.
+export async function writeZipFile(
+  filename: string, signal: AbortSignal, write: (append: (part: Blob) => Promise<void>) => Promise<void>,
+  committing: () => void, failure: string,
+): Promise<"saved" | "cancelled"> {
   let writer: FileSystemWritableFileStream | undefined;
   let choosing = false;
   let closing = false;
   try {
     active(signal);
-    if (browser) {
-      const result = await plan.blob(signal, report);
-      active(signal);
-      committing();
-      active(signal);
-      download(result, filename);
-      return "browser";
-    }
     if (!canPickMerge()) throw new DownloadError("当前浏览器不支持选择保存位置。");
     choosing = true;
     const handle = await (window as SaveWindow).showSaveFilePicker!({
@@ -79,7 +66,13 @@ export async function saveMerge(plan: MergePlan, version: string, { signal, brow
     const options = { keepExistingData: false, mode: "exclusive" };
     const target = await handle.createWritable(options);
     writer = target;
-    await plan.write(part => target.write(part), signal, report);
+    active(signal);
+    await write(async part => {
+      active(signal);
+      await target.write(part);
+      active(signal);
+    });
+    active(signal);
     await emptyTarget(handle, before);
     active(signal);
     committing();
@@ -96,9 +89,39 @@ export async function saveMerge(plan: MergePlan, version: string, { signal, brow
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
       throw new DownloadError("目标空间不足，请腾出空间或换一个位置。");
     }
-    throw new DownloadError(browser ? "浏览器未能保存合并文件，请检查下载权限。" :
-      "无法保存合并文件，请检查目标文件夹权限、可用空间和文件是否被占用。");
+    throw new DownloadError(failure);
   } finally {
     if (writer) await writer.abort().catch(() => {});
+  }
+}
+
+type SaveOptions = {
+  signal: AbortSignal;
+  browser: boolean;
+  report: MergeReport;
+  committing: () => void;
+};
+
+// A directory listing never grants permission to write. Only the button
+// that invokes this function opens a picker or starts a browser download.
+export async function saveMerge(plan: MergePlan, version: string, { signal, browser, report, committing }: SaveOptions) {
+  if (!/^[a-f0-9]{64}$/.test(version) || plan.missing.length) throw new DownloadError("请先核对清单和各批模组。");
+  const filename = "BlockIsle-mods-" + version.slice(0, 12) + "-merged.zip";
+  if (!browser) {
+    return writeZipFile(filename, signal, append => plan.write(append, signal, report), committing,
+      "无法保存合并文件，请检查目标文件夹权限、可用空间和文件是否被占用。");
+  }
+  try {
+    active(signal);
+    const result = await plan.blob(signal, report);
+    active(signal);
+    committing();
+    active(signal);
+    downloadZip(result, filename);
+    return "browser";
+  } catch (error) {
+    if (signal.aborted) return "cancelled";
+    if (error instanceof DownloadError) throw error;
+    throw new DownloadError("浏览器未能保存合并文件，请检查下载权限。");
   }
 }
