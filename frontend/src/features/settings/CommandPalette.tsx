@@ -1,17 +1,39 @@
-// 命令面板（⌘K / Ctrl+K）：键盘可完成实例与页面跳转；暗色/亮色共用。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { InstanceSummary, Meta } from "../../api/types";
-import { LIBRARY_SECTIONS, TAB_IDS, type Route } from "../../app/router";
-import { LIBRARY_TITLES } from "../library/library-sections";
-import { TAB_LABEL, canOpenTab } from "../instances/instanceTabs";
-import { IconChevronRight, IconDownload, IconSearch, IconServers, IconX } from "../../components/icons";
+import { routeToHash, type Route } from "../../app/router";
+import { reveal, SECTION_TARGETS } from "../instances/instanceSections";
+import {
+  IconArchive, IconChevronRight, IconCoffee, IconCube, IconDownload, IconGear,
+  IconPlay, IconSearch, IconServers, IconSliders, IconTasks, IconTerminal, IconX,
+} from "../../components/icons";
+import { commandIndex, findCommands, type CommandItem } from "./commandItems";
 
-interface CommandItem {
-  keywords?: string;
-  id: string;
-  label: string;
-  hint: string;
-  route: Route;
+const rowHeight = 56;
+const padding = 6;
+const overscan = 5;
+const windowSize = 18;
+const optionId = (item: CommandItem) => "palette-item-" + item.id;
+
+function CommandIcon({ route }: { route: Route }) {
+  if (route.kind === "transfers") return <IconDownload />;
+  if (route.kind === "settings") return <IconGear />;
+  if (route.kind !== "instance") return <IconChevronRight />;
+  switch (route.tab) {
+    case "archive": return <IconArchive />;
+    case "config": return <IconGear />;
+    case "properties": return <IconSliders />;
+    case "tasks": return <IconTasks />;
+    case "components": return <IconCube />;
+    case "console": return <IconTerminal />;
+  }
+  switch (route.focus?.kind) {
+    case "client": return <IconDownload />;
+    case "java": return <IconCoffee />;
+    case "memory": return <IconSliders />;
+    case "prepare": return <IconPlay />;
+    case "core": return <IconCube />;
+    default: return <IconServers />;
+  }
 }
 
 export function CommandPalette({
@@ -30,152 +52,142 @@ export function CommandPalette({
   onNavigate: (route: Route) => void;
 }) {
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const listRef = useRef<HTMLUListElement | null>(null);
+  const [selection, setSelection] = useState<string>();
+  const [first, setFirst] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const index = useMemo(() => commandIndex(meta, instances, currentId), [meta, instances, currentId]);
+  const filtered = useMemo(() => findCommands(index, query), [index, query]);
+  // Lead with the action when one server is repeated. With multiple
+  // matching servers, put the distinguishing server names first.
+  const singleServer = useMemo(() => {
+    const first = filtered.find(item => item.route.kind === "instance")?.route;
+    return first?.kind === "instance" && filtered.every(item =>
+      item.route.kind !== "instance" || item.route.id === first.id);
+  }, [filtered]);
+  const count = filtered.length;
+  const active = selection === undefined ? (count ? 0 : -1) : filtered.findIndex(item => item.id === selection);
+  const selected = filtered[active];
 
-  const items = useMemo<CommandItem[]>(() => {
-    if (!open) return [];
-    const current = instances.find(instance => currentId === instance.id);
-    const sections: CommandItem[] = current ? TAB_IDS.filter(tab => canOpenTab(meta, tab)).map(tab => ({
-      id: `tab-${tab}`,
-      label: TAB_LABEL[tab],
-      hint: current.name,
-      route: { kind: "instance", id: current.id, tab },
-    })) : [];
-    if (current && meta.capabilities.startupEligibility && ["stopped", "crashed"].includes(current.state)) sections.push({
-      id: "instance-prepare", label: "开服准备", hint: current.name, keywords: "启动 Java 核心 协议 EULA",
-      route: { kind: "instance", id: current.id, tab: "overview", focus: { kind: "prepare" } },
-    });
-    if (current && meta.canOperateInstances) sections.push({
-      id: "instance-client", label: "客户端", hint: current.name, keywords: "导出 client",
-      route: { kind: "instance", id: current.id, tab: "overview", focus: { kind: "client" } },
-    });
-    const base: CommandItem[] = [
-      { id: "nav-transfers", label: "下载中心", hint: "页面", keywords: "传输 队列 download", route: { kind: "transfers" } },
-      { id: "nav-instances", label: "实例概览", hint: "页面", route: { kind: "instances" } },
-      ...LIBRARY_SECTIONS.map((section): CommandItem => ({ id: `nav-${section}`, label: LIBRARY_TITLES[section], hint: "资源库", route: { kind: "library", section } })),
-      { id: "nav-settings", label: "设置", hint: "页面", route: { kind: "settings" } },
-    ];
-    if (meta.capabilities.marketplace) base.push({ id: "nav-market", label: "资源市场", hint: "资源库", route: { kind: "marketplace" } });
-    const ai = meta.capabilities.ai;
-    if (ai?.overlay || ai?.rollbackFile || (ai?.planFile && ai.applyFile)) {
-      base.push({ id: "nav-ai", label: "汉化（AI）", hint: "工具", route: { kind: "ai" } });
-    }
-    const instanceItems = instances.map((instance) => ({
-      id: `instance-${instance.id}`,
-      label: instance.name,
-      keywords: typeof instance.core === "string" ? instance.core : instance.core.type,
-      hint: `实例 · ${instance.mcVersion} · ${instance.port ?? "—"}`,
-      route: { kind: "instance", id: instance.id, tab: "overview" } as Route,
-    }));
-    return [...sections, ...instanceItems, ...base];
-  }, [open, instances, meta, currentId]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return items;
-    const terms = q.split(/\s+/);
-    return items.filter(item => {
-      const text = `${item.label} ${item.hint} ${item.keywords ?? ""}`.toLowerCase();
-      return terms.every(term => text.includes(term));
-    });
-  }, [items, query]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
     const previous = document.activeElement;
     inputRef.current?.focus();
-    return () => { if (previous instanceof HTMLElement) previous.focus(); };
+    return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true }); };
   }, [open]);
 
-  useEffect(() => {
-    setActiveIndex((current) => (current >= filtered.length ? 0 : current));
-  }, [filtered.length]);
-
-  useEffect(() => {
-    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex, query, open]);
+  useLayoutEffect(() => {
+    if (!open) {
+      setQuery("");
+      setSelection(undefined);
+      setFirst(0);
+      return;
+    }
+    // Preserve the actual destination across refreshes. If access disappears,
+    // Enter must not silently navigate to the new occupant of the same slot.
+    if (!selection && selected) setSelection(selected.id);
+    const list = listRef.current;
+    if (!list || active < 0) return;
+    const top = active * rowHeight;
+    const bottom = top + rowHeight + 2 * padding;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (list.clientHeight && bottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = bottom - list.clientHeight;
+    }
+    setFirst(Math.floor(list.scrollTop / rowHeight));
+  }, [active, selected?.id, selection, open, query]);
 
   if (!open) return null;
-
-  function advance(current: number, direction: number) {
-    return filtered.length ? (current + direction + filtered.length) % filtered.length : 0;
+  function step(by: number) {
+    if (!count) return;
+    const start = active < 0 ? (by < 0 ? count : -1) : active;
+    const next = Math.abs(by) === 1 ? (start + by + count) % count :
+      Math.max(0, Math.min(count - 1, start + by));
+    setSelection(filtered[next]!.id);
   }
-
-  function choose(index: number) {
-    const item = filtered[index];
+  function choose(item?: CommandItem) {
     if (!item) return;
-    onNavigate(item.route);
+    const next = item.route;
+    const section = next.kind === "instance" ? next.focus?.kind : undefined;
+    // Re-selecting an already active hash does not fire hashchange.
+    if (section && section !== "log" && section !== "task" && location.hash === routeToHash(next)) {
+      const hash = location.hash;
+      requestAnimationFrame(() => {
+        if (location.hash === hash) reveal(SECTION_TARGETS[section]);
+      });
+    }
+    onNavigate(next);
     onClose();
   }
+  const start = Math.max(0, Math.min(first - overscan, count - windowSize));
+  const indexes = Array.from({ length: Math.min(windowSize, count) }, (_, i) => start + i);
+  // Keep aria-activedescendant valid even when scrolling with a trackpad
+  // without moving the keyboard selection.
+  if (active >= 0 && active < start) indexes.unshift(active);
+  if (active >= start + windowSize) indexes.push(active);
 
   return (
-    <div className="palette-backdrop" role="presentation" onMouseDown={(event) => {
+    <div className="palette-backdrop" role="presentation" onMouseDown={event => {
       if (event.target === event.currentTarget) onClose();
     }}>
       <div className="palette" role="dialog" aria-modal="true" aria-label="命令面板">
         <div className="palette__search">
           <IconSearch size={20} />
-          <input
-            ref={inputRef}
-            className="palette__input"
-            placeholder="搜索实例、页面…"
-            value={query}
-            onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
-            aria-label="搜索实例或页面"
-            role="combobox"
-            aria-expanded="true"
-            aria-autocomplete="list"
-            autoComplete="off"
-            aria-controls="palette-list"
-            aria-activedescendant={filtered[activeIndex] ? `palette-item-${filtered[activeIndex]?.id}` : undefined}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === "Tab") {
-                event.preventDefault();
-                setActiveIndex(current => advance(current, event.shiftKey ? -1 : 1));
-              } else if (event.key === "Escape") {
-                event.preventDefault();
-                onClose();
-              } else if (event.key === "ArrowDown") {
-                event.preventDefault();
-                setActiveIndex((current) => advance(current, 1));
-              } else if (event.key === "ArrowUp") {
-                event.preventDefault();
-                setActiveIndex((current) => advance(current, -1));
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                choose(activeIndex);
+          <input ref={inputRef} className="palette__input" placeholder="名称、端口，或「实例名 客户端」"
+            value={query} maxLength={256} autoComplete="off" spellCheck={false}
+            onChange={event => { setQuery(event.target.value); setSelection(undefined); }}
+            aria-label="搜索实例或页面" role="combobox" aria-expanded="true" aria-autocomplete="list"
+            aria-controls="palette-list" aria-describedby="palette-help"
+            aria-activedescendant={selected ? optionId(selected) : undefined}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              switch (event.key) {
+                case "Tab": step(event.shiftKey ? -1 : 1); break;
+                case "Escape": onClose(); break;
+                case "ArrowDown": step(1); break;
+                case "ArrowUp": step(-1); break;
+                case "PageDown":
+                case "PageUp": {
+                  const page = Math.max(1, Math.floor((listRef.current?.clientHeight || 320) / rowHeight));
+                  step(event.key === "PageDown" ? page : -page);
+                  break;
+                }
+                case "Enter": if (!event.repeat) choose(selected); break;
+                default: return;
               }
+              event.preventDefault();
             }}
           />
           <button className="icon-btn" type="button" aria-label="关闭命令面板" onClick={onClose}
             onMouseDown={event => event.preventDefault()} tabIndex={-1}><IconX /></button>
         </div>
-        <ul className="palette__list" id="palette-list" role="listbox" aria-label="可跳转项目" ref={listRef}>
-          {filtered.length === 0 ? <li className="palette__empty">没有匹配的结果</li> : null}
-          {filtered.map((item, index) => (
-            <li
-              key={item.id}
-              id={`palette-item-${item.id}`}
-              role="option"
-              aria-selected={index === activeIndex}
-              className={index === activeIndex ? "palette__item palette__item--active" : "palette__item"}
-              onMouseMove={() => setActiveIndex(index)}
-              onMouseDown={event => event.preventDefault()}
-              onClick={() => choose(index)}
-            >
-              {item.route.kind === "transfers" ? <IconDownload /> :
-                item.route.kind === "instance" ? <IconServers /> : <IconChevronRight />}
-              <span className="palette__label">{item.label}</span>
-              <span className="palette__hint">{item.hint}</span>
-            </li>
-          ))}
+        <ul className="palette__list" id="palette-list" role="listbox" aria-label="可跳转项目" ref={listRef}
+          onScroll={event => setFirst(Math.floor(event.currentTarget.scrollTop / rowHeight))}>
+          {!count ? <li role="presentation" className="palette__empty">没有匹配的结果</li> :
+            <li role="presentation" aria-hidden="true" style={{ height: count * rowHeight + 2 * padding }} />}
+          {indexes.map(i => {
+            const item = filtered[i]!;
+            const actionFirst = item.destination && singleServer;
+            const label = actionFirst ? item.destination : item.label;
+            return <li key={item.id} id={optionId(item)} role="option" aria-selected={i === active}
+              aria-posinset={i + 1} aria-setsize={count} className="palette__item"
+              style={{ top: i * rowHeight + padding, height: rowHeight }}
+              onMouseMove={() => setSelection(item.id)}
+              onMouseDown={event => event.preventDefault()} onClick={() => choose(item)}>
+              <CommandIcon route={item.route} />
+              <span className="palette__text">
+                <span className="palette__label" title={label}>{label}</span>
+                <span className="palette__hint">{actionFirst ? item.label : item.hint}{item.port != null && " · " + item.port}</span>
+              </span>
+              {item.destination && !actionFirst && <span className="palette__target">{item.destination}</span>}
+              {i === active && <span className="palette__return" aria-hidden="true">↵</span>}
+            </li>;
+          })}
         </ul>
-        <footer className="palette__footer">↑ ↓ 或 Tab 选择　↵ 打开　Esc 关闭</footer>
+        <footer className="palette__footer">
+          <span id="palette-help">{!selected && count ? "原选项已变化，请重新选择" : "↑ ↓ 或 Tab 选择　↵ 打开　Esc 关闭"}</span>
+          <span aria-live="polite" aria-atomic="true">{count} 项</span>
+        </footer>
       </div>
     </div>
   );

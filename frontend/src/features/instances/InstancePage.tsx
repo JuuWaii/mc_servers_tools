@@ -24,6 +24,7 @@ import { TAB_IDS, type InstanceFocus, type TabId } from "../../app/router";
 import type { ApiClient } from "../../api/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useInstanceMenu, type InstanceMenuAction } from "./instanceMenu";
+import { reveal, SECTION_TARGETS } from "./instanceSections";
 import { CapabilityNotice, ErrorState, Spinner, StatusPill, TrustBoundaryNote, formatRelative } from "../../components/primitives";
 import { ServerIsland } from "../../components/WorldArt";
 import { IconArchive, IconCoffee, IconCube, IconRefresh, IconChevronRight, IconSliders, IconServers } from "../../components/icons";
@@ -47,25 +48,6 @@ const TAB_DISABLED_REASON: Record<TabId, string> = {
   archive: "当前后端未提供存档或存取调度",
   tasks: "当前后端版本未提供实例任务查询",
 };
-
-const SECTION_TARGETS = {
-  prepare: "instance-prepare-title",
-  core: "instance-core-title",
-  java: "instance-java-title",
-  memory: "instance-memory-fold",
-  client: "instance-client-title",
-  players: "online-players-title",
-  logs: "instance-logs-title",
-};
-
-function reveal(id: string) {
-  const node = document.getElementById(id);
-  if (!node) return;
-  const container = node.closest("details");
-  if (container) container.open = true;
-  node.focus({ preventScroll: true });
-  node.scrollIntoView?.({ block: id === SECTION_TARGETS.core ? "start" : "nearest" });
-}
 
 export function InstancePage({
   api,
