@@ -5,6 +5,9 @@
 // Compare the first measured loan with and without reversal recovery:
 // node tests/sources/node/range-weight-benchmark.mjs --opening-baseline crawl24 repeat24
 // node tests/sources/node/range-weight-benchmark.mjs crawl24 repeat24
+// Compare a final short handoff, with and without changes in source speed:
+// node tests/sources/node/range-weight-benchmark.mjs --tail-baseline duo24 jitter24 flip24 late24 shared24 even24
+// node tests/sources/node/range-weight-benchmark.mjs duo24 jitter24 flip24 late24 shared24 even24
 // Optionally append case names. Uses only synthetic files and loopback HTTP.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -16,6 +19,7 @@ const baselines = new Map([
   ['--baseline', '561947461f8bdf5409b53819813072a922875cfb'],
   ['--before-opening', 'd3a4969f9c7315f3adba6bfe0cc631c5d5779eae'],
   ['--opening-baseline', '559a0dfbd6d74b976d79649c01bdb131aec1db3c'],
+  ['--tail-baseline', '4290f2af20a31b5475679fc2624082d08b1ccbe1'],
 ]);
 const baseline = baselines.get(args[0]);
 const before = Boolean(baseline);
@@ -51,11 +55,26 @@ const cases = {
   flip24: [24, 2, 16, 44, 14, 131],
   crawl24: [24, 2, 16, 44, 14],
   repeat24: [24, 2, 16, 44, 14],
+  jitter24: [24, 2, 16, 44, 14, 131],
+  duo28: [28, 2, 24, 75, 24],
+  late24: [24, 2, 16, 44, 14, 131],
+  lateCrawl24: [24, 2, 16, 44, 14, 131],
+  shared24: [24, 2, 64, 38, 38],
+  even24: [24, 2, 64, 14, 14],
+  recover24: [24, 2, 16, 38, 14, 131],
 };
 for (const name of args.length ? args : Object.keys(cases)) {
   const [size, parallelism, block, firstDelay, fastDelay, suffix = 0] = cases[name];
   test(name, async t => {
     const f = await fixture(t, { size: size * MiB + suffix, policy: index => {
+      if (!index && name === 'jitter24') return { chunkBytes: block * 1024, mapChunk(chunk, offset) {
+        this.delay = [70, 17, 25, 64][offset / (block * 1024) % 4];
+        return chunk;
+      } };
+      if (!index && name === 'recover24') return { chunkBytes: block * 1024, delay: firstDelay, mapChunk(chunk, offset) {
+        if (offset >= 3 * MiB) this.delay = 2;
+        return chunk;
+      } };
       if (!index) return { chunkBytes: block * 1024, delay: firstDelay };
       // Lose the fast route on the first loan, either once or permanently.
       if ((name === 'crawl24' && index === 2) || (name === 'repeat24' && index >= 2)) {
@@ -63,6 +82,8 @@ for (const name of args.length ? args : Object.keys(cases)) {
       }
       // After two good measurements, the next socket unexpectedly slows.
       if (name === 'flip24' && index === 3) return { chunkBytes: 16 * 1024, delay: 63 };
+      if (name === 'late24' && index === 4) return { chunkBytes: 16 * 1024, delay: 63 };
+      if (name === 'lateCrawl24' && index === 4) return { chunkBytes: 16 * 1024, delay: 120 };
       if (name === 'reversal' && index === 3) return { chunkBytes: 32 * 1024, delay: 125 };
       return { delay: fastDelay };
     } });

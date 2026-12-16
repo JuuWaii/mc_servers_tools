@@ -512,7 +512,9 @@ export async function downloadRanges(url, options, task) {
         if (recovery && owner.validator) owner.observing = true;
         const peerRate = task.connections === 1 && recovery ? recovery.helperRate(now, owner) : 0;
         const openingRate = openingPair && recovery ? recovery.openingRate(now, owner) : 0;
-        const helpers = lendTail(parts, owner, slots, now, peerRate, openingRate);
+        const finalPair = peerRate > 0 && budget.attempt === 1 && handoffs === MAX_HANDOFFS - 2 &&
+          recovery.completedPair(owner);
+        const helpers = lendTail(parts, owner, slots, now, peerRate, openingRate, finalPair);
         if (!helpers.length) continue;
         if (openingRate) recovery.watchOpeningLoan(now, owner.part, helpers[0]);
         handoffs -= helpers.length;

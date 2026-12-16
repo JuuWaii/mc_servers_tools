@@ -70,7 +70,7 @@ test('a larger first loan leaves room for the following idle window, including a
 
 // Feed a 12 + 12 MiB opening pair with virtual time. Subsequent loans
 // use loopback HTTP, actual If-Range, positional writes and final hashes.
-async function firstLoan(t, { reset, policy, manualLoan = false, untagged = false } = {}) {
+async function firstLoan(t, { reset, policy, manualLoan = false, untagged = false, secondMs = 1250 } = {}) {
   const f = await fixture(t, { size: 24 * MiB, policy });
   const job = f.task();
   let now = 0;
@@ -81,7 +81,8 @@ async function firstLoan(t, { reset, policy, manualLoan = false, untagged = fals
   const result = job.start({ requestImpl: async (url, options) => {
     if (lanes.length === (manualLoan ? 3 : 2)) {
       const response = await f.requestImpl(url, options);
-      response.stream.once('end', () => { now += 1250; });
+      const duration = f.requests.length === 2 ? secondMs : 1250;
+      response.stream.once('end', () => { now += duration; });
       return response;
     }
     const start = lanes.length === 2 ? (lanes[0].next + lanes[0].end) / 2 : lanes.length * 12 * MiB;
@@ -161,6 +162,111 @@ for (const reset of ['none', 'lanes', 'limit']) {
     assert.equal(job.view().reassignedSegments, 2);
     assert.equal(job.view().slowRestarts, undefined);
     assert.equal(f.requests.length, 2);
+    assert.deepEqual(await f.leftovers(), []);
+  });
+}
+
+test('a short final loan remains bounded, requires ongoing network progress and excludes local waits', () => {
+  function share(gap, { busy = 0, delta = 320 * KiB, rate = 4 * MiB, stream = {}, proven = true } = {}) {
+    const part = { start: 0, next: 2 * MiB - delta, end: 2 * MiB + gap };
+    const owner = { part, stream, origin, validator, observing: true, localMs: 0, from: 0, opened: 0 };
+    const parts = [part];
+    assert.deepEqual(lendTail(parts, owner, 1, 6750, rate, 0, proven), []);
+    part.next += delta;
+    owner.localMs = busy;
+    const [helper] = lendTail(parts, owner, 1, 8000, rate, 0, proven);
+    assert.equal(part.next, 2 * MiB);
+    return helper ? helper.end - helper.start : 0;
+  }
+  assert.equal(share(1.5 * MiB), MiB / 2);
+  assert.equal(share(1.5 * MiB - 1), 0);
+  assert.equal(share(4 * MiB - 1), MiB);
+  for (const options of [{ proven: false }, { busy: 400 }, { delta: 0 }, { delta: 64 * KiB },
+    { rate: MiB }, { stream: { readableLength: 4096 } }, { stream: { complete: true } }]) {
+    assert.equal(share(2 * MiB, options), 0);
+  }
+});
+
+// The first two helpers finish the suffix of this same response. The
+// donor still has ~1.8 MiB (over five seconds) left after a new window.
+for (const change of ['steady', 'slowing', 'weak', 'rebound', 'limit', 'lanes', 'pause', 'cancel', 'cut', 'throttle', 'corrupt']) {
+  test('only a sustained same-response pair can lend a final small share / ' + change, async t => {
+    const policy = i => {
+      if (i === 1 && change === 'weak') return { tag: 'W/' + validator };
+      if (i === 2 && change === 'cancel') return { stall: true };
+      if (i === 2 && change === 'cut') return { cut: 128 * KiB, delay: 5 };
+      if (i === 2 && change === 'throttle') return { status: 429 };
+      if (i === 2 && change === 'corrupt') return { corrupt: true };
+      return {};
+    };
+    const { f, job, result, slow, feed, tick, idle } = await firstLoan(t, {
+      policy, secondMs: change === 'slowing' ? 1250 : 600,
+    });
+    await idle(1);
+    await feed(slow, 448 * KiB);
+    tick(250);
+    await feed(slow, 448 * KiB);
+    tick(1250);
+    await idle(2);
+    const end = f.requests[1].start;
+    if (change === 'limit') {
+      await f.center.configure({ limitKiBps: 512 });
+      await f.center.configure({ limitKiBps: 0 });
+    }
+    if (change === 'lanes') {
+      await f.center.configure({ parallelism: 1 });
+      await f.center.configure({ parallelism: 2 });
+    }
+    await feed(slow, 192 * KiB);
+    tick(250);
+    await feed(slow, (change === 'rebound' ? 704 : 448) * KiB);
+    tick(1249);
+    assert.equal(job.view().reassignedSegments, 2);
+    tick(1);
+    const extra = !['slowing', 'weak', 'rebound', 'limit', 'lanes'].includes(change);
+    assert.equal(job.view().reassignedSegments, extra ? 3 : 2);
+    const cut = extra ? end - Math.floor((end - slow.next) / 3) : end;
+    if (extra) {
+      await waitFor(() => f.requests.length >= 3);
+      assert.ok(end - cut >= MiB / 2 && end - cut <= MiB);
+      assert.equal(f.requests[2].range, 'bytes=' + cut + '-' + (end - 1));
+    }
+    const retry = change === 'cut' || change === 'throttle';
+    if (change === 'cancel') {
+      job.op.controller.abort();
+      await assert.rejects(result, { code: 'CANCELED' });
+      assert.deepEqual(await f.leftovers(), []);
+      assert.ok(slow.stream.destroyed);
+      return;
+    }
+    if (change === 'pause') {
+      await idle(3);
+      job.control('pause');
+      await waitFor(() => job.view().pauseCheckpoint?.state === 'saved');
+      assert.equal(job.view().pauseCheckpoint.bytes, f.size - cut + slow.next);
+      job.control('resume');
+    } else if (!retry) {
+      if (extra) await idle(3);
+      await feed(slow, cut - slow.next);
+    }
+    if (change === 'corrupt') {
+      await assert.rejects(result, { code: 'HASH_MISMATCH' });
+      assert.deepEqual(await f.leftovers(), []);
+      return;
+    }
+    const done = await result;
+    assert.equal(done.attempts, retry ? 2 : 1);
+    assert.equal(done.hashes.sha256, f.sha256);
+    assert.equal(job.view().receivedBytes, f.size);
+    assert.equal(job.view().slowRestarts, undefined);
+    assert.ok(f.requests.every(r => r.guard === validator));
+    const rest = f.requests.slice(extra ? 3 : 2).map(r => [r.start, r.end]).sort((a, b) => a[0] - b[0]);
+    if (change === 'cut') assert.deepEqual(rest, [[slow.next, cut], [cut + 128 * KiB, end]]);
+    else if (change === 'throttle') {
+      assert.equal(job.view().fallback, 'limit');
+      assert.deepEqual(rest, [[slow.next, end]]);
+    } else if (change === 'pause') assert.deepEqual(rest, [[slow.next, cut]]);
+    else assert.deepEqual(rest, []);
     assert.deepEqual(await f.leftovers(), []);
   });
 }
