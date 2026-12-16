@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { managedLoaderSpec } from '../../../backend/runtime/managed-loader-spec.js';
@@ -157,6 +157,80 @@ async function freeSlots(center) {
   center.release();
   center.release();
 }
+
+async function seed(f, i, body = f.bodies[i]) {
+  await mkdir(join(f.root, 'cache', 'loader-libraries', f.entries[i].sha256), { recursive: true, mode: 0o700 });
+  await writeFile(cachePath(f.root, f.entries[i]), body, { mode: 0o400 });
+}
+
+test('cache gaps keep original library indices across contention, pause and serial re-entry', async t => {
+  const f = await setup(t, Array(6).fill(16384));
+  for (const i of [1, 3, 5]) await seed(f, i);
+  const finish = stall(f);
+  await f.center.acquire(AbortSignal.timeout(2000));
+  const job = await f.start();
+  try {
+    await waitFor(() => job.view().bytes === 1024);
+    assert.deepEqual(f.events.map(e => e.index), [0]);
+    assert.equal(job.view().connections, 1);
+    assert.equal(job.view().libraries.reusedFiles, 3);
+    assert.equal(job.view().libraries.receivedBytes, 3 * 16384 + 1024);
+  } finally { f.center.release(); }
+  // No further data on index 0. Index 2 should immediately take the free
+  // permit despite cache hits between all three missing files.
+  await waitFor(() => job.view().parallelProgress?.[1].bytes === 3072);
+  assert.deepEqual(job.view().parallelProgress.map(p => p.index), [1, 3]);
+  finish.get(2)();
+  await waitFor(() => job.view().parallelProgress?.[1].bytes === 5120);
+  assert.deepEqual(job.view().parallelProgress.map(p => p.index), [1, 5]);
+  assert.equal(job.history.at(-1).libraryIndex, 1);
+  assert.equal(job.view().libraries.completed, 4);
+  job.control('pause');
+  await waitFor(() => f.stats.active === 0);
+  await freeSlots(f.center);
+  await f.center.configure({ parallelism: 1 });
+  f.stats.send = ({ body, res }) => res.end(body);
+  job.control('resume');
+  assert.deepEqual(await job.done, f.entries);
+  assert.deepEqual(f.events.map(e => e.index), [0, 2, 4, 0, 4]);
+  assert.equal(f.stats.peak, 2);
+  assert.equal(job.view().receivedBytes, 3 * 16384 + 6144);
+  assert.deepEqual(job.view().libraries, { total: 6, completed: 6, verifiedBytes: 98304,
+    totalBytes: 98304, receivedBytes: 98304, reusedFiles: 3, reusedBytes: 49152 });
+  assert.equal(job.history.at(-1).libraryIndex, 6);
+  for (const [index, entry] of f.entries.entries()) {
+    const copy = join(job.work, entry.path);
+    assert.deepEqual(await readFile(copy), f.bodies[index]);
+    assert.notEqual((await lstat(copy)).ino, (await lstat(cachePath(f.root, entry))).ino);
+  }
+  await freeSlots(f.center);
+});
+
+test('a single missing library before cache hits keeps the cooldown, attempt and final progress', async t => {
+  const f = await setup(t, [16000, 12000, 8000, 4000]);
+  for (const i of [0, 2, 3]) await seed(f, i);
+  f.stats.send = ({ body, res }) => f.events.length === 1
+    ? res.writeHead(503, { 'retry-after': '1' }).end() : res.end(body);
+  const job = await f.start();
+  assert.deepEqual(await job.done, f.entries);
+  assert.deepEqual(f.events.map(e => e.index), [1, 1]);
+  assert.ok(f.events[1].start - f.events[0].start >= 1000);
+  assert.equal(job.view().receivedBytes, 12000);
+  assert.equal(job.view().libraries.reusedBytes, 28000);
+  assert.equal(job.history.at(-1).libraryIndex, 4);
+  assert.equal(job.history.at(-1).done, 40000);
+  assert.equal(job.history.at(-1).attempt, 2);
+});
+
+test('corrupt cache entries between missing dependencies fail verification before speculative GETs', async t => {
+  const f = await setup(t, [8192, 8192, 8192]);
+  await seed(f, 1, f.bodies[0]);
+  const job = await f.start();
+  await assert.rejects(job.done, { code: 'HASH_MISMATCH' });
+  assert.equal(f.events.length, 0);
+  assert.equal(job.view().libraries.completed, 0);
+  await freeSlots(f.center);
+});
 
 test('default lanes refill behind a slow library only after the competing batch and FIFO waiter release', async t => {
   const f = await setup(t, Array(6).fill(16000));

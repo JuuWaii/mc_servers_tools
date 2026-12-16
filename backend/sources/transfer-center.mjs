@@ -228,7 +228,7 @@ class Task {
     this.#group = { completed: 0, total: files.length, verifiedBytes: 0, totalBytes };
   }
 
-  async runSmallFiles(files, start, end, visit) {
+  async runSmallFiles(files, start, end, visit, indices) {
     this.hasFile = true;
     if (!this.packLabel) this.label = null;
     this.bytes = this.resumedBytes = this.connections = 0;
@@ -237,7 +237,7 @@ class Task {
     this.total = null;
     this.window = new PackWindow(this);
     try {
-      await this.window.run(files, start, end, visit);
+      await this.window.run(files, start, end, visit, indices);
     } finally {
       this.status = 'processing';
       this.window = this.round = this.pausedWindow = null;
