@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import https from 'node:https';
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,7 @@ import { modrinthLoopback } from './fixtures/modrinth-loopback.js';
 const hash = (bytes, algo = 'sha256') => createHash(algo).update(bytes).digest('hex');
 const preview = { action: 'preview' };
 const lookup = snapshot => ({ action: 'lookup', snapshot, consent: true });
+const files = { source: 'modrinth', step: 'files', action: 'lookup' };
 const base = id => '/instances/' + id + '/client-pack';
 const remote = 'https://remote.example';
 const json = (res, data) => {
@@ -296,7 +298,10 @@ test('changed file or expired authorization during DNS stops disclosure; private
     [async () => '127.0.0.1', 502],
   ]) {
     dns.lookup.mock.mockImplementation(async () => [{ address: await change() ?? '93.184.216.34', family: 4 }]);
-    await f.call(lookup(await f.snapshot()), status);
+    const error = await f.call(lookup(await f.snapshot()), status);
+    if (status === 502) assert.deepEqual(error.details, { ...files, reason: 'policy' });
+    else if (status === 403) assert.equal(error.details, undefined);
+    else assert.deepEqual(error.details, { code: 'CHANGED' });
     f.tokenStore.verify = original;
   }
   assert.equal(f.requests.length, 0);
@@ -317,12 +322,75 @@ test('a late DNS resolution cannot send after timeout or keep an export slot', {
   const pending = f.call(body, 502);
   await started.promise;
   deadline.abort();
-  assert.equal((await pending).code, 'NETWORK');
+  const error = await pending;
+  assert.equal(error.code, 'NETWORK');
+  assert.deepEqual(error.details, { ...files, reason: 'timeout' });
   timer.mock.restore();
   await f.call(body, 409);
   answer.resolve([{ address: '93.184.216.34', family: 4 }]);
   assert.equal((await f.call(preview)).count, 1);
   assert.equal(f.requests.length, 0);
+});
+
+test('lookup distinguishes DNS, certificate, socket timeout and network failures without trusting exception data', async t => {
+  const f = await fixture(t);
+  await f.put(mod(1));
+  for (const [code, reason] of [['ENOTFOUND', 'dns'], ['CERT_HAS_EXPIRED', 'tls'], ['ETIMEDOUT', 'timeout'],
+    ['ECONNRESET', 'network']]) {
+    const cause = Object.assign(new Error('PRIVATE https://example.invalid/' + f.token), {
+      code, status: 503, details: { upstreamStatus: 429, retryAfterMs: 600_000, hash: mod(1).key },
+    });
+    if (reason === 'dns') dns.lookup.mock.mockImplementationOnce(async () => { throw cause; });
+    else if (reason === 'network') f.respond = (_req, res) => res.destroy();
+    else https.request.mock.mockImplementationOnce(() => {
+      const req = new EventEmitter();
+      req.end = () => { req.emit('error', cause); req.emit('close'); };
+      return req;
+    });
+    const body = lookup(await f.snapshot());
+    const error = await f.call(body, 502);
+    assert.equal(error.code, 'NETWORK');
+    assert.deepEqual(error.details, { ...files, reason });
+    assert.deepEqual((await f.call(body, 409)).details, { code: 'CHANGED' });
+  }
+  assert.equal(f.requests.length, 1);
+});
+
+test('a local inventory timeout reports the action and never implies an upstream response', async t => {
+  const f = await fixture(t);
+  await f.put(mod(1));
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 45_000 ? AbortSignal.abort() : realTimeout(ms));
+  const error = await f.call(preview, 502);
+  assert.equal(error.code, 'NETWORK');
+  assert.deepEqual(error.details, { ...files, action: 'preview', reason: 'timeout' });
+  assert.equal(f.requests.length, 0);
+});
+
+test('a stalled or disconnected 200 body cannot be mistaken for a complete lookup or an upstream 502', { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  await f.put(mod(1));
+  const deadline = new AbortController();
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const timer = t.mock.method(AbortSignal, 'timeout', ms => ms === 10_000 ? deadline.signal : realTimeout(ms));
+  for (const reason of ['timeout', 'network']) {
+    const closed = Promise.withResolvers();
+    f.respond = (_req, res) => {
+      res.once('close', () => closed.resolve());
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"PRIVATE":', () => setImmediate(() => reason === 'timeout' ? deadline.abort() : res.destroy()));
+    };
+    const body = lookup(await f.snapshot());
+    const error = await f.call(body, 502);
+    assert.equal(error.code, 'NETWORK');
+    assert.deepEqual(error.details, { ...files, reason });
+    await closed.promise;
+    await f.call(body, 409);
+    if (reason === 'timeout') timer.mock.restore();
+  }
+  f.respond = (_req, res) => json(res, {});
+  assert.deepEqual(await f.call(lookup(await f.snapshot())), { count: 1, versions: [], unmatched: 1 });
+  assert.equal(f.requests.length, 3);
 });
 
 test('original mrpack, optional client files and copied registered bytes never enter the hash request', async t => {
@@ -392,6 +460,16 @@ test('bounded sequential batches recheck before sending another batch and before
   });
   assert.deepEqual(sent.map(batch => batch.length), [40, 1]);
   assert.deepEqual(sent.flat(), [...index.keys()].sort());
+  const body = lookup(await f.snapshot());
+  f.respond = (_req, res, { hashes }) => {
+    if (hashes.length === 1) return res.writeHead(502, { 'retry-after': '7200' }).end('PRIVATE');
+    json(res, Object.fromEntries(hashes.map(key => [key, index.get(key)])));
+  };
+  const failure = await f.call(body, 502);
+  assert.equal(failure.code, 'NETWORK');
+  assert.deepEqual(failure.details, { ...files, reason: 'http', upstreamStatus: 502 });
+  assert.deepEqual((await f.call(body, 409)).details, { code: 'CHANGED' });
+  assert.equal(f.sent.length, 4);
   for (const at of [1, 2]) {
     let n = 0;
     f.respond = async (_req, res) => {
@@ -406,31 +484,110 @@ test('bounded sequential batches recheck before sending another batch and before
 test('a failed lookup consumes consent; no redirects, unrequested results, oversized or malformed bodies, or retries', async t => {
   const f = await fixture(t);
   await f.put(mod(1));
-  for (const respond of [
-    (_req, res) => res.writeHead(307, { location: 'https://api.modrinth.com/PRIVATE' }).end(),
-    (_req, res) => json(res, { [mod(2).key]: mod(2).row }),
-    (_req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end('{"PRIVATE":'),
-    (_req, res) => res.writeHead(200, { 'content-type': 'application/json',
-      'content-length': 4 * 1024 * 1024 + 1 }).end('PRIVATE'),
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  const invalid = { ...files, reason: 'invalid' };
+  for (const [details, respond] of [
+    [{ ...files, reason: 'http', upstreamStatus: 307 },
+      (_req, res) => res.writeHead(307, { location: 'https://api.modrinth.com/PRIVATE' }).end()],
+    [invalid, (_req, res) => json(res, { [mod(2).key]: mod(2).row })],
+    [invalid, (_req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end('{"PRIVATE":')],
+    [invalid, (_req, res) => res.writeHead(200, { 'content-type': 'application/json',
+      'content-length': 4 * 1024 * 1024 + 1 }).end('PRIVATE')],
   ]) {
     const body = lookup(await f.snapshot());
     f.respond = respond;
-    assert.equal((await f.call(body, 502)).code, 'NETWORK');
+    const error = await f.call(body, 502);
+    assert.equal(error.code, 'NETWORK');
+    assert.deepEqual(error.details, details);
     await f.call(body, 409);
+    now += 1_000;
   }
-  assert.equal((await f.call(lookup(await f.snapshot()), 429)).code, 'RATE_LIMITED');
+  const local = await f.call(lookup(await f.snapshot()), 429);
+  assert.equal(local.code, 'RATE_LIMITED');
+  assert.deepEqual(local.details, { ...files, reason: 'local', retryAfterMs: 56_000 });
   assert.equal(f.requests.length, 4);
 });
 
 test('upstream throttling stops later requests and still permits local preview within its own budget', async t => {
   const f = await fixture(t);
   await f.put(mod(1));
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
   f.respond = (_req, res) => res.writeHead(429, { 'retry-after': '120' }).end('PRIVATE');
-  for (let i = 0; i < 2; i++) {
-    assert.equal((await f.call(lookup(await f.snapshot()), 429)).code, 'RATE_LIMITED');
-  }
+  const remote = await f.call(lookup(await f.snapshot()), 429);
+  assert.equal(remote.code, 'RATE_LIMITED');
+  assert.deepEqual(remote.details, { ...files, reason: 'http', upstreamStatus: 429, retryAfterMs: 120_000 });
+  now += 1_000.5;
+  const blocked = lookup(await f.snapshot());
+  const local = await f.call(blocked, 429);
+  assert.equal(local.code, 'RATE_LIMITED');
+  assert.deepEqual(local.details, { ...files, reason: 'local', retryAfterMs: 119_000 });
   for (let i = 2; i < 24; i++) assert.equal((await f.call(preview)).count, 1);
-  await f.call(preview, 429);
+  assert.deepEqual((await f.call(preview, 429)).details,
+    { ...files, action: 'preview', reason: 'local', retryAfterMs: 59_000 });
+  assert.equal(f.requests.length, 1);
+  now = 121_000;
+  assert.deepEqual((await f.call(blocked, 409)).details, { code: 'CHANGED' });
+  f.respond = (_req, res) => json(res, { [mod(1).key]: mod(1).row });
+  assert.deepEqual(await f.call(lookup(await f.snapshot())), { count: 1, versions: [mod(1).row.id], unmatched: 0 });
+  assert.equal(f.requests.length, 2);
+});
+
+test('503 retains the one minute minimum even for missing, short or malformed Retry-After', async t => {
+  const f = await fixture(t);
+  await f.put(mod(1));
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  for (const headers of [{}, { 'retry-after': '2' }, { 'retry-after': 'PRIVATE' }]) {
+    f.respond = (_req, res) => res.writeHead(503, headers).end('PRIVATE');
+    const error = await f.call(lookup(await f.snapshot()), 429);
+    assert.equal(error.code, 'RATE_LIMITED');
+    assert.deepEqual(error.details, { ...files, reason: 'http', upstreamStatus: 503, retryAfterMs: 60_000 });
+    now += 59_999;
+    assert.deepEqual((await f.call(lookup(await f.snapshot()), 429)).details,
+      { ...files, reason: 'local', retryAfterMs: 1 });
+    now++;
+  }
+  assert.equal(f.requests.length, 3);
+});
+
+test('concurrent throttles cannot shorten an active cooldown or allow a late success through', { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  const pending = [], responses = [];
+  for (const id of [f.a, f.b, f.create('third')]) {
+    await f.put(mod(1), 'PRIVATE.jar', id);
+    const body = lookup((await f.call(preview, 200, { id })).snapshot);
+    const received = Promise.withResolvers();
+    f.respond = (_req, res) => received.resolve(res);
+    pending.push(f.call(body, 429, { id }));
+    responses.push(await received.promise);
+  }
+  responses[0].writeHead(503, { 'retry-after': '180' }).end();
+  assert.deepEqual((await pending[0]).details, { ...files, reason: 'http', upstreamStatus: 503, retryAfterMs: 180_000 });
+  now += 10_000;
+  responses[1].writeHead(429, { 'retry-after': '1' }).end();
+  assert.deepEqual((await pending[1]).details, { ...files, reason: 'http', upstreamStatus: 429, retryAfterMs: 170_000 });
+  now += 10_000;
+  json(responses[2], { [mod(1).key]: mod(1).row });
+  assert.deepEqual((await pending[2]).details, { ...files, reason: 'local', retryAfterMs: 160_000 });
+  assert.equal(f.requests.length, 3);
+});
+
+test('a revoked session cannot receive new diagnostics even if the upstream failure beats the monitor', async t => {
+  const f = await fixture(t);
+  await f.put(mod(1));
+  const verify = f.tokenStore.verify.bind(f.tokenStore);
+  f.respond = (_req, res) => {
+    f.tokenStore.verify = header => ({ ...verify(header), instanceIds: [f.a] });
+    res.writeHead(502).end('PRIVATE');
+  };
+  const body = lookup(await f.snapshot());
+  assert.equal((await f.call(body, 403)).details, undefined);
+  f.tokenStore.verify = verify;
+  assert.deepEqual((await f.call(body, 409)).details, { code: 'CHANGED' });
   assert.equal(f.requests.length, 1);
 });
 
