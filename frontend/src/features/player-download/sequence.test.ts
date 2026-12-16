@@ -75,6 +75,122 @@ function browser() {
   });
   return { names, save };
 }
+const localFile = (i: number) => new File([Uint8Array.from(jar(i))], "local-" + i + ".jar");
+const existing = (...ids: number[]) => new Map(ids.map(id => ["Project" + id, localFile(id)]));
+
+describe("continuous assembly with pre-checked local copies", () => {
+  it.each(["resume", "keep"] as const)("pauses after writing and honors %s without duplicating the first batch", async action => {
+    downloads();
+    const file = picker();
+    const run = createSequence(groups(), version, "file", defaults);
+    const unsubscribe = run.subscribe(() => {
+      if (run.snapshot().canPauseWrite) run.pause();
+    });
+    const pending = run.start();
+    await wait(run);
+    unsubscribe();
+    expect(run.snapshot()).toMatchObject({ index: 0, verified: 1, received: mod(1).size });
+    expect(get.mock.calls.map(([link]) => link)).toEqual([url(1)]);
+    expect(file.close).not.toHaveBeenCalled();
+    expect(run.choose(action)).toBe(true);
+    await pending;
+    expect(run.snapshot().status).toBe("saved");
+    expect(await file.result()).toEqual(action === "keep" ? expected(1) : expected(1, 2, 3, 4));
+    expect(file.close).toHaveBeenCalledOnce();
+  });
+
+  it("locally verifies mixed groups, including renamed files, and freezes the original network scope", async () => {
+    downloads();
+    const file = picker();
+    const selected = existing(1, 2, 4, 5);
+    const run = createSequence(groups(), version, "file", defaults, selected);
+    selected.clear();
+    selected.set("Project3", localFile(3));
+    expect(run.localPlanned).toBe(3);
+    expect(run.networkBytes).toBe(mod(3).size);
+    await run.start();
+    expect(run.snapshot()).toMatchObject({ status: "saved", verified: 4, localCount: 3,
+      localBytes: 3 * mod(1).size, transferred: mod(3).size, received: mod(1).size * 4 });
+    expect(get.mock.calls.map(([link]) => link)).toEqual([url(3)]);
+    expect(await file.result()).toEqual(expected(1, 2, 3, 4));
+  });
+
+  it("creates one offline ZIP even when the browser cannot fetch, without persisting local file names", async () => {
+    const out = browser();
+    const run = createSequence(groups(), version, "browser", defaults, existing(1, 2, 3, 4));
+    expect(run.networkBytes).toBe(0);
+    await run.start();
+    expect(run.snapshot()).toMatchObject({ status: "download", transferred: 0, localCount: 4 });
+    expect(out.save).not.toHaveBeenCalled();
+    expect(run.download()).toBe(true);
+    expect(await blobBytes(out.save.mock.calls[0]![0])).toEqual(expected(1, 2, 3, 4));
+    expect(get).not.toHaveBeenCalled();
+    expect(JSON.stringify(run.snapshot())).not.toContain("local-");
+  });
+
+  it("never substitutes a changed local file or fetches its replacement, even if it matches another project", async () => {
+    const file = picker();
+    const selected = existing(1, 2, 4);
+    selected.set("Project2", localFile(3));
+    const run = createSequence(groups(), version, "file", defaults, selected);
+    const pending = run.start();
+    await wait(run);
+    expect(run.snapshot()).toMatchObject({ index: 1, recheck: true, verified: 1, localCount: 1 });
+    expect(run.snapshot().current?.items.map(v => v.status)).toEqual(["queued", "queued"]);
+    expect(run.choose("keep")).toBe(true);
+    await pending;
+    expect(get).not.toHaveBeenCalled();
+    expect(await file.result()).toEqual(expected(1));
+    expect(run.snapshot()).toMatchObject({ status: "saved", verified: 1, count: 4 });
+  });
+
+  it("honors a pause during the local read before allowing any missing downloads", async () => {
+    downloads();
+    const file = picker();
+    const run = createSequence(groups(), version, "file", defaults, existing(1, 2));
+    const unsubscribe = run.subscribe(() => {
+      if (run.snapshot().status === "checking" && run.snapshot().index === 1) run.pause();
+    });
+    const pending = run.start();
+    await wait(run);
+    unsubscribe();
+    expect(run.snapshot()).toMatchObject({ recheck: true, localCount: 1 });
+    expect(get).not.toHaveBeenCalled();
+    expect(run.choose("resume")).toBe(true);
+    await pending;
+    expect(get.mock.calls.map(([link]) => link)).toEqual([url(3), url(4)]);
+    expect(await file.result()).toEqual(expected(1, 2, 3, 4));
+  });
+
+  it("re-reads only the files that still need checking and never exposes private error details", async () => {
+    const file = picker();
+    const selected = existing(1, 2, 3, 4);
+    const read = vi.fn().mockRejectedValueOnce(new Error("PRIVATE-STORAGE"))
+      .mockResolvedValue(Uint8Array.from(jar(3)).buffer);
+    Object.defineProperty(selected.get("Project3")!, "arrayBuffer", { value: read });
+    const run = createSequence(groups(), version, "file", defaults, selected);
+    const pending = run.start();
+    await wait(run);
+    expect(JSON.stringify(run.snapshot())).not.toContain("PRIVATE");
+    expect(run.choose("resume")).toBe(true);
+    await pending;
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(run.snapshot()).toMatchObject({ status: "saved", localCount: 4 });
+    expect(get).not.toHaveBeenCalled();
+    expect(await file.result()).toEqual(expected(1, 2, 3, 4));
+  });
+
+  it("rejects stale sizes and non-JAR matches before prompting or contacting a CDN", () => {
+    const file = picker();
+    for (const invalid of [new File(["x"], "one.jar"), new File([Uint8Array.from(jar(1))], "one.zip")]) {
+      expect(() => createSequence(groups(), version, "file", defaults, new Map([["Project1", invalid]])))
+        .toThrow(/重新核对/);
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(file.prompt).not.toHaveBeenCalled();
+  });
+});
+
 const wait = (run: Sequence) => vi.waitFor(() => expect(run.snapshot().status).toBe("paused"));
 
 describe("连续下载到一个 ZIP", () => {

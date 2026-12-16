@@ -498,11 +498,80 @@ const setOutput = (value: "browser" | "file" | "separate") =>
 const split = () => fireEvent.change(screen.getByRole("combobox", { name: "每批目标" }), { target: { value: "8" } });
 const twoBatches = () => pack([row(1), row(2, "required", 8 * 1024 ** 2)]);
 
-it("requires a specific continuous gesture and asks for one browser save after every group passes", async () => {
+const largeLocalRow = () => {
   const bytes = Buffer.alloc(8 * 1024 ** 2, 9);
   const last = row(2, "required", bytes.length);
   last.hashes.sha1 = createHash("sha1").update(bytes).digest("hex");
   last.hashes.sha512 = createHash("sha512").update(bytes).digest("hex");
+  return { bytes, last, file: new File([Uint8Array.from(bytes)], "renamed.jar") };
+};
+
+it("builds a complete multi-batch instance locally without offering network controls", async () => {
+  const { bytes, last, file } = largeLocalRow();
+  await load(pack([row(1), last]));
+  await chooseLocalJars(assembled(1), file);
+  await screen.findByText("已匹配 2 / 2 个模组", {}, { timeout: 4000 });
+  press("为新实例组包");
+  split();
+  setOutput("browser");
+  expect(screen.queryByRole("radiogroup", { name: "同时下载的文件数" })).toBeNull();
+  expect(screen.getByText(/全程离线/)).toBeVisible();
+  press("离线组包 2 批");
+  expect(screen.getByRole("heading", { name: "连续组包" })).toHaveFocus();
+  await screen.findByText("可以保存 ZIP 了", {}, { timeout: 4000 });
+  expect(screen.getByText(/本机已复用 2 \/ 2 个/)).toBeVisible();
+  press("保存合并的 ZIP");
+  const data = await readLocalFile(save.mock.calls[0]![0], new AbortController().signal);
+  expect(Buffer.from(data).equals(storedArchive([[row(1).path, Buffer.from("1")], [last.path, bytes]]))).toBe(true);
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("authorizes just the missing batch after a local match and forgets continuous mode on a selection change", async () => {
+  const { last, file } = largeLocalRow();
+  await load(pack([row(1), last]));
+  await chooseLocalJars(file);
+  await screen.findByText("已匹配 1 / 2 个模组", {}, { timeout: 4000 });
+  press("为新实例组包");
+  split();
+  setOutput("browser");
+  expect(get).not.toHaveBeenCalled();
+  expect(screen.queryByText("大文件双路")).toBeNull();
+  expect(screen.getByText(/可复用 1 个 · 待补齐 1 个/)).toBeVisible();
+  get.mockResolvedValueOnce(response(1));
+  press("下载缺少项并组包 2 批");
+  await screen.findByText("可以保存 ZIP 了", {}, { timeout: 4000 });
+  expect(screen.getByText(/本机已复用 1 \/ 1 个/)).toBeVisible();
+  expect(get.mock.calls.map(([url]) => url)).toEqual([source(1)]);
+  press("保存合并的 ZIP");
+  press("返回选择");
+  press("只补缺");
+  expect(button("下载并校验")).toBeEnabled();
+  press("为新实例组包");
+  expect(button("准备第 1 批")).toBeEnabled();
+});
+
+it("offers early export instead of silently downloading a changed, previously matched JAR", async () => {
+  const { last, file } = largeLocalRow();
+  const altered = assembled(1);
+  await load(pack([last, row(1)]));
+  await chooseLocalJars(altered, file);
+  await screen.findByText("已匹配 2 / 2 个模组", {}, { timeout: 4000 });
+  Object.defineProperty(altered, "arrayBuffer", { value: async () => Uint8Array.of(55).buffer });
+  press("为新实例组包");
+  split();
+  setOutput("browser");
+  press("离线组包 2 批");
+  await screen.findByText(/本批尚未联网/, {}, { timeout: 4000 });
+  expect(button("重新核对本批")).toBeEnabled();
+  press("提前保存 1 个模组");
+  press("确认提前结束");
+  await screen.findByText("可以保存 ZIP 了");
+  expect(screen.getByText(/另有 1 个未保存/)).toBeVisible();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("requires a specific continuous gesture and asks for one browser save after every group passes", async () => {
+  const { bytes, last } = largeLocalRow();
   await load(pack([row(1), last, row(3, "optional")]));
   split();
   expect(button("下载第 1 批")).toBeEnabled();

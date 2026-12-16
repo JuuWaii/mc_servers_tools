@@ -19,7 +19,7 @@ interface Props {
   restore: (file: File) => void;
   cancelRead: () => void;
   merge: (selection: ExpectedMod[]) => void;
-  continuous: (groups: ExpectedMod[][], output: "file" | "browser") => void;
+  continuous: (groups: ExpectedMod[][], output: "file" | "browser", copies?: ReadonlyMap<string, File>) => void;
   start: (groups: ExpectedMod[][], jars?: File[], assembly?: ReadonlyMap<string, File>) => void;
 }
 
@@ -47,7 +47,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
   const [format, setFormat] = useState<{ plan: typeof plan; output: "file" | "browser" }>();
   const direct = canPickMerge();
   const portable = plan.total <= MAX_BATCH_BYTES;
-  const multi = !assemble && plan.groups.length > 1 && plan.total <= MAX_JOINED_BYTES;
+  const multi = plan.groups.length > 1 && plan.total <= MAX_JOINED_BYTES;
   const output = multi && format?.plan === plan && (format.output === "file" ? direct : portable)
     ? format.output : undefined;
   const showTarget = plan.total > 8 * 1024 ** 2 && selected.size > 1;
@@ -60,6 +60,8 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
   const hiddenSelections = mods.filter(m => !showMatched && matched.has(m.project) && selected.has(m.project)).length;
   const reused = mods.filter(m => matched.has(m.project) && selected.has(m.project));
   const remaining = plan.total - reused.reduce((n, m) => n + m.size, 0);
+  const offline = assemble && remaining === 0;
+  const candidates = output && assemble ? plan.groups.map(group => group.filter(mod => !matched.has(mod.project))) : plan.groups;
   const visible = view.slice(page * PAGE, (page + 1) * PAGE);
 
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -225,9 +227,9 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         <button disabled={(page + 1) * PAGE >= view.length} onClick={() => setPage(page + 1)}>下一页</button>
       </div>}
     </section>
-    {network && <NetworkOptions {...network} disabled={disabled} continuous={!!output}
-      dualEligible={plan.groups.some(group => group.some(mod => mod.size >= MIN_DUAL_BYTES))}
-      batchSize={plan.groups.reduce((max, group) => Math.max(max, group.length), 0)} />}
+    {network && !(offline && output) && <NetworkOptions {...network} disabled={disabled} continuous={!!output}
+      dualEligible={candidates.some(group => group.some(mod => mod.size >= MIN_DUAL_BYTES))}
+      batchSize={candidates.reduce((max, group) => Math.max(max, group.length), 0)} />}
     <section className="pd-order">
       <div>
         <h2 aria-live="polite">已选 {selected.size} 个 · {size(plan.total)}</h2>
@@ -254,18 +256,19 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
               setFormat(option === "file" || option === "browser" ? { plan, output: option } : undefined);
             }}>
             <option value="separate">每批单独保存</option>
-            {direct && <option value="file">连续下载到一个 ZIP · 选择位置</option>}
-            {portable && <option value="browser">连续下载到一个 ZIP · 浏览器保存</option>}
+            {direct && <option value="file">{assemble ? "连续组包" : "连续下载"}到一个 ZIP · 选择位置</option>}
+            {portable && <option value="browser">{assemble ? "连续组包" : "连续下载"}到一个 ZIP · 浏览器保存</option>}
           </select>
         </label>}
         {showTarget && <p id="pd-size-plan" aria-live="polite">
-          {output ? <>按顺序下载 {plan.groups.length} 批，逐批核对，合成一个 ZIP。</>
+          {output ? <>按顺序{assemble ? "处理" : "下载"} {plan.groups.length} 批，逐批核对，合成一个 ZIP。</>
             : plan.groups.length > 1 ? <>分 {plan.groups.length} 批，每批单独保存。</> : "保存为一份 ZIP。"}
           {!output && (singles ? <>{singles} 个文件超过目标，将各自单独打包。</> : target > 8 ? "内存紧张时可选更小的批次。" : "")}
         </p>}
         {output && <p id="pd-continuous">
           {output === "file" ? "先选一个新文件名，写入失败或取消时可能只留下空文件。" : "请在全部完成后点保存。"}
-          暂停后可以先保存已校验的模组。关闭页面会丢失未保存的进度。
+          {assemble && (offline ? "全程离线，不改动原文件。" : "每批先核对已有文件，再下载缺少的模组。核对失败时会暂停。")}
+          {!offline && "暂停后可以先保存已校验的模组。"}关闭页面会丢失未保存的进度。
         </p>}
         {multi && !direct && !portable && <p>想连续保存为一份 ZIP？请把 BlockIsle-Mods.html 保存到本机，用支持选择保存位置的浏览器打开。</p>}
         {plan.groups.length > 1 && <details className="pd-plan">
@@ -281,7 +284,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
             })}
           </ol>
         </details>}
-        {!assemble && network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
+        {(!assemble || (!!output && !offline)) && network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
         {(!assemble || remaining > 0) && <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>}
         {!output && <p id="pd-offline">{!assemble
           ? "先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，也能复用合并包。模组合计最多 1 GiB，重复的只留一份。"
@@ -289,12 +292,15 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
           : "先在本机重新校验每个文件，再按清单里的名称保存。"}</p>}
       </div>
       <div className="pd-actions pd-order-buttons">
-        {assemble ? <button type="button" className="pd-primary" aria-describedby="pd-offline"
+        {assemble && !output ? <button type="button" className="pd-primary" aria-describedby="pd-offline"
           disabled={disabled || !plan.groups.length} onClick={() => start(plan.groups, undefined, copies)}>
           <IconArchive size={18} />{plan.groups.length > 1 ? "准备第 1 批" : "准备模组包"}
-        </button> : output ? <button type="button" className="pd-primary" aria-describedby="pd-continuous pd-privacy"
-          disabled={disabled || network?.cooldown.waiting} onClick={() => continuous(plan.groups, output)}>
-          <IconDownload size={18} />{output === "file" ? "选择位置并下载" : "连续下载"} {plan.groups.length} 批
+        </button> : output ? <button type="button" className="pd-primary" aria-describedby={offline ? "pd-continuous" : "pd-continuous pd-privacy"}
+          disabled={disabled || (!offline && network?.cooldown.waiting)} onClick={() => continuous(plan.groups, output, assemble ? copies : undefined)}>
+          {offline ? <IconArchive size={18} /> : <IconDownload size={18} />}
+          {offline ? (output === "file" ? "选择位置并离线组包" : "离线组包")
+            : assemble ? (output === "file" ? "选择位置并补齐" : "下载缺少项并组包")
+            : output === "file" ? "选择位置并下载" : "连续下载"} {plan.groups.length} 批
         </button> : <>
           <LocalJars label="先用本地 JAR" offerArchive disabled={disabled || !plan.groups.length} description="pd-offline"
             onChoose={files => start(plan.groups, files)} />

@@ -68,7 +68,8 @@ export interface DownloadProgress {
 export interface DownloadBatch {
   snapshot(): DownloadProgress;
   /** Verify loose JARs or 1–8 saved mod ZIPs. Report the 1-based start of each ZIP only for multi-ZIP selections. */
-  addLocal(files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive):
+  addLocal(files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive,
+    matched?: ReadonlyMap<string, File>):
     Promise<{ added: number; skipped: number; bytes: number; archive?: true; archives?: number }>;
   /** Restore only into a fresh batch. This does not grant permission to run. */
   restore(pieces: RestoredPiece[], signal: AbortSignal): Promise<void>;
@@ -454,14 +455,15 @@ async function completeArchives(rows: Row[], files: File[], signal: AbortSignal,
     ...(files.length > 1 && { archives: files.length }) } };
 }
 
-async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive) {
+async function completeLocal(rows: Row[], files: readonly File[], signal: AbortSignal, reportArchive?: ReportArchive,
+  matched?: ReadonlyMap<string, File>) {
   if (!Array.isArray(files) || !files.length || files.length > MAX_MODS) {
     throw new DownloadError("请一次选择 1 至 512 个 JAR 文件。");
   }
   const count = files.length;
   const archives = files.filter(file => file instanceof File && /^.+\.zip$/i.test(file.name));
   if (archives.length) {
-    if (archives.length !== count || count > MAX_LOCAL_ARCHIVES || new Set(archives).size !== count) {
+    if (matched || archives.length !== count || count > MAX_LOCAL_ARCHIVES || new Set(archives).size !== count) {
       throw new DownloadError("请单独选择 1 至 8 份不同的方屿模组 ZIP，或只选择 JAR 文件。");
     }
     return completeArchives(rows, archives, signal, reportArchive);
@@ -500,7 +502,9 @@ async function completeLocal(rows: Row[], files: readonly File[], signal: AbortS
     const result = await localJar(file, size, signal);
     active(signal);
     const index = candidates.get(result.hash);
-    if (index === undefined) continue;
+    // Continuous assembly grants each local file permission for its
+    // previously matched project only. Never replace an unrelated row.
+    if (index === undefined || (matched && matched.get(rows[index]!.mod.project) !== file)) continue;
     staged[index] = verifiedLocal(rows[index]!, result);
     candidates.delete(result.hash);
     added++;
@@ -615,7 +619,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
     prioritize(project) {
       return order?.prioritize(project) ?? false;
     },
-    async addLocal(files, signal, reportArchive) {
+    async addLocal(files, signal, reportArchive, matched) {
       ready(signal);
       if (downloading) throw new DownloadError(busyBatch);
       const batch = new AbortController();
@@ -624,7 +628,7 @@ export function createDownloadBatch(mods: readonly ExpectedMod[], options?: Down
       busy = downloading = true;
       running = batch;
       try {
-        const { staged, summary } = await completeLocal(rows, files, batch.signal, reportArchive);
+        const { staged, summary } = await completeLocal(rows, files, batch.signal, reportArchive, matched);
         active(batch.signal);
         if (summary.added) {
           rows = staged;

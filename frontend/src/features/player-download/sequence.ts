@@ -7,7 +7,7 @@ import {
 import { downloadZip, writeZipFile } from "./mergeSave";
 import { storedZip } from "./zip";
 
-type Status = "ready" | "choosing" | "receiving" | "stopping" | "paused" | "writing" |
+type Status = "ready" | "choosing" | "checking" | "receiving" | "stopping" | "paused" | "writing" |
   "closing" | "saved" | "download" | "cancelled" | "failed";
 type Decision = "resume" | "full" | "keep" | "cancel";
 export interface SequenceView {
@@ -18,9 +18,13 @@ export interface SequenceView {
   total: number;
   received: number;
   transferred: number;
+  localCount: number;
+  localBytes: number;
   verified: number;
   current?: DownloadProgress;
   problem?: string;
+  recheck?: boolean;
+  canPauseWrite?: boolean;
   rescue?: number;
 }
 
@@ -54,6 +58,7 @@ function capture(input: readonly (readonly ExpectedMod[])[]) {
 // No persisted manifest, checkpoint or automatic retry can enter this mode.
 export function createSequence(
   selection: readonly (readonly ExpectedMod[])[], version: string, output: "file" | "browser", initial: DownloadOptions,
+  copies?: ReadonlyMap<string, File>,
 ) {
   if (!/^[a-f0-9]{64}$/.test(version) || (output !== "file" && output !== "browser")) {
     throw new DownloadError("请重新打开原始清单。");
@@ -62,35 +67,87 @@ export function createSequence(
   if (output === "browser" && total > MAX_BATCH_BYTES) {
     throw new DownloadError("普通下载最多 128 MiB，请选择保存位置或逐批保存。");
   }
+  // Capture the user's local-only projects before any picker or asynchronous
+  // read. A changed file never widens the set of authorized remote requests.
+  const local = new Map<string, File>();
+  let networkBytes = total;
+  if (copies) for (const group of groups) for (const mod of group) {
+    if (!copies.has(mod.project)) continue;
+    const file = copies.get(mod.project);
+    if (!(file instanceof File) || !/^.+\.jar$/i.test(file.name) || file.size !== mod.size) {
+      throw new DownloadError("已有文件发生变化，请重新核对本机模组。");
+    }
+    local.set(mod.project, file);
+    networkBytes -= mod.size;
+  }
   const filename = "BlockIsle-mods-" + version.slice(0, 12);
   const life = new AbortController();
   const { signal } = life;
   const listeners = new Set<() => void>();
   let options = { ...initial };
   let index = 0, written = 0, bytes = 0, network = 0;
+  let localCount = 0, localBytes = 0;
   let batch: DownloadBatch | undefined;
   let transfer: AbortController | undefined;
   let decide: ((action: Decision) => void) | undefined;
-  let view: SequenceView = { status: "ready", index, groups: groups.length, count, total, received: 0, transferred: 0, verified: 0 };
+  let view: SequenceView = { status: "ready", index, groups: groups.length, count, total, received: 0, transferred: 0, localCount, localBytes, verified: 0 };
   let archive: Blob | undefined;
   let rescue: Blob | undefined;
   let closed = false;
+  let pauseAfterWrite = false;
 
-  function publish(status: Status, current?: DownloadProgress, problem?: string) {
+  function publish(status: Status, current?: DownloadProgress, problem?: string, recheck = false, canPauseWrite = false) {
     if (closed) return;
     view = { status, index, groups: groups.length, count, total, received: bytes + (current?.receivedBytes ?? 0),
       transferred: network + (current?.transferredBytes ?? 0), verified: written + (current?.verified ?? 0),
-      current, problem, rescue: rescue ? batch?.snapshot().verified : undefined };
+      localCount, localBytes, current, problem, recheck, canPauseWrite, rescue: rescue ? batch?.snapshot().verified : undefined };
     for (const changed of listeners) changed();
   }
 
-  async function wait(progress: DownloadProgress, message?: string) {
+  async function wait(progress: DownloadProgress, message?: string, recheck = false) {
     active(signal);
     const pending = new Promise<Decision>(resolve => { decide = resolve; });
-    publish("paused", progress, message);
+    publish("paused", progress, message, recheck);
     const choice = await pending;
     active(signal);
     return choice;
+  }
+
+  async function prepare(current: DownloadBatch) {
+    if (!local.size) return true;
+    for (;;) {
+      active(signal);
+      const state = current.snapshot();
+      const files = state.items.flatMap(({ mod, local: verified }) => {
+        const file = local.get(mod.project);
+        return file && !verified ? [file] : [];
+      });
+      if (!files.length) return true;
+      const attempt = transfer = new AbortController();
+      publish("checking", state);
+      let message: string | undefined;
+      try {
+        const { added, bytes } = await current.addLocal(files, attempt.signal, undefined, local);
+        localCount += added;
+        localBytes += bytes;
+      } catch {
+        active(signal);
+        message = "无法读取已有模组。请检查文件是否可用。";
+      } finally {
+        transfer = undefined;
+      }
+      active(signal);
+      const checked = current.snapshot();
+      if (attempt.signal.aborted) {
+        if (await wait(checked, undefined, true) === "keep") return false;
+        continue;
+      }
+      const missing = checked.items.find(item => local.has(item.mod.project) && !item.local);
+      if (!missing) return true;
+      const choice = await wait(checked,
+        (message ?? "已有模组与清单不再匹配。") + "本批尚未联网。请重新核对，或放弃本次组包后重新选择。", true);
+      if (choice === "keep") return false;
+    }
   }
 
   // Receive into a single bounded batch. Pausing aborts only this attempt,
@@ -130,10 +187,11 @@ export function createSequence(
     for (index = 0; index < groups.length; index++) {
       active(signal);
       const current = batch = createDownloadBatch(groups[index]!);
-      const proceed = await fill(current);
+      let proceed = await prepare(current) &&
+        (current.snapshot().verified === groups[index]!.length || await fill(current));
       active(signal);
       const finished = current.snapshot();
-      publish("writing", finished);
+      publish("writing", finished, undefined, false, proceed && index + 1 < groups.length);
       let size = 0, added = 0;
       await current.appendVerified(signal, async jar => {
         await append(zip.entry(jar));
@@ -143,6 +201,12 @@ export function createSequence(
       active(signal);
       if (added !== finished.verified || (proceed && added !== groups[index]!.length)) {
         throw new DownloadError("本批校验数量发生变化，已停止保存。");
+      }
+      // An in-flight ZIP write cannot be interrupted without discarding
+      // its entire staging file. Pause at this boundary, before the next GET.
+      if (pauseAfterWrite) {
+        pauseAfterWrite = false;
+        proceed = await wait(finished) !== "keep";
       }
       bytes += size;
       written += added;
@@ -210,14 +274,20 @@ export function createSequence(
   }
 
   return {
-    start, choose, cancel,
+    start, choose, cancel, localPlanned: local.size, networkBytes,
     snapshot: () => view,
     subscribe(listener: () => void) {
       if (!closed) listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
     pause() {
-      if (closed || view.status !== "receiving" || !transfer) return;
+      if (closed || signal.aborted) return;
+      if (view.status === "writing" && view.canPauseWrite) {
+        pauseAfterWrite = true;
+        publish("stopping", view.current);
+        return;
+      }
+      if ((view.status !== "receiving" && view.status !== "checking") || !transfer) return;
       transfer.abort();
       publish("stopping", view.current);
     },

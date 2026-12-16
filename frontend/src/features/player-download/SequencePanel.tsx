@@ -21,8 +21,8 @@ function useSpeed(sequence: Sequence, active: boolean) {
     if (!active) return;
     const measure = createMeter(sequence.snapshot().transferred);
     const timer = window.setInterval(() => {
-      const { transferred, total, received } = sequence.snapshot();
-      setReading(measure(transferred, total - received));
+      const { transferred, received, localBytes } = sequence.snapshot();
+      setReading(measure(transferred, Math.max(0, sequence.networkBytes - (received - localBytes))));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [active, sequence]);
@@ -30,7 +30,7 @@ function useSpeed(sequence: Sequence, active: boolean) {
 }
 
 const labels = {
-  ready: "准备下载", choosing: "请选择一个新 ZIP 文件", receiving: "正在下载",
+  ready: "准备组包", checking: "正在重新核对本机模组", choosing: "请选择一个新 ZIP 文件", receiving: "正在下载",
   stopping: "正在暂停", paused: "已暂停", writing: "正在写入本批", closing: "正在完成保存",
   saved: "已保存 ZIP", download: "可以保存 ZIP 了", cancelled: "已取消", failed: "保存未完成",
 };
@@ -44,6 +44,8 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
   const { defer, waiting, time } = network.cooldown;
   const receiving = status === "receiving";
   const paused = status === "paused";
+  const offline = sequence.networkBytes === 0;
+  const again = !!view.recheck;
   const done = status === "saved" || status === "download";
   const ended = done || status === "failed" || status === "cancelled";
   const canSave = status === "download" || !!view.rescue;
@@ -92,6 +94,8 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
         </div>
         {!done && <progress aria-label="全部批次进度" max={total} value={received} />}
       </>}
+      {sequence.localPlanned > 0 && status !== "cancelled" && status !== "failed" &&
+        <p>本机已复用 {view.localCount} / {sequence.localPlanned} 个 · {size(view.localBytes)}{offline && " · 离线组包"}</p>}
       {receiving && <>
         <div className="pd-split">
           <b>{bytesPerSecond === null ? "速度待测" : !bytesPerSecond ? "等待新数据" : size(bytesPerSecond) + "/s"}</b>
@@ -112,7 +116,12 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
           {(!busy || error !== busySource) && <p>{error}</p>}
         </li>)}
       </ul>}
-      {paused && !errors.length && !view.problem && <p>当前进度留在本页。点击继续后，会按原来的选择完成余下批次。</p>}
+      {paused && !errors.length && !view.problem && <p role="status">
+        {again ? "本机核对已暂停。已验证的文件仍在本页。"
+          : current && current.verified === current.items.length && index + 1 < groups
+            ? "本批已暂存，还没有开始下一批。"
+            : "当前进度留在本页。点击继续后，会按原来的选择完成余下批次。"}
+      </p>}
       {view.problem && <p role="alert">{view.problem}</p>}
       {status === "failed" && <p>合并文件可能没有保存成功，请检查目标位置。
         {view.rescue ? <>本批还有 {view.rescue} 个已校验的文件可单独保存。之前暂存的批次需要重新获取。</> : "请返回后重试或逐批保存。"}</p>}
@@ -123,13 +132,17 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
       {problem && <p role="alert">{problem}</p>}
       {!confirm && <div className="pd-actions">
         {receiving && <button type="button" onClick={sequence.pause}>暂停连续下载</button>}
+        {view.canPauseWrite && <button type="button" onClick={sequence.pause}>写完本批后暂停</button>}
+        {status === "checking" && <button type="button" onClick={sequence.pause}>暂停核对</button>}
         {paused && <>
-          <button type="button" className="pd-primary" disabled={waiting} onClick={() => sequence.choose("resume")}>继续下载余下批次</button>
+          <button type="button" className="pd-primary" disabled={waiting && !offline} onClick={() => sequence.choose("resume")}>
+            {again ? "重新核对本批" : offline ? "继续组包" : "继续下载余下批次"}
+          </button>
           {hasPartial && <button type="button" disabled={waiting} onClick={() => sequence.choose("full")}>本批未完成项从头重试</button>}
           {verified > 0 && <button type="button" onClick={() => setConfirm("keep")}>
             <IconArchive size={17} />提前保存 {verified} 个模组
           </button>}
-          <button type="button" onClick={() => setConfirm("quit")}>放弃本次下载</button>
+          <button type="button" onClick={() => setConfirm("quit")}>{offline || again ? "放弃本次组包" : "放弃本次下载"}</button>
         </>}
         {canSave && <button type="button" className="pd-primary" onClick={save}>
           <IconDownload size={17} />{downloaded ? "重新保存 ZIP" : view.rescue ? "单独保存本批 ZIP" : "保存合并的 ZIP"}
@@ -137,7 +150,7 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
         {ended && <button type="button" onClick={() => unsaved ? setConfirm("back") : back()}>返回选择</button>}
       </div>}
       {confirm && <div role="alert" className="pd-warning">
-        {confirm === "keep" ? <>只保存已校验的 {verified} 个模组并结束下载。余下的文件可稍后另行下载。</> :
+        {confirm === "keep" ? <>只保存已校验的 {verified} 个模组并结束本次操作。余下的文件可稍后另行处理。</> :
           "尚未保存的内容将丢失，已创建的空文件可能会保留。"}
         <div className="pd-actions">
           <button type="button" onClick={() => setConfirm(undefined)}>留在本页</button>
@@ -146,7 +159,7 @@ export function SequencePanel({ sequence, network, back, onBatchChange }: Props)
             if (confirm === "quit") sequence.cancel();
             else if (confirm === "back") back();
             else sequence.choose("keep");
-          }}>{confirm === "keep" ? "确认提前结束" : confirm === "quit" ? "确认放弃下载" : "不保存并返回"}</button>
+          }}>{confirm === "keep" ? "确认提前结束" : confirm === "quit" ? (offline || again ? "确认放弃组包" : "确认放弃下载") : "不保存并返回"}</button>
         </div>
       </div>}
     </div>

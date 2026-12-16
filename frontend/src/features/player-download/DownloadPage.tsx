@@ -130,10 +130,11 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
 
   // Only this button authorizes subsequent batches. Keep the file-picker
   // gesture synchronous and independent of React's effect replay.
-  function continuous(groups: ExpectedMod[][], output: "file" | "browser") {
-    if (!manifest || !secure || reader.current || running.current || batch.current || merging || busy || cooldown.waiting) return;
+  function continuous(groups: ExpectedMod[][], output: "file" | "browser", copies?: Run["assembly"]) {
+    if (!manifest || !secure || reader.current || running.current || batch.current || merging || busy) return;
     try {
-      const next = createSequence(groups, manifest.versionId, output, options);
+      const next = createSequence(groups, manifest.versionId, output, options, copies);
+      if (cooldown.waiting && next.networkBytes > 0) return;
       running.current = next;
       setError("");
       setSequence(next);
@@ -180,7 +181,7 @@ export function DownloadPage({ initialManifest, onBatchChange }: Props) {
       <div className="pd-sheet">
         <div className="pd-intro">
           <div>
-            <h1 id="pd-title" ref={title} tabIndex={-1}>{sequence ? "连续下载" : merging ? "合并模组 ZIP" : job ? "下载与校验" : "下载玩家模组"}</h1>
+            <h1 id="pd-title" ref={title} tabIndex={-1}>{sequence ? (sequence.localPlanned ? "连续组包" : "连续下载") : merging ? "合并模组 ZIP" : job ? "下载与校验" : "下载玩家模组"}</h1>
             <p>{manifest ? describe(manifest) : "用服主发来的客户端包，下载适合这台服务器的模组。"}</p>
           </div>
           {manifest ? <div className="pd-actions">
