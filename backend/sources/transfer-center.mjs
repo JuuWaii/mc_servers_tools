@@ -390,6 +390,8 @@ class Task {
     return { kind, id, instanceId, createdAtMs, updatedAtMs, state, phase, errorCode, label,
       ...(retryInMs > 0 && { retryInMs, retryReason: retry.reason }),
       bytes: displayedBytes, total: currentFile.total, attempt: currentFile.attempt, files, ...timing,
+      ...(running && state === 'verifying' && !window && !group && !this.cacheIO && this.verification &&
+        { verification: { ...this.verification } }),
       ...(groupRate && { [pack ? 'packRate' : 'libraryRate']: groupRate }),
       ...(group && { [pack ? 'pack' : 'libraries']: { ...group, receivedBytes: group.verifiedBytes + current,
         ...(window && connections > 1 ? { parallelFiles: connections } : {}) } }),
