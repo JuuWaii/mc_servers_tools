@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import test from 'node:test';
 import { Bandwidth } from '../../../backend/sources/bandwidth.mjs';
+import { observeBudget } from './bandwidth-probe.mjs';
 
 const KiB = 1024;
 const block = 64 * KiB;
@@ -19,6 +20,114 @@ function setup(t) {
   };
   return { limiter, advance, clock: () => now };
 }
+
+const measuredFile = () => ({ bytes: 0, measure(bytes) { this.bytes = bytes; } });
+function checkWindow(before, after) {
+  const lost = Object.keys(before.spill).reduce((ms, state) => ms + after.spill[state] - before.spill[state], 0);
+  const spent = (after.bytes - before.bytes) / rate;
+  assert.ok(Math.abs(after.at - before.at + before.creditMs - after.creditMs - spent - lost) < 1e-6);
+}
+
+test('a late 4.9 s sample includes the final scheduler gap but cannot spend the paused interval', async t => {
+  const { limiter, advance } = setup(t);
+  const files = [measuredFile(), measuredFile()];
+  const sample = observeBudget(limiter, ...files);
+  const controller = new AbortController();
+  const { signal } = controller;
+  // Four pending reads per file. A grant is written on the next turn.
+  const writes = [];
+  const reads = [];
+  function ask(task) {
+    reads.push(Promise.resolve(limiter.take(task, block, signal)).then(n => {
+      assert.equal(n, block);
+      writes.push(task);
+    }, error => assert.equal(error, signal.reason)));
+  }
+  const flush = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  for (let i = 0; i < 4; i++) files.forEach(ask);
+  const before = sample();
+  for (let i = 0; i < 171; i++) {
+    advance(16);
+    await flush();
+    for (const task of writes.splice(0)) {
+      task.measure(task.bytes + block);
+      ask(task);
+    }
+  }
+  const written = files[0].bytes + files[1].bytes;
+  assert.equal(files[0].bytes, files[1].bytes);
+  assert.ok(written > rate * 2736 * 0.98 && written <= rate * 2736);
+  // No callbacks from 2736 to 7842 ms. The 4900 ms deadline passes in
+  // the jump. Let the overdue grant run just before the sampler wakes.
+  advance(5106);
+  await flush();
+  const after = sample();
+  checkWindow(before, after);
+  assert.equal(after.at, 7842);
+  assert.ok(after.bytes - written <= rate * 75);
+  assert.equal(after.gaps.count, 1);
+  const [gap] = after.gaps.top;
+  assert.deepEqual([gap.fromMs, gap.toMs, gap.event, gap.state, gap.pending], [2736, 7842, 'grant', 'queued', 8]);
+  assert.equal(gap.spillMs, Math.round(after.spill.queued));
+  assert.ok(gap.spillMs >= 5106 - 75);
+  assert.equal(after.spill.writing + after.spill.idle, 0);
+  t.diagnostic(JSON.stringify({ written, granted: after.bytes, creditMs: after.creditMs, spillMs: gap.spillMs }));
+  controller.abort();
+  await Promise.all(reads);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+});
+
+test('budget gaps include a delayed write, an empty source queue and the unsampled right edge', async t => {
+  const { limiter, advance } = setup(t);
+  const a = measuredFile(), b = measuredFile();
+  const sample = observeBudget(limiter, a, b);
+  const controller = new AbortController();
+  const before = sample();
+  const first = limiter.take(a, block, controller.signal);
+  advance(16);
+  const n = await first;
+  advance(200);
+  a.measure(n);
+  advance(300);
+  const next = limiter.take(b, block, controller.signal);
+  advance(1);
+  b.measure(await next);
+  advance(400);
+  const after = sample();
+  checkWindow(before, after);
+  assert.deepEqual(after.gaps.top.map(g => [g.fromMs, g.toMs, g.state, g.event, g.unwritten]), [
+    [517, 917, 'idle', 'sample', 0], [216, 516, 'idle', 'take', 0], [16, 216, 'writing', 'progress', block],
+  ]);
+  assert.equal(after.gaps.spillMs, Math.round(after.spill.writing + after.spill.idle));
+  assert.equal(after.gaps.count, 3);
+  assert.equal(after.spill.queued, 1);
+});
+
+test('new attempt progress marks the end of an idle gap; only the largest three spills retain detail', t => {
+  const { limiter, advance } = setup(t);
+  const a = measuredFile();
+  const sample = observeBudget(limiter, a, measuredFile());
+  advance(1000); // Warm-up must not enter the measured window.
+  const before = sample();
+  for (const ms of [150, 100, 200]) {
+    advance(ms);
+    a.measure(0, block, 1);
+  }
+  advance(350);
+  a.measure(0, block, 2);
+  advance(125);
+  a.measure(0, block, 2);
+  const after = sample();
+  checkWindow(before, after);
+  assert.equal(after.gaps.count, 5);
+  assert.equal(after.gaps.spillMs, 925);
+  assert.deepEqual(after.gaps.top.map(g => [g.fromMs, g.toMs, g.event]), [
+    [450, 800, 'retry-progress'], [250, 450, 'progress'], [0, 150, 'progress'],
+  ]);
+});
 
 test('two four-lane downloads with 54 ms write completions retain full blocks and a bounded shared rate', async t => {
   const { limiter, advance, clock } = setup(t);
