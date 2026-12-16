@@ -621,7 +621,13 @@ export async function downloadRanges(url, options, task) {
     const before = await file.stat();
     if (received(parts) !== size || before.size !== size || !safePart(before)) throw failure('SIZE_MISMATCH');
     const digests = algorithms.map(name => createHash(name));
-    await hashPrefix(file, before, digests, signal);
+    // A full count still needs the identity, digest and publication checks.
+    task.verification = { checkedBytes: 0, totalBytes: size };
+    try {
+      await hashPrefix(file, before, digests, signal, task.verification);
+    } finally {
+      task.verification = undefined;
+    }
     const observed = Object.fromEntries(algorithms.map((name, i) => [name, digests[i].digest('hex')]));
     for (const name of algorithms) {
       if (hashes[name] && observed[name] !== String(hashes[name]).toLowerCase()) throw failure('HASH_MISMATCH');

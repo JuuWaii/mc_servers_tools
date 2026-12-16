@@ -613,7 +613,7 @@ export async function fetchText(rawUrl, { maxBytes = 64 * 1024, ...options } = {
 
 // Rehash exactly the verified prefix. A short read can be retried, but EOF
 // before the boundary or a changing file invalidates this resume attempt.
-export async function hashPrefix(fh, before, digests, signal) {
+export async function hashPrefix(fh, before, digests, signal, verification) {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   let position = 0;
   while (position < before.size) {
@@ -625,6 +625,8 @@ export async function hashPrefix(fh, before, digests, signal) {
     const chunk = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
     for (const digest of digests) digest.update(chunk);
     position += bytesRead;
+    // Only count bytes consumed by every digest. No network progress events.
+    if (verification) verification.checkedBytes = position;
   }
   const after = await fh.stat();
   throwIfSourceAborted(signal);
