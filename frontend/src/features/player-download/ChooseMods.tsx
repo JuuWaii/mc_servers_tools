@@ -258,7 +258,7 @@ export function ChooseMods({ manifest, network, busy, select, restoring, restore
         {!assemble && network?.cooldown.waiting && <p className="pd-wait">下载源繁忙。请等待 {network.cooldown.time} 后手动开始。</p>}
         {(!assemble || remaining > 0) && <p id="pd-privacy">确认下载后，浏览器会从 <b>cdn.modrinth.com</b> 获取文件。不上传本机文件、核对结果或登录信息。</p>}
         <p id="pd-offline">{!assemble
-          ? "先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，重复的模组只保留一份。"
+          ? "先用本地 JAR 或方屿保存的模组 ZIP 补齐。一次最多选 8 份 ZIP，也能复用合并包。模组合计最多 1 GiB，重复的只留一份。"
           : remaining ? "每批先在本机重新校验。缺少的文件可另选本地 JAR 或模组 ZIP，也可以确认后下载。"
           : "先在本机重新校验每个文件，再按清单里的名称保存。"}</p>
       </div>

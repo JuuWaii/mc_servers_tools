@@ -279,7 +279,7 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
           onClick={() => downloadMissing("full")}>从头下载未完成项</button>
       </details>}
       {!active && !complete && <div className="pd-split pd-local" {...drop}>
-        <p id="pd-local-help">拖入 JAR 或最多 8 份方屿模组 ZIP，请分开选择两种格式。只在本机核对本批需要的文件。</p>
+        <p id="pd-local-help">拖入 JAR 或最多 8 份方屿模组 ZIP，请分开选择两种格式。合并包也能用，只在本机核对本批需要的文件。</p>
         {matching ? <button type="button" onClick={batch.stop}>取消核对</button> :
           <LocalJars label="从本机补齐" description="pd-local-help" disabled={saving} onChoose={files => void addLocal(files)} />}
       </div>}
@@ -288,7 +288,8 @@ export function BatchView({ network, run: { batch, groups, index, assembly }, ve
           ? <>已核对 {localResult.archives} 份模组 ZIP。</>
           : <>已核对模组 ZIP。</>)}
         {localResult.added ? <>本次补齐 {localResult.added} 个（{size(localResult.bytes)}）。</> : "没有找到本批可补齐的文件。"}
-        {localResult.skipped > 0 && <>已跳过 {localResult.skipped} 个重复或不匹配的文件。</>}
+        {localResult.skipped > 0 && <>已跳过 {localResult.skipped} 个{grouped && localResult.archive
+          ? "本批未使用的文件。其他批次可以另行核对。" : "重复或不匹配的文件。"}</>}
       </p>}
       {(view.issue || problem) && <p role="alert">{view.issue || problem}</p>}
       {active && <p>暂停后可更改自动续传设置或保存进度。刷新或关闭页面会清除未保存的进度。</p>}

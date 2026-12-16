@@ -410,6 +410,9 @@ async function completeArchives(rows: Row[], files: File[], signal: AbortSignal,
   const staged = rows.slice();
   const projects = new Map(rows.map(({ mod }, i) => [mod.project, i]));
   let added = 0, bytes = 0, count = 0, read = 0;
+  // A merged ZIP can span many batches. Count every uncompressed body
+  // against the same total as eight original ZIPs, but only read matches.
+  let remaining = MAX_JOINED_BYTES;
   for (const [i, file] of files.entries()) {
     active(signal);
     if (files.length > 1 && reportArchive) {
@@ -420,10 +423,11 @@ async function completeArchives(rows: Row[], files: File[], signal: AbortSignal,
     // Validate every directory, even if an earlier ZIP filled the batch.
     let entries: LocalEntry[];
     try {
-      entries = await readLocalDirectory(file, MAX_BATCH_BYTES, signal);
+      entries = await readLocalDirectory(file, remaining, signal, MAX_BATCH_BYTES);
+      for (const entry of entries) remaining -= entry.size;
     } catch {
       active(signal);
-      throw new DownloadError("请使用方屿玩家工具保存的原始模组 ZIP（1 至 512 个 JAR，合计最多 128 MiB）。服主发来的玩家套件请在选择清单时打开。");
+      throw new DownloadError("请使用方屿保存的模组 ZIP（每份 1 至 512 个 JAR，单个 JAR 最多 128 MiB，所有 ZIP 的模组合计最多 1 GiB）。服主发来的玩家套件请在选择清单时打开。");
     }
     count += entries.length;
     for (const entry of entries) {

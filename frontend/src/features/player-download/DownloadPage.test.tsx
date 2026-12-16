@@ -542,6 +542,7 @@ it("keeps the last working ZIP set after a malformed selection and waits for mis
   press("保存 2 个模组 ZIP");
   fireEvent.click(await screen.findByRole("button", { name: "用上次的 1 份 ZIP 核对第 2 批" }));
   await screen.findByText("第 2 / 2 批 · 还差 1 个模组");
+  expect(screen.getByText(/已核对模组 ZIP/)).toHaveTextContent("已跳过 1 个本批未使用的文件。其他批次可以另行核对。");
   expect(button("下载剩余 1 个")).toBeEnabled();
   expect(get).not.toHaveBeenCalled();
 });

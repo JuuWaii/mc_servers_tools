@@ -25,7 +25,9 @@ async function header(file: File, offset: number, length: number, signal: AbortS
   return new DataView(data);
 }
 
-export async function readLocalDirectory(file: File, maxBytes: number, signal: AbortSignal): Promise<LocalEntry[]> {
+export async function readLocalDirectory(
+  file: File, maxBytes: number, signal: AbortSignal, maxJarBytes = maxBytes,
+): Promise<LocalEntry[]> {
   const length = file.size;
   check(Number.isSafeInteger(length) && length >= LOCAL + 1 + CENTRAL + END &&
     length <= maxBytes + MAX_MODS * (LOCAL + CENTRAL) + END);
@@ -36,7 +38,7 @@ export async function readLocalDirectory(file: File, maxBytes: number, signal: A
   check(end.getUint32(0, true) === 0x06054b50 && end.getUint32(4, true) === 0 &&
     count >= 1 && count <= MAX_MODS && end.getUint16(10, true) === count &&
     end.getUint32(12, true) === count * CENTRAL && end.getUint32(16, true) === start &&
-    end.getUint16(20, true) === 0 && bodyBytes >= count && bodyBytes <= maxBytes);
+    end.getUint16(20, true) === 0 && bodyBytes >= count && bodyBytes <= maxBytes && bodyBytes <= count * maxJarBytes);
 
   const directory = await header(file, start, count * CENTRAL, signal);
   const projects = new Set<string>(), versions = new Set<string>(), paths = new Set<string>();
@@ -47,7 +49,7 @@ export async function readLocalDirectory(file: File, maxBytes: number, signal: A
     // entries. Never seek to a local offset supplied by a directory record.
     const offset = cursor + LOCAL;
     const size = directory.getUint32(at + 20, true);
-    check(size > 0 && offset + size <= start && directory.getUint32(at, true) === 0x02014b50 &&
+    check(size > 0 && size <= maxJarBytes && offset + size <= start && directory.getUint32(at, true) === 0x02014b50 &&
       directory.getUint16(at + 4, true) === 20 && directory.getUint32(at + 42, true) === cursor);
     for (let i = 32; i < 42; i++) check(directory.getUint8(at + i) === 0);
     const name = String.fromCharCode(...new Uint8Array(directory.buffer, at + 46, NAME));
