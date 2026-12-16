@@ -6,6 +6,7 @@ const steps = {
   versions: "版本目录", version: "版本详情", builds: "构建列表", build: "构建详情",
   loaders: "加载器列表", installers: "安装器列表", releases: "Java 发行信息", checksum: "安装器校验文件",
 } as const;
+const modrinthSteps = { search: "搜索结果", project: "项目资料", versions: "版本清单" } as const;
 const advice = {
   timeout: "等待响应超时。请确认网络稳定后重试。",
   network: "连接或读取中断。请检查网络和代理设置。",
@@ -30,16 +31,24 @@ export type CatalogFeedback = {
 // the checker. A local HTTP 502 does not mean the provider returned HTTP 502.
 export function catalogFeedback(error: unknown): CatalogFeedback | null {
   if (!(error instanceof ApiError) || !error.details || [401, 403].includes(error.status)) return null;
-  const { source, step, reason, upstreamStatus: status, retryAfterMs: wait } = error.details;
-  if (typeof source !== "string" || typeof step !== "string" || !Object.hasOwn(steps, step)) return null;
-  const probe = sourceIds.find(id => id === source && id !== "modrinth");
+  return describeCatalog(error.details);
+}
+
+// A failed prerequisite read can also be reported inside a successful plan.
+// The plan does not carry an HTTP error status for the local API.
+export function describeCatalog(details: Record<string, unknown>): CatalogFeedback | null {
+  const { source, step, reason, upstreamStatus: status, retryAfterMs: wait } = details;
+  if (typeof source !== "string" || typeof step !== "string") return null;
+  const allowed = source === "modrinth" ? modrinthSteps : steps;
+  if (!Object.hasOwn(allowed, step)) return null;
+  const probe = sourceIds.find(id => id === source);
   const name = probe ? labels[probe][0] : source === "folia" ? "Folia" : source === "purpur" ? "Purpur" : null;
   if (!name || typeof reason !== "string") return null;
-  const title = source === "adoptium" && step === "checksum" ? "GitHub 上的 Java 校验文件" : steps[step as keyof typeof steps];
+  const title = source === "adoptium" && step === "checksum" ? "GitHub 上的 Java 校验文件" : (allowed as Record<string, string>)[step]!;
   if (reason === "http") {
     if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599 || status === 200) return null;
     if (wait !== undefined && (![429, 503].includes(status) || typeof wait !== "number" || !Number.isSafeInteger(wait) || wait <= 0)) return null;
-    return { name, step: title, hint: httpHint(status), wait: wait ?? 0, probe };
+    return { name, step: title, hint: httpHint(status), wait: wait ?? (source === "modrinth" && status === 429 ? 60_000 : 0), probe };
   }
   if (!Object.hasOwn(advice, reason) || status !== undefined || wait !== undefined) return null;
   return { name, step: title, hint: advice[reason as keyof typeof advice], wait: 0, probe };

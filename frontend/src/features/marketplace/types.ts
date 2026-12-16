@@ -47,6 +47,7 @@ export interface MarketplaceSearchResponse {
   results: MarketplaceHit[];
   nextOffset?: number | null;
   incomplete?: boolean;
+  verificationIssue?: Record<string, unknown>;
   totalHits: number;
   offset: number;
   limit: number;

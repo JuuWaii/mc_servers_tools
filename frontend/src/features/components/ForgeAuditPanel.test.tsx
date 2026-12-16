@@ -71,7 +71,7 @@ it.each(["NeoForge", "Forge"])("checks unmanaged %s mods and prefills only on ex
   await user.keyboard("{Enter}");
   expect(api.searchMarketplace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     q: "balm", kind: "mod", instanceId: core.id,
-  }));
+  }), expect.any(AbortSignal));
   expect(api.installComponent).not.toHaveBeenCalled();
 });
 

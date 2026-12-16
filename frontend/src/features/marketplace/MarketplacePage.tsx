@@ -9,7 +9,9 @@ import { MarketArt, ServerIsland } from "../../components/WorldArt";
 import { IconSearch, IconStore, IconX } from "../../components/icons";
 import { Dialog } from "../../components/dialog";
 import { Banner, Button, CapabilityNotice, EmptyState, ErrorState, Spinner, formatBytes } from "../../components/primitives";
-import { SearchFeedback, useMarketplaceSearch } from "./useMarketplaceSearch";
+import { checkCatalogPlan, cooldown, rememberWait, useMarketplaceWait, WaitingForCatalog } from "./catalogWait";
+import { PlanRecovery } from "./PlanRecovery";
+import { PartialFeedback, SearchFeedback, useMarketplaceSearch } from "./useMarketplaceSearch";
 import { ReleasePicker, UnlistedWarning } from "./ReleasePicker";
 import { checkSelection, releaseRequest, selectRelease, type Selection } from "./releaseSelection";
 import type { MarketplaceHit, MarketplaceKind, MarketplacePackLoader, MarketplacePackPlan, MarketplaceSearch, MarketplaceSearchResponse, MarketplaceTarget } from "./types";
@@ -263,11 +265,12 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
           <>
             {result.incompatibility ? <Banner tone="warning">{result.incompatibility}</Banner> : null}
             {result.incomplete && lookup.failure?.read?.action !== "check" ? <Banner tone="warning">
-              部分发行文件暂时无法核对。可重试本页{canContinue ? "或继续浏览" : ""}。
+              部分发行文件暂时无法核对。<PartialFeedback data={result} request={search} />
+              {!lookup.until && <>可重试本页{canContinue ? "或继续浏览" : ""}。</>}
               <Button disabled={lookup.busy} onClick={() => void lookup.check(search)}>重试本页</Button>
             </Banner> : null}
             {!result.incompatibility && !lookup.pending && !lookup.failure && result.results.length === 0 ? <EmptyState
-              title={canContinue ? "本页没有符合条件的资源" : result.incomplete ? "本页尚未确认匹配项" : "没有匹配的服务端资源"}
+              title={result.incomplete ? "本页尚未确认匹配项" : canContinue ? "本页没有符合条件的资源" : "没有匹配的服务端资源"}
               description={result.incomplete ? "有项目尚未核对，暂时无法确定是否匹配。" : canContinue ? "下一页仍可能有匹配项。" : "试试其他名称或筛选条件。"} /> : null}
             {result.results.length > 0 ? (
               <>
@@ -314,7 +317,7 @@ export function MarketplacePage({ api, active = true, available, recoveryScope, 
             </nav> : null}
           </>
         ) : null}
-        {choice && choice.client === api && choice.search === result && !lookup.locked && sourceMode === "official" ?
+        {choice && choice.client === api && choice.search === result && !lookup.invalidated && sourceMode === "official" ?
           <MarketplaceReview api={api} visible={active} choice={choice} targetReady={kind === "modpack" || selectedInstance?.state === "stopped"}
             onDenied={lookup.denied} onClose={closeReview} installs={installs} onOpen={onOpen} /> : null}
       </div>
@@ -337,7 +340,9 @@ function MarketplaceReview({ api, visible, choice, targetReady, onDenied, onClos
     if (search.kind === "modpack") return null;
     try { return selectRelease(item, search.kind); } catch { return null; }
   });
+  const until = useMarketplaceWait(api);
   const [review, reloadReview] = useAsync<Review>(async () => {
+    if (cooldown(api)) throw new WaitingForCatalog();
     if (search.kind === "modpack") {
       const { plan } = await api.planMarketplacePack(item.id, search.target?.id, request.gameVersion, request.loader);
       return { mode: "pack", plan };
@@ -345,12 +350,14 @@ function MarketplaceReview({ api, visible, choice, targetReady, onDenied, onClos
     if (!search.target) throw new Error("请先选择目标实例。");
     if (!selection) throw new Error("无法核对兼容版本列表，请重新搜索。");
     const { plan } = await api.planComponent(search.target.id, releaseRequest(selection));
+    checkCatalogPlan(plan);
     checkSelection(plan, selection);
     return { mode: "component", kind: search.kind, target: search.target, plan, selection };
   }, [api, choice, selection]);
   useEffect(() => {
     if (isUnauthorized(review.error)) onDenied();
-  }, [onDenied, review.error]);
+    else if (review.error) rememberWait(api, review.error);
+  }, [api, onDenied, review.error]);
   const [name, setName] = useState(() => item.title.slice(0, 80));
   const [confirmed, setConfirmed] = useState(false);
   const [selectedAttempt, setSelectedAttempt] = useState<string>();
@@ -396,14 +403,14 @@ function MarketplaceReview({ api, visible, choice, targetReady, onDenied, onClos
           {search.kind === "modpack" ? "确认下载并创建实例" : "确认下载并安装组件"}
         </Button>}
     </>}>
-      {selection && <ReleasePicker selection={selection} disabled={!!attempt} onPick={id => {
-        if (attempt) return;
+      {selection && <ReleasePicker selection={selection} disabled={!!attempt || !!until} onPick={id => {
+        if (attempt || cooldown(api)) return;
         setConfirmed(false);
         setSelectedAttempt(undefined);
         setSelection(selectRelease(item, selection.kind, id));
       }} />}
       {review.status === "loading" ? <Spinner label="正在核对官方版本" /> : null}
-      {review.status === "error" ? <ErrorState error={review.error} onRetry={reloadReview} compact /> : null}
+      {review.status === "error" ? <PlanRecovery error={review.error} retry={reloadReview} action="重新核对安装计划" until={until} /> : null}
       {details ? (
         <div className="form">
           {details.mode === "component" && !selection?.selected && <UnlistedWarning channel={details.plan.version?.channel} />}

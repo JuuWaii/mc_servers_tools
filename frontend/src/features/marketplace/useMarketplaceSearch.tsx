@@ -1,13 +1,25 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
 import { ApiError, isRateLimited, isUnauthorized, NetworkError } from "../../api/errors";
 import type { InstanceDetail, InstanceSummary } from "../../api/types";
 import { Banner, Button, Spinner } from "../../components/primitives";
+import { BlockedCatalog, cooldown, metadataProblem, modrinthDetails, rememberWait, retryTime, useMarketplaceWait } from "./catalogWait";
 import { selectRelease } from "./releaseSelection";
 import type { MarketplaceHit, MarketplaceSearch, MarketplaceSearchResponse } from "./types";
 
 type Target = InstanceDetail | InstanceSummary;
 type Page = { request: MarketplaceSearch; data: MarketplaceSearchResponse; verified: Set<MarketplaceHit> };
+
+function partialIssue(data: MarketplaceSearchResponse, request: MarketplaceSearch) {
+  if (!request.verifyRelease || request.kind === "modpack" || data.source !== "modrinth" ||
+      data.incomplete !== true || data.incompatibility) return null;
+  return modrinthDetails(data.verificationIssue);
+}
+
+export function PartialFeedback({ data, request }: Pick<Page, "data" | "request">) {
+  const issue = partialIssue(data, request);
+  return issue ? <>未能读取部分项目的{issue.step}。{issue.hint}</> : null;
+}
 type Read = { action: "search" | "next" | "previous" | "check"; request: MarketplaceSearch };
 type State = {
   pages: Page[];
@@ -17,14 +29,6 @@ type State = {
 };
 const empty: State = { pages: [], previous: [] };
 const changed = "目标实例有变更，请重新搜索。";
-// Respect a server wait even when the same session reopens the dialog.
-// Only the deadline is shared; no search, permission or result is cached.
-const deadlines = new WeakMap<ApiClient, number>();
-function cooldown(api: ApiClient) {
-  const deadline = deadlines.get(api) ?? 0;
-  return deadline > Date.now() ? deadline : 0;
-}
-
 function platform(target: Target) {
   const core = typeof target.core === "string" ? target.core : target.core.type;
   const loader = ("loader" in target ? target.loader : null) ?? (typeof target.core === "string" ? null : target.core.loader);
@@ -90,6 +94,8 @@ function throttled(error: ApiError) {
 }
 
 function problem(error: unknown) {
+  const info = metadataProblem(error);
+  if (info) return "Modrinth · 未能读取" + info.step + "。" + info.hint;
   if (error instanceof NetworkError) return "无法连接管理器，请检查连接后重试。";
   if (error instanceof ApiError) {
     if (throttled(error)) return "请求过于频繁，请稍后重试。";
@@ -109,82 +115,73 @@ function problem(error: unknown) {
 // pagination and install permissions advance only after a matching reply.
 export function useMarketplaceSearch(api: ApiClient, target: Target | undefined, scope: string, append = false) {
   const [state, setState] = useState<State>(empty);
-  const current = useRef<Read | null>(null);
-  const [until, setUntil] = useState(() => cooldown(api));
+  const current = useRef<AbortController | null>(null);
+  const cancel = useCallback(() => {
+    current.current?.abort();
+    current.current = null;
+  }, []);
+  const until = useMarketplaceWait(api);
   const clear = useCallback(() => {
-    current.current = null;
+    cancel();
     setState(empty);
-  }, []);
+  }, [cancel]);
   const denied = useCallback(() => {
-    current.current = null;
+    cancel();
     setState({ ...empty, failure: { message: "当前会话无权访问，请检查登录状态和实例权限后重新搜索。" } });
-  }, []);
+  }, [cancel]);
   const identity = target && JSON.stringify([target.id, target.mcVersion, target.state, platform(target),
     "coreVersion" in target ? target.coreVersion : target.core.version,
     "loaderVersion" in target ? target.loaderVersion : target.core.loaderVersion]);
   useLayoutEffect(() => {
     clear();
-    setUntil(cooldown(api));
-    return () => { current.current = null; };
-  }, [api, identity, scope, clear]);
-  useEffect(() => {
-    if (!until) return;
-    let timer: ReturnType<typeof setTimeout>;
-    function unlock() {
-      const remaining = until - Date.now();
-      if (remaining <= 0) setUntil(0);
-      else timer = setTimeout(unlock, Math.min(remaining, 2_147_483_647));
-    }
-    unlock();
-    return () => clearTimeout(timer);
-  }, [until]);
-
+    return cancel;
+  }, [api, identity, scope, clear, cancel]);
   async function load(read: Read) {
     if (current.current) return;
-    const deadline = cooldown(api);
-    if (deadline) { setUntil(deadline); return; }
-    current.current = read;
+    if (cooldown(api)) return;
+    const controller = new AbortController();
+    current.current = controller;
     const prior = state;
     setState({ ...prior, pending: read, failure: undefined });
     const { request } = read;
     try {
-      const data = await api.searchMarketplace(request);
-      if (current.current !== read) return;
+      const data = await api.searchMarketplace(request, controller.signal);
+      if (current.current !== controller) return;
       if (!sameTarget(data, target) || data.kind !== request.kind || (data.source !== undefined && data.source !== "modrinth") ||
           (data.offset ?? 0) !== (request.offset ?? 0)) {
         setState({ ...empty, failure: { message: changed } });
         return;
       }
+      const issue = partialIssue(data, request);
+      if (issue) rememberWait(api, new BlockedCatalog(issue));
       setState(commit(prior, read, data, append));
     } catch (error) {
-      if (current.current !== read) return;
-      const wait = error instanceof ApiError ? error.retryAfterMs ?? (throttled(error) ? 60_000 : 0) : 0;
-      if (wait > 0) {
-        const next = Math.max(cooldown(api), Math.min(8.64e15, Date.now() + wait));
-        deadlines.set(api, next);
-        setUntil(next);
-      }
+      if (current.current !== controller) return;
+      rememberWait(api, error);
       if (isUnauthorized(error)) return denied();
       if (error instanceof ApiError && error.code === "AUTH_RATE_LIMITED") {
         setState({ ...empty, failure: { message: "登录请求过于频繁，请稍后重新搜索。" } });
         return;
       }
-      if (error instanceof ApiError && error.status === 404) {
+      if (error instanceof ApiError && error.status === 404 && !metadataProblem(error)) {
         setState({ ...empty, failure: { message: "找不到目标实例或搜索服务，请刷新后重新搜索。" } });
         return;
       }
       setState({ ...prior, failure: { read, message: problem(error) } });
     } finally {
-      if (current.current === read) current.current = null;
+      if (current.current === controller) current.current = null;
     }
   }
   const page = state.pages.at(-1);
   const next = nextPage(page);
   const previous = state.previous.at(-1);
   const busy = !!state.pending || !!until;
-  const locked = busy || state.failure?.read?.action === "check" || state.failure?.read?.action === "search";
+  const invalidated = !!state.pending || state.failure?.read?.action === "check" || state.failure?.read?.action === "search";
+  // A cooldown disables new reads but must not unmount a failed plan and
+  // silently reload another version as soon as the wait has expired.
+  const locked = invalidated || !!until;
   return {
-    ...state, page, busy, locked, clear, denied, until,
+    ...state, page, busy, locked, invalidated, clear, denied, until,
     search: (request: MarketplaceSearch) => load({ action: "search", request }),
     next: page && next !== null ? () => load({ action: "next", request: { ...page.request, offset: next } }) : null,
     back: page && previous !== undefined ? () => load({ action: "previous", request: { ...page.request, offset: previous } }) : null,
@@ -201,7 +198,7 @@ export function SearchFeedback({ search, label }: { search: ReturnType<typeof us
   const page = failure?.read?.action === "check" && search.pages.length > 1
     ? search.pages.findIndex(p => p.request === failure.read?.request) + 1 : 0;
   return <Banner tone="warning" role="alert">
-    <span>{page > 0 && "第 " + page + " 页核对失败。"}{failure?.message}{until > 0 && " 请在 " + new Date(until).toLocaleTimeString("zh-CN") + " 后重试。"}</span>
+    <span>{page > 0 && "第 " + page + " 页核对失败。"}{failure?.message}{until > 0 && " " + retryTime(until)}</span>
     {failure?.read && <Button disabled={search.busy} onClick={search.retry}>{actions[failure.read.action]}</Button>}
   </Banner>;
 }

@@ -225,7 +225,7 @@ it("prefills an editable local hint, searches only on explicit confirmation and 
   await user.click(button("搜索"));
   expect(client.searchMarketplace).toHaveBeenCalledExactlyOnceWith({
     kind: "mod", q: "forest api", instanceId: instance.id, offset: 0, verifyRelease: true,
-  });
+  }, expect.any(AbortSignal));
   expect(button("生成安装计划")).toBeEnabled();
   expect(client.planComponent).not.toHaveBeenCalled();
   expect(client.installComponent).not.toHaveBeenCalled();
@@ -240,7 +240,7 @@ it("prefills an editable local hint, searches only on explicit confirmation and 
 it("keeps the pinned install plan and confirmation separate, invalidates search when switching source", async () => {
   const { user, client } = await lookup();
   await user.keyboard("{Enter}");
-  expect(client.searchMarketplace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ q: "fabric_api" }));
+  expect(client.searchMarketplace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ q: "fabric_api" }), expect.any(AbortSignal));
   await user.click(button("生成安装计划"));
   expect(client.planComponent).toHaveBeenCalledWith(instance.id, {
     source: "modrinth", projectIdOrSlug: "AB123456", versionId: "CD123456", kind: "mod",

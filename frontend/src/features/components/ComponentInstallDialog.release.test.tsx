@@ -1,6 +1,7 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
+import { ApiError } from "../../api/errors";
 import type { ApiClient } from "../../api/client";
 import type { ComponentPlan, InstanceDetail, Meta } from "../../api/types";
 import type { ComponentRelease } from "../marketplace/types";
@@ -71,5 +72,59 @@ it("blocks stale checksums and reopens the same local results without another se
   await user.click(screen.getByRole("button", {name: "返回搜索结果"}));
   expect(screen.getByRole("textbox", {name: "搜索项目"})).toHaveValue("test");
   expect(api.searchMarketplace).toHaveBeenCalledTimes(1);
+  expect(api.installComponent).not.toHaveBeenCalled();
+});
+
+it("keeps the exact selected release across a rate-limited blocked plan and only retries on demand", async () => {
+  const { api, select, install } = await open();
+  api.planComponent.mockResolvedValueOnce({ plan: {
+    source: "modrinth", installable: false, warnings: [],
+    blockers: [{ code: "CATALOG", message: "private response", details: {
+      source: "modrinth", step: "versions", reason: "http", upstreamStatus: 503, retryAfterMs: 2000,
+    } }],
+  } });
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.change(select, { target: { value: older.id } }); });
+    const retry = screen.getByRole("button", { name: "重新核对安装计划" });
+    const notice = screen.getByRole("region", { name: "Modrinth 来源提示" });
+    expect(notice).toHaveTextContent("未能读取版本清单");
+    expect(notice).toHaveTextContent("上游返回 HTTP 503");
+    expect(notice).not.toHaveTextContent("private response");
+    expect(select).toHaveValue(older.id);
+    expect(select).toBeDisabled();
+    expect(install).toBeDisabled();
+    act(() => { vi.advanceTimersByTime(1999); });
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(api.planComponent).toHaveBeenCalledTimes(2);
+    expect(retry).toBeEnabled();
+    await act(async () => { fireEvent.click(retry); });
+    expect(api.planComponent).toHaveBeenCalledTimes(3);
+    expect(api.planComponent.mock.calls[2]).toEqual(api.planComponent.mock.calls[1]);
+    expect(api.planComponent.mock.calls[2]?.[1].versionId).toBe(older.id);
+    expect(api.searchMarketplace).toHaveBeenCalledTimes(1);
+    expect(install).toBeEnabled();
+    expect(api.installComponent).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+it("checks the original hash again after a manual read and never accepts a replaced file", async () => {
+  const { api, user, select, install } = await open();
+  api.planComponent.mockRejectedValueOnce(new ApiError({
+    status: 502, code: "NETWORK_ERROR", message: "private response", requestId: "unsafe/request",
+    details: { source: "modrinth", step: "project", reason: "dns" },
+  })).mockResolvedValueOnce(plan({ ...beta, sha512: stable.sha512 }));
+  await user.selectOptions(select, beta.id);
+  const notice = screen.getByRole("region", { name: "Modrinth 来源提示" });
+  expect(notice).toHaveTextContent("项目资料");
+  expect(notice).toHaveTextContent("DNS");
+  expect(notice).toHaveTextContent("方屿接口 HTTP 502");
+  expect(notice).not.toHaveTextContent(/private response|unsafe|上游返回 HTTP/);
+  await user.click(screen.getByRole("button", { name: "重新核对安装计划" }));
+  expect(select).toHaveValue(beta.id);
+  expect(screen.getByText(/与搜索结果不一致/)).toBeVisible();
+  expect(install).toBeDisabled();
   expect(api.installComponent).not.toHaveBeenCalled();
 });

@@ -8,7 +8,9 @@ import type { ComponentPlan, ComponentRecord, InstanceDetail, Meta, OperationRec
 import { checkSelection, releaseRequest, selectRelease, type Selection } from "../marketplace/releaseSelection";
 import { ReleasePicker, UnlistedWarning } from "../marketplace/ReleasePicker";
 import type { MarketplaceHit } from "../marketplace/types";
-import { SearchFeedback, useMarketplaceSearch } from "../marketplace/useMarketplaceSearch";
+import { PartialFeedback, SearchFeedback, useMarketplaceSearch } from "../marketplace/useMarketplaceSearch";
+import { checkCatalogPlan, cooldown, deniedCatalogRead, metadataProblem, rememberWait, retryTime, WaitingForCatalog } from "../marketplace/catalogWait";
+import { PlanRecovery } from "../marketplace/PlanRecovery";
 import { useInstallTask } from "../useInstallTask";
 import { installFailure, installProgress } from "../marketplace/installProgress";
 import { routeToHash } from "../../app/router";
@@ -71,6 +73,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
   const reviewRef = useRef<HTMLDivElement>(null);
   const [planning, setPlanning] = useState(false);
   const [planError, setPlanError] = useState<unknown>(null);
+  const [failedRead, setFailedRead] = useState<{ body: Record<string, unknown>; prior?: PinnedFile; choice?: Selection }>();
   const [reviewedPlan, setReviewedPlan] = useState<ReviewedPlan | null>(() => {
     if (!checkedUpgrade || !matchesPlan(checkedUpgrade)) return null;
     const { projectId, versionId, sha512 } = checkedUpgrade.update.candidate;
@@ -102,6 +105,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     setReviewedPlan(null);
     setPlan(null);
     setPlanError(null);
+    setFailedRead(undefined);
     setPlanning(false);
     setNotice(null);
   }
@@ -155,11 +159,14 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
     const instanceIdAtStart = instance.id;
     setPlanning(true);
     setPlanError(null);
+    setFailedRead(undefined);
     setPlan(null);
     setReviewedPlan(null);
     try {
+      if (effective.source === "modrinth" && cooldown(api)) throw new WaitingForCatalog();
       const response = await api.planComponent(instanceIdAtStart, effective);
       if (epochAtStart !== epoch.current) return;
+      if (effective.source === "modrinth") checkCatalogPlan(response.plan);
       if (choice) checkSelection(response.plan, choice);
       if (prior && (!sameFile(response.plan, prior) || (checkedUpgrade && !matchesPlan({ ...checkedUpgrade, plan: response.plan })))) {
         throw new Error("原计划中的项目、版本或文件已变化。请关闭窗口并重新核对。");
@@ -187,6 +194,12 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
       if (!upgrading && isUnauthorized(error)) {
         clearSearch();
         if (tab === "search") return lookup.denied();
+      }
+      if (effective.source === "modrinth" && !isUnauthorized(error)) {
+        rememberWait(api, error);
+        if (!deniedCatalogRead(error) && (metadataProblem(error) || error instanceof WaitingForCatalog || cooldown(api))) {
+          setFailedRead({ body: effective, prior, choice });
+        }
       }
       setPlanError(error);
     } finally {
@@ -341,6 +354,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                 仅升级当前组件 {component?.file ?? component?.fileName ?? component?.id}。提交时将重新读取并校验所选文件。
               </Banner>}
               {!canUpgrade ? <Banner tone="warning">当前管理器不支持升级组件。</Banner> : null}
+              {component.source !== "local" && !!lookup.until && !failedRead && <Banner tone="warning">{retryTime(lookup.until)}</Banner>}
               {checkedUpgrade ? (
                 <div className="component-updates__review">
                   <strong>{component?.project?.title || component?.project?.slug || checkedUpgrade.update.candidate.projectId}</strong>
@@ -364,7 +378,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                   </Button>
                 </>
               ) : (
-                <Button variant="secondary" disabled={planning || !canUpgrade || !(component?.project?.id ?? component?.project?.slug)} onClick={() => void makePlan({ source: "modrinth", projectIdOrSlug: component?.project?.id ?? component?.project?.slug, kind: component?.kind ?? undefined })}>
+                <Button variant="secondary" disabled={planning || !!lookup.until || !canUpgrade || !stopped || meta?.canOperateInstances === false || !(component?.project?.id ?? component?.project?.slug)} onClick={() => void makePlan({ source: "modrinth", projectIdOrSlug: component?.project?.id ?? component?.project?.slug, kind: component?.kind ?? undefined })}>
                   生成同项目升级计划
                 </Button>
               )}
@@ -385,7 +399,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           {reviewingSearch ? (
             <>
               <div><Button variant="ghost" onClick={clearReview}>返回搜索结果</Button></div>
-              {release && <ReleasePicker selection={release} onPick={id => selectComponent(release.item, id)} />}
+              {release && <ReleasePicker selection={release} disabled={!!lookup.until} onPick={id => selectComponent(release.item, id)} />}
             </>
           ) : tab === "search" ? (
             <div className="form">
@@ -411,7 +425,7 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
                   : lookup.pages.length > 1 ? "没有更多匹配的服务端发行文件。" : "没有匹配的服务端发行文件。"}</p> : null}
               {lookup.failure?.read?.action !== "check" && lookup.pages.map(({ request, data }, index) =>
                 data.incomplete && <Banner key={data.offset} tone="warning">
-                  <span>{lookup.pages.length > 1 ? "第 " + (index + 1) + " 页" : ""}部分项目的发行文件暂时无法核对。</span>
+                  <span>{lookup.pages.length > 1 ? "第 " + (index + 1) + " 页" : ""}部分项目的发行文件暂时无法核对。<PartialFeedback data={data} request={request} /></span>
                   <Button disabled={lookup.busy} onClick={() => void lookup.check(request)}>重试本页</Button>
                 </Banner>)}
               {lookup.pages.some(page => page.data.results.length > 0) && <div className="search-results" role="list">
@@ -463,7 +477,12 @@ function OpenComponentInstallDialog({ api, meta, instance, onClose, onInstalled,
           )}
 
           {planning ? <Spinner label={upgrading ? "正在生成升级计划" : "正在生成安装计划"} /> : null}
-          {planError ? <ErrorState error={planError} compact /> : null}
+          {planError && failedRead ? <PlanRecovery error={planError} until={lookup.until}
+            action={upgrading ? "重新核对升级计划" : "重新核对安装计划"}
+            disabled={planning || task.started || !stopped || meta?.canOperateInstances === false ||
+              !(upgrading ? canUpgrade : canSearch) || (!!failedRead.choice && !mayPlan(failedRead.choice.item))}
+            retry={() => void makePlan(failedRead.body, failedRead.prior, failedRead.choice)} />
+            : planError ? <ErrorState error={planError} compact /> : null}
           {plan ? (
             <div className="plan" ref={reviewRef}>
               {additions.current > 0 && <Banner tone="success">已安装 {additions.current} 项前置。请核对原计划，确认后再{upgrading ? "升级" : "安装"}。</Banner>}

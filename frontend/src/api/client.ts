@@ -288,14 +288,16 @@ export class ApiClient extends ConsoleClient {
     return this.request<SourceSearchResponse>(`/sources/search?${search.toString()}`, { method: "GET" }, true);
   }
 
-  searchMarketplace(input: MarketplaceSearch): Promise<MarketplaceSearchResponse> {
+  searchMarketplace(input: MarketplaceSearch, signal?: AbortSignal): Promise<MarketplaceSearchResponse> {
     const params = new URLSearchParams({ kind: input.kind, q: input.q });
     if (input.instanceId) params.set("instanceId", input.instanceId);
     if (input.gameVersion) params.set("gameVersion", input.gameVersion);
     if (input.loader) params.set("loader", input.loader);
     if (input.offset) params.set("offset", String(input.offset));
     if (input.verifyRelease) params.set("verifyRelease", "1");
-    return this.request(`/sources/marketplace?${params}`, { method: "GET" }, true);
+    // A single search can check several Modrinth projects. A 502 may
+    // carry an upstream cooldown, so let the user explicitly retry the page.
+    return this.request(`/sources/marketplace?${params}`, { method: "GET", signal });
   }
 
   planMarketplacePack(projectId: string, instanceId?: string, gameVersion?: string, loader?: MarketplacePackLoader): Promise<{ plan: MarketplacePackPlan }> {

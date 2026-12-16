@@ -54,7 +54,7 @@ it("automatically searches Paper plugins with the selected instance instead of d
   expect(input).toHaveFocus();
   expect(input).toHaveValue("ViaVersion");
   await user.click(screen.getByRole("button", { name: "搜索" }));
-  expect(searchMarketplace).toHaveBeenCalledWith(expect.objectContaining({ kind: "plugin", instanceId: instance.id, q: "ViaVersion" }));
+  expect(searchMarketplace).toHaveBeenCalledWith(expect.objectContaining({ kind: "plugin", instanceId: instance.id, q: "ViaVersion" }), expect.any(AbortSignal));
   expect(searchSources).not.toHaveBeenCalled();
   expect(await screen.findByText("ViaVersion")).toBeVisible();
 });
@@ -101,7 +101,9 @@ it("keeps earlier pages through a failed next read, then retries the same cursor
   expect(searchMarketplace).toHaveBeenCalledTimes(2);
   await user.click(button("重试下一页"));
   expect(searchMarketplace.mock.calls.map(([input]) => input.offset)).toEqual([0, 37, 37]);
-  expect(searchMarketplace.mock.calls[1]).toEqual(searchMarketplace.mock.calls[2]);
+  expect(searchMarketplace.mock.calls[1]?.[0]).toEqual(searchMarketplace.mock.calls[2]?.[0]);
+  expect(searchMarketplace.mock.calls[1]?.[1]).toBeInstanceOf(AbortSignal);
+  expect(searchMarketplace.mock.calls[2]?.[1]).not.toBe(searchMarketplace.mock.calls[1]?.[1]);
   expect(screen.getAllByRole("listitem")).toHaveLength(3);
   expect(screen.queryByRole("button", { name: "查看更多搜索结果" })).toBeNull();
   planComponent.mockRejectedValueOnce(new ApiError({ status: 403, code: "FORBIDDEN", message: "无权访问" }));
@@ -177,7 +179,9 @@ it("retries the initial release check only on request and rejects a response for
   expect(screen.getByRole("alert")).toHaveTextContent("暂时无法核对兼容发行文件");
   expect(searchMarketplace).toHaveBeenCalledTimes(1);
   await user.click(button("重试"));
-  expect(searchMarketplace.mock.calls[0]).toEqual(searchMarketplace.mock.calls[1]);
+  expect(searchMarketplace.mock.calls[0]?.[0]).toEqual(searchMarketplace.mock.calls[1]?.[0]);
+  expect(searchMarketplace.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
+  expect(searchMarketplace.mock.calls[1]?.[1]).not.toBe(searchMarketplace.mock.calls[0]?.[1]);
   expect(screen.getByRole("alert")).toHaveTextContent("目标实例有变更");
   expect(screen.queryByRole("listitem")).toBeNull();
   expect(screen.queryByText(/没有匹配的/)).toBeNull();
@@ -222,6 +226,7 @@ it.each(["local", "close", "instance", "permission"] as const)("rejects late rea
     if (change === "permission") show(instance, true, { ...meta, canOperateInstances: false });
     show();
   }
+  expect(searchMarketplace.mock.calls[0]?.[1]?.aborted).toBe(true);
   await act(async () => resolve(page(hit("Project1"))));
   expect(searchMarketplace).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("listitem")).toBeNull();
@@ -264,4 +269,61 @@ it("ignores a delayed preview after switching to a local file, and requires a fr
   expect(button("确认安装")).toBeDisabled();
   expect(searchMarketplace).toHaveBeenCalledTimes(1);
   expect(installComponent).not.toHaveBeenCalled();
+});
+
+it("shows the catalog stage on a provider 404 without treating it as a missing instance", async () => {
+  const { searchMarketplace } = setup();
+  searchMarketplace.mockRejectedValueOnce(new ApiError({ status: 404, code: "HTTP_ERROR", message: "secret",
+    details: { source: "modrinth", step: "search", reason: "http", upstreamStatus: 404 } }));
+  await request();
+  expect(screen.getByRole("alert")).toHaveTextContent(/搜索结果.*上游返回 HTTP 404/);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/secret|找不到目标实例/);
+  expect(button("重试")).toBeEnabled();
+});
+
+it("keeps a provider cooldown across closing a plan and editing a search", async () => {
+  vi.useFakeTimers();
+  try {
+    const { searchMarketplace, planComponent, show } = setup();
+    searchMarketplace.mockResolvedValue(page(hit("Project1")));
+    planComponent.mockRejectedValueOnce(new ApiError({ status: 502, code: "NETWORK_ERROR", message: "secret",
+      details: { source: "modrinth", step: "versions", reason: "http", upstreamStatus: 429 } }));
+    await request();
+    await act(async () => { fireEvent.click(preview("Project1")); });
+    expect(button("重新核对安装计划")).toBeDisabled();
+    show(instance, false);
+    show();
+    await request();
+    act(() => { vi.advanceTimersByTime(59_999); });
+    expect(button("搜索")).toBeDisabled();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(button("搜索")).toBeEnabled();
+    expect(searchMarketplace).toHaveBeenCalledTimes(1);
+    expect(planComponent).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps verified partial hits visible and requires a manual check after a provider wait", async () => {
+  vi.useFakeTimers();
+  try {
+    const { searchMarketplace, planComponent } = setup();
+    searchMarketplace.mockResolvedValueOnce({ ...page(hit("Project1")), incomplete: true, nextOffset: 20,
+      verificationIssue: { source: "modrinth", step: "versions", reason: "http", upstreamStatus: 429,
+        retryAfterMs: 3_000, message: "private response" } }).mockResolvedValueOnce(page(hit("Project1"), hit("Project2")));
+    await request();
+    expect(screen.getByText(/未能读取部分项目/)).toHaveTextContent(/版本清单.*HTTP 429/);
+    expect(screen.queryByText(/private response/)).toBeNull();
+    expect(preview("Project1")).toBeDisabled();
+    const check = button("重试本页");
+    expect(check).toBeDisabled();
+    act(() => { vi.advanceTimersByTime(3_000); });
+    expect(searchMarketplace).toHaveBeenCalledTimes(1);
+    expect(preview("Project1")).toBeEnabled();
+    await act(async () => { fireEvent.click(check); });
+    expect(searchMarketplace).toHaveBeenCalledTimes(2);
+    expect(searchMarketplace.mock.calls[0]?.[0]).toEqual(searchMarketplace.mock.calls[1]?.[0]);
+    expect(preview("Project2")).toBeEnabled();
+    expect(screen.queryByText(/未能读取部分项目/)).toBeNull();
+    expect(planComponent).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
 });

@@ -4,8 +4,10 @@ import type { ComponentPlan, InstanceDetail, Meta, OperationRecord } from "../..
 import { routeToHash } from "../../app/router";
 import { Dialog } from "../../components/dialog";
 import { IconChevronRight, IconCube } from "../../components/icons";
-import { Banner, Button, ErrorState, formatBytes, Spinner } from "../../components/primitives";
+import { Banner, Button, formatBytes, Spinner } from "../../components/primitives";
 import { installFailure, installProgress } from "../marketplace/installProgress";
+import { checkCatalogPlan, cooldown, rememberWait, useMarketplaceWait, WaitingForCatalog } from "../marketplace/catalogWait";
+import { PlanRecovery } from "../marketplace/PlanRecovery";
 import { useInstallTask } from "../useInstallTask";
 import { missingProjects, planRequest, projectLabel, verifyPrerequisite, type PinnedFile, type RequiredProject } from "./prerequisites";
 import "./prerequisites.css";
@@ -47,6 +49,7 @@ export function PrerequisiteDialog({ api, meta, instance, original, parentName, 
   const [review, setReview] = useState<Review | null>(null);
   const [problem, setProblem] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
+  const until = useMarketplaceWait(api);
   const total = useRef(0);
   const submitted = useRef(false);
   const task = useInstallTask(api, "components.install", instance.id);
@@ -56,13 +59,20 @@ export function PrerequisiteDialog({ api, meta, instance, original, parentName, 
 
   useEffect(() => {
     if (!allowed || task.started) { setReview(null); return; }
+    if (cooldown(api)) { setProblem(new WaitingForCatalog()); return; }
+    setProblem(null);
     const abort = new AbortController();
     const body = { ...planRequest(active.file ?? active.target), newProjectOnly: true };
     api.planComponent(instance.id, body, abort.signal).then(({ plan }) => {
       if (abort.signal.aborted) return;
+      checkCatalogPlan(plan);
       const file = verifyPrerequisite(plan, active.target, active.file);
       setReview({ plan, file });
-    }).catch(error => { if (!abort.signal.aborted) setProblem(error); });
+    }).catch(error => {
+      if (abort.signal.aborted) return;
+      rememberWait(api, error);
+      setProblem(error);
+    });
     return () => abort.abort();
   }, [api, instance.id, active, attempt, allowed, task.started]);
 
@@ -126,7 +136,8 @@ export function PrerequisiteDialog({ api, meta, instance, original, parentName, 
       <p><bdi>{parent}</bdi> 需要 {active.target.kind === "plugin" ? "插件" : "模组"} <code>{active.target.projectId}</code>
         {active.target.versionId && <> · 作者指定版本 <code>{active.target.versionId}</code></>}</p>
       {!allowed ? <Banner tone="warning">请确认服务器已停止，且当前会话有安装权限。</Banner>
-        : problem ? <ErrorState error={problem} compact onRetry={() => { setProblem(null); setAttempt(attempt + 1); }} />
+        : problem ? <PlanRecovery error={problem} until={until} action="重新核对前置"
+          retry={() => { setProblem(null); setAttempt(value => value + 1); }} />
         : !plan || !review ? <Spinner label="正在核对前置版本" /> : <>
           <div className="prereq-review__file">
             <IconCube size={22} />

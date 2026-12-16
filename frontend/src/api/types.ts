@@ -910,7 +910,7 @@ export interface ComponentPlan {
   version?: Record<string, unknown> | null;
   file?: Record<string, unknown> | null;
   kind?: string | null;
-  blockers: Array<{ code: string; message: string }>;
+  blockers: Array<{ code: string; message: string; details?: Record<string, unknown> }>;
   warnings: Array<{ code: string; message: string }>;
   dependencies?: {
     required?: unknown[];

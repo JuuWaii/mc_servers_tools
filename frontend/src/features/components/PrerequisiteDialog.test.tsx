@@ -157,3 +157,23 @@ it.each([{ newProjectOnly: undefined }, { newProjectOnly: false },
   const requested = { kind: "mod", projectId: dep, versionId: "Version2" } as const;
   expect(() => verifyPrerequisite({ ...fixture(dep), ...patch } as ComponentPlan, requested, null)).toThrow();
 });
+
+it("retries a failed prerequisite read with the original dependency and no install", async () => {
+  const a = await begin();
+  a.planComponent.mockResolvedValueOnce({ plan: {
+    source: "modrinth", newProjectOnly: true, installable: false, warnings: [],
+    blockers: [{ code: "NETWORK_ERROR", message: "private response", details: {
+      source: "modrinth", step: "project", reason: "tls",
+    } }],
+  } }).mockResolvedValueOnce({ plan: fixture(dep) });
+  await click("查看前置 Library2 Version2");
+  expect(await screen.findByText(/未能读取项目资料/)).toBeVisible();
+  expect(screen.getByText(/HTTPS 证书/)).toBeVisible();
+  expect(screen.queryByText(/private response/)).toBeNull();
+  expect(screen.getByRole("button", { name: confirm })).toBeDisabled();
+  await click("重新核对前置");
+  expect(await screen.findByText("Name Library2")).toBeVisible();
+  expect(a.planComponent).toHaveBeenCalledTimes(3);
+  expect(a.planComponent).toHaveBeenNthCalledWith(3, "server", { ...planned(dep), newProjectOnly: true }, expect.any(AbortSignal));
+  expect(a.installComponent).not.toHaveBeenCalled();
+});

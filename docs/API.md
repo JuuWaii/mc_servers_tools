@@ -286,6 +286,9 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 
 用 `GET /api/v1/sources/marketplace` 查询 Modrinth 时，传入 `kind=mod` 或 `kind=plugin`、`instanceId`、`q` 和 `verifyRelease=1`。后台使用该实例的具体加载器和游戏版本，复用兼容性检查取回的版本信息。
 
+- `incomplete: true` 表示本页有项目尚未核对完成。空的 `results` 不能证明没有匹配项。保留已核对的结果，重试时复用当前请求及偏移量。下一页使用 `nextOffset`。
+- 部分结果可含 `verificationIssue`，完全失败时读取 `error.details`。生成组件计划时，HTTP 200 也可能附带 `installable: false` 和 `blockers[].details`。三处都只使用已知的 `source`、`step`、`reason` 及可选的 `upstreamStatus` 和 `retryAfterMs`。例如本机接口的 502 与上游的 429 可以同时出现。
+- 读到 Modrinth 限流提示时，本次搜索不再发起下一批核对。客户端保留最长有效等待时间，429 没有给出正等待时间时默认等待 60 秒。没有等待指示的 503 不会单独触发暂停。取消搜索会中止尚在执行的读取，等待结束不触发自动重试。
 - 每个结果的 `compatibleVersions` 最多返回 32 项。每项含版本 ID `id`、作者版本号 `version`、发布渠道 `channel`、发布时间 `publishedAt`、字节数 `size` 和文件摘要 `sha512`。
 - 正式版优先，同组按发布时间降序。首选版本的 ID 为 `compatibleVersionId`。若 `versionsTruncated` 为真，还有更靠后的版本。旧后台可能只提供首选 ID。
 - 用户选择版本后，请将相应项目、种类和 `versionId` 传到组件计划接口。核对计划里的项目、版本、发布渠道、文件大小和摘要。修改选择后，丢弃此前的确认和晚到的响应。安装时仍须提交确切版本和 `expectedSha512`。

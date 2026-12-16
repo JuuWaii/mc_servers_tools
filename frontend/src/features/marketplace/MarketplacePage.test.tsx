@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, NetworkError } from "../../api/errors";
@@ -175,7 +175,7 @@ describe("Modrinth marketplace", () => {
     expect(await screen.findByText(sha512)).toBeVisible();
     expect(screen.getByText("Bukkit · Paper")).toBeVisible();
     expect(screen.getByText("1.21.4 · 1.21.5")).toBeVisible();
-    expect(api.searchMarketplace).toHaveBeenCalledWith({ kind: "plugin", q: "demo", instanceId: ID });
+    expect(api.searchMarketplace).toHaveBeenCalledWith({ kind: "plugin", q: "demo", instanceId: ID }, expect.any(AbortSignal));
     expect(api.planComponent).toHaveBeenCalledWith(ID, { source: "modrinth", projectIdOrSlug: PROJECT, kind: "plugin" });
     const install = screen.getByRole("button", { name: "确认下载并安装组件" });
     expect(install).toBeDisabled();
@@ -227,7 +227,7 @@ describe("Modrinth marketplace", () => {
     await user.type(versionInput, "1.21.5");
     await user.selectOptions(screen.getByRole("combobox", { name: "加载器" }), "neoforge");
     await user.click(search);
-    expect(api.searchMarketplace).toHaveBeenLastCalledWith({ kind: "modpack", q: "", gameVersion: "1.21.5", loader: "neoforge" });
+    expect(api.searchMarketplace).toHaveBeenLastCalledWith({ kind: "modpack", q: "", gameVersion: "1.21.5", loader: "neoforge" }, expect.any(AbortSignal));
     await user.click(await screen.findByRole("button", { name: /查看安装计划/ }));
     const dialog = await screen.findByRole("dialog", { name: item.title });
     expect(await within(dialog).findByText("NeoForge")).toBeVisible();
@@ -237,7 +237,7 @@ describe("Modrinth marketplace", () => {
     expect(screen.queryByRole("textbox", { name: "Minecraft 版本（选填）" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "加载器" })).toBeNull();
     await user.click(search);
-    expect(api.searchMarketplace).toHaveBeenLastCalledWith({ kind: "modpack", q: "", instanceId: ID });
+    expect(api.searchMarketplace).toHaveBeenLastCalledWith({ kind: "modpack", q: "", instanceId: ID }, expect.any(AbortSignal));
   });
 
   it("shows server compatibility blockers and clears results when the target changes", async () => {
@@ -309,15 +309,17 @@ it("uses verified server offsets on empty and incomplete pages and remembers the
   await user.click(screen.getByLabelText("核对兼容发行文件"));
   expect(searchMarketplace).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
-  expect(await screen.findByText("本页没有符合条件的资源")).toBeVisible();
+  expect(await screen.findByText("本页尚未确认匹配项")).toBeVisible();
+  expect(screen.queryByText("本页没有符合条件的资源")).toBeNull();
   expect(screen.getByRole("button", { name: "重试本页" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "下一页" }));
   await screen.findByText(item.title);
-  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 37, verifyRelease: true }));
+  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 37, verifyRelease: true }), expect.any(AbortSignal));
   expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "上一页" }));
-  expect(await screen.findByText("本页没有符合条件的资源")).toBeVisible();
-  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }));
+  expect(await screen.findByText("本页尚未确认匹配项")).toBeVisible();
+  expect(screen.queryByText("本页没有符合条件的资源")).toBeNull();
+  expect(searchMarketplace).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }), expect.any(AbortSignal));
   await user.selectOptions(screen.getByLabelText("资源类型"), "mod");
   expect(screen.queryByRole("button", { name: "下一页" })).toBeNull();
   expect(searchMarketplace).toHaveBeenCalledTimes(3);
@@ -333,7 +335,7 @@ it("applies a quick target and resets stale results without an implicit search",
   expect(api.searchMarketplace).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
   await screen.findByRole("button", { name: /查看安装计划/ });
-  expect(api.searchMarketplace).toHaveBeenCalledWith(expect.objectContaining({ instanceId: ID, q: "test" }));
+  expect(api.searchMarketplace).toHaveBeenCalledWith(expect.objectContaining({ instanceId: ID, q: "test" }), expect.any(AbortSignal));
   await user.click(screen.getByRole("button", { name: "清空搜索和筛选" }));
   expect(screen.queryByRole("button", { name: /查看安装计划/ })).toBeNull();
   expect(field).toHaveFocus();
@@ -390,7 +392,9 @@ it("requires a checked release and a new review after a partial result changes, 
   await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
   expect(await screen.findByRole("button", { name: /查看安装计划/ })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "重试本页" }));
-  expect(api.searchMarketplace.mock.calls[0]).toEqual(api.searchMarketplace.mock.calls[1]);
+  expect(api.searchMarketplace.mock.calls[0]?.[0]).toEqual(api.searchMarketplace.mock.calls[1]?.[0]);
+  expect(api.searchMarketplace.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
+  expect(api.searchMarketplace.mock.calls[1]?.[1]).not.toBe(api.searchMarketplace.mock.calls[0]?.[1]);
   await user.click(screen.getByRole("button", { name: /查看安装计划/ }));
   expect(api.planComponent).toHaveBeenCalledWith(ID, { source: "modrinth", kind: "plugin", projectIdOrSlug: PROJECT, versionId: VERSION });
   expect(await screen.findByText(/当前会话无权访问/)).toBeVisible();
@@ -425,4 +429,31 @@ it("does not turn a read-only pack search into permission to import from a later
   await user.click(screen.getByRole("checkbox", { name: /导入为上述新实例/ }));
   expect(screen.getByRole("button", { name: "确认下载并创建实例" })).toBeDisabled();
   expect(api.importMarketplacePack).not.toHaveBeenCalled();
+});
+
+it("keeps the marketplace review open and never reruns a throttled read on expiry", async () => {
+  const user = userEvent.setup(), api = setup("market-catalog-delay");
+  api.searchMarketplace.mockResolvedValueOnce({ kind: "plugin", source: "modrinth", target, canInstall: true,
+    incompatibility: null, results: [{ ...item, compatibleVersionId: VERSION }], offset: 0, limit: 20, totalHits: 1 });
+  api.planComponent.mockRejectedValueOnce(new ApiError({ status: 502, code: "NETWORK_ERROR", message: "private",
+    details: { source: "modrinth", step: "versions", reason: "http", upstreamStatus: 429, retryAfterMs: 3000 } }));
+  await user.selectOptions(screen.getByLabelText("资源类型"), "plugin");
+  await user.selectOptions(screen.getByLabelText("安装目标实例"), ID);
+  await user.click(screen.getByRole("button", { name: "搜索 Modrinth" }));
+  const inspect = await screen.findByRole("button", { name: /查看安装计划/ });
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(inspect); });
+    const retry = screen.getByRole("button", { name: "重新核对安装计划" });
+    expect(screen.getByRole("region", { name: "Modrinth 来源提示" })).toHaveTextContent("上游返回 HTTP 429");
+    expect(retry).toBeDisabled();
+    act(() => { vi.advanceTimersByTime(3000); });
+    expect(retry).toBeEnabled();
+    expect(api.planComponent).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(retry); });
+    expect(api.planComponent).toHaveBeenCalledTimes(2);
+    expect(api.planComponent.mock.calls[1]).toEqual(api.planComponent.mock.calls[0]);
+    expect(screen.queryByRole("region", { name: "Modrinth 来源提示" })).toBeNull();
+    expect(api.installComponent).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
 });
