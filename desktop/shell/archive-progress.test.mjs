@@ -136,6 +136,16 @@ private enum Check {
             let pause = buttons.first { $0.title == "暂停" }!
             let indicator = bar.view.subviews.compactMap { $0 as? NSProgressIndicator }.first!
             let label = bar.view.subviews.compactMap { $0 as? NSTextField }.first!
+            func checkSpacing(_ stage: String) {
+                bar.view.layoutSubtreeIfNeeded()
+                let next = pause.isHidden ? button : pause
+                precondition(label.frame.maxX < next.frame.minX,
+                    "\(stage): text \(label.frame) overlaps action \(next.frame)")
+                if !pause.isHidden {
+                    precondition(pause.frame.maxX < button.frame.minX,
+                        "\(stage): pause \(pause.frame) overlaps cancel \(button.frame)")
+                }
+            }
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 host.appearance = NSAppearance(named: appearance)
                 bar.render(ArchiveProgress(received: 123))
@@ -145,11 +155,13 @@ private enum Check {
                 bar.view.layoutSubtreeIfNeeded()
                 precondition(!pause.isHidden && pause.isEnabled && pause.title == "暂停")
                 precondition(pause.accessibilityLabel() == "暂停保存世界备份")
-                precondition(label.frame.maxX < pause.frame.minX && pause.frame.maxX < button.frame.minX)
+                checkSpacing("receiving")
                 bar.render(ArchiveProgress(phase: .pausing, received: 123))
                 precondition(!pause.isEnabled && button.isEnabled)
+                checkSpacing("pausing")
                 bar.render(ArchiveProgress(phase: .paused, received: 123))
                 precondition(pause.isEnabled && pause.title == "继续" && button.isEnabled)
+                checkSpacing("paused")
                 precondition(indicator.isHidden && label.stringValue.contains("已暂停"))
                 bar.render(ArchiveProgress(phase: .paused, received: 200, total: 400))
                 precondition(!indicator.isHidden && indicator.doubleValue == 0.5)
@@ -163,7 +175,8 @@ private enum Check {
                 bar.view.layoutSubtreeIfNeeded()
                 precondition(!indicator.isIndeterminate && indicator.doubleValue == 0.25)
                 precondition(button.isEnabled && button.accessibilityLabel() == "取消保存世界备份")
-                precondition(label.frame.maxX < button.frame.minX && indicator.frame.maxY <= bar.view.bounds.height)
+                checkSpacing("writing")
+                precondition(indicator.frame.maxY <= bar.view.bounds.height)
             }
             button.performClick(nil)
             precondition(!button.isEnabled && download.progress.phase == .cancelling)

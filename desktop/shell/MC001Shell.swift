@@ -924,15 +924,23 @@ private final class ArchiveProgressAccessory: NSTitlebarAccessoryViewController 
             label.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 16),
             label.topAnchor.constraint(equalTo: strip.topAnchor, constant: 6),
             pauseButton.centerYAnchor.constraint(equalTo: cancelButton.centerYAnchor),
-            pauseButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
+            // AppKit constrains the alignment rect. Older rounded buttons
+            // draw their bezel outside it, using up the gap between frames.
+            pauseButton.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor,
+                constant: -(8 + max(0, pauseButton.alignmentRectInsets.right)
+                    + max(0, cancelButton.alignmentRectInsets.left))),
             indicator.leadingAnchor.constraint(equalTo: label.leadingAnchor),
             indicator.trailingAnchor.constraint(equalTo: label.trailingAnchor),
             indicator.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
             cancelButton.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -14),
             cancelButton.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
         ])
-        pauseLimit = label.trailingAnchor.constraint(equalTo: pauseButton.leadingAnchor, constant: -12)
-        cancelLimit = label.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -12)
+        func textLimit(_ button: NSButton) -> NSLayoutConstraint {
+            label.trailingAnchor.constraint(equalTo: button.leadingAnchor,
+                constant: -(12 + max(0, label.alignmentRectInsets.right) + max(0, button.alignmentRectInsets.left)))
+        }
+        pauseLimit = textLimit(pauseButton)
+        cancelLimit = textLimit(cancelButton)
         cancelLimit?.isActive = true
         view = strip
     }
