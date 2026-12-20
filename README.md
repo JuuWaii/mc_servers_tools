@@ -36,12 +36,12 @@
 
 | 这台 Mac 的芯片 | 安装包 |
 | --- | --- |
-| Apple 芯片（M 系列） | [方屿 1.43.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.43.0/BlockIsle-1.43.0-macos-arm64.dmg) |
-| Intel 处理器 | [方屿 1.43.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.43.0/BlockIsle-1.43.0-macos-x86_64.dmg) |
+| Apple 芯片（M 系列） | [方屿 1.44.0 · arm64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.44.0/BlockIsle-1.44.0-macos-arm64.dmg) |
+| Intel 处理器 | [方屿 1.44.0 · x86_64](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.44.0/BlockIsle-1.44.0-macos-x86_64.dmg) |
 
 打开 DMG，把应用拖入「应用程序」，推出磁盘映像后启动。管理器已内含运行环境，开服用的 Java 可在应用内下载。
 
-当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.43.0/SHA256SUMS) 中同名文件的校验值。
+当前构建使用临时签名（ad hoc），没有 Apple Developer ID 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。[查看 Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。请从本仓库 [Releases](https://github.com/JuuWaii/mc_servers_tools/releases) 下载，在终端输入 `shasum -a 256` 和一个空格，将 DMG 拖入终端并回车，对照 [SHA256SUMS](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.44.0/SHA256SUMS) 中同名文件的校验值。
 
 从旧版升级前，请先停服、备份数据并选择「停止服务并退出」。
 
@@ -72,10 +72,10 @@
 
 | 我想做什么 | 保存到电脑 | 需要联网吗 |
 | --- | --- | --- |
-| 进服报错，看看缺了什么，或[找出旧包留下的模组](docs/CLIENT_PACK.md#找出旧包留下的模组) | [离线核对工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.43.0/BlockIsle-Check.html) | 全程离线，只读你选择的文件 |
-| [连续下载为一个 ZIP](docs/CLIENT_PACK.md#连续下载为一个-zip)、[复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，或[合并各批 ZIP](docs/CLIENT_PACK.md#合并各批-zip) | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.43.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
+| 进服报错，看看缺了什么，或[找出旧包留下的模组](docs/CLIENT_PACK.md#找出旧包留下的模组) | [离线核对工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.44.0/BlockIsle-Check.html) | 全程离线，只读你选择的文件 |
+| [连续下载为一个 ZIP](docs/CLIENT_PACK.md#连续下载为一个-zip)、[复用旧 ZIP](docs/CLIENT_PACK.md#复用上次保存的模组-zip) 或[本地 JAR](docs/CLIENT_PACK.md#用本地-jar-补齐)，或[合并各批 ZIP](docs/CLIENT_PACK.md#合并各批-zip) | [玩家下载工具](https://github.com/JuuWaii/mc_servers_tools/releases/download/v1.44.0/BlockIsle-Mods.html) | 下载时连接 Modrinth |
 
-两个网页都接受方屿导出的 `.mrpack` 或玩家套件 ZIP。打开前可对照[该版发行说明](https://github.com/JuuWaii/mc_servers_tools/releases/tag/v1.43.0)核实各自的 SHA-256。
+两个网页都接受方屿导出的 `.mrpack` 或玩家套件 ZIP。打开前可对照[该版发行说明](https://github.com/JuuWaii/mc_servers_tools/releases/tag/v1.44.0)核实各自的 SHA-256。
 
 <details>
 <summary>调整下载顺序、暂停和续传</summary>
