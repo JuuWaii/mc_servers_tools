@@ -12,7 +12,7 @@ import { inspectMrpack } from '../../../backend/imports/mrpack.mjs';
 import { downloadWithRetries } from '../../../backend/sources/verified-transfer.mjs';
 import { LoaderConnections, PackConnections } from '../../../backend/sources/loader-connections.mjs';
 import { prepareLoaderLibraries } from '../../../backend/sources/loader-libraries.mjs';
-import { downloadVerified, pinnedHttpsRequest } from '../../../backend/sources/http.mjs';
+import { downloadVerified, pinnedHttpsRequest, safeGet } from '../../../backend/sources/http.mjs';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { fixture } from '../pinned-tls-fixture.mjs';
 import { waitFor } from '../transfer-fixture.mjs';
@@ -77,6 +77,57 @@ test('reuse is scoped by plan, HTTPS origin, fresh public pin and authenticated 
   await assert.rejects(get(first), { code: 'URL_NOT_ALLOWED' });
 });
 
+test('each GET and redirect pins one fresh DNS answer, including same-origin hops', async t => {
+  const { requests, sockets } = await fixture(t, (_, res, n) => {
+    if (n === 3) return res.end('ok');
+    res.writeHead(302, { location: n === 2 ? other : '/releases/b.jar' }).end();
+  }, { isolatedRequests: true });
+  const hosts = [host, new URL(other).hostname];
+  const calls = [];
+  const addresses = [ip, '93.184.216.35', '93.184.216.36'];
+  const options = {
+    allowedHosts: hosts,
+    resolver: async hostname => {
+      calls.push(hostname);
+      if (calls.length === 5) return [...await resolve(), { address: '127.0.0.1' }];
+      return [{ address: addresses[(calls.length - 1) % 3], family: 4 }];
+    },
+    requestImpl: async (url, request) => {
+      await assert.rejects(request.resolver('unrelated.test'), { code: 'URL_NOT_ALLOWED' });
+      return pinnedHttpsRequest(url, request);
+    },
+  };
+  const res = await safeGet(first, options);
+  for await (const _ of res.stream) { /* drain */ }
+  assert.deepEqual(calls, [host, host, hosts[1]]);
+  assert.deepEqual(sockets.map(s => s.remoteAddress), addresses);
+  await assert.rejects(safeGet(first, options), { code: 'PRIVATE_ADDRESS' });
+  assert.deepEqual(calls.slice(3), [host, host]);
+  assert.equal(requests.length, 4);
+});
+
+test('rotating DNS can retain an idle TLS peer only within the current public set and preferred family', async t => {
+  const { sockets, requests } = await fixture(t, (_, res) => res.end('ok'));
+  const { get } = client(t);
+  const next = '93.184.216.35', v6 = '2606:4700:4700::1111';
+  const fetch = (...addresses) => get(first, { resolver: async () => addresses.map(address => ({ address })) });
+  await fetch(ip, next);
+  await fetch(next, ip);
+  assert.equal(requests[0].socket, requests[1].socket);
+  await assert.rejects(fetch(next, ip, '::1'), { code: 'PRIVATE_ADDRESS' });
+  assert.equal(requests.length, 2);
+  await fetch(next, v6);
+  assert.ok(sockets[0].destroyed);
+  await fetch(v6);
+  await fetch(v6, ip);
+  assert.deepEqual(sockets.map(s => s.remoteAddress), [ip, next, v6, ip]);
+  const moved = sockets.at(-1);
+  Object.defineProperty(moved, 'remoteAddress', { value: next });
+  await fetch(next, ip);
+  assert.ok(moved.destroyed);
+  assert.notEqual(requests.at(-1).socket, requests.at(-2).socket);
+});
+
 test('pool rejects credentialed or unreviewed requests and refuses an actual mismatched TLS name', async t => {
   const { sockets, requests } = await fixture(t, (_, res) => res.end('ok'));
   const { get } = client(t);
@@ -97,6 +148,8 @@ test('pool rejects credentialed or unreviewed requests and refuses an actual mis
 test('a cut on a reused TLS connection resumes only the failed library and closes the plan', async t => {
   const firstBytes = Buffer.from('verified');
   const next = Buffer.alloc(128 * 1024, 91);
+  let lookups = 0;
+  const alternate = '93.184.216.35';
   let cut;
   const { root, requests, sockets } = await fixture(t, (req, res, n) => {
     if (n === 1) return res.end(firstBytes);
@@ -114,7 +167,8 @@ test('a cut on a reused TLS connection resumes only the failed library and close
   const job = join(root, 'job'), work = join(job, 'work');
   await mkdir(work, { recursive: true });
   const entries = await prepareLoaderLibraries({
-    managerRoot: root, job, work, spec: managedLoaderSpec('neoforge', '26.3'), resolver: resolve,
+    managerRoot: root, job, work, spec: managedLoaderSpec('neoforge', '26.3'),
+    resolver: async () => (++lookups === 1 ? [ip, alternate] : [alternate, ip]).map(address => ({ address })),
     // Synchronize on an actual write. Slow I/O or a busy event loop must
     // not change the prefix this test intentionally interrupts.
     progress({ libraryIndex, bytes, attempt }) {
@@ -124,6 +178,8 @@ test('a cut on a reused TLS connection resumes only the failed library and close
   assert.equal(requests[2]?.headers.range, 'bytes=4096-');
   assert.deepEqual(await readFile(join(work, entries[1].path)), next);
   assert.equal(requests.length, 3);
+  assert.equal(lookups, 3);
+  assert.deepEqual(sockets.map(s => s.remoteAddress), [ip, alternate]);
   assert.equal(requests[0].socket, requests[1].socket);
   assert.notEqual(requests[1].socket, requests[2].socket);
   assert.equal(requests[1].url, requests[2].url);
@@ -209,6 +265,7 @@ test('small public pack files share only the TLS connection of this exact import
   const resolved = lookups;
   await fetchFile(firstPack, b, 'two');
   assert.ok(lookups > resolved);
+  assert.equal(lookups, 2);
   assert.equal(sockets.length, 1);
   assert.equal(requests[0].socket, requests[1].socket);
   assert.equal(await readFile(join(root, 'two'), 'utf8'), 'second');

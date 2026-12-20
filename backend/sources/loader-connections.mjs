@@ -35,6 +35,15 @@ class PlanConnections {
     this.#hosts = hosts;
   }
 
+  // No affinity after a close or failed connection. agentFor still checks
+  // the exact request, peer address, port, SNI and certificate before reuse.
+  idleAddress(host) {
+    const peer = this.#peers.get(host);
+    if (peer && Object.values(peer.agent.freeSockets).some(group => group.some(socket => !socket.destroyed))) {
+      return peer.address;
+    }
+  }
+
   agentFor(url, address, method, headers, body, userAgent) {
     const host = url.hostname;
     if (!this.#urls.has(url.href) || !this.#hosts.has(host) || url.protocol !== 'https:' || url.port ||

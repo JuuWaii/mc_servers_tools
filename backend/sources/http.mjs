@@ -238,13 +238,19 @@ export async function pinnedHttpsRequest(rawUrl, {
   const v = validateUrl(rawUrl, allowedHosts);
   if (!v.ok) throw new SourcePolicyError("URL_NOT_ALLOWED", v.problems.join("; "));
   const addresses = await resolvePublicAddresses(v.host, resolver);
-  const chosen = pickAddress(addresses);
-  const family = isIP(chosen.address);
+  let chosen = pickAddress(addresses);
   let agent = false;
   if (connectionPool) {
     throwIfSourceAborted(signal);
+    // DNS often rotates an unchanged set of answers. An idle peer is only
+    // a hint within this fresh, fully checked set and the preferred family.
+    const idle = addresses.length > 1 && connectionPool.idleAddress?.(v.host);
+    if (idle && isIP(idle) === isIP(chosen.address)) {
+      chosen = addresses.find(a => a.address === idle) ?? chosen;
+    }
     agent = connectionPool.agentFor(v.url, chosen.address, method, headers, body, userAgent);
   }
+  const family = isIP(chosen.address);
   // The idle transfer center shares this policy module. Load Node's HTTPS
   // stack synchronously only when a validated request needs it.
   const https = process.getBuiltinModule("node:https");
@@ -344,7 +350,8 @@ export async function safeGet(rawUrl, {
     try {
       const addresses = await resolvePublicAddresses(v.host, resolver);
       throwIfSourceAborted(signal);
-      const pinned = metadataAddresses ? metadataResolver(v.host, addresses, metadataAddresses, hop) : resolver;
+      const pinned = metadataAddresses ? metadataResolver(v.host, addresses, metadataAddresses, hop)
+        : hopResolver(v.host, addresses);
       chain.push(current);
       res = await requestImpl(current, {
         allowedHosts, headers, timeoutMs, signal, resolver: pinned, userAgent, streamingBody,
@@ -457,6 +464,17 @@ function officialMetadataHosts(hosts) {
   );
 }
 
+// Keep a snapshot just for this request. The HTTPS transport still validates
+// every address and pins the socket; it needn't ask the system resolver twice.
+// A redirect, retry or new range always goes through a fresh lookup.
+function hopResolver(host, addresses) {
+  const records = addresses.map(({ address }) => ({ address, family: isIP(address) }));
+  return async hostname => {
+    if (hostname !== host) throw new SourcePolicyError("URL_NOT_ALLOWED");
+    return records;
+  };
+}
+
 // Revalidate the complete DNS answer on each hop. Then pin the selected public
 // IP without a second system lookup. Separate histories for each hop also work
 // when a redirect goes back to the same hostname.
@@ -483,10 +501,7 @@ function metadataResolver(host, addresses, history, hop) {
   seen.delete(selected.address);
   seen.add(selected.address);
   history.set(key, seen);
-  return async hostname => {
-    if (hostname !== host) throw new SourcePolicyError("URL_NOT_ALLOWED");
-    return [selected];
-  };
+  return hopResolver(host, [selected]);
 }
 
 const metadataFailures = new Set([
