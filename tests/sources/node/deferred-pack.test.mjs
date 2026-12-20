@@ -12,6 +12,7 @@ import { OperationService } from '../../../backend/runtime/operations.js';
 import { InstanceService } from '../../../backend/runtime/instance-service.js';
 import { clientArchive } from '../../../backend/runtime/client-pack/archive.js';
 import { commitImport } from '../../../backend/imports/commit.mjs';
+import { handle as handleImports } from '../../../backend/imports/routes.mjs';
 import { inspectMrpack } from '../../../backend/imports/mrpack.mjs';
 import { TransferCenter } from '../../../backend/sources/transfer-center.mjs';
 import { runOperation, capacity } from '../../../backend/sources/operations.mjs';
@@ -74,8 +75,54 @@ async function prepare(t) {
       }),
     }) });
   }
-  return { dataDir, archive, root, transfers, operations, view, launch, rows, locks, gate, requests, commits };
+  return { dataDir, archive, root, transfers, operations, view, launch, rows, locks, gate, requests, commits, services };
 }
+
+test('an inbox mrpack can opt in to a reserved local port only on a confirmed, new instance', async t => {
+  const f = await prepare(t);
+  const inbox = join(f.dataDir, 'imports');
+  await mkdir(inbox);
+  const inboxName = 'island.mrpack';
+  const pack = clientArchive({ minecraft: '1.21.4', 'fabric-loader': '0.16.10' }, []).archive;
+  await writeFile(join(inbox, inboxName), pack);
+  const admin = { scopes: ['operate', 'admin'], instanceIds: null };
+  async function post(tail, body, session = admin) {
+    let status, json;
+    const req = { method: 'POST', async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } };
+    const res = { writeHead(code) { status = code; }, end(data) { json = JSON.parse(data); } };
+    const parts = ['api', 'v1', 'imports', ...tail];
+    assert.ok(await handleImports({ req, res, parts, config: { dataDir: f.dataDir }, services: f.services, session }));
+    return { status, json };
+  }
+  for (const [extra, session, expected] of [
+    [{ port: 25565 }, admin, 400], [{ instanceId: 'existing' }, admin, 400],
+    [{ autoPort: 'yes' }, admin, 400], [{}, { scopes: ['operate'] }, 403],
+  ]) {
+    const { json } = await post(['inspect'], { inboxName }, session);
+    assert.equal(Boolean(json.meta.autoPort), expected !== 403);
+    const r = await post([], { planId: json.planId, confirm: true, autoPort: true, ...extra }, session);
+    assert.equal(r.status, expected);
+    assert.equal(f.rows().length, 0);
+  }
+  for (const name of ['A', 'B']) {
+    const { json } = await post(['inspect'], { inboxName });
+    assert.equal(json.meta.autoPort, true);
+    const r = await post([], { planId: json.planId, confirm: true, autoPort: true, port: null, name });
+    assert.equal(r.status, 202);
+    await f.operations.whenSettled(r.json.operation.id);
+    const op = f.operations.get(r.json.operation.id);
+    assert.equal(op.state, 'succeeded', op.error?.message);
+    const row = f.rows().find(item => item.id === op.result.instanceId);
+    assert.ok(row.port >= 30000 && row.port <= 65535 && row.state === 'stopped');
+    const file = await readFile(join(f.root, row.id, 'server.properties'), 'utf8');
+    assert.ok(file.split('\n').includes('server-port=' + row.port));
+    assert.match(file, /^server-ip=127\.0\.0\.1$/m);
+    assert.match(file, /^online-mode=true$/m);
+    assert.match(await readFile(join(f.root, row.id, 'eula.txt'), 'utf8'), /eula=false/);
+  }
+  assert.equal(new Set(f.rows().map(row => row.port)).size, 2);
+  assert.deepEqual(await readFile(join(inbox, inboxName)), pack);
+});
 
 test('a fully cached managed import still requires authorization and explicit confirmation before reserving a new instance', async t => {
   const f = await prepare(t);

@@ -267,6 +267,10 @@ data: {"seq":1024,"topic":"instance","instanceId":"…","state":"running","atMs"
 | GET | `/api/v1/meta` | read | 版本、能力矩阵（已实现/未实现）、限制、缓冲配置 |
 | GET | `/api/v1/audit` | admin | 审计分页查询 |
 
+### 导入整合包时自动分配端口
+
+在 `POST /api/v1/imports/inspect` 返回 `meta.autoPort: true` 时，可用 `POST /api/v1/imports` 提交 `{planId, confirm: true, name, port: null, autoPort: true}`。仅限拥有全局 admin 和 operate 的会话从收件箱里的 `.mrpack` 创建新实例。请勿同时传入实例 ID 或具体端口。确认后在提交阶段预留可绑定端口，将本机监听、正版验证和端口写入新实例，保留原包。旧客户端、服务器目录和未请求自动分配的导入仍使用原有流程。
+
 ### 实例
 
 | 方法 | 路径 | 权限 | 说明 |

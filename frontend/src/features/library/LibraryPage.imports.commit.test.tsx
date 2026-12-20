@@ -80,6 +80,25 @@ describe("LibraryPage import commit (exact contract gate)", () => {
     expect(screen.queryByText(/已安装 core|EULA 已安装|已启动/)).not.toBeInTheDocument();
   });
 
+  it.each([["", null, true], ["25565", 25565, false]] as const)("reserves a local port for a new pack only when blank (%s)", async (entry, port, reserve) => {
+    const user = userEvent.setup();
+    const response = inspected(capability);
+    response.meta = { ...response.meta, autoPort: true };
+    const api = makeApi(response);
+    await ready(user, api);
+    const field = screen.getByPlaceholderText("自动分配");
+    expect(field).toHaveValue("");
+    if (entry) await user.type(field, entry);
+    expect(Boolean(screen.queryByText(/会检查空闲端口/))).toBe(reserve);
+    await user.click(screen.getByRole("checkbox", { name: /我确认用该预检计划/ }));
+    await user.click(screen.getByRole("button", { name: "确认创建新实例" }));
+    await waitFor(() => expect(api.commitImport).toHaveBeenCalledTimes(1));
+    const payload = api.commitImport.mock.calls[0]![0];
+    expect(payload.port).toBe(port);
+    if (reserve) expect(payload.autoPort).toBe(true);
+    else expect(payload).not.toHaveProperty("autoPort");
+  });
+
   it("old inspect without commitNewInstance shows no commit action even with ready plan", async () => {
     const user = userEvent.setup();
     const api = makeApi(inspected(undefined));

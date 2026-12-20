@@ -632,6 +632,7 @@ export interface ImportCommitRequest {
   loader?: string;
   loaderVersion?: string;
   port?: number | null;
+  autoPort?: true;
   includeOptional?: string[];
   // instanceId intentionally omitted: only a new instance may be created.
 }
@@ -663,6 +664,7 @@ export interface ImportInspectResponse {
     readOnly?: boolean;
     requiresConfirmation?: boolean;
     commitNewInstance?: ImportCommitNewInstanceCapability;
+    autoPort?: boolean;
     note?: string;
   } | null;
 }

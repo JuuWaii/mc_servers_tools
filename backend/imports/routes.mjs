@@ -190,6 +190,7 @@ async function handleInspect(req, res, session, config) {
     if (onlyMissingIndex) inspected = await inspectServerZip(file);
   }
   const plan = putPlan(inspected);
+  const commitNewInstance = commitNewInstanceCapability(session);
   // Plan is metadata only; no download, no write, no EULA acceptance.
   send(res, 200, {
     plan,
@@ -199,7 +200,9 @@ async function handleInspect(req, res, session, config) {
     meta: {
       readOnly: true,
       requiresConfirmation: true,
-      commitNewInstance: commitNewInstanceCapability(session),
+      commitNewInstance,
+      ...(plan.format === "modrinth-mrpack" && commitNewInstance.enabled
+        ? { autoPort: true } : {}),
       note: "commit 需要 planId + confirm=true；EULA 状态已隔离，不会复制 eula.txt",
     },
   });
@@ -224,6 +227,18 @@ async function handleCommit(req, res, session, config, services) {
   const port = body.port === undefined || body.port === null ? null : Number(body.port);
   const includeOptional = new Set(Array.isArray(body.includeOptional) ? body.includeOptional : []);
   const instanceId = typeof body.instanceId === "string" ? body.instanceId : undefined;
+  // Only an explicit new-pack request can initialise network properties.
+  // Legacy imports and existing directory configurations retain their meaning.
+  const autoPort = body.autoPort === true;
+  if ((body.autoPort !== undefined && typeof body.autoPort !== "boolean") ||
+      (autoPort && (plan.format !== "modrinth-mrpack" || body.instanceId !== undefined || port !== null))) {
+    releasePlan(plan);
+    throw new HttpError(400, "IMPORT_AUTO_PORT_INVALID", "自动分配端口仅用于未指定端口的新整合包实例");
+  }
+  if (autoPort && !commitNewInstanceCapability(session).enabled) {
+    releasePlan(plan);
+    throw new HttpError(403, "INSTANCE_FORBIDDEN", "自动分配端口需要有新建实例权限的管理员");
+  }
   if (plan.source?.kind === "desktop-directory" && instanceId) {
     releasePlan(plan);
     throw new HttpError(400, "IMPORT_NEW_INSTANCE_REQUIRED", "桌面目录导入只创建新实例");
@@ -253,6 +268,7 @@ async function handleCommit(req, res, session, config, services) {
           confirmed: true,
           session,
           name: typeof body.name === "string" ? body.name : undefined,
+          managedLaunch: autoPort,
           port,
           includeOptional,
           mcVersion: typeof body.mcVersion === "string" ? body.mcVersion : undefined,

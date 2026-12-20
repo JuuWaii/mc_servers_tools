@@ -150,7 +150,11 @@ export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances
   const [commitName, setCommitName] = useState(() => `import-${Math.random().toString(36).slice(2, 9)}`);
   const [explicitMcVersion, setExplicitMcVersion] = useState("");
   const [explicitCore, setExplicitCore] = useState("vanilla");
-  const [commitPort, setCommitPort] = useState(() => String(30000 + Math.floor(Math.random() * 9000)));
+  const [commitPort, setCommitPort] = useState("");
+  function supportsAutoPort(inspection: ImportInspectResponse | null) {
+    return inspection?.meta?.autoPort === true && inspection.plan?.format === "modrinth-mrpack";
+  }
+  const autoPort = supportsAutoPort(result);
   const [commitConfirmed, setCommitConfirmed] = useState(false);
   const task = useInstallTask(api, "import.commit", null);
   const notified = useRef<string | undefined>(undefined);
@@ -211,6 +215,7 @@ export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances
 
   function acceptInspection(next: ImportInspectResponse) {
     setResult(next);
+    setCommitPort(supportsAutoPort(next) ? "" : String(30000 + Math.floor(Math.random() * 9000)));
     setExplicitMcVersion(""); setExplicitCore("vanilla"); setCommitConfirmed(false);
     onNotify("导入包已预检。确认创建前不会写入实例。");
   }
@@ -261,6 +266,7 @@ export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances
         confirm: true,
         name,
         port,
+        ...(autoPort && port === null ? { autoPort: true as const } : {}),
         ...(planVersion ? {} : { mcVersion: explicitMcVersion.trim(), core: explicitCore }),
       });
       if (created.ok !== true || created.meta !== true || created.planId !== planIdAtStart) {
@@ -431,9 +437,11 @@ export function ImportInspectPanel({ api, onNotify, manageFiles, reloadInstances
                 </div>
               ) : null}
               <label className="field">
-                <span className="field__label">监听端口（1–65535；默认随机，可改为空）</span>
-                <input className="field__input mono" value={commitPort} onChange={(e) => setCommitPort(e.target.value)} inputMode="numeric" />
+                <span className="field__label">{autoPort ? "监听端口" : "监听端口（1–65535，默认随机，可改为空）"}</span>
+                <input className="field__input mono" value={commitPort} onChange={(e) => setCommitPort(e.target.value)}
+                  placeholder={autoPort ? "自动分配" : undefined} inputMode="numeric" />
               </label>
+              {autoPort && parsedPort === null && <p className="field-hint">留空时，方屿会检查空闲端口并写入新实例。默认仅本机连接，启用正版验证。</p>}
               <label className="checkline">
                 <input type="checkbox" checked={commitConfirmed} onChange={(e) => setCommitConfirmed(e.target.checked)} />
                 <span>我确认用该预检计划创建独立的新实例。</span>
