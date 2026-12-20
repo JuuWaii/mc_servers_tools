@@ -93,7 +93,10 @@ async function observeCopies(apiPort, token, signal) {
   let failure;
   const reading = (async () => {
     let buffer = '';
-    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+    // Keep cancellation attached to the reader as well. A long install
+    // can outlive fetch's request object. Aborting must still wake an idle
+    // read before we wait for it and then shut down the daemon.
+    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream(), { signal })) {
       const frames = (buffer + chunk).split('\n\n');
       buffer = frames.pop();
       for (const frame of frames) {
