@@ -53,6 +53,7 @@ export function useLiveEvents(options: {
   url?: string;
   token?: string | null;
   onEvent: (event: SseEventPayload) => void;
+  onDownloads?: (reading: unknown) => void;
   onStreamReset: (firstSeq: number | null) => void;
   onReconnectWithoutCursor?: () => void;
   baseDelayMs?: number;
@@ -75,6 +76,15 @@ export function useLiveEvents(options: {
       baseDelayMs,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       onMessage: (message) => {
+        if (message.event === "downloads.summary") {
+          // These frames carry no event id or replay cursor.
+          let value: unknown = null;
+          if (message.id === null) {
+            try { value = JSON.parse(message.data); } catch { /* discard stale metrics */ }
+          }
+          callbacks.current.onDownloads?.(value);
+          return;
+        }
         if (message.event === "stream.dropped") {
           callbacks.current.onStreamReset(null);
           return;
@@ -92,6 +102,7 @@ export function useLiveEvents(options: {
         if (Number.isSafeInteger(seq)) setState(current => current.lastSeq === seq ? current : { ...current, lastSeq: seq });
       },
       onStatus: (status, detail) => {
+        if (status !== "connected") callbacks.current.onDownloads?.(null);
         // A quiet filtered stream may have no ID yet. Without a cursor,
         // changes lost from the replay ring cannot trigger stream.reset.
         if (status === "reconnecting") reconnecting = true;

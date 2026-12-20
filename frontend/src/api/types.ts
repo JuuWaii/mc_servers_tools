@@ -175,7 +175,7 @@ export interface InstanceResponse {
 
 export interface Capabilities {
   instances: { create: boolean; list: boolean; get: boolean };
-  events: { sse: boolean; replay: boolean; topics: boolean };
+  events: { sse: boolean; replay: boolean; topics: boolean; downloadSummary?: boolean };
   maintenanceCountdown?: boolean;
   actions?: { start: boolean; stop: boolean; stopTracking?: boolean; restart?: boolean; save?: boolean; kill: boolean };
   components?: { list: boolean; install: boolean; lifecycle: boolean; upgrade: boolean; remove?: boolean; settings?: boolean };

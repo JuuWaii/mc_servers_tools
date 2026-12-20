@@ -144,6 +144,46 @@ ol {
 }
 .transfer-trigger:is([aria-current], :hover) { background: var(--color-accent-subtle); }
 .transfer-trigger[aria-current] { font-weight: var(--weight-semibold); }
+.transfer-activity {
+  display: inline-grid;
+  position: relative;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  font-style: normal;
+}
+.transfer-activity[data-paused="true"] { color: var(--color-text-secondary); }
+.transfer-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.transfer-activity b {
+  position: absolute;
+  inset: -3px -3px auto auto;
+  padding: 0 3px;
+  min-width: 14px;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-on-accent);
+  background: var(--color-accent);
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px var(--color-surface);
+}
+.transfer-reading {
+  width: 96px;
+  text-align: start;
+  font-size: 12px;
+  line-height: 1.25;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.transfer-reading strong { margin-left: 6px; font-weight: inherit; }
+.transfer-reading small { display: block; color: var(--color-text-secondary); font-size: 11px; }
 .titlebar__actions { padding-right: var(--space-6); }
 .shell .nav-trigger, .compact-brand { display: none; }
 

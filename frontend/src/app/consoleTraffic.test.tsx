@@ -14,14 +14,14 @@ afterEach(() => {
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
-async function openHome(topics?: boolean) {
+async function openHome(topics?: boolean, downloadSummary?: boolean) {
   const streams: { url: string; headers: Headers; signal: AbortSignal }[] = [];
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   const list = vi.fn(() => Response.json({ items: [] }));
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url === "/health") return Response.json({ app: "mc001-backend" });
     if (url === "/api/v1/meta") return Response.json({
-      capabilities: { events: { sse: true, topics }, instances: { create: true } },
+      capabilities: { events: { sse: true, topics, downloadSummary }, instances: { create: true } },
     });
     if (url === "/api/v1/instances?limit=200") return list();
     if (!url.startsWith("/api/v1/events")) throw new Error("unexpected request");
@@ -41,7 +41,11 @@ async function openHome(topics?: boolean) {
     await act(async () => stream.close());
     await advance(1000);
   };
-  return { list, streams, emit, reconnect, disconnect: () => act(async () => stream.close()), unmount: view.unmount };
+  const activity = (reading: unknown) => act(async () => {
+    const data = typeof reading === "string" ? reading : JSON.stringify(reading);
+    stream.enqueue(new TextEncoder().encode(`event: downloads.summary\ndata: ${data}\n\n`));
+  });
+  return { list, streams, emit, reconnect, activity, disconnect: () => act(async () => stream.close()), unmount: view.unmount };
 }
 
 it("subscribes only to instance changes and recovers a gap even before the first matching event", async () => {
@@ -153,4 +157,52 @@ it("reconnects the status bar on demand, leaving a single subscription with its 
   await advance(1_500);
   expect(streams).toHaveLength(2);
   expect(list).toHaveBeenCalledTimes(3);
+});
+
+it("shows scoped speed and progress without reopening the stream, changing the instance cursor or polling the list", async () => {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const { list, streams, emit, activity, disconnect } = await openHome(true, true);
+  expect(streams[0]?.url).toBe("/api/v1/events?topics=instance,downloads.summary");
+  const button = screen.getByRole("button", { name: "下载中心" });
+  const active = { active: 1, paused: 0, processing: 0, waiting: 0, bytesPerSecond: 1048576,
+    progress: { scope: "file", receivedBytes: 100, totalBytes: 400 } };
+  await emit("instance.state", 39);
+  await advance(500);
+  expect(list).toHaveBeenCalledTimes(2);
+  await activity(active);
+  expect(button).toHaveTextContent("1.0 MiB/s");
+  expect(button).toHaveTextContent("25%");
+  expect(button).toHaveAccessibleDescription("正在下载 1 项 · 当前文件已接收 25% · 1.0 MiB/s");
+  for (let i = 0; i < 25; i++) await activity({ ...active, active: 2, waiting: 1, bytesPerSecond: null });
+  expect(button).toHaveTextContent("速度采样中");
+  expect(button).not.toHaveTextContent(/%|MiB/);
+  expect(button).toHaveAccessibleDescription("正在下载 2 项 · 排队 1 项");
+  await advance(1500);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(streams).toHaveLength(1);
+  hidden.mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  await activity({ active: 0, paused: 1, processing: 0, waiting: 0, bytesPerSecond: null });
+  expect(button).not.toHaveTextContent("已暂停");
+  hidden.mockReturnValue(false);
+  fireEvent(document, new Event("visibilitychange"));
+  expect(button).toHaveTextContent("已暂停");
+  await activity(null);
+  expect(button).toHaveTextContent(/^下载中心$/);
+  await activity(active);
+  await activity("{malformed");
+  expect(button).toHaveTextContent(/^下载中心$/);
+  await activity(active);
+  await disconnect();
+  expect(button).toHaveTextContent(/^下载中心$/);
+  await advance(1000);
+  expect(streams).toHaveLength(2);
+  expect(streams[1]?.headers.get("Last-Event-ID")).toBe("39");
+});
+
+it("ignores the download hint on a server without topic support", async () => {
+  const { streams, activity } = await openHome(false, true);
+  expect(streams[0]?.url).toBe("/api/v1/events");
+  await activity({ active: 1, paused: 0, waiting: 0, processing: 0, bytesPerSecond: 10 });
+  expect(screen.getByRole("button", { name: "下载中心" })).toHaveTextContent(/^下载中心$/);
 });

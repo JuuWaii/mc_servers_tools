@@ -5,6 +5,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { InstallSession } from "../features/useInstallTask";
 import { ConfigSession, useConfigSession } from "../features/config/drafts";
+import { createDownloadFeed, DownloadButton } from "./DownloadButton";
 import { ConsoleNavigation, useRecentInstances } from "./ConsoleNavigation";
 import { ConsoleMark, Harbor } from "../components/WorldArt";
 import { Dialog } from "../components/dialog";
@@ -20,12 +21,12 @@ import { useTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { CreateInstanceDialog } from "../features/instances/CreateInstanceDialog";
 import { InstancesPage, type FleetView } from "../features/instances/InstancesPage";
-import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, anticipate, FeatureClient, usePageCode } from "./pages";
+import { AiTranslationPanel, InstancePage, LibraryPage, MarketplacePage, SettingsPage, TransfersPage, FeatureClient, usePageCode } from "./pages";
 import type { AiFileReceipt } from "../features/ai/AiTranslationPanel";
 import { CommandPalette } from "../features/settings/CommandPalette";
 import { deferredPanel } from "./deferredPanel";
 import { Button, Toast, type Tone } from "../components/primitives";
-import { IconDownload, IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
+import { IconMenu, IconMonitor, IconMoon, IconPlus, IconRefresh, IconSearch, IconSun } from "../components/icons";
 import type { SseEventPayload } from "../api/types";
 
 const TokenGate = deferredPanel(() => import("../features/auth/TokenGate").then(m => m.TokenGate));
@@ -236,6 +237,9 @@ function AppShell({
   const [keptCreation, setKeptCreation] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: Tone } | null>(null);
   const fleetView = useRef<FleetView | null>(null);
+  const events = meta.capabilities.events;
+  const supportsReading = events.sse && events.topics === true && events.downloadSummary === true;
+  const downloadFeed = useMemo(() => supportsReading ? createDownloadFeed() : null, [supportsReading]);
   // Keep only the ordered IDs when navigating to an individual memory
   // setting. A session change remounts this shell, clearing the selection.
   const [previewIds, setPreviewIds] = useState<string[] | null>(null);
@@ -337,10 +341,7 @@ function AppShell({
           </button>
         </div>
         <div className="titlebar__actions">
-          <button type="button" className="transfer-trigger" {...anticipate("transfers")} aria-label="下载中心" title="下载中心"
-            aria-current={route.kind === "transfers" ? "page" : undefined} onClick={() => navigate({ kind: "transfers" })}>
-            <IconDownload size={18} /><span>下载中心</span>
-          </button>
+          <DownloadButton feed={downloadFeed} current={route.kind === "transfers"} />
           {emptyHome ? <Button variant="ghost" onClick={instancesReload}><IconRefresh size={15} /> 刷新</Button> :
             <Button variant="primary" onClick={() => setCreateOpen(true)} disabled={!canCreate || !loaded}
               disabledReason={!loaded ? "正在读取实例列表" : "当前会话无法创建实例"}>
@@ -423,7 +424,7 @@ function AppShell({
 
       <footer className="statusbar">
         <span className="statusbar__item" title={health?.app}>方屿 {meta.version ? `v${meta.version}` : ""}</span>
-        <ConnectionStatus enabled={meta.capabilities.events.sse} topics={meta.capabilities.events.topics === true}
+        <ConnectionStatus enabled={events.sse} topics={events.topics === true} onDownloads={downloadFeed?.receive}
           token={token} scheduleRefresh={scheduleRefresh}
           notifyReset={() => notify("实时状态有更新遗漏，正在同步实例", "warning")} />
         {meta.localSession === true && <span className="statusbar__scope">
@@ -462,7 +463,8 @@ function AppShell({
 
 // The shell only refreshes on instance events. The terminal has its own
 // scoped log stream, including its own replay cursor.
-function ConnectionStatus({ enabled, topics, token, scheduleRefresh, notifyReset }: {
+function ConnectionStatus({ enabled, topics, token, scheduleRefresh, notifyReset, onDownloads }: {
+  onDownloads?: (reading: unknown) => void;
   enabled: boolean;
   topics: boolean;
   token: string | null;
@@ -472,7 +474,8 @@ function ConnectionStatus({ enabled, topics, token, scheduleRefresh, notifyReset
   const events = useLiveEvents({
     enabled,
     token,
-    url: topics ? "/api/v1/events?topics=instance" : undefined,
+    url: topics ? "/api/v1/events?topics=instance" + (onDownloads ? ",downloads.summary" : "") : undefined,
+    onDownloads,
     onReconnectWithoutCursor: topics ? scheduleRefresh : undefined,
     onEvent: (payload: SseEventPayload) => {
       if (typeof payload.topic === "string" && payload.topic.startsWith("instance")) scheduleRefresh();
